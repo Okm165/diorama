@@ -521,7 +521,8 @@ impl Sim {
     ///
     /// A unified account leaves at its one balance: the funding payment and
     /// whatever `f` realized (pnl, fees, a released margin) settle into the
-    /// collateral token's spot balance ([`Account::settle_unified`]) — also
+    /// collateral token's spot balance ([`Account::settle_unified`]), any
+    /// other at whole micro-dollars per dex ([`Account::settle`]) — also
     /// when `f` refused, because the funding accrued before it stands.
     fn with_account_now<T>(
         &self,
@@ -533,7 +534,7 @@ impl Sim {
         self.with_account(address, |account| {
             funding::accrue_funding(account, feed, clock)?;
             let out = f(account);
-            account.settle_unified(feed)?;
+            account.settle(feed)?;
             out
         })
     }

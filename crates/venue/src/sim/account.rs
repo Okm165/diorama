@@ -34,6 +34,9 @@ pub(crate) const ISOLATED_MARGIN: &str = "isolated margin";
 /// overflow/zero-division fault).
 pub(crate) const COST_BASIS: &str = "cost basis";
 pub(crate) const FILL_NOTIONAL: &str = "fill notional";
+/// The perp class's USD digits: what `usdClassTransfer` and the withdrawable
+/// precompile count in, and what a dex ledger holds whole.
+const PERP_USD_DIGITS: u32 = 6;
 
 /// One recorded API wallet (the agent identity the account's owner registers).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -353,6 +356,42 @@ impl Account {
         self.spot.get(&token).map_or(Decimal::ZERO, |entry| {
             (entry.total - entry.hold.max(Decimal::ZERO)).max(Decimal::ZERO)
         })
+    }
+
+    /// Keep an account at the balances the venue's ledger holds after a
+    /// settlement: a unified account at its one balance
+    /// ([`Self::settle_unified`]), any other at whole micro-dollars per dex
+    /// ([`Self::perp_balances_to_micro`]). Returns whether anything changed.
+    pub(crate) fn settle(&mut self, feed: &MarketFeed) -> Result<bool> {
+        if self.mode == UserAbstraction::UnifiedAccount {
+            return self.settle_unified(feed);
+        }
+        Ok(self.perp_balances_to_micro())
+    }
+
+    /// A dex ledger's balance is a whole number of micro-dollars, rounded down.
+    /// The sim's own arithmetic is exact decimals (a fee is `notional × rate`,
+    /// an entry price a quotient), and its remainders stayed in the ledger: the
+    /// wire rounds to nine digits, so a balance read as more than it was and a
+    /// send of all of it was refused.
+    ///
+    /// Measured 2026-12-02, a flat standard account after a close: the stored
+    /// balance `666.36012299999999999999999995`, served `666.360123`, and a
+    /// transfer of `666.360123` refused against the stored figure. The live
+    /// venue the same day, 93 funded states of 70 public accounts (standard,
+    /// unified and portfolio margin, two dexes): `totalRawUsd` is a whole
+    /// number of micro-dollars in every one, up to the double it is printed
+    /// from (`121834134.3126550019`).
+    fn perp_balances_to_micro(&mut self) -> bool {
+        let mut any = false;
+        for ledger in self.perps.values_mut() {
+            let whole = ledger
+                .balance
+                .round_dp_with_strategy(PERP_USD_DIGITS, RoundingStrategy::ToNegativeInfinity);
+            any |= whole != ledger.balance;
+            ledger.balance = whole;
+        }
+        any
     }
 
     /// Keep a unified account at its one balance after a settlement (a fill's
@@ -2329,7 +2368,7 @@ pub(crate) fn liquidate_if_needed(
     }
     account.positions.retain(|coin, _| dex_of_coin(coin) != dex);
     account.credit_perp(dex, realized, "liquidated balance")?;
-    account.settle_unified(feed)?;
+    account.settle(feed)?;
     Ok(Some(Liquidation {
         positions_closed: closed,
         account_value: v.margin_summary.account_value,
@@ -2780,6 +2819,38 @@ pub(crate) mod tests {
             text(&body["balances"][0]["total"]),
             text(&body["tokenToAvailableAfterMaintenance"][0][1]),
         )
+    }
+
+    /// A standard account's dex balance is whole micro-dollars: what the wire
+    /// serves is what the ledger holds, so all of it may be sent. The balance
+    /// is the one measured on the mirror (a flat account after a close); a
+    /// balance that is whole already, and a unified account's rule, are as they
+    /// were.
+    #[test]
+    fn a_standard_perp_balance_is_whole_micro_dollars_and_all_of_it_may_leave() {
+        let feed = MarketFeed::memory(Vec::new());
+        let mut account = Account {
+            mode: UserAbstraction::Disabled,
+            ..Account::default()
+        };
+        for (held, whole) in [
+            ("666.36012299999999999999999995", "666.360122"),
+            ("0.00000099999999999999999995", "0"),
+            ("-13.0000001", "-13.000001"),
+            ("999.597134", "999.597134"),
+        ] {
+            *account.perp_balance_mut("") = held.parse().unwrap();
+            let whole: Decimal = whole.parse().unwrap();
+            assert_eq!(account.settle(&feed).unwrap(), held.parse::<Decimal>().unwrap() != whole);
+            assert_eq!(account.perp_balance(""), whole);
+            assert_eq!(crate::wire::decimal_nano::served(whole), whole, "served as it is held");
+            assert!(!account.settle(&feed).unwrap(), "a whole balance stays");
+        }
+        assert_eq!(
+            perp_transfer_bound(&account, &feed, ""),
+            Some("999.597134".parse().unwrap()),
+            "all of what is served may be sent"
+        );
     }
 
     /// **A unified account's USDC is a whole number of wei, and the available

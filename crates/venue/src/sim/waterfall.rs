@@ -80,7 +80,7 @@ impl Sim {
                     .as_ref()
                     .is_some_and(super::seed::AccountSeed::changes_account_state);
                 if !scripted {
-                    moved |= account.settle_unified(feed)?;
+                    moved |= account.settle(feed)?;
                 }
             }
             Ok(moved)
@@ -561,7 +561,7 @@ impl Sim {
         // its one balance like any other close.
         let close = |a: &mut account::Account, facts: &account::FillFacts| {
             let effect = account::apply_fill(a, facts, meta)?;
-            a.settle_unified(feed)?;
+            a.settle(feed)?;
             Ok(effect)
         };
         let own_effect = self.with_account(address, |a| close(a, own))?;

@@ -288,6 +288,12 @@ fn liquidates_at_the_served_price(
     (fill, snapshot)
 }
 
+/// What a standard account's ledger keeps of `exact`: whole micro-dollars,
+/// rounded down (`Account::settle`).
+fn micro(exact: Decimal) -> Decimal {
+    exact.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToNegativeInfinity)
+}
+
 /// Long and short, cross, on the default dex: the served price is the
 /// liquidation trigger, and the balance is the account value at the close.
 #[test]
@@ -311,7 +317,7 @@ fn a_cross_long_liquidates_at_its_served_price() {
     let after = rig.sim.account(a).unwrap().unwrap();
     assert_eq!(
         after.perp_balance(""),
-        before.perp_balance("") + fill.closed_pnl,
+        micro(before.perp_balance("") + fill.closed_pnl),
         "the balance is the cash plus the realized loss"
     );
     assert!(after.positions.is_empty());
@@ -337,7 +343,7 @@ fn a_cross_short_liquidates_at_its_served_price() {
     let after = rig.sim.account(a).unwrap().unwrap();
     assert_eq!(
         after.perp_balance(""),
-        before.perp_balance("") + fill.closed_pnl
+        micro(before.perp_balance("") + fill.closed_pnl)
     );
 }
 
@@ -394,7 +400,7 @@ fn isolated_positions_liquidate_at_their_served_prices() {
         let after = rig.sim.account(a).unwrap().unwrap();
         assert_eq!(
             after.perp_balance(""),
-            before.perp_balance("") + margin + fill.closed_pnl,
+            micro(before.perp_balance("") + margin + fill.closed_pnl),
             "the margin comes back with the realized pnl"
         );
     }
