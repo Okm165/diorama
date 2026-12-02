@@ -147,6 +147,22 @@ resolve() { # resolve <asset>: fills the plane variables
   fi
 }
 
+# A feed the consumer's deploy never seeded (decimals 0, no round) states no
+# price, so it cannot disagree with one, and the engine refuses to script it.
+# It leaves the move before anything is moved: refused halfway, the venue was
+# already at the new price and the verb died. A feed that merely serves no round
+# for a moment (after a reset) keeps its decimals, and stays in the move.
+drop_unseeded() {
+  local chain name
+  for chain in 1 999; do
+    [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
+    [ -n "$name" ] || continue
+    [ "$(feed_row "$chain" "$name" | jq -r '.decimals')" = 0 ] || continue
+    echo "  feed   $chain $name  was never seeded (no decimals, no round): it states no price and is not moved"
+    if [ "$chain" = 1 ]; then FEED_1=""; else FEED_999=""; fi
+  done
+}
+
 # The venue's price for one market: a spot pair's mid, a perp's oracle.
 venue_price() { # venue_price <coin> -> "<oracle-or-mid> <mark-or-mid> <owned>"
   local coin="$1" dex=""
@@ -355,6 +371,7 @@ move() { # move <asset> <price> <pct> <steps> <step_secs> <mode>
   [ -n "$price" ] || [ -n "$pct" ] || die "give PRICE=<usd> or PCT=<signed percent>"
   [ -z "$price" ] || [ -z "$pct" ] || die "give PRICE or PCT, not both"
   if [ "$mode" = market ]; then need_scenarios "MODE=market"; else scenarios; fi
+  drop_unseeded
   reason="make price ASSET=$1${pct:+ PCT=$pct}${price:+ PRICE=$price} STEPS=$steps MODE=$mode"
   ref=$(reference)
   # The steps: equal parts of the way from where the asset is to the target,
