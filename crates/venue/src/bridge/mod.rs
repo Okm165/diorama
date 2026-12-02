@@ -653,7 +653,7 @@ impl Bridge {
             CoreAction::SetAbstraction { user, abstraction } => {
                 self.set_abstraction(user, abstraction);
             }
-            order @ CoreAction::LimitOrder { .. } => self.limit_order(caller, &order),
+            order @ CoreAction::LimitOrder { .. } => self.limit_order(caller, &order).await,
             action @ (CoreAction::CancelByOid { .. } | CoreAction::CancelByCloid { .. }) => {
                 self.core_cancel(caller, &action);
             }
@@ -722,7 +722,7 @@ impl Bridge {
     /// as `/exchange` and `/control/order` — one lane, three doors. An
     /// `Alo`/`Gtc` order rests in the sim's book; a refused fill (no depth,
     /// no margin, unknown asset) is counted, never retried.
-    fn limit_order(&self, caller: Address, action: &CoreAction) {
+    async fn limit_order(&self, caller: Address, action: &CoreAction) {
         let CoreAction::LimitOrder { asset, tif, .. } = action else {
             return;
         };
@@ -736,6 +736,12 @@ impl Bridge {
             tracing::warn!(account = %caller, asset, "bridge: CoreWriter order for an unknown asset refused");
             return;
         };
+        // The order walks the coin's book, which is kept live only while it is
+        // asked for: read it first, as the `/exchange` door does
+        // (`ensure_books`). Without it a contract's order on a coin nobody had
+        // read for the freshness window was refused as stale (measured
+        // 2026-12-02 on `xyz:GOLD`).
+        let _ = self.feed.ensure_book(&coin).await;
         let Some(order) = core_order(coin, action, tif) else {
             self.metrics.inc_refusals();
             tracing::warn!(account = %caller, asset, "bridge: CoreWriter order for an unknown asset refused");
