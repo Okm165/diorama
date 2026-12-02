@@ -349,17 +349,18 @@ epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch T_PIN=<chain-1 bl
 
 ##@ Host access (loopback only: the services bind ClusterIP by design)
 
-# Exactly the forwards `harness.env` names, in the background. The anvil
+# Exactly the forwards `harness.env` names, in the background. The file is read,
+# not sourced: kustomize takes its values literally, so one naming two ports
+# carries a space unquoted, and a shell ran the second port as a command. The anvil
 # cheatcode set and /admin/* must never be a NodePort (they bind every host
 # interface); a ClusterIP + a loopback forward is the only reachable shape.
 port-forward: harness-env ## Open the instance's loopback port-forwards (FORWARD_* in harness.env)
-	@set -a; . $(OVERLAY)/harness.env; set +a; \
-	pids=""; \
-	for pair in $$(env | grep -E '^FORWARD_[A-Z0-9_]+=' | sort); do \
-	  var=$${pair%%=*}; spec="$${pair#*=}"; svc=$$(echo "$$var" | sed -E 's/^FORWARD_//; s/_/-/g' | tr 'A-Z' 'a-z'); \
+	@pids=""; \
+	while IFS='=' read -r var spec; do \
+	  svc=$$(echo "$$var" | sed -E 's/^FORWARD_//; s/_/-/g' | tr 'A-Z' 'a-z'); \
 	  echo "  $$svc: $$spec"; \
 	  $(KUBECTL_NS) port-forward --address 127.0.0.1 "svc/$$svc" $$spec & pids="$$pids $$!"; \
-	done; \
+	done < <(grep -E '^FORWARD_[A-Z0-9_]+=' $(OVERLAY)/harness.env | sort); \
 	trap 'kill'$$pids' 2>/dev/null' EXIT INT TERM; wait
 
 endpoints: spec-present harness-env ## Render the consumer harness env for the selected instance (in-cluster DNS)
