@@ -500,12 +500,23 @@ impl Bridge {
         let credit = system::credit_of(transfer, tokens, site.emitter)
             .or_else(|| system::hop_credit_of(transfer, site.prior, tokens, site.emitter));
         let Some(credit) = credit else {
-            if transfer.from == site.emitter {
+            // A transfer bound for Core that credits nothing is value gone on the mirror: the real venue
+            // credits it. Never in silence (measured 2026-12-03: a 1,200 USDC deposit to the `xyz` dex
+            // through the CoreDepositWallet, emitter and shape the same as one credited four hours earlier,
+            // credited nothing and said nothing).
+            if system::bound_for_core(transfer) {
+                let linked = system::token_index_of(transfer.to)
+                    .and_then(|index| system::by_index(tokens, u32::try_from(index).ok()?))
+                    .and_then(|token| token.evm)
+                    .map(|evm| evm.address);
+                self.metrics.inc_refusals();
                 tracing::warn!(
+                    emitter = %site.emitter,
                     from = %transfer.from,
                     to = %transfer.to,
                     value = %transfer.value,
-                    "bridge: EVM→Core transfer originates at its emitter, and no earlier same-transaction transfer into the emitter funds it — refusing to credit"
+                    linked = ?linked,
+                    "bridge: a transfer to a system address credits nothing: its emitter is not the token's linked contract, or it is the token moving its own balance with no funding leg before it in the transaction"
                 );
             }
             return Ok(());

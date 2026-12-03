@@ -109,6 +109,13 @@ pub(crate) fn token_index_of(address: Address) -> Option<u64> {
     Some(u64::from_be_bytes(idx))
 }
 
+/// Whether `transfer` is bound for HyperCore: it sends to a token's system address, and not from one (a
+/// completion sends out from it). The real venue credits every such transfer of a linked token; one the bridge
+/// does not credit is value that vanished on the mirror, and is never passed over in silence.
+pub(crate) fn bound_for_core(transfer: &Transfer) -> bool {
+    transfer.from.0[0] != 0x20 && token_index_of(transfer.to).is_some()
+}
+
 /// One spot token's EVM link: the linked ERC20 and its extra wei decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EvmToken {
@@ -383,6 +390,19 @@ pub(crate) fn no_evm_link(token: &TokenInfo) -> Error {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// A transfer to a system address is bound for Core, whoever emits it; the completion out of one, the
+    /// HYPE system contract's own traffic and an ordinary transfer are not.
+    #[test]
+    fn only_a_transfer_to_a_system_address_is_bound_for_core() {
+        let t = |from, to| Transfer { from, to, value: U256::from(1u8) };
+        let (agent, helper) = (Address::repeat_byte(0xdd), Address::repeat_byte(0x6b));
+        assert!(bound_for_core(&t(agent, system_address(0))));
+        assert!(bound_for_core(&t(helper, system_address(0))));
+        assert!(!bound_for_core(&t(system_address(0), agent)), "a completion");
+        assert!(!bound_for_core(&t(agent, HYPE_SYSTEM)), "HYPE's boundary is its Received event");
+        assert!(!bound_for_core(&t(agent, helper)), "an ordinary transfer");
+    }
 
     #[test]
     fn system_addresses_round_trip() {
