@@ -353,7 +353,7 @@ impl Bridge {
         let traces = self.block_traces(n).await;
 
         // EVM→Core: the docs' intra-block step 3.
-        self.apply_credits(n, &tokens, traces.as_deref()).await?;
+        self.apply_credits(n, block.transactions.len(), &tokens, traces.as_deref()).await?;
 
         // CoreWriter: top-level txs plus contract-internal calls. The Core
         // sorts a block's actions by category before applying them (docs:
@@ -385,10 +385,16 @@ impl Bridge {
     async fn apply_credits(
         &self,
         n: u64,
+        transactions: usize,
         tokens: &[TokenInfo],
         traces: Option<&[TraceResult]>,
     ) -> Result<()> {
         let receipts = self.target_rpc.receipts(n).await?;
+        // The credits are read from the receipts, a separate read from the block's: a list that does not
+        // number the block's transactions would credit none of what it lacks, while the same block's
+        // CoreWriter actions (read from its traces) still run. The block is not scanned on it: the pass
+        // fails and is tried again, the cursor where it was.
+        incomplete_receipts(n, transactions, receipts.len())?;
         for receipt in &receipts {
             // The transaction's index names its call tree when the deposit
             // carries a CoreDepositWallet route.
@@ -1252,6 +1258,17 @@ fn walk_frame(frame: &CallFrame, out: &mut Vec<(Address, CoreAction)>) {
     }
 }
 
+/// A block's receipts number its transactions, or the block is not read from them.
+fn incomplete_receipts(block: u64, transactions: usize, receipts: usize) -> Result<()> {
+    if receipts == transactions {
+        return Ok(());
+    }
+    Err(Error::Rpc(diorama_anvil::Error::Corrupt {
+        what: "eth_getBlockReceipts",
+        detail: format!("block {block}: {receipts} receipts for {transactions} transactions"),
+    }))
+}
+
 /// The CoreWriter order's units (docs, pinned): prices and sizes are 10^8 ×
 /// the human value, and the coin comes from the feed's asset-id resolution
 /// ([`crate::feed::MarketFeed::coin_of_asset`], so a HIP-3
@@ -1419,6 +1436,16 @@ mod tests {
     /// The CoreWriter order's units are the docs' own: 10^8 × human for both
     /// price and size. The coin arrives resolved (the feed's asset namespace);
     /// this mapping only scales and shapes.
+    /// A block's receipts are read only when they number its transactions: fewer, or more, fail the pass so
+    /// it is tried again, and no credit of the block is passed over.
+    #[test]
+    fn a_block_is_read_from_its_receipts_only_when_they_are_all_there() {
+        assert!(incomplete_receipts(7, 1, 1).is_ok());
+        assert!(incomplete_receipts(7, 0, 0).is_ok());
+        assert!(incomplete_receipts(7, 1, 0).is_err());
+        assert!(incomplete_receipts(7, 2, 3).is_err());
+    }
+
     #[test]
     fn corewriter_orders_scale_by_1e8() {
         let action = CoreAction::LimitOrder {
