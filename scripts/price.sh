@@ -147,20 +147,35 @@ resolve() { # resolve <asset>: fills the plane variables
   fi
 }
 
+# An asset's feeds, one "<chain> <name>" a line, chain 999 first. A row names
+# several on one chain separated by commas: a consumer's own guard and the
+# lender it borrows from may read the asset off different aggregators.
+feeds() {
+  local chain name list
+  for chain in 999 1; do
+    [ "$chain" = 1 ] && list="$FEED_1" || list="$FEED_999"
+    while IFS= read -r name; do
+      name="${name#"${name%%[! ]*}"}"
+      [ -z "$name" ] || printf '%s %s\n' "$chain" "$name"
+    done <<< "${list//,/$'\n'}"
+  done
+}
+first_feed() { feeds | awk -v c="$1" '$1 == c { sub(/^[0-9]+ /, ""); print; exit }'; }
+
 # A feed the consumer's deploy never seeded (decimals 0, no round) states no
 # price, so it cannot disagree with one, and the engine refuses to script it.
 # It leaves the move before anything is moved: refused halfway, the venue was
 # already at the new price and the verb died. A feed that merely serves no round
 # for a moment (after a reset) keeps its decimals, and stays in the move.
 drop_unseeded() {
-  local chain name
-  for chain in 1 999; do
-    [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
-    [ -n "$name" ] || continue
-    [ "$(feed_row "$chain" "$name" | jq -r '.decimals')" = 0 ] || continue
-    echo "  feed   $chain $name  was never seeded (no decimals, no round): it states no price and is not moved"
-    if [ "$chain" = 1 ]; then FEED_1=""; else FEED_999=""; fi
-  done
+  local chain name kept_1="" kept_999=""
+  while read -r chain name; do
+    if [ "$(feed_row "$chain" "$name" | jq -r '.decimals')" = 0 ]; then
+      echo "  feed   $chain $name  was never seeded (no decimals, no round): it states no price and is not moved"
+    elif [ "$chain" = 1 ]; then kept_1="${kept_1:+$kept_1, }$name"
+    else kept_999="${kept_999:+$kept_999, }$name"; fi
+  done < <(feeds)
+  FEED_1="$kept_1"; FEED_999="$kept_999"
 }
 
 # The venue's price for one market: a spot pair's mid, a perp's oracle.
@@ -207,14 +222,14 @@ check_mode() {
 # The reference a move starts from: the first venue market's price, or (an
 # asset with no market) its first feed's answer.
 reference() {
-  local first row
+  local first chain row
   if [ -n "$VENUE" ]; then
     first=${VENUE%% *}
     set -- $(venue_price "$first")
     [ "$1" != "?" ] || die "the venue serves no price for $first"
     echo "$1"
   else
-    if [ -n "$FEED_999" ]; then row=$(feed_row 999 "$FEED_999"); else row=$(feed_row 1 "$FEED_1"); fi
+    read -r chain first < <(feeds); row=$(feed_row "$chain" "$first")
     echo "$row" | jq -r 'if .confirmed_answer == null then error("the feed serves no round") else . end
       | (.confirmed_answer | tostring) + " " + (.decimals | tostring)' \
       | { read -r answer decimals; py 'import sys; from decimal import Decimal; print(Decimal(sys.argv[1]).scaleb(-int(sys.argv[2])))' "$answer" "$decimals"; }
@@ -301,7 +316,7 @@ for chain, feed in (("1", feed_1.split()), ("999", feed_999.split())):
     if len(feed) == 2:
         parts.append("vs feed %s %+.1f bp" % (chain, (p / Decimal(feed[0]).scaleb(-int(feed[1])) - 1) * 10000))
 if parts: print("  basis  perp %s oracle " % sys.argv[6] + ", ".join(parts))
-' "$1" "$spot" "$( [ -n "$spot" ] && venue_price "$spot" | awk '{print $1}')" "$(feed_px 1 "$FEED_1")" "$(feed_px 999 "$FEED_999")" "$perp"
+' "$1" "$spot" "$( [ -n "$spot" ] && venue_price "$spot" | awk '{print $1}')" "$(feed_px 1 "$(first_feed 1)")" "$(feed_px 999 "$(first_feed 999)")" "$perp"
 }
 
 status_asset() { # one line per plane
@@ -313,16 +328,14 @@ status_asset() { # one line per plane
     printf '  venue  %-22s oracle %-14s mark %-14s %s\n' "$coin" "$1" "$2" "$(held_line "$coin" "$3")"
   done
   basis_line
-  for chain in 1 999; do
-    [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
-    [ -n "$name" ] || continue
+  while read -r chain name; do
     row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
     echo "$row" | jq -r --arg chain "$chain" --argjson now "$(date -u +%s)" '
       "  feed   \($chain) \(.name)  answer \(if .confirmed_answer == null then "none" else .confirmed_answer end)"
       + (if .confirmed_source_stamp == null then "" else "  updatedAt \(.confirmed_source_stamp | todate) (\($now - .confirmed_source_stamp) s old)" end)
       + "  owner \(.owner)" + (if .scripted_answer != null then " (scripted)" elif .owner == "scenario" then " (paused)" else "" end)
       + (if .last_error != null then "  ERROR \(.last_error)" else "" end)'
-  done
+  done < <(feeds)
   if [ -n "$POOL_999" ]; then
     printf '  pool   999 %s  %s\n' "$POOL_999" "$(pool_line "$POOL_999")"
   fi
@@ -348,14 +361,12 @@ apply_price() { # apply_price <asset> <price> <mode> <reason>: every plane to on
   for coin in $VENUE; do
     printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "$price" "$mode" asset "$reason")"
   done
-  for chain in 999 1; do
-    [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
-    [ -n "$name" ] || continue
+  while read -r chain name; do
     row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
     answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "$price" "$(echo "$row" | jq -r .decimals)")
     feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
     printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
-  done
+  done < <(feeds)
   if [ -n "$POOL_999" ]; then
     printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999" "$price")"
   fi
@@ -447,15 +458,13 @@ release() { # release <asset>: back to the sources
     sim_control price "$(jq -cn --arg c "$coin" '{coin: $c}')" >/dev/null
     printf '  %s  venue  %-12s handed back to the live market\n' "$(now)" "$coin"
   done
-  for chain in 999 1; do
-    [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
-    [ -n "$name" ] || continue
+  while read -r chain name; do
     row=$(feed_row "$chain" "$name")
     if [ "$(echo "$row" | jq -r .owner)" = scenario ]; then
       feed_post "$chain" resume "$(jq -cn --arg n "$name" '{name: $n}')"
       printf '  %s  feed   %s %s  resumed (its source again)\n' "$(now)" "$chain" "$name"
     fi
-  done
+  done < <(feeds)
   if [ -n "$POOL_999" ] && [ -n "$VENUE" ]; then
     # A hold ends with the scenario, and the pool has no source of its own on
     # the fork: its market price is the venue's, so that is where it is put
@@ -508,12 +517,10 @@ outage() { # outage <asset>: stop writing its feeds
   resolve "$asset"
   [ -n "$FEED_1$FEED_999" ] || die "$asset has no on-chain feed"
   echo "== $(now)  $asset: feed outage (nothing writes or restates the round; make price-reset ASSET=$asset resumes it)"
-  for chain in 999 1; do
-    [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
-    [ -n "$name" ] || continue
+  while read -r chain name; do
     feed_post "$chain" pause "$(jq -cn --arg n "$name" '{name: $n}')"
     printf '  %s  feed   %s %s  paused\n' "$(now)" "$chain" "$name"
-  done
+  done < <(feeds)
   status_asset "$asset"
 }
 

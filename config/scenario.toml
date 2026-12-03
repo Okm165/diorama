@@ -18,7 +18,9 @@
 #              a spot pair). The first one is the reference: a percentage move
 #              is taken from it, and the asset's pool is held to it (a perp's
 #              oracle price, a spot pair's mid).
-#   feed_1     the feed's name on the mainnet engine's GET /admin/feed
+#   feed_1     the feed's name on the mainnet engine's GET /admin/feed; several
+#              are separated by commas (a consumer's guard and the lender it
+#              borrows from read ETH and BTC off different aggregators)
 #   feed_999   the feed's name on the venue engine's GET /admin/feed
 #   pool_999   a v3 pool on chain 999 that prices the asset against USDC, with
 #              token_999 the asset's own token in it
@@ -163,11 +165,13 @@ arbitrage = true
 
 [asset.WETH]
 venue = "ETH"
-feed_1 = "WETH/USD (guard)"
+feed_1 = "WETH/USD (guard), ETH/USD (Aave)"
 
 [asset.WBTC]
 venue = "BTC"
-feed_1 = "WBTC/USD (guard)"
+# Aave prices WBTC as its WBTC/BTC ratio feed times this BTC/USD: a scenario
+# moves the dollar leg, and Aave's WBTC lands at the number times the ratio.
+feed_1 = "WBTC/USD (guard), BTC/USD (Aave)"
 
 [asset.STETH]
 feed_1 = "STETH/USD (guard)"
