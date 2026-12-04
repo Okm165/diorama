@@ -99,9 +99,13 @@ pub(crate) fn system_address(token_index: u64) -> Address {
     Address::from(bytes)
 }
 
-/// The token index a system address encodes (`None` when it is not one).
+/// The token index a system address encodes (`None` when it is not one). A system address is `0x20` and then
+/// the index, big-endian, in the remaining 19 bytes; an index is at most 64 bits, so bytes 1 to 11 are zero.
+/// An ordinary address that only begins with `0x20` (one in 256) is not one: read as one, its own deposits
+/// were taken for the system paying out and never credited (measured 2026-12-04: a 1,000 USDC deposit to
+/// the `xyz` dex from the account `0x20f6…`). HYPE's `0x2222…` is not a token index either.
 pub(crate) fn token_index_of(address: Address) -> Option<u64> {
-    if address.0[0] != 0x20 || address == HYPE_SYSTEM {
+    if address.0[0] != 0x20 || address.0[1..12].iter().any(|byte| *byte != 0) {
         return None;
     }
     let mut idx = [0u8; 8];
@@ -113,7 +117,7 @@ pub(crate) fn token_index_of(address: Address) -> Option<u64> {
 /// completion sends out from it). The real venue credits every such transfer of a linked token; one the bridge
 /// does not credit is value that vanished on the mirror, and is never passed over in silence.
 pub(crate) fn bound_for_core(transfer: &Transfer) -> bool {
-    transfer.from.0[0] != 0x20 && token_index_of(transfer.to).is_some()
+    token_index_of(transfer.from).is_none() && token_index_of(transfer.to).is_some()
 }
 
 /// One spot token's EVM link: the linked ERC20 and its extra wei decimals.
@@ -256,7 +260,7 @@ pub(crate) fn credit_of<'a>(
     tokens: &'a [TokenInfo],
     emitter: Address,
 ) -> Option<EvmCredit<'a>> {
-    if transfer.from.0[0] == 0x20 {
+    if token_index_of(transfer.from).is_some() {
         // The completion path: the system sends out; never re-credit.
         return None;
     }
@@ -568,6 +572,33 @@ mod tests {
             credit_of(&t, &tokens, linked).is_none(),
             "a self-transfer by the token contract is not an EVM→Core deposit"
         );
+    }
+
+    /// An account whose address only begins with `0x20` is a depositor like any other: its transfer to a
+    /// system address is bound for Core and credited to it, and a transfer to it is no deposit (measured
+    /// 2026-12-04: the mirror's DALOC account `0x20f6…` lost a 1,000 USDC deposit to the `xyz` dex this way).
+    #[test]
+    fn an_address_that_only_begins_with_0x20_is_no_system_address() {
+        let ours = address!("20f679b97ab83a4228a622ddaf47aec85e0c7cc8");
+        assert_eq!(token_index_of(ours), None);
+        let linked = Address::repeat_byte(0x88);
+        let usdc = TokenInfo {
+            index: 0,
+            name: "USDC".into(),
+            wei_decimals: 8,
+            evm: Some(EvmToken {
+                address: linked,
+                extra_decimals: -2,
+            }),
+        };
+        let tokens = vec![usdc];
+        let value = U256::from(1_000_000_000u64);
+        let deposit = transfer_of(&transfer_log(ours, system_address(0), value)).unwrap();
+        assert!(bound_for_core(&deposit));
+        let credit = credit_of(&deposit, &tokens, linked).expect("our deposit is credited");
+        assert_eq!((credit.sender, credit.amount), (ours, Decimal::from(1_000)));
+        let mint = transfer_of(&transfer_log(Address::ZERO, ours, value)).unwrap();
+        assert!(!bound_for_core(&mint), "a mint to our account is not bound for Core");
     }
 
     /// The measured 2026-11-07 simple `depositToCore`: the linked USDC emits
