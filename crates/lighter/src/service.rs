@@ -43,6 +43,9 @@ pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
         terminal_orders: shared.terminal_orders,
     };
     let venue = Arc::new(Venue::load(shared.state_dir, market.clone(), settings)?);
+    if let Some(seeded) = venue.seed_llp(section.llp_collateral_usd)? {
+        tracing::info!(llp = section.llp_account_index, %seeded, "lighter: the LLP seeded with its collateral");
+    }
     let policy = FollowPolicy {
         poll: Duration::from_millis(section.poll_interval_ms),
         depth: section.book_depth,

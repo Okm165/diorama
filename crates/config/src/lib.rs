@@ -338,7 +338,7 @@ mod tests {
         let lighter: crate::LighterSection = toml::from_str(&section).unwrap();
         assert_eq!(lighter.markets, ["ETH", "BTC"]);
         assert_eq!(lighter.api.port, 8092);
-        assert_eq!(lighter.llp_account_index, 1);
+        assert_eq!(lighter.llp_account_index, 281_474_976_710_654);
     }
 
     use super::*;

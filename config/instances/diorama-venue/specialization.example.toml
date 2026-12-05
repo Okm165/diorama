@@ -219,7 +219,10 @@ markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "L
 # `ethereum_url` pointing at the Ethereum mirror's anvil (T) — credits
 # `ZkLighter.deposit` there and makes a secure withdrawal claimable through
 # `withdrawPendingBalance` after `batch_interval_secs`. The impact notional is
-# the deployment's: Lighter's funding docs do not give theirs.
+# the deployment's: Lighter's funding docs do not give theirs. The LLP is
+# mainnet's account (its index) seeded once with `llp_collateral_usd` (mainnet
+# holds $74M there): it takes positions over only while it keeps its initial
+# margin, so an empty LLP would refuse every takeover.
 #
 # [services.venue_sim.lighter]
 # source_url = "https://mainnet.zklighter.elliot.ai"
@@ -232,7 +235,8 @@ markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "L
 # zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
 # batch_interval_secs = 300
 # gateway_poll_interval_ms = 2000
-# llp_account_index = 1
+# llp_account_index = 281474976710654
+# llp_collateral_usd = 10000000
 
 # Keep the mirror's on-chain spot prints in step with the sim's own oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out

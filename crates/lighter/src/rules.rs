@@ -25,8 +25,9 @@ use diorama_market::rules::{
 use rust_decimal::Decimal;
 
 /// The liquidation fee's cap: "the liquidation engine takes up to 1%
-/// liquidation fee and sends it to LLP" (every market's `liquidation_fee`
-/// reads `"1.0000"` percent).
+/// liquidation fee and sends it to LLP". 253 of the 254 perps list
+/// `liquidation_fee: "1.0000"` (percent; 2026-12-05); MKR lists `"0.0000"`
+/// and is charged the venue's 1 % here: the cap is not read per market.
 const LIQUIDATION_FEE_CAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
 /// How long a leg whose rescue found no executable action is left alone

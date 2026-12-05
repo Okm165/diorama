@@ -315,8 +315,13 @@ pub struct LighterSection {
     pub batch_interval_secs: u64,
     /// The gateway's scan cadence.
     pub gateway_poll_interval_ms: u64,
-    /// The LLP's (insurance fund's) account index.
+    /// The LLP's account index (mainnet: 281474976710654, "Lighter
+    /// Liquidity Provider (LLP)"; account 1 is the insurance fund's operator).
     pub llp_account_index: u64,
+    /// The collateral the LLP is seeded with the first time the venue runs,
+    /// in USDC: it takes positions over only while it keeps its initial
+    /// margin, so an empty LLP would refuse every takeover.
+    pub llp_collateral_usd: u64,
 }
 
 /// `[services.venue_sim.print_sync]`: the mirror's on-chain print follow.

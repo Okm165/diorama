@@ -3,9 +3,15 @@
 //! ([`crate::state`]). Accounts are the engine's `AccountId::Index`; an
 //! account exists once a deposit has reached it (`ZkLighter.deposit` creates
 //! the account of a new L1 address: lighter-contracts
-//! `AdditionalZkLighter.sol`), and Lighter's LLP (the insurance fund,
-//! `INSURANCE_FUND_OPERATOR_ACCOUNT_INDEX = 1` in `Config.sol`) is the
-//! takeover vault and the liquidation fee's recipient.
+//! `AdditionalZkLighter.sol`), and Lighter's LLP is the takeover vault and
+//! the liquidation fee's recipient. On mainnet the LLP is account
+//! 281474976710654 (`account?by=index` names it "Lighter Liquidity Provider
+//! (LLP)", a public pool holding $74M on 2026-12-05; a market's
+//! `insurance_fund_account_index` is it or nil); account 1 is only the
+//! insurance fund's operator (`INSURANCE_FUND_OPERATOR_ACCOUNT_INDEX`). The
+//! deployment names it and seeds its collateral once: a takeover is refused
+//! whenever the LLP would fall below its initial margin, so an empty LLP
+//! would refuse every one.
 use crate::error::{Error, Result, ACCOUNT_NOT_FOUND};
 use crate::listing::USDC_DECIMALS;
 use crate::market::LighterMarket;
@@ -146,6 +152,17 @@ impl Venue {
         })
     }
 
+    /// Seed the LLP with `usdc` of collateral (USDC units) the first time
+    /// the venue runs: once its account exists, nothing is added.
+    pub fn seed_llp(&self, usdc: u64) -> Result<Option<Decimal>> {
+        let amount = u128::from(usdc).saturating_mul(10u128.pow(USDC_DECIMALS));
+        let llp = self.settings.llp;
+        if self.read_state(|s| s.accounts.contains_key(&llp)) {
+            return Ok(None);
+        }
+        self.deposit("seed:llp", (llp, Address::ZERO), amount)
+    }
+
     /// The engine's self-advance: funding, liquidations, triggers.
     pub fn tick(&self) -> Result<()> {
         self.sim.evaluate(&*self.market)?;
@@ -198,6 +215,17 @@ pub(crate) mod tests {
             spread: None,
         };
         market.plane().put_book(book, now);
+    }
+
+    /// The LLP is seeded once: a restart over its existing account adds
+    /// nothing.
+    #[test]
+    fn the_llp_is_seeded_once() {
+        let venue = venue();
+        assert_eq!(venue.seed_llp(1_000).unwrap(), Some(Decimal::from(1_000)));
+        assert_eq!(venue.seed_llp(1_000).unwrap(), None);
+        let llp = venue.sim.account(AccountId::Index(1)).unwrap().unwrap();
+        assert_eq!(llp.perp_balance(""), Decimal::from(1_000));
     }
 
     /// A deposit creates the account of a new L1 address and credits it in
