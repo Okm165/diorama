@@ -92,7 +92,7 @@ impl Venue {
         feed.put_meta(meta_of(&[("ETH", 50)]), crate::now_ms());
         feed.put_oi_caps(Vec::new());
         let venue = Self {
-            sim: Sim::memory_with(lighter()),
+            sim: crate::sim::memory_with(lighter()),
             feed,
         };
         venue.mark("100");

@@ -5,16 +5,16 @@
 //! state persists when something moved. The passes are exercised through the
 //! lanes they act on (their tests live with the lanes: order.rs, waterfall.rs,
 //! account.rs).
-use diorama_market::mode::MarginMode;
-use diorama_market::instrument::Registry;
+use crate::mode::MarginMode;
+use crate::instrument::Registry;
 use super::account::{self, Liquidation};
 use super::funding;
 use super::ledger::{FillRecord, Liquidity};
 use super::Sim;
-use diorama_market::{Error, Result};
-use diorama_market::plane::Prices;
-use diorama_market::market::Market;
-use diorama_market::id::AccountId;
+use crate::{Error, Result};
+use crate::plane::Prices;
+use crate::market::Market;
+use crate::id::AccountId;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
 
@@ -68,7 +68,7 @@ impl Sim {
                     r.account,
                     coin,
                     r.oid,
-                    crate::sim::order::CancelSpeed::Normal,
+                    crate::engine::order::CancelSpeed::Normal,
                 )?;
             }
         }
@@ -98,9 +98,9 @@ impl Sim {
             let facts = account::FillFacts::close(
                 coin,
                 if position.szi.is_sign_negative() {
-                    crate::sim::order::Side::Buy
+                    crate::engine::order::Side::Buy
                 } else {
-                    crate::sim::order::Side::Sell
+                    crate::engine::order::Side::Sell
                 },
                 size,
                 oracle,
@@ -151,14 +151,14 @@ impl Sim {
     /// armed triggers whose mark crossed execute, and resting orders the live
     /// book has crossed fill at their own price (they are the maker; the live
     /// levels they take are consumed — the impact lane).
-    pub(crate) fn run_resting(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
+    pub fn run_resting(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
         self.fire_scheduled_cancels(now_ms)?;
         self.fire_triggers(feed)?;
         self.passive_fills(feed, now_ms)
     }
 
     /// (a) `scheduleCancel`: the dead-man's switch cancels everything due.
-    pub(crate) fn fire_scheduled_cancels(&self, now_ms: u64) -> Result<()> {
+    pub fn fire_scheduled_cancels(&self, now_ms: u64) -> Result<()> {
         let due: Vec<AccountId> = self.with_state(|st| {
             Ok(st
                 .scheduled_cancels
@@ -175,7 +175,7 @@ impl Sim {
                     account,
                     &r.coin,
                     r.oid,
-                    crate::sim::order::CancelSpeed::Normal,
+                    crate::engine::order::CancelSpeed::Normal,
                 );
             }
             self.with_state(|st| {
@@ -205,26 +205,26 @@ impl Sim {
                 continue;
             };
             let fires = match (r.side, t.tpsl) {
-                (crate::sim::order::Side::Sell, crate::sim::order::Tpsl::Tp) => {
+                (crate::engine::order::Side::Sell, crate::engine::order::Tpsl::Tp) => {
                     mark >= t.trigger_px
                 }
-                (crate::sim::order::Side::Sell, crate::sim::order::Tpsl::Sl) => {
+                (crate::engine::order::Side::Sell, crate::engine::order::Tpsl::Sl) => {
                     mark <= t.trigger_px
                 }
-                (crate::sim::order::Side::Buy, crate::sim::order::Tpsl::Tp) => mark <= t.trigger_px,
-                (crate::sim::order::Side::Buy, crate::sim::order::Tpsl::Sl) => mark >= t.trigger_px,
+                (crate::engine::order::Side::Buy, crate::engine::order::Tpsl::Tp) => mark <= t.trigger_px,
+                (crate::engine::order::Side::Buy, crate::engine::order::Tpsl::Sl) => mark >= t.trigger_px,
             };
             if !fires {
                 continue;
             }
             let _ = self.mark_triggered(r.account, &r.coin, r.oid);
-            let order = crate::sim::order::Order {
+            let order = crate::engine::order::Order {
                 coin: r.coin.clone(),
                 is_buy: r.side.is_buy(),
                 size: r.sz,
                 limit_px: if t.is_market { None } else { Some(r.px) },
-                tif: crate::sim::order::Tif::Ioc,
-                reduce_only: r.reduce == crate::sim::order::Reduce::Only,
+                tif: crate::engine::order::Tif::Ioc,
+                reduce_only: r.reduce == crate::engine::order::Reduce::Only,
                 cloid: r.cloid,
                 trigger: None,
             };
@@ -266,8 +266,8 @@ impl Sim {
                 continue;
             };
             let crossed = match r.side {
-                crate::sim::order::Side::Buy => best.px <= r.px,
-                crate::sim::order::Side::Sell => best.px >= r.px,
+                crate::engine::order::Side::Buy => best.px <= r.px,
+                crate::engine::order::Side::Sell => best.px >= r.px,
             };
             if !crossed {
                 continue;
@@ -331,19 +331,19 @@ impl Sim {
     /// that can never reduce anything.
     fn reduce_only_take(
         &self,
-        r: &crate::sim::order::RestingOrder,
+        r: &crate::engine::order::RestingOrder,
         take: Decimal,
     ) -> Result<Option<Decimal>> {
-        if r.reduce != crate::sim::order::Reduce::Only {
+        if r.reduce != crate::engine::order::Reduce::Only {
             return Ok(Some(take));
         }
         let held = self.position_szi(r.account, &r.coin)?;
-        if crate::sim::account::same_direction(held, r.side.sign() * r.sz) {
+        if crate::engine::account::same_direction(held, r.side.sign() * r.sz) {
             let _ = self.cancel(
                 r.account,
                 &r.coin,
                 r.oid,
-                crate::sim::order::CancelSpeed::Normal,
+                crate::engine::order::CancelSpeed::Normal,
             );
             return Ok(None);
         }
@@ -362,7 +362,7 @@ impl Sim {
     )]
     fn passive_spot_fill(
         &self,
-        r: &crate::sim::order::RestingOrder,
+        r: &crate::engine::order::RestingOrder,
         take: Decimal,
         feed: &dyn Market,
     ) -> Result<()> {
@@ -382,8 +382,8 @@ impl Sim {
                 notional,
                 take,
                 fee,
-                diorama_market::market::TokenRef { index: base.index, coin: &base.name },
-                diorama_market::market::TokenRef { index: quote.index, coin: &quote.name },
+                crate::market::TokenRef { index: base.index, coin: &base.name },
+                crate::market::TokenRef { index: quote.index, coin: &quote.name },
             )
         })?;
         let facts = account::FillFacts {
@@ -406,14 +406,14 @@ impl Sim {
                 oid: r.oid,
                 cloid: r.cloid,
                 liquidity: Liquidity::Maker,
-                fee_token: if r.side == crate::sim::order::Side::Buy {
+                fee_token: if r.side == crate::engine::order::Side::Buy {
                     &base.name
                 } else {
                     &quote.name
                 },
             },
         )?;
-        self.credit_builder(builder, diorama_market::scope::scope_of(&r.coin))?;
+        self.credit_builder(builder, crate::scope::scope_of(&r.coin))?;
         self.fill_resting_pub(r.oid, take, r.px)?;
         self.metrics.orders_filled_total.fetch_add(1, Ordering::Relaxed);
         self.metrics.fees_charged_total.fetch_add(1, Ordering::Relaxed);
@@ -424,7 +424,7 @@ impl Sim {
     /// The passive path's re-margin check: probe the maker's post-fill
     /// account; on breach, cancel the resting order (the venue's
     /// `marginCanceled`) and report it so the caller skips the fill.
-    fn remargin_one(&self, feed: &dyn Market, r: &crate::sim::order::RestingOrder) -> Result<()> {
+    fn remargin_one(&self, feed: &dyn Market, r: &crate::engine::order::RestingOrder) -> Result<()> {
         if self.remargin_ok(feed, r)? {
             return Ok(());
         }
@@ -437,14 +437,14 @@ impl Sim {
     /// maker provides the liquidity (see `passive_fills`).
     fn passive_fill(
         &self,
-        r: &crate::sim::order::RestingOrder,
+        r: &crate::engine::order::RestingOrder,
         take: Decimal,
         feed: &dyn Market,
     ) -> Result<()> {
         let meta = feed.registry_for_lookup(&r.coin);
         let setting = self.leverage_setting_for(r.account, &r.coin, meta.as_ref())?;
-        let notional = crate::sim::account::mul(take, r.px, "maker notional")?;
-        let facts = crate::sim::account::FillFacts {
+        let notional = crate::engine::account::mul(take, r.px, "maker notional")?;
+        let facts = crate::engine::account::FillFacts {
             coin: r.coin.clone(),
             side: r.side,
             size: take,
@@ -452,10 +452,10 @@ impl Sim {
             leverage: setting.leverage,
             mode: setting.mode,
             reduce: r.reduce,
-            fee: crate::sim::account::mul(
+            fee: crate::engine::account::mul(
                 notional,
                 self.rules.fees.perp.maker
-                    * crate::sim::order::dex_fee_multiplier(
+                    * crate::engine::order::dex_fee_multiplier(
                         &self.rules.fees.deployer,
                         meta.as_ref(),
                         &r.coin,
@@ -465,9 +465,9 @@ impl Sim {
             builder: r.builder.map(|b| b.charge(notional)).transpose()?,
         };
         let effect = self.with_account_now(r.account, feed, |account| {
-            crate::sim::account::apply_fill(account, &facts, meta.as_ref())
+            crate::engine::account::apply_fill(account, &facts, meta.as_ref())
         })?;
-        self.credit_builder(facts.builder, diorama_market::scope::scope_of(&r.coin))?;
+        self.credit_builder(facts.builder, crate::scope::scope_of(&r.coin))?;
         self.record_fill(
             r.account,
             &FillRecord {
@@ -486,7 +486,7 @@ impl Sim {
     }
 
     /// Accrue funding for every account (the caller holds no lock).
-    pub(super) fn accrue_all(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
+    pub fn accrue_all(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
         let clock = self.clock(now_ms)?;
         let mut payments = 0u64;
         self.with_state(|state| {
@@ -505,7 +505,7 @@ impl Sim {
     }
 
     /// Record the marks the ADL step reads as "the previous mark".
-    pub(super) fn record_marks(&self, feed: &dyn Market) -> Result<()> {
+    pub fn record_marks(&self, feed: &dyn Market) -> Result<()> {
         self.with_state(|st| {
             // Every dex's coins: a builder dex's ADL close prices from the
             // same previous mark.

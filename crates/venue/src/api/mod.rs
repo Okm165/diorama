@@ -346,7 +346,7 @@ mod readiness_tests {
         Arc::new(
             ApiState::new(
                 Arc::new(feed),
-                Arc::new(crate::sim::Sim::memory()),
+                Arc::new(crate::sim::memory()),
                 RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap(),
                 None,
                 None,

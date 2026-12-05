@@ -66,7 +66,7 @@ impl Rig {
         feed.put_oi_caps(Vec::new());
         feed.put_oi_caps_of("xyz", Vec::new());
         let rig = Self {
-            sim: Sim::memory(),
+            sim: crate::sim::memory(),
             feed,
         };
         for coin in ["ETH", "BTC", "xyz:TSLA"] {

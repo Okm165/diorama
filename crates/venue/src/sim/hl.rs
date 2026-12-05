@@ -341,8 +341,7 @@ impl HyperliquidSim for Sim {
     fn control_fixture(&self, address: impl Into<AccountId>) -> Result<Option<AccountSeed>> {
         let address: AccountId = address.into();
         Ok(self
-            .state
-            .lock()?
+            .lock_state()?
             .accounts
             .get(&address)
             .and_then(|a| seed::fixture_of(a.control.clone())))
@@ -402,7 +401,7 @@ impl HyperliquidSim for Sim {
                     // never a guess; the caller re-sends. The margin in use
                     // stays on the dex (the docs' transfer floor); a standard
                     // account's wallet also never sends more than its cash.
-                    let Some(bound) = account::perp_transfer_bound(account, feed, &self.rules, DEFAULT_DEX)
+                    let Some(bound) = account::perp_transfer_bound(account, feed, self.rules(), DEFAULT_DEX)
                     else {
                         tracing::warn!(account = %address, amount = %transfer.amount,
                             "usd class transfer refused: the account's marks are not served yet");
@@ -509,7 +508,7 @@ impl HyperliquidSim for Sim {
         f: u64,
     ) -> Result<order::BuilderFee> {
         let address: AccountId = address.into();
-        let cap = self.rules.fees.builder_cap;
+        let cap = self.rules().fees.builder_cap;
         if f > cap {
             return Err(Error::bad_request(format!(
                 "venue-sim: the builder fee {f} exceeds the perp builder fee cap of {cap} \

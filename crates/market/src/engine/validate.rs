@@ -3,11 +3,11 @@
 //! and the trigger side — the refusals every door answers with (the walk, the
 //! resting paths, `/exchange`, the CoreWriter). Exercised through the lane's
 //! tests (order.rs).
-use diorama_market::instrument::Registry;
+use crate::instrument::Registry;
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
-use diorama_market::{Error, Result};
-use diorama_market::book::BookAge;
-use diorama_market::market::Market;
+use crate::{Error, Result};
+use crate::book::BookAge;
+use crate::market::Market;
 use rust_decimal::Decimal;
 
 /// The shared order validations — size, tick/lot, the $10 minimum, and the
@@ -15,7 +15,7 @@ use rust_decimal::Decimal;
 /// `position_szi` is the account's current signed position on the order's
 /// coin (`None` when the account is unknown or flat). Only the minimum-value
 /// exception reads it: a reduce-only order that closes the position is exempt.
-pub(crate) fn validate_order(
+pub fn validate_order(
     feed: &dyn Market,
     meta: Option<&Registry>,
     req: &Order,
@@ -62,7 +62,7 @@ pub(crate) fn validate_order(
     // than the shared window is not tradable — the fill would price off a
     // snapshot the venue has already left. A scripted book is the scenario's
     // present and never stale.
-    if let BookAge::Stale(age) = feed.book_age(&req.coin, feed.now_ms(), diorama_market::plane::PricePlane::MAX_STALE_MS)
+    if let BookAge::Stale(age) = feed.book_age(&req.coin, feed.now_ms(), crate::plane::PricePlane::MAX_STALE_MS)
     {
         tracing::warn!(coin = %req.coin, age_ms = age, "order refused: stale book");
         return Err(Error::bad_request(format!(
@@ -76,7 +76,7 @@ pub(crate) fn validate_order(
 /// The venue's price band (docs: a limit more than 80 % away from the oracle
 /// is rejected — a pre-validation class error upstream; here it rides the
 /// order's own status with the same string).
-pub(crate) fn validate_price_band(feed: &dyn Market, req: &Order) -> Result<()> {
+pub fn validate_price_band(feed: &dyn Market, req: &Order) -> Result<()> {
     let Some(px) = req.limit_px else {
         return Ok(());
     };
@@ -98,7 +98,7 @@ pub(crate) fn validate_price_band(feed: &dyn Market, req: &Order) -> Result<()> 
 /// $30M ≥25× / $5M / $2M / $500k; a limit order may be 10× the market cap).
 /// The venue's exact string is not pinned — this names our rule until a live
 /// probe pins theirs (docs/INTEGRATION.md).
-pub(crate) fn validate_order_value(
+pub fn validate_order_value(
     feed: &dyn Market,
     meta: Option<&Registry>,
     req: &Order,
@@ -136,14 +136,14 @@ pub(crate) fn validate_order_value(
 
 /// The venue's `MAX_DECIMALS` for a perp price (the venue's docs, "Tick and
 /// lot size"): at most `MAX_DECIMALS − szDecimals` decimals.
-pub(crate) const PERP_MAX_DECIMALS: u32 = 6;
+pub const PERP_MAX_DECIMALS: u32 = 6;
 /// The same bound for a spot price.
-pub(crate) const SPOT_MAX_DECIMALS: u32 = 8;
+pub const SPOT_MAX_DECIMALS: u32 = 8;
 
 /// The venue's tick/lot rules (the venue's docs): a size carries at most
 /// the asset's `szDecimals` decimals; a price at most 5 significant figures
 /// and at most `6 − szDecimals` decimals (an integer price is always valid).
-pub(crate) fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
+pub fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
     let Some(asset) = meta.and_then(|m| m.instrument(&req.coin)) else {
         return Ok(());
     };
@@ -166,7 +166,7 @@ pub(crate) fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<
 /// order that breaks it is refused by the venue, and one sent through
 /// CoreWriter is dropped without a revert — so a lane that skips this rule
 /// fills an order the real venue never sees.
-pub(crate) fn validate_price(
+pub fn validate_price(
     coin: &str,
     px: Decimal,
     sz_decimals: u32,
@@ -195,14 +195,14 @@ pub(crate) fn validate_price(
 /// *take*'s below; for a sell, the reverse — a mis-sided trigger would fire
 /// immediately. The mid is the served book's `(best bid + best ask) / 2`; a
 /// missing or one-sided book skips the check (the feed is warming).
-pub(crate) fn validate_trigger_side(
+pub fn validate_trigger_side(
     feed: &dyn Market,
     req: &Order,
     trigger: &Trigger,
 ) -> Result<()> {
     let (Some(bid), Some(ask)) = (
-        bbo(feed, &req.coin, crate::sim::order::Side::Buy),
-        bbo(feed, &req.coin, crate::sim::order::Side::Sell),
+        bbo(feed, &req.coin, crate::engine::order::Side::Buy),
+        bbo(feed, &req.coin, crate::engine::order::Side::Sell),
     ) else {
         return Ok(());
     };
@@ -211,7 +211,7 @@ pub(crate) fn validate_trigger_side(
         Decimal::from(2),
         "mid price",
     )?;
-    use crate::sim::order::Side;
+    use crate::engine::order::Side;
     let ok = match (req.side(), trigger.tpsl) {
         (Side::Buy, Tpsl::Sl) | (Side::Sell, Tpsl::Tp) => trigger.trigger_px > mid,
         (Side::Buy, Tpsl::Tp) | (Side::Sell, Tpsl::Sl) => trigger.trigger_px < mid,
@@ -250,7 +250,7 @@ fn closes_position(req: &Order, position_szi: Option<Decimal>) -> bool {
 /// value of $10."), so a client matching on it sees the real message. A
 /// reduce-only order that fully closes the position is exempt (see
 /// [`closes_position`]).
-pub(crate) fn validate_min_notional(
+pub fn validate_min_notional(
     feed: &dyn Market,
     req: &Order,
     position_szi: Option<Decimal>,

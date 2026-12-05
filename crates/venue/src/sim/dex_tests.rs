@@ -114,7 +114,7 @@ fn long(entry: &str, margin: &str, leverage: u32) -> Position {
 #[test]
 fn a_builder_dex_order_trades_against_that_dexs_balance_only() {
     let feed = two_dex_feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     let a = Address::repeat_byte(0xa1);
     deal(&sim, &feed, a, Some("flx"), "100");
 
@@ -159,7 +159,7 @@ fn a_builder_dex_order_trades_against_that_dexs_balance_only() {
 #[test]
 fn the_default_and_builder_balances_do_not_mix() {
     let feed = two_dex_feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     let a = Address::repeat_byte(0xa2);
     deal(&sim, &feed, a, None, "100");
 
@@ -243,7 +243,7 @@ fn a_builder_dex_liquidation_does_not_touch_the_default_dex() {
     feed.put_ctx("ETH".into(), crate::wire::test_ctx("100", "100"), now);
     feed.put_ctx("flx:TSLA".into(), crate::wire::test_ctx("40", "40"), now);
 
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     let a = Address::repeat_byte(0xa3);
     sim.with_account(a, |acc| {
         *acc.perp_balance_mut("") = dec("1000");
@@ -388,7 +388,7 @@ fn an_old_state_file_loads_into_the_default_dex_ledger() {
 #[test]
 fn a_seed_with_a_dex_sets_that_dexs_clearinghouse() {
     let feed = two_dex_feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     let a = Address::repeat_byte(0xa4);
     deal(&sim, &feed, a, None, "100");
     let seed: super::seed::AccountSeed = serde_json::from_str(

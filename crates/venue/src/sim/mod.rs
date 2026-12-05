@@ -1,810 +1,123 @@
-//! The account plane: the simulated accounts registry (COW overlay), its
-//! persistence, and the self-advance automaton.
-//!
-//! The modules: `rules` (the venue's rules as data: margin schedule,
-//! transfer floor, liquidation ladder, fees — the venue's adapter supplies
-//! the instance), `account` (the account math and the position totals), `seed`
-//! (the served-shape patch), `funding` (the hourly interval), `ledger` (the
-//! per-account fill and funding history), `order` (the matching lane),
-//! `validate` (the lane's rules), `waterfall` (the liquidation ladder), `tick`
-//! (the self-advance automaton), `transfer` (collateral moves between the spot
-//! wallet and the perp clearinghouse), `fees` (what a transfer costs and the
-//! ledger rows), `metrics` (the registry).
+//! The account plane: Hyperliquid's adapter around the market core's engine
+//! ([`diorama_market::engine`]). The engine — accounts, the matching lane,
+//! funding, the liquidation ladder, the tick — is the core's; this module
+//! constructs it with Hyperliquid's rules, the `sim.json` store and the wall
+//! clock, and adds the venue's own verbs: `hl` (the control door, CoreWriter's
+//! class transfer, API wallets, builder fees, the nonce rule), `transfer`
+//! (sends and the HyperEVM bridge's credits and debits), `fees` (what a
+//! transfer costs and the ledger rows), `seed` (the control patch) and
+//! `metrics` (the counters in the venue's format).
 //!
 //! Untouched accounts are not the sim's business — the API layer passes those
 //! reads through to the real venue. A *touched* account (dealt funds, seeded,
-//! or otherwise registered) is simulated: its state is this registry's, its
-//! figures are computed from live marks, and it persists to `sim.json` so a
+//! or otherwise registered) is simulated, and persists to `sim.json` so a
 //! restart does not lose a scenario.
-//!
-//! Time: the sim has its own clock (`wall + offset`, offset = 0 until
-//! `advance` scripts a jump). Funding steps at the hour on that clock (the
-//! docs' interval: whole hourly payments, nothing between — `accrue_funding`)
-//! and liquidations are checked against current marks — the §14.8 evaluation
-//! runs on every account-scoped read and on the 1 Hz tick — so the consumer's
-//! set-and-read tests see live liquidation behavior without ever calling
-//! `advance`, and script a funding step by crossing the hour. The
-//! wire's `time` field stays *wall* now: it is the read's freshness, which the
-//! client's ≤6 s staleness gate compares against its own clock.
-/// The artifact's name in errors and load messages: one home.
-const ARTIFACT: &str = "sim state";
+pub(crate) use diorama_market::engine::{
+    account, order, stamp_funding_baseline, validate, Saver, Sim, SimState, TokenRef, ARTIFACT,
+};
+#[cfg(test)]
+pub(crate) use diorama_market::engine::{funding, ledger, AdvanceOutcome, Flushed, ScopeKey};
+pub(crate) use diorama_market::rules;
 
-pub(crate) mod account;
+#[cfg(test)]
+mod account_tests;
 #[cfg(test)]
 mod dex_tests;
 pub(crate) mod fees;
-pub(crate) mod funding;
+#[cfg(test)]
+mod funding_tests;
 mod hl;
-pub(crate) mod ledger;
+#[cfg(test)]
+mod ledger_tests;
 #[cfg(test)]
 mod lighter_tests;
 #[cfg(test)]
 mod liquidation_tests;
 pub(crate) mod metrics;
-pub(crate) mod order;
-/// The venue's rules as data (the market core's; the adapter's instance is
-/// `crate::hyperliquid`).
-pub(crate) use diorama_market::rules;
+#[cfg(test)]
+mod order_tests;
 pub(crate) mod seed;
-pub(crate) mod tick;
 pub(crate) mod transfer;
 #[cfg(test)]
 mod transfer_matrix_tests;
-pub(crate) mod validate;
-pub(crate) mod waterfall;
+#[cfg(test)]
+mod waterfall_tests;
 
 pub(crate) use fees::{LedgerRows, TransferBook};
 pub(crate) use hl::{
     Applied, ClassTransfer, Deal, DealClass, Direction, HyperliquidSim, UNIFIED_ACTION_REFUSAL,
 };
+pub(crate) use metrics::RenderMetrics;
 pub(crate) use transfer::Transfers;
 
-use diorama_market::mode::{AccountMode, MarginMode};
-use diorama_market::id::AccountId;
-use diorama_market::scope::Scope;
-use diorama_market::{Error, Result};
-use diorama_market::market::Market;
-use account::{Account, Accounts, Liquidation};
 use diorama_devnet::store;
-use metrics::SimMetrics;
-use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use diorama_market::Error;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-
-
-
-
-
-/// The persisted simulator state.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub(crate) struct SimState {
-    /// The scenario epoch: `reset` bumps it (state files say which run they
-    /// belong to).
-    #[serde(default)]
-    pub epoch: u64,
-    /// The sim clock's offset from wall time (ms); `advance` scripts jumps.
-    #[serde(default)]
-    pub clock_offset_ms: i64,
-    /// The bridge's last scanned V block (0 = not anchored yet). Persisted so
-    /// a sim restart does not lose the boundary activity mined meanwhile.
-    #[serde(default)]
-    pub bridge_cursor: u64,
-    /// The matching lane's order-id counter (monotonic across the scenario).
-    #[serde(default)]
-    pub next_oid: u64,
-    /// The fill ledger's trade-id counter: unique and strictly increasing
-    /// across the sim (a reset does not rewind it: a consumer that dedupes
-    /// by `tid` must never see one reused).
-    #[serde(default)]
-    pub next_tid: u64,
-    #[serde(default)]
-    pub accounts: Accounts,
-    /// The devnet's resting book (the venue's open orders): keyed by oid.
-    #[serde(default)]
-    pub resting: std::collections::BTreeMap<u64, crate::sim::order::RestingOrder>,
-    /// The bounded terminal history (`orderStatus` answers for filled and
-    /// canceled orders, as the venue does).
-    #[serde(default)]
-    pub terminal: std::collections::BTreeMap<u64, crate::sim::order::TerminalOrder>,
-    /// The nonce sets (the venue's rule: the 100 highest per signer).
-    #[serde(default)]
-    pub nonces: std::collections::BTreeMap<AccountId, std::collections::BTreeSet<u64>>,
-    /// `scheduleCancel` deadlines per account (the dead-man's switch).
-    #[serde(default)]
-    pub scheduled_cancels: std::collections::BTreeMap<AccountId, u64>,
-    /// The 30 s cooldown after a partial liquidation (docs: during it, market
-    /// liquidation orders are for the entire position). Per (account, dex):
-    /// the waterfall runs one cross leg per dex.
-    #[serde(default)]
-    pub liq_cooldown_until: std::collections::BTreeMap<ScopeKey, u64>,
-    /// The next instant the waterfall may retry an account's dex whose rescue
-    /// found no executable action (a refused book close with an empty ADL).
-    /// Without this the thin venue retries at the tick cadence forever,
-    /// measured at 1 Hz for 63 minutes, and floods the log with the same
-    /// refusal.
-    #[serde(default)]
-    pub waterfall_retry_after: std::collections::BTreeMap<ScopeKey, u64>,
-    /// The previous tick's mark per coin (ADL closes at the previous mark).
-    #[serde(default)]
-    pub prev_marks: std::collections::BTreeMap<String, Decimal>,
-    /// The addresses that exist on the venue (they received or held
-    /// something). An address first funded by a transfer or deposit while it
-    /// is not in this set (and holds nothing) owes its activation. Every
-    /// account a state file already carries is folded in on load
-    /// ([`SimState::migrate`]).
-    #[serde(default)]
-    pub activated: std::collections::BTreeSet<AccountId>,
-    /// The accounts that owe the 1 USDC activation fee (Circle: earmarked when
-    /// the account is first funded by a deposit or an inbound transfer, charged
-    /// on its first outbound transfer, then cleared). Never set by `deal`,
-    /// seeds or `/control`, and empty in a state saved before the fee existed:
-    /// an existing address owes nothing.
-    #[serde(default)]
-    pub activation_owed: std::collections::BTreeSet<AccountId>,
-    /// The transfer ledger per account (`userNonFundingLedgerUpdates` rows
-    /// the sim writes): history only, bounded, never read by the account math.
-    #[serde(default)]
-    pub transfer_ledger:
-        std::collections::BTreeMap<AccountId, std::collections::VecDeque<fees::LedgerUpdate>>,
-    /// The ledger rows' hash counter.
-    #[serde(default)]
-    pub next_ledger_id: u64,
-}
-
-impl SimState {
-    /// Fold what an older state file carries into the current shape: every
-    /// account's single `perp_balance` and `funded_at_ms` become its default
-    /// dex's ledger (the waterfall maps need no fold: a bare address key
-    /// already reads as the default dex, see [`ScopeKey`]). Every account a
-    /// saved state carries exists: only accounts created from now on can owe
-    /// an activation.
-    pub(crate) fn migrate(&mut self) {
-        for account in self.accounts.values_mut() {
-            account.migrate_legacy();
-            account.normalize_agent_bindings();
-        }
-        let known: Vec<AccountId> = self.accounts.keys().copied().collect();
-        self.activated.extend(known);
-    }
-}
-
-/// A map key of one account's one collateral scope (`""` = the default
-/// scope): the waterfall's cooldown and retry state is per clearinghouse.
-/// Persisted as a plain string: the default scope is the bare account,
-/// byte-for-byte the key a state file written before per-dex clearinghouses
-/// carries (so those files load as the default scope's entries), another
-/// scope is `account|scope`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ScopeKey {
-    pub account: AccountId,
-    pub scope: Scope,
-}
-
-impl ScopeKey {
-    pub(crate) fn new(account: impl Into<AccountId>, scope: &str) -> Self {
-        Self {
-            account: account.into(),
-            scope: Scope::from(scope),
-        }
-    }
-}
-
-impl Serialize for ScopeKey {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        if self.scope.is_default() {
-            self.account.serialize(serializer)
-        } else {
-            serializer.collect_str(&format_args!("{}|{}", self.account, self.scope))
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ScopeKey {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let (account, scope) = text.split_once('|').unwrap_or((text.as_str(), ""));
-        let account = account
-            .parse::<AccountId>()
-            .map_err(serde::de::Error::custom)?;
-        Ok(Self::new(account, scope))
-    }
-}
-
-
-/// A spot token as a balance row keys it (the market core's).
-pub(crate) use diorama_market::market::TokenRef;
-
-
-pub struct Sim {
-    state: Locked,
-    /// Where the state is kept between runs: the adapter's store (`None`
-    /// keeps it in memory only).
-    store: Option<Saver>,
-    /// The `orderStatus` terminal-history bound (the deployment's policy).
+/// Load Hyperliquid's engine from its state file (absent = first boot,
+/// empty): `terminal_orders` is the deployment's `orderStatus` history
+/// bound, `rules` the venue's. The engine saves back to the same file.
+pub(crate) fn load(
+    path: PathBuf,
     terminal_orders: usize,
-    /// The venue's rules: margin, transfer floor, liquidation ladder, fees.
     rules: rules::Rules,
-    /// The wall clock the adapter hands the engine (ms since the epoch).
-    clock: fn() -> u64,
-    dirty: AtomicBool,
-    /// The venue chain's head timestamp (ms), observed by the bridge when V is
-    /// configured. Their time policy jumps *every* chain's clock forward and
-    /// the consumer's own rule is `chain_time = max(wall, head)` — a served
-    /// `time` that stayed at wall would read as stale after a V jump.
-    chain_time_ms: AtomicU64,
-    pub(crate) metrics: SimMetrics,
+) -> crate::error::Result<Sim> {
+    let mut state = store::load::<SimState>(&path, ARTIFACT)?.unwrap_or_default();
+    // A loaded account's scenario provenance is its persisted fixture.
+    for account in state.accounts.values_mut() {
+        account.scripted = seed::fixture_of(account.control.clone())
+            .is_some_and(|fixture| fixture.changes_account_state());
+    }
+    let saver: Saver = Box::new(move |snapshot: &SimState| {
+        // The engine speaks the market core's faults; a store write fault
+        // keeps its text (and its HTTP class) as the core's venue fault.
+        store::save(&path, snapshot, ARTIFACT).map_err(|e| Error::Venue {
+            reason: crate::error::Error::from(e).to_string(),
+        })
+    });
+    Ok(Sim::new(
+        state,
+        Some(saver),
+        (terminal_orders, rules),
+        crate::now_ms,
+    ))
 }
 
-/// The engine's state under its lock: poisoning (a panic mid-update) is a
-/// typed fault, never a recovered value and never a per-call panic.
-struct Locked(std::sync::Mutex<SimState>);
-
-impl Locked {
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, SimState>> {
-        self.0
-            .lock()
-            .map_err(|_| Error::Poisoned { what: ARTIFACT })
-    }
+/// An in-memory engine under Hyperliquid's rules (tests only: no production
+/// path builds one).
+#[cfg(test)]
+pub(crate) fn memory() -> Sim {
+    memory_with(crate::hyperliquid::rules())
 }
 
-/// The adapter's store for the engine's state: called with a snapshot on
-/// every durable write (the engine does no IO itself).
-pub(crate) type Saver = Box<dyn Fn(&SimState) -> Result<()> + Send + Sync>;
-
-/// Whether the flush wrote (the state was dirty) or found it already clean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Flushed {
-    Written,
-    Clean,
+/// An in-memory engine under `rules` (tests only).
+#[cfg(test)]
+pub(crate) fn memory_with(rules: rules::Rules) -> Sim {
+    Sim::new(SimState::default(), None, (1024, rules), crate::now_ms)
 }
 
-impl Sim {
-    /// Load the registry from its state file (absent = first boot, empty).
-    /// `terminal_orders` is the deployment's `orderStatus` history bound,
-    /// `rules` the venue's.
-    pub(crate) fn load(
-        path: PathBuf,
-        terminal_orders: usize,
-        rules: rules::Rules,
-    ) -> crate::error::Result<Self> {
-        let mut state = store::load::<SimState>(&path, ARTIFACT)?.unwrap_or_default();
-        // A loaded account's scenario provenance is its persisted fixture.
-        for account in state.accounts.values_mut() {
-            account.scripted = seed::fixture_of(account.control.clone())
-                .is_some_and(|fixture| fixture.changes_account_state());
-        }
-        let saver: Saver = Box::new(move |snapshot: &SimState| {
-            // The engine speaks the market core's faults; a store write fault
-            // keeps its text (and its HTTP class) as the core's venue fault.
-            store::save(&path, snapshot, ARTIFACT).map_err(|e| Error::Venue {
-                reason: crate::error::Error::from(e).to_string(),
-            })
-        });
-        Ok(Self::from_state(state, Some(saver), terminal_orders, rules))
-    }
-
-    /// An in-memory registry under Hyperliquid's rules (tests only: no
-    /// production path builds one).
-    #[cfg(test)]
-    pub fn memory() -> Self {
-        Self::memory_with(crate::hyperliquid::rules())
-    }
-
-    /// An in-memory registry under `rules` (tests only).
-    #[cfg(test)]
-    pub(crate) fn memory_with(rules: rules::Rules) -> Self {
-        Self::from_state(SimState::default(), None, 1024, rules)
-    }
-
-    fn from_state(
-        mut state: SimState,
-        store: Option<Saver>,
-        terminal_orders: usize,
-        rules: rules::Rules,
-    ) -> Self {
-        state.migrate();
-        let sim = Self {
-            state: Locked(std::sync::Mutex::new(state)),
-            store,
-            terminal_orders,
-            rules,
-            clock: crate::now_ms,
-            dirty: AtomicBool::new(false),
-            chain_time_ms: AtomicU64::new(0),
-            metrics: SimMetrics::default(),
-        };
-        sim.publish_gauges();
-        sim
-    }
-
-    // ---- reads ------------------------------------------------------------
-
-    /// The wall clock now (the adapter's, handed in).
-    pub(crate) fn now(&self) -> u64 {
-        (self.clock)()
-    }
-
-    /// The venue's rules (the account math and the API read them from here).
-    pub(crate) fn rules(&self) -> &rules::Rules {
-        &self.rules
-    }
-
-    /// The coin's internal resting book: every unfilled Gtc/Alo order for the
-    /// coin as `(side, px, remaining sz)`. The served book must carry these —
-    /// the real venue's `l2Book` shows every participant's resting orders,
-    /// and a book without them lets a taker believe liquidity is thinner
-    /// than it is (and never shows the spread a maker is quoting into).
-    /// Fired triggers and Ioc orders are never here: an Ioc never rests, a
-    /// fired trigger is an executable order the tick resolves.
-    pub(crate) fn resting_book(&self, coin: &str) -> Vec<(crate::sim::order::Side, Decimal, Decimal)> {
-        // Infallible on purpose: market data must never fail because the
-        // state lock is contended or poisoned — a momentary empty participant
-        // book is the honest degradation, an error frame is not.
-        match self.state.lock() {
-            Ok(state) => state
-                .resting
-                .values()
-                .filter(|o| o.coin == coin && o.trigger.is_none())
-                .map(|o| (o.side, o.px, o.sz))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// The account, or `None` when it was never touched (the caller passes
-    /// the read through to the real venue).
-    pub(crate) fn account(&self, address: impl Into<AccountId>) -> Result<Option<Account>> {
-        let address: AccountId = address.into();
-        self.with_state(|state| Ok(state.accounts.get(&address).cloned()))
-    }
-
-
-    /// Every coin the sim currently holds a position on or rests an order
-    /// for: the tick keeps these coins' books wanted so a used market never
-    /// idles stale.
-    pub(crate) fn held_coins(&self) -> Result<Vec<String>> {
-        self.with_state(|state| {
-            let mut coins: std::collections::BTreeSet<String> = state
-                .resting
-                .values()
-                .map(|order| order.coin.clone())
-                .collect();
-            for account in state.accounts.values() {
-                coins.extend(
-                    account
-                        .positions
-                        .iter()
-                        .filter(|(_, p)| !p.szi.is_zero())
-                        .map(|(coin, _)| coin.clone()),
-                );
-            }
-            Ok(coins.into_iter().collect())
-        })
-    }
-
-    /// The scenario clock's offset from wall time, in milliseconds.
-    ///
-    /// Scenario time ([`Self::clock`]) drives funding boundaries and liquidation
-    /// evaluation. The offset is set by `/control/advance` and must be
-    /// **readable and settable** on its own: measured 2026-11-22, a persisted
-    /// +1,991,000 ms jump (33 min 11 s) left every funding boundary firing 33
-    /// minutes early, and the only way back was `/control/reset` — which blanks
-    /// every account. An unobservable, irreversible scenario fact is a trap.
-    pub fn clock_offset(&self) -> Result<i64> {
-        self.with_state(|state| Ok(state.clock_offset_ms))
-    }
-
-    /// Set (not add) the scenario clock's offset from wall time, persisted.
-    /// A jump forward is charged by the next tick like any other boundary
-    /// crossing; a jump back cannot re-charge (the accrual stamp is absolute).
-    pub fn set_clock_offset(&self, offset_ms: i64) -> Result<i64> {
-        self.with_state(|state| {
-            state.clock_offset_ms = offset_ms;
-            Ok(offset_ms)
-        })?;
-        self.save()?;
-        Ok(offset_ms)
-    }
-
-    /// The sim clock (ms) at wall time `now_ms`.
-    pub fn clock(&self, now_ms: u64) -> Result<u64> {
-        let offset = self.with_state(|state| Ok(state.clock_offset_ms))?;
-        Ok((now_ms as i64 + offset).max(0) as u64)
-    }
-
-    /// Observe the venue chain's head timestamp (the bridge calls this per
-    /// pass; a no-op when V is not configured).
-    pub fn observe_chain_time(&self, ms: u64) {
-        self.chain_time_ms.store(ms, Ordering::Relaxed);
-    }
-
-    /// The `time` a venue read serves: **wall clock**, the read's freshness.
-    ///
-    /// Scenario time is [`Self::clock`] and stays internal (funding steps,
-    /// liquidation evaluation, order matching). Leaking the scenario offset
-    /// into the wire's `time` future-stamps every observation; the consumer's ≤6 s
-    /// gate then correctly refuses it and the position goes blind (measured
-    /// 2026-11-08: `advance 3600` blinded the unified HF for half an hour).
-    /// A freshness field must describe when the read was observed, not when
-    /// the scenario says it happened.
-    pub fn served_time(wall_ms: u64) -> u64 {
-        wall_ms
-    }
-
-    /// The scenario epoch counter (`reset` returns it to callers; `dry_run`
-    /// reads it without mutating).
-    pub fn epoch(&self) -> Result<u64> {
-        self.with_state(|state| Ok(state.epoch))
-    }
-
-    /// The state lock is poisoned (a panic happened mid-update): every
-    /// account path refuses until a restart — health/readiness must say so.
-    pub fn is_poisoned(&self) -> bool {
-        self.state.lock().is_err()
-    }
-
-    /// The bridge's scan cursor (0 = not anchored).
-    pub fn bridge_cursor(&self) -> Result<u64> {
-        self.with_state(|state| Ok(state.bridge_cursor))
-    }
-
-    /// Move the bridge's cursor (persisted with the next save).
-    pub fn set_bridge_cursor(&self, block: u64) -> Result<()> {
-        self.with_state(|state| {
-            state.bridge_cursor = block;
-            Ok(())
-        })?;
-        self.dirty.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    // ---- scenario mutations ----------------------------------------------
-
-    /// `deal`: mint funds into the account (perp wallet or spot token).
-    /// Absolute-additive: it raises the balance by `amount` (the harness's
-    /// `add_erc20` semantics; draining is `amount` negative or a `set_account`
-    /// seed).
-    /// The account plane's one write door: lock the state and run `f` on the
-    /// account, creating it on first touch. Two disciplines ride here — read
-    /// the clock *before* calling (`clock()` locks the same mutex, and a std
-    /// mutex is not reentrant), and mark the state dirty *after* (the guard
-    /// drops when this returns: `touch` for a batched writer, `mark_dirty` to
-    /// persist now). A debit never creates: it reads through `get_mut`.
-    fn with_account<T>(
-        &self,
-        address: impl Into<AccountId>,
-        f: impl FnOnce(&mut Account) -> Result<T>,
-    ) -> Result<T> {
-        let address: AccountId = address.into();
-        let mut state = self.state.lock()?;
-        f(state.accounts.entry(address).or_default())
-    }
-
-    /// Run one critical section against the sim's state — the raw door, for
-    /// the state that is not one account (orders, cooldowns, marks, nonces).
-    /// The guard lives for the closure only; the account verbs
-    /// (`with_account`, `with_account_now`) are the account-plane doors, and
-    /// `mark_dirty`/`touch` stay at the call sites (the bridge saves per
-    /// block, not per write).
-    fn with_state<T>(&self, f: impl FnOnce(&mut SimState) -> Result<T>) -> Result<T> {
-        let mut state = self.state.lock()?;
-        f(&mut state)
-    }
-
-    /// Mutate one account at the venue's clock, funding accrued to it first:
-    /// the venue settles funding at the trade (on the *pre-fill* size), so
-    /// every value-changing path uses this. `with_account` is the raw form for
-    /// paths that must not touch funding (baseline stamps, control-plane
-    /// patches).
-    ///
-    /// A unified account leaves at its one balance: the funding payment and
-    /// whatever `f` realized (pnl, fees, a released margin) settle into the
-    /// collateral token's spot balance ([`Account::settle_unified`]), any
-    /// other at whole micro-dollars per dex ([`Account::settle`]) — also
-    /// when `f` refused, because the funding accrued before it stands.
-    fn with_account_now<T>(
-        &self,
-        address: impl Into<AccountId>,
-        feed: &dyn Market,
-        f: impl FnOnce(&mut Account) -> Result<T>,
-    ) -> Result<T> {
-        let address: AccountId = address.into();
-        let clock = self.clock(self.now())?;
-        self.with_account(address, |account| {
-            funding::accrue_funding(account, feed, clock)?;
-            let out = f(account);
-            account.settle(feed)?;
-            out
-        })
-    }
-
-    /// One account's mutation, then the dirty flag: the account verbs' shared
-    /// tail (`with_account` + `touch`). The conditional paths (a refused
-    /// transfer) touch themselves, and `mark_dirty` is the durable writer's
-    /// flag — this is the plain mutation.
-    fn mutate_account(
-        &self,
-        address: impl Into<AccountId>,
-        f: impl FnOnce(&mut Account) -> Result<()>,
-    ) -> Result<()> {
-        let address: AccountId = address.into();
-        self.with_account(address, f)?;
-        self.touch();
-        Ok(())
-    }
-
-    /// One state mutation, then the durable save: the writer's shared tail
-    /// (`with_state` + `mark_dirty`). `touch` is the batched flag; this one
-    /// saves, for the verbs whose write must survive the call.
-    fn mutate_state<T>(&self, f: impl FnOnce(&mut SimState) -> Result<T>) -> Result<T> {
-        let out = self.with_state(f)?;
-        self.mark_dirty()?;
-        Ok(out)
-    }
-
-
-
-    /// Clear one account entirely: the control fixture, its balances and its
-    /// positions. This is the explicit recovery door for a scenario write that
-    /// must not survive into the next measurement; it is destructive by design
-    /// and the route requires `{"confirm":"clear_account"}`.
-    pub(crate) fn clear_account(&self, address: impl Into<AccountId>) -> Result<bool> {
-        let address: AccountId = address.into();
-        let removed = self.with_state(|state| Ok(state.accounts.remove(&address).is_some()))?;
-        if removed {
-            tracing::warn!(account = %address, "control: account cleared (fixture and balances removed)");
-            self.mark_dirty()?;
-        }
-        Ok(removed)
-    }
-
-
-
-    // ---- the Core↔EVM bridge's effects -----------------------------------
-
-
-
-
-
-
-
-
-
-    /// Set the account's abstraction mode (CoreWriter action 16, and the signed
-    /// `userSetAbstraction` / `agentSetAbstraction`). Portfolio margin is
-    /// refused by name (see `account::refuse_unmodeled_mode`). Switching to
-    /// `unifiedAccount` merges the perp ledgers into spot first
-    /// ([`Account::fold_ledgers_into_spot`]); `feed` names each dex's
-    /// collateral token.
-    pub(crate) fn set_mode(
-        &self,
-        address: impl Into<AccountId>,
-        mode: AccountMode,
-        feed: &dyn Market,
-    ) -> Result<()> {
-        let address: AccountId = address.into();
-        account::refuse_unmodeled_mode(mode)?;
-        self.mutate_account(address, |account| {
-            // The switch to unified is a one-way merge of the perp ledgers into
-            // spot (the venue's behavior); switching back splits nothing.
-            if mode == AccountMode::UnifiedAccount
-                && account.mode != AccountMode::UnifiedAccount
-            {
-                account.fold_ledgers_into_spot(feed)?;
-            }
-            account.mode = mode;
-            Ok(())
-        })
-    }
-
-    /// `reset`: blank the scenario, bump the epoch.
-    ///
-    /// A reset is an **epoch boundary**, not just an account wipe. Leaving the
-    /// resting book, terminal history, nonces, cooldowns or previous marks
-    /// behind makes the new epoch inherit orders and replay fences from the
-    /// old one. The bridge cursor is the exception: it is a V-block anchor,
-    /// not scenario state, and clearing it would re-scan (and potentially
-    /// re-credit) the bridge's history. It is retained and named in the log.
-    pub fn reset(&self) -> Result<u64> {
-        let epoch = self.with_state(|state| {
-            let accounts = state.accounts.len();
-            let resting = state.resting.len();
-            state.accounts.clear();
-            state.resting.clear();
-            state.terminal.clear();
-            state.nonces.clear();
-            state.scheduled_cancels.clear();
-            state.liq_cooldown_until.clear();
-            state.waterfall_retry_after.clear();
-            state.prev_marks.clear();
-            state.activated.clear();
-            state.activation_owed.clear();
-            state.transfer_ledger.clear();
-            state.next_oid = 0;
-            state.clock_offset_ms = 0;
-            state.epoch += 1;
-            tracing::info!(
-                epoch = state.epoch,
-                accounts,
-                resting,
-                bridge_cursor = state.bridge_cursor,
-                "control: reset blanked the scenario (bridge cursor retained)"
-            );
-            Ok(state.epoch)
-        })?;
-        self.save()?;
-        Ok(epoch)
-    }
-
-    /// `advance`: script a clock jump (`seconds`) with `blocks` liquidation
-    /// checks inside it — the deterministic complement to self-advance. A
-    /// zero check count is refused: silently running one would change the
-    /// scenario's cadence behind the caller's back.
-    pub(crate) fn advance(
-        &self,
-        feed: &dyn Market,
-        seconds: u64,
-        blocks: u64,
-    ) -> Result<AdvanceOutcome> {
-        if blocks == 0 {
-            return Err(Error::bad_request(
-                "advance n must be at least 1 (it names the liquidation checks)",
-            ));
-        }
-        let jump_ms = seconds.saturating_mul(1_000);
-        self.with_state(|state| {
-            state.clock_offset_ms = state.clock_offset_ms.saturating_add(jump_ms as i64);
-            Ok(())
-        })?;
-        let now = self.now();
-        let mut liquidations = Vec::new();
-        for _ in 0..blocks {
-            self.accrue_all(feed, now)?;
-            liquidations.extend(self.check_all(feed, now)?);
-        }
-        self.save()?;
-        self.metrics.advances_total.fetch_add(1, Ordering::Relaxed);
-        Ok(AdvanceOutcome {
-            advanced_ms: jump_ms,
-            blocks,
-            liquidations,
-        })
-    }
-
-    // ---- the automaton ----------------------------------------------------
-
-    /// The addresses with Core account state (the bridge's pre-block set for
-    /// the docs' CoreWriter pre-existence rule).
-    pub(crate) fn account_addresses(&self) -> Result<std::collections::HashSet<AccountId>> {
-        Ok(self.state.lock()?.accounts.keys().copied().collect())
-    }
-
-    /// `updateIsolatedMargin` (docs): move USDC between the perp balance and
-    /// the position's isolated margin (`ntli` is 6-decimal, signed). On a
-    /// *strict isolated* asset the margin cannot be removed (docs) — a
-    /// negative `ntli` is refused by name (the venue's own string for this is
-    /// not published).
-    pub(crate) fn update_isolated_margin(
-        &self,
-        address: impl Into<AccountId>,
-        coin: &str,
-        ntli: i64,
-        feed: &dyn Market,
-    ) -> Result<()> {
-        let address: AccountId = address.into();
-        let meta = feed.registry_for_coin(coin);
-        let dex = diorama_market::scope::scope_of(coin);
-        let delta = Decimal::from(ntli) / Decimal::from(1_000_000);
-        if delta < Decimal::ZERO && account::strict_isolated(coin, meta.as_ref()) {
-            return Err(Error::bad_request(
-                "Strict isolated margin cannot be removed.",
-            ));
-        }
-        self.with_account(address, |account| {
-            let Some(p) = account.positions.get_mut(coin) else {
-                return Err(Error::bad_request(format!(
-                    "no {coin} position to margin (the docs' `updateIsolatedMargin` targets a position)"
-                )));
-            };
-            let next = account::add(p.isolated_margin, delta, account::ISOLATED_MARGIN)?;
-            if next < Decimal::ZERO {
-                return Err(Error::bad_request(
-                    "isolated margin cannot go below zero",
-                ));
-            }
-            // The docs' transfer rule (margining): "Unrealized pnl can be
-            // withdrawn from isolated positions or cross account, but only if
-            // the remaining margin is at least 10% of the total notional
-            // position value ... transfer_margin_required =
-            // max(initial_margin_required, 0.1 * total_position_value)" — and
-            // "transferring" includes isolated margin transfers.
-            if delta < Decimal::ZERO {
-                let mark = feed.mark(coin).ok_or(Error::Warming)?;
-                let required = account::transfer_floor(&self.rules.transfer, p, mark)?;
-                if next < required {
-                    return Err(Error::bad_request(format!(
-                        "Isolated margin transfer would leave {next} below the required                          {required} (the initial margin or 10% of the position's notional;                          docs: margining)"
-                    )));
-                }
-            }
-            account::credit_ledger(&mut account.perps, dex, -delta, "isolated margin move")?;
-            p.isolated_margin = next;
-            p.leverage = MarginMode::Isolated;
-            if !next.is_zero() {
-                p.margin_used = next;
-            }
-            Ok(())
-        })
-    }
-
-
-    pub fn save_if_dirty(&self) -> Result<Flushed> {
-        if !self.dirty.swap(false, Ordering::Relaxed) {
-            return Ok(Flushed::Clean);
-        }
-        self.save()?;
-        Ok(Flushed::Written)
-    }
-
-    pub fn save(&self) -> Result<()> {
-        let Some(store) = &self.store else {
-            self.dirty.store(false, Ordering::Relaxed);
-            return Ok(());
-        };
-        let snapshot = self.with_state(|state| Ok(state.clone()))?;
-        store(&snapshot)?;
-        self.dirty.store(false, Ordering::Relaxed);
-        self.publish_gauges();
-        Ok(())
-    }
-
-    /// Mark the state dirty without saving: the bridge applies a block's
-    /// effects and the cursor together, then saves once — a crash mid-block
-    /// loses both (re-scan) rather than saving a half-applied block.
-    fn mark_dirty(&self) -> Result<()> {
-        self.dirty.store(true, Ordering::Relaxed);
-        self.save()
-    }
-
-    fn touch(&self) {
-        self.dirty.store(true, Ordering::Relaxed);
-    }
-
-    fn publish_gauges(&self) {
-        if let Ok((accounts, epoch)) =
-            self.with_state(|state| Ok((state.accounts.len() as u64, state.epoch)))
-        {
-            self.metrics.accounts.store(accounts, Ordering::Relaxed);
-            self.metrics.epoch.store(epoch, Ordering::Relaxed);
-        }
-    }
+/// The base perp taker rate under Hyperliquid's rules (the tests' figure).
+#[cfg(test)]
+pub(crate) fn taker_fee() -> rust_decimal::Decimal {
+    hl().fees.perp.taker
 }
 
-/// What `advance` moved.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AdvanceOutcome {
-    pub advanced_ms: u64,
-    pub blocks: u64,
-    pub liquidations: Vec<Liquidation>,
+/// The base perp maker rate under Hyperliquid's rules (the tests' figure).
+#[cfg(test)]
+pub(crate) fn maker_fee() -> rust_decimal::Decimal {
+    hl().fees.perp.maker
 }
 
-/// First touch of an account establishes its funding baseline (an account
-/// created by the bridge must not inherit funding from the epoch's start).
-fn stamp_funding_baseline(account: &mut Account, clock: u64) {
-    for dex in account.dexs_with_activity() {
-        let ledger = account.ledger_mut(&dex);
-        if ledger.funded_at_ms == 0 {
-            ledger.funded_at_ms = clock;
-        }
-    }
+/// What the moved engine tests share: the venue's fixtures and the names
+/// their modules used to import.
+#[cfg(test)]
+pub(crate) mod test_prelude {
+    pub(crate) use super::{feed_with, feed_with_funding, hl, maker_fee, meta_with_table, taker_fee, Sim};
+    pub(crate) use crate::feed::MarketFeed;
+    pub(crate) use alloy_primitives::Address;
+    pub(crate) use diorama_market::mode::{AccountMode, MarginMode};
+    pub(crate) use diorama_market::Error;
+    pub(crate) use rust_decimal::Decimal;
 }
 
 #[cfg(test)]
@@ -895,7 +208,7 @@ pub(crate) fn meta_with_table(coin: &str, max_leverage: u32) -> crate::wire::Met
             crate::wire::MarginTable {
                 description: String::new(),
                 margin_tiers: vec![crate::wire::MarginTier {
-                    lower_bound: Decimal::ZERO,
+                    lower_bound: rust_decimal::Decimal::ZERO,
                     max_leverage,
                 }],
             },
@@ -907,6 +220,8 @@ pub(crate) fn meta_with_table(coin: &str, max_leverage: u32) -> crate::wire::Met
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::test_prelude::*;
+    use crate::sim::account::Account;
     use alloy_primitives::Address;
     use seed::AccountSeed;
     use alloy_primitives::address;
@@ -941,7 +256,7 @@ mod tests {
     /// 2026-11-23).
     #[test]
     fn reapproving_a_name_rotates_the_agent_binding() {
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let account = Address::new([7u8; 20]);
         let agent_a = Address::new([1u8; 20]);
         let dead = address!("000000000000000000000000000000000000dEAD");
@@ -981,7 +296,7 @@ mod tests {
 
     #[test]
     fn the_scenario_clock_offset_is_readable_and_settable() {
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         assert_eq!(sim.clock_offset().unwrap(), 0);
         sim.set_clock_offset(1_991_000).unwrap();
         assert_eq!(sim.clock_offset().unwrap(), 1_991_000);
@@ -995,7 +310,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // one scenario: fund, transfer, and the identity measured in one body
     fn a_unified_account_class_transfers_at_the_sim_level() {
         let feed = feed_with(&[("HYPE", "87.87", "87.87")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xb0);
         let usdc = TokenRef {
             index: account::COLLATERAL_TOKEN,
@@ -1064,7 +379,7 @@ mod tests {
     fn standard_class_transfer_still_bounded_by_the_perp_view() {
         let feed = feed_with(&[("HYPE", "87.87", "87.87")]);
         let meta = meta_with_table("HYPE", 10);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xb1);
         sim.deal(
             &feed,
@@ -1099,7 +414,7 @@ mod tests {
     #[test]
     fn bridge_effects_do_not_self_deadlock() {
         let feed = feed_with(&[("USDC", "1", "1")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1149,7 +464,7 @@ mod tests {
     #[test]
     fn deal_creates_and_raises() {
         let feed = feed_with(&[("USDC", "1", "1")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         assert!(sim.account(a).unwrap().is_none());
         let after = sim
@@ -1185,7 +500,7 @@ mod tests {
     #[test]
     fn advance_refuses_a_zero_check_count() {
         let feed = feed_with(&[("USDC", "1", "1")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let err = sim.advance(&feed, 60, 0).unwrap_err();
         assert!(matches!(err, Error::BadRequest { .. }), "{err}");
     }
@@ -1210,7 +525,7 @@ mod tests {
             }],
             universe: vec![],
         });
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         let max = Decimal::MAX;
         sim.deal(
@@ -1289,7 +604,7 @@ mod tests {
             }],
             universe: vec![],
         });
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         let deal = |amount: &str| Deal {
             address: a,
@@ -1337,7 +652,7 @@ mod tests {
     #[test]
     fn served_time_is_wall_not_scenario_time() {
         let feed = MarketFeed::memory(vec![]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         assert_eq!(Sim::served_time(1_000), 1_000);
         sim.advance(&feed, 60, 1).unwrap();
         assert_eq!(
@@ -1360,7 +675,7 @@ mod tests {
 
     #[test]
     fn empty_seed_is_refused() {
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xbb);
         let seed: AccountSeed = serde_json::from_str("{}").unwrap();
         let err = sim.set_account(a, seed).unwrap_err();
@@ -1390,7 +705,7 @@ mod tests {
             }],
             universe: vec![],
         });
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         sim.deal(
             &feed,
@@ -1438,7 +753,7 @@ mod tests {
     #[test]
     fn a_control_write_marks_the_account_and_clears_explicitly() {
         let feed = feed_with(&[("USDC", "1", "1")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xcc);
         sim.set_account(
             a,
@@ -1501,7 +816,7 @@ mod tests {
         use crate::feed::hold::{Hold, Posture, Scope};
         let feed = feed_with(&[("HYPE", "100", "100")]);
         feed.put_meta(meta_with_table("HYPE", 10), 1);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xde);
         sim.set_account(
             a,
@@ -1555,7 +870,7 @@ mod tests {
     fn the_waterfall_skips_a_control_patched_account() {
         let feed = feed_with(&[("HYPE", "100", "100")]);
         feed.put_meta(meta_with_table("HYPE", 10), 1);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xdd);
         sim.set_account(
             a,
@@ -1592,7 +907,7 @@ mod tests {
     #[test]
     fn reset_blanks_and_bumps_the_epoch() {
         let feed = feed_with(&[("USDC", "1", "1")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         sim.deal(
             &feed,
@@ -1614,7 +929,7 @@ mod tests {
     #[test]
     fn advance_jumps_the_clock_and_accrues() {
         let feed = feed_with_funding(&[("BTC", "100", "100")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         sim.set_account(
             a,
@@ -1648,7 +963,7 @@ mod tests {
     /// own accounting; `unifiedAccount` is the modeled single balance.
     #[test]
     fn portfolio_margin_is_refused_by_name() {
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let feed = MarketFeed::memory(Vec::new());
         let a = Address::repeat_byte(0xaa);
         let refused = sim.set_mode(a, crate::wire::UserAbstraction::PortfolioMargin, &feed);
@@ -1678,7 +993,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sim.json");
         let a = Address::repeat_byte(0xaa);
-        let sim = Sim::load(path.clone(), 1024, crate::hyperliquid::rules()).unwrap();
+        let sim = crate::sim::load(path.clone(), 1024, crate::hyperliquid::rules()).unwrap();
         sim.credit_spot(
             a,
             TokenRef {
@@ -1689,7 +1004,7 @@ mod tests {
         )
         .unwrap();
         sim.save().unwrap();
-        let reloaded = Sim::load(path, 1024, crate::hyperliquid::rules()).unwrap();
+        let reloaded = crate::sim::load(path, 1024, crate::hyperliquid::rules()).unwrap();
         let total = reloaded
             .account(a)
             .unwrap()
@@ -1706,7 +1021,7 @@ mod tests {
     /// (`mark_dirty` clears it).
     #[test]
     fn the_durable_writer_saves_and_the_batched_one_defers() {
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let a = Address::repeat_byte(0xaa);
         sim.note_agent(a, Address::repeat_byte(0xbb), "bot")
             .unwrap();
@@ -1720,7 +1035,7 @@ mod tests {
     /// (the bridge's per-block save is driven by this flag).
     #[test]
     fn the_account_verbs_mark_the_sim_dirty() {
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         assert_eq!(sim.save_if_dirty().unwrap(), Flushed::Clean);
         sim.note_agent(
             Address::repeat_byte(0xaa),
@@ -1737,7 +1052,7 @@ mod tests {
     #[test]
     fn the_recovered_signer_resolves_to_its_owner() {
         let feed = feed_with(&[("ETH", "100", "100")]);
-        let sim = Sim::memory();
+        let sim = crate::sim::memory();
         let owner = Address::repeat_byte(0xa1);
         let agent = Address::repeat_byte(0xa2);
         assert_eq!(sim.signer_account(owner).unwrap(), None, "untouched");

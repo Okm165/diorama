@@ -215,7 +215,7 @@ fn buy(coin: &str, size: &str) -> Order {
 #[test]
 fn usdc_moves_through_every_usdc_wallet_and_the_total_is_conserved() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     let total = || {
         let a = account(&sim, ME);
@@ -260,7 +260,7 @@ fn usdc_moves_through_every_usdc_wallet_and_the_total_is_conserved() {
 #[test]
 fn a_usdh_dex_takes_usdh_only_in_both_directions() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     spot(&sim, ME, USDH, "100");
     send(
@@ -310,7 +310,7 @@ fn a_usdh_dex_takes_usdh_only_in_both_directions() {
 #[test]
 fn each_dex_keeps_its_own_margin_and_never_the_others() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, Some("xyz"), "100");
     deal_perp(&sim, &feed, ME, Some("abc"), "100");
     sim.order(&feed, ME, &buy("xyz:TSLA", "1")).unwrap();
@@ -343,7 +343,7 @@ fn each_dex_keeps_its_own_margin_and_never_the_others() {
 #[test]
 fn what_a_spot_hold_covers_cannot_be_sent() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     sim.with_account(ME, |a| {
         a.spot.get_mut(&0).unwrap().hold = dec("30");
@@ -377,7 +377,7 @@ fn what_a_spot_hold_covers_cannot_be_sent() {
 #[test]
 fn a_unified_spot_pool_keeps_the_maintenance_of_every_dex_sharing_the_token() {
     let feed = feed();
-    let unified = Sim::memory();
+    let unified = crate::sim::memory();
     unified
         .set_mode(ME, UserAbstraction::UnifiedAccount, &feed)
         .unwrap();
@@ -402,7 +402,7 @@ fn a_unified_spot_pool_keeps_the_maintenance_of_every_dex_sharing_the_token() {
     assert!(reason.contains("the spot wallet may send"), "{reason}");
 
     // Standard: the same 100 in spot is not margin for the perp dex.
-    let standard = Sim::memory();
+    let standard = crate::sim::memory();
     spot(&standard, ME, USDC, "100");
     deal_perp(&standard, &feed, ME, None, "50");
     standard.order(&feed, ME, &buy("ETH", "1")).unwrap();
@@ -417,7 +417,7 @@ fn a_unified_spot_pool_keeps_the_maintenance_of_every_dex_sharing_the_token() {
 #[test]
 fn degenerate_sends_are_refused() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "10");
     for amount in ["0", "-1"] {
         refusal(send(
@@ -450,7 +450,7 @@ fn degenerate_sends_are_refused() {
 #[allow(clippy::too_many_lines)] // one script: the sends in order, then the rows they wrote
 fn an_account_pays_its_activation_on_its_first_outbound_transfer() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     assert!(!exists(&sim, YOU));
     // ME was funded by a helper: it owes nothing, and YOU being new costs it nothing.
@@ -522,7 +522,7 @@ fn an_account_pays_its_activation_on_its_first_outbound_transfer() {
 #[test]
 fn the_first_outbound_transfer_needs_the_amount_plus_the_fee() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "10");
     send(
         &sim,
@@ -562,7 +562,7 @@ fn the_first_outbound_transfer_needs_the_amount_plus_the_fee() {
 #[test]
 fn a_dust_deposit_succeeds_and_its_first_outbound_transfer_fails() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     sim.credit_evm_deposit(ME, USDC, dec("0.5"), &feed).unwrap();
     assert_eq!(spot_of(&sim, ME, USDC), dec("0.5"));
     refusal(send(
@@ -582,7 +582,7 @@ fn a_dust_deposit_succeeds_and_its_first_outbound_transfer_fails() {
 #[allow(clippy::too_many_lines)] // one script: the sends in order, then the rows they wrote
 fn spot_send_and_usd_send_pay_the_owed_activation() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     // YOU is created by a spot receipt, NEWCOMER by a default-dex one.
     sim.spot_send((ME.into(), YOU.into()), USDC, dec("10"), (RowKind::SpotTransfer, &feed))
@@ -643,7 +643,7 @@ fn spot_send_and_usd_send_pay_the_owed_activation() {
 #[allow(clippy::too_many_lines)] // one script: the sends in order, then the rows they wrote
 fn a_non_usdc_first_send_pays_the_fee_from_spot_usdc() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, PURR, "50");
     spot(&sim, ME, USDC, "10");
     send(
@@ -705,7 +705,7 @@ fn a_non_usdc_first_send_pays_the_fee_from_spot_usdc() {
 #[test]
 fn an_own_transfer_neither_pays_nor_clears_the_activation() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "20");
     send(
         &sim,
@@ -742,7 +742,7 @@ fn an_own_transfer_neither_pays_nor_clears_the_activation() {
 #[test]
 fn an_inbound_send_into_a_builder_dex_creates_the_account_and_its_debt() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "20");
     send(
         &sim,
@@ -766,7 +766,7 @@ fn an_inbound_send_into_a_builder_dex_creates_the_account_and_its_debt() {
 #[test]
 fn helpers_and_later_receipts_never_create_the_debt() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, None, "50");
     spot(&sim, YOU, USDC, "5");
     assert!(!owes(&sim, ME) && !owes(&sim, YOU));
@@ -794,7 +794,7 @@ fn helpers_and_later_receipts_never_create_the_debt() {
 /// nothing owed; the new fields round-trip through the file.
 #[test]
 fn a_saved_state_owes_nothing() {
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, YOU, USDC, "1");
     let state = sim.with_state(|s| Ok(s.clone())).unwrap();
     let mut json = serde_json::to_value(&state).unwrap();
@@ -846,7 +846,7 @@ fn core_to_evm(sim: &Sim, feed: &MarketFeed, token: TokenRef<'_>, amount: &str) 
 #[test]
 fn core_to_evm_gas_is_paid_in_hype_when_the_sender_holds_it() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     spot(&sim, ME, HYPE, "1");
     assert_eq!(core_to_evm(&sim, &feed, USDC, "100"), Applied::Applied);
@@ -871,7 +871,7 @@ fn core_to_evm_gas_is_paid_in_hype_when_the_sender_holds_it() {
 #[test]
 fn core_to_evm_gas_without_hype_is_taken_in_the_token() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     // The whole balance does not cover the amount and the gas.
     assert_eq!(core_to_evm(&sim, &feed, USDC, "100"), Applied::Refused);
@@ -899,7 +899,7 @@ fn core_to_evm_gas_without_hype_is_taken_in_the_token() {
 #[test]
 fn hype_leaves_core_with_no_gas_fee() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, HYPE, "2");
     assert_eq!(core_to_evm(&sim, &feed, HYPE, "2"), Applied::Applied);
     assert_eq!(spot_of(&sim, ME, HYPE), Decimal::ZERO);
@@ -918,7 +918,7 @@ fn hype_leaves_core_with_no_gas_fee() {
 #[test]
 fn a_deposited_account_pays_its_activation_on_its_first_outbound_transfer() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     sim.credit_evm_deposit(ME, USDC, dec("10"), &feed).unwrap();
     // The deposit is credited whole, and the system address's row is its record.
     assert_eq!(spot_of(&sim, ME, USDC), dec("10"));
@@ -943,7 +943,7 @@ fn a_deposited_account_pays_its_activation_on_its_first_outbound_transfer() {
     assert_eq!(deltas(&sim, ME)[2]["fee"], "0.0001");
 
     // A deposit into an account that already existed owes nothing.
-    let existing = Sim::memory();
+    let existing = crate::sim::memory();
     spot(&existing, ME, USDC, "5");
     existing
         .credit_evm_deposit(ME, USDC, dec("5"), &feed)
@@ -959,7 +959,7 @@ fn a_deposited_account_pays_its_activation_on_its_first_outbound_transfer() {
 #[test]
 fn a_deposit_can_land_in_a_perp_dex_instead_of_spot() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     sim.credit_evm_deposit_to((ME.into(), &Wallet::Perp(String::new())), USDC, dec("10"), &feed)
         .unwrap();
     assert_eq!(perp_of(&sim, ME, ""), dec("10"));
@@ -992,7 +992,7 @@ fn a_deposit_can_land_in_a_perp_dex_instead_of_spot() {
 #[test]
 fn the_debt_moves_with_the_account_not_the_destination() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     sim.credit_evm_deposit(ME, USDC, dec("10"), &feed).unwrap();
     send(
         &sim,
@@ -1026,7 +1026,7 @@ fn the_debt_moves_with_the_account_not_the_destination() {
 #[test]
 fn hype_deposits_come_from_the_hype_system_address_and_unified_bounds_apply() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     sim.credit_evm_deposit(YOU, HYPE, dec("3"), &feed).unwrap();
     assert_eq!(
         deltas(&sim, YOU)[0]["user"],
@@ -1054,7 +1054,7 @@ fn hype_deposits_come_from_the_hype_system_address_and_unified_bounds_apply() {
 #[test]
 fn the_ledger_serves_class_transfers_in_the_requested_window() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "10");
     sim.usd_class_transfer(
         ME,
@@ -1087,7 +1087,7 @@ fn the_ledger_serves_class_transfers_in_the_requested_window() {
 #[test]
 fn the_unified_switch_merges_the_perp_ledgers_into_spot() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "5");
     deal_perp(&sim, &feed, ME, None, "100");
     deal_perp(&sim, &feed, ME, Some("xyz"), "40");
@@ -1111,7 +1111,7 @@ fn the_unified_switch_merges_the_perp_ledgers_into_spot() {
 #[test]
 fn a_non_usdc_dex_merges_into_its_own_token() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, Some("flx"), "30");
     deal_perp(&sim, &feed, ME, None, "10");
 
@@ -1129,7 +1129,7 @@ fn a_non_usdc_dex_merges_into_its_own_token() {
 #[test]
 fn an_open_position_keeps_its_free_margin_across_the_switch() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, None, "100");
     sim.order(&feed, ME, &buy("ETH", "1")).unwrap();
 
@@ -1155,7 +1155,7 @@ fn an_open_position_keeps_its_free_margin_across_the_switch() {
 #[test]
 fn only_the_first_switch_merges_and_a_debt_stays() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, None, "-3");
     deal_perp(&sim, &feed, ME, Some("xyz"), "7");
 
@@ -1187,7 +1187,7 @@ fn only_the_first_switch_merges_and_a_debt_stays() {
 #[test]
 fn a_unified_position_margin_is_served_as_spot_hold() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, None, "100");
     sim.order(&feed, ME, &buy("ETH", "1")).unwrap();
     sim.set_mode(ME, UserAbstraction::UnifiedAccount, &feed)
@@ -1219,7 +1219,7 @@ fn a_unified_position_margin_is_served_as_spot_hold() {
 #[test]
 fn the_spot_balance_precompile_carries_the_unified_margin_hold() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     deal_perp(&sim, &feed, ME, None, "100");
     sim.order(&feed, ME, &buy("ETH", "1")).unwrap();
     sim.set_mode(ME, UserAbstraction::UnifiedAccount, &feed)
@@ -1263,7 +1263,7 @@ fn the_precompile_answers_follow_the_sims_core_state() {
     use crate::bridge::system::TokenInfo;
     use alloy_sol_types::SolValue;
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "12.5");
     sim.credit_evm_deposit_to((ME.into(), &Wallet::Perp(String::new())), USDC, dec("10"), &feed)
         .unwrap();
@@ -1304,7 +1304,7 @@ fn the_precompile_answers_follow_the_sims_core_state() {
 #[test]
 fn a_standard_account_serves_no_margin_hold() {
     let feed = feed();
-    let standard = Sim::memory();
+    let standard = crate::sim::memory();
     deal_perp(&standard, &feed, YOU, None, "100");
     standard.order(&feed, YOU, &buy("ETH", "1")).unwrap();
     spot(&standard, YOU, USDC, "5");
@@ -1326,7 +1326,7 @@ fn a_standard_account_serves_no_margin_hold() {
 #[test]
 fn a_full_core_to_evm_transfer_moves_everything_less_the_in_kind_gas() {
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "100");
     let token = USDC;
     // The whole balance is clamped by exactly the gas (0.00002 HYPE x 5 = 0.0001 USDC).
@@ -1355,11 +1355,11 @@ fn a_full_core_to_evm_transfer_moves_everything_less_the_in_kind_gas() {
 /// isolated `marginUsed`.
 #[test]
 fn order_lane_unified_books_close_the_pool_identity() {
-    use super::account::tests::unified_closure;
+    use super::account_tests::unified_closure;
     use super::account::LeverageSetting;
     use crate::wire::LeverageType;
     let feed = feed();
-    let sim = Sim::memory();
+    let sim = crate::sim::memory();
     spot(&sim, ME, USDC, "1000");
     sim.set_mode(ME, UserAbstraction::UnifiedAccount, &feed).unwrap();
     sim.set_leverage(

@@ -5,6 +5,8 @@
 //! code. This crate holds the part of that engine that is already
 //! venue-agnostic and pure:
 //!
+//! - [`engine`]: one venue's simulated accounts — the matching lane,
+//!   funding, the liquidation ladder, the tick — over its market and rules;
 //! - [`rules`]: a venue's rules as closed data — its margin schedule, the
 //!   floor a transfer must leave, its liquidation ladder, its fees;
 //! - [`instrument`]: what the engine knows about one market, and a
@@ -33,6 +35,7 @@
 //! boundary. `docs/market-core.md` names the concepts and the order of the
 //! moves that bring the rest of the engine here.
 pub mod book;
+pub mod engine;
 pub mod error;
 pub mod hold;
 pub mod id;
@@ -69,7 +72,7 @@ mod purity {
             .collect();
         assert_eq!(
             names,
-            ["alloy-primitives", "rust_decimal", "serde", "thiserror"],
+            ["alloy-primitives", "rust_decimal", "serde", "serde_json", "thiserror", "tracing"],
             "a new dependency of the core must be pure (docs/market-core.md)"
         );
     }

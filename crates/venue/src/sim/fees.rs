@@ -35,7 +35,6 @@ use super::account::Account;
 use super::{SimState, TokenRef};
 use crate::feed::MarketFeed;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// The activation fee: one unit of the quote token.
@@ -190,13 +189,8 @@ impl TransferBook for SimState {
     }
 }
 
-/// One `userNonFundingLedgerUpdates` row: `{time, hash, delta}`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct LedgerUpdate {
-    pub time: u64,
-    pub hash: String,
-    pub delta: serde_json::Value,
-}
+/// One `userNonFundingLedgerUpdates` row (the engine's transfer-ledger row).
+pub(crate) use diorama_market::engine::LedgerUpdate;
 
 /// Which action's row a transfer writes: `spotSend` is a `spotTransfer`,
 /// `sendAsset` and `usdSend` a `send`.
@@ -330,7 +324,7 @@ impl LedgerRows for super::Sim {
         window: (u64, Option<u64>),
     ) -> Option<Vec<LedgerUpdate>> {
         let user: AccountId = user.into();
-        let state = self.state.lock().ok()?;
+        let state = self.lock_state().ok()?;
         rows_of(&state, user, window)
     }
 }

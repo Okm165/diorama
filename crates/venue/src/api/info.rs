@@ -1588,7 +1588,7 @@ mod tests {
         Arc::new(
             ApiState::new(
                 Arc::new(feed),
-                Arc::new(crate::sim::Sim::memory()),
+                Arc::new(crate::sim::memory()),
                 api,
                 None,
                 None,
@@ -1713,7 +1713,7 @@ mod tests {
         let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
         let state = ApiState::new(
             Arc::new(feed),
-            Arc::new(crate::sim::Sim::memory()),
+            Arc::new(crate::sim::memory()),
             api,
             None,
             None,
@@ -1736,7 +1736,7 @@ mod tests {
         let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
         let state = ApiState::new(
             Arc::new(feed),
-            Arc::new(crate::sim::Sim::memory()),
+            Arc::new(crate::sim::memory()),
             api,
             None,
             None,
@@ -1788,7 +1788,7 @@ mod tests {
         feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), 1);
         feed.put_dex_meta("xyz".into(), crate::sim::meta_of(&[("xyz:NVDA", 10)]), 2);
         feed.put_perp_dexs(vec![None, Some(perp_dex("flx")), Some(perp_dex("xyz"))]);
-        let sim = Arc::new(crate::sim::Sim::memory());
+        let sim = Arc::new(crate::sim::memory());
         let user = Address::repeat_byte(0x11);
         sim.set_account(
             user,
@@ -1950,7 +1950,7 @@ mod tests {
     #[tokio::test]
     async fn a_simulated_accounts_portfolio_history_is_refused_by_name() {
         let feed = crate::feed::MarketFeed::memory(Vec::new());
-        let sim = Arc::new(crate::sim::Sim::memory());
+        let sim = Arc::new(crate::sim::memory());
         let user = Address::repeat_byte(0x11);
         sim.set_account(
             user,
@@ -2080,7 +2080,7 @@ mod tests {
     async fn account_ledger_reads_answer_from_the_sim() {
         let feed = crate::sim::feed_with(&[("ETH", "100", "101")]);
         feed.put_meta(crate::sim::meta_with("ETH", 10), crate::now_ms());
-        let sim = Arc::new(crate::sim::Sim::memory());
+        let sim = Arc::new(crate::sim::memory());
         let user = Address::repeat_byte(0xaa);
         sim.deal(
             &feed,

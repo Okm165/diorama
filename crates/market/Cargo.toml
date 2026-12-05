@@ -7,15 +7,20 @@ license.workspace = true
 description = "The market core every simulated venue shares: rules as data, the margin and liquidation-price math, checked money, the price plane's hold provenance; no IO"
 
 # Pure dependencies only: no runtime, no transport, no filesystem. A venue's
-# IO (its live source, its served API, its chain boundary) is its adapter's.
+# IO (its live source, its served API, its chain boundary, its store) is its
+# adapter's.
 [dependencies]
 alloy-primitives = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
+# The engine keeps an adapter's control fixture verbatim as JSON.
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The engine emits its log events; the binary's subscriber decides where they
+# go (the engine writes nothing itself).
+tracing = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -4,6 +4,7 @@
 //! Every request type is the full documented shape (fields optional where the
 //! route has a default), and every response reports what moved — the
 //! scenario's own accounting.
+use crate::sim::RenderMetrics as _;
 use crate::sim::HyperliquidSim as _;
 use super::ApiState;
 use crate::error::{Error, Result};

@@ -1655,7 +1655,9 @@ dependencies = [
  "alloy-primitives",
  "rust_decimal",
  "serde",
+ "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

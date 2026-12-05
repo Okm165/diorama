@@ -1364,7 +1364,7 @@ mod tests {
         Arc::new(
             ApiState::new(
                 feed,
-                Arc::new(crate::sim::Sim::memory()),
+                Arc::new(crate::sim::memory()),
                 api,
                 None,
                 None,

@@ -536,7 +536,7 @@ impl Transfers for Sim {
     fn send_asset(&self, send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()> {
         check_shape(send, feed)?;
         let clock = self.clock(crate::now_ms())?;
-        self.with_state(|state| apply_send(state, send, feed, &self.rules, clock))?;
+        self.with_state(|state| apply_send(state, send, feed, self.rules(), clock))?;
         self.touch();
         Ok(())
     }
@@ -580,14 +580,14 @@ impl Transfers for Sim {
                 return Ok(amount);
             };
             let gas = fees::core_to_evm_gas_hype();
-            if token.coin == fees::GAS_TOKEN || hype_gas_is_payable(account, feed, &self.rules, gas)
+            if token.coin == fees::GAS_TOKEN || hype_gas_is_payable(account, feed, self.rules(), gas)
             {
                 return Ok(amount);
             }
             let Some(fee) = gas_priced_in_token(feed, token) else {
                 return Ok(amount);
             };
-            let available = spot_free(account, feed, &self.rules, token.index)?;
+            let available = spot_free(account, feed, self.rules(), token.index)?;
             Ok(if amount <= available && amount + fee > available {
                 available - fee
             } else {
@@ -609,8 +609,8 @@ impl Transfers for Sim {
                 return Ok(Applied::Refused);
             };
             let owed = state.activation_owed.contains(&t.from);
-            let costs = core_to_evm_costs(account, feed, &self.rules, t, owed);
-            if let Some(why) = shortfall(account, feed, &self.rules, &costs)? {
+            let costs = core_to_evm_costs(account, feed, self.rules(), t, owed);
+            if let Some(why) = shortfall(account, feed, self.rules(), &costs)? {
                 tracing::warn!(account = %t.from, token = t.token.coin, "Core to EVM refused: {why}");
                 return Ok(Applied::Refused);
             }

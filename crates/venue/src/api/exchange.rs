@@ -1154,7 +1154,7 @@ mod tests {
             now,
         );
         feed.put_oi_caps(Vec::new());
-        let sim = Arc::new(crate::sim::Sim::memory());
+        let sim = Arc::new(crate::sim::memory());
         for (who, amount) in [(OWNER, "1000"), (BUILDER, "0")] {
             sim.deal(
                 &feed,
@@ -1378,7 +1378,7 @@ mod tests {
             out["response"]["data"]["statuses"][0]["filled"]["totalSz"],
             "2.0"
         );
-        let taker = "202".parse::<Decimal>().unwrap() * crate::sim::order::taker_fee();
+        let taker = "202".parse::<Decimal>().unwrap() * crate::sim::taker_fee();
         let fee: Decimal = "0.101".parse().unwrap();
         assert_eq!(
             balance(&state, OWNER),
@@ -1618,7 +1618,7 @@ mod tests {
         feed.put_oi_caps(Vec::new());
         feed.put_oi_caps_of("xyz", Vec::new());
         feed.put_spot_meta(usdc_registry());
-        let sim = Arc::new(crate::sim::Sim::memory());
+        let sim = Arc::new(crate::sim::memory());
         let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
         Arc::new(
             ApiState::new(
@@ -2402,7 +2402,7 @@ mod tests {
         let state = Arc::new(
             ApiState::new(
                 Arc::new(feed),
-                Arc::new(crate::sim::Sim::memory()),
+                Arc::new(crate::sim::memory()),
                 api,
                 None,
                 None,

@@ -87,7 +87,7 @@ fn build_planes(
         )?
         .with_spot_markets(sim_section.spot_markets.clone()),
     );
-    let sim = Arc::new(crate::sim::Sim::load(
+    let sim = Arc::new(crate::sim::load(
         sim_section.state_dir.join("sim.json"),
         sim_section.terminal_orders,
         crate::hyperliquid::rules(),

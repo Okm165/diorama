@@ -226,7 +226,7 @@ fn world_on(venue: &str) -> (Arc<ApiState>, Address) {
     let state = Arc::new(
         ApiState::new(
             feed.clone(),
-            Arc::new(crate::sim::Sim::memory()),
+            Arc::new(crate::sim::memory()),
             api,
             None,
             None,

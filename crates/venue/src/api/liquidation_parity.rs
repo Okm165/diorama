@@ -303,7 +303,7 @@ fn every_surface_serves_the_same_liquidation_px() {
     let state = Arc::new(
         ApiState::new(
             feed.clone(),
-            Arc::new(crate::sim::Sim::memory()),
+            Arc::new(crate::sim::memory()),
             api,
             None,
             None,

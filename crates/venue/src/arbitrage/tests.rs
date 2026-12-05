@@ -729,7 +729,7 @@ async fn a_simulator_without_the_table_refuses_the_pool_routes() {
     let state = Arc::new(
         crate::api::ApiState::new(
             venue("61.932", "0.998975"),
-            Arc::new(crate::sim::Sim::memory()),
+            Arc::new(crate::sim::memory()),
             crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).expect("a client"),
             None,
             None,
