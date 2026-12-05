@@ -138,8 +138,8 @@ fn send(
 ) -> Result<(), Error> {
     sim.send_asset(
         &AssetSend {
-            from,
-            to,
+            from: from.into(),
+            to: to.into(),
             token,
             amount: dec(amount),
             source,
@@ -175,7 +175,7 @@ fn perp_of(sim: &Sim, who: Address, dex: &str) -> Decimal {
 }
 
 fn owes(sim: &Sim, who: Address) -> bool {
-    sim.with_state(|s| Ok(s.activation_owed.contains(&who)))
+    sim.with_state(|s| Ok(s.activation_owed.contains(&diorama_market::id::AccountId::from(who))))
         .unwrap()
 }
 
@@ -583,7 +583,7 @@ fn spot_send_and_usd_send_pay_the_owed_activation() {
     let sim = Sim::memory();
     spot(&sim, ME, USDC, "100");
     // YOU is created by a spot receipt, NEWCOMER by a default-dex one.
-    sim.spot_send((ME, YOU), USDC, dec("10"), (RowKind::SpotTransfer, &feed))
+    sim.spot_send((ME.into(), YOU.into()), USDC, dec("10"), (RowKind::SpotTransfer, &feed))
         .unwrap();
     send(
         &sim,
@@ -595,7 +595,7 @@ fn spot_send_and_usd_send_pay_the_owed_activation() {
     .unwrap();
     assert!(owes(&sim, YOU) && owes(&sim, NEWCOMER));
     assert_eq!(
-        sim.spot_send((YOU, ME), USDC, dec("3"), (RowKind::SpotTransfer, &feed))
+        sim.spot_send((YOU.into(), ME.into()), USDC, dec("3"), (RowKind::SpotTransfer, &feed))
             .unwrap(),
         Applied::Applied
     );
@@ -807,11 +807,11 @@ fn a_saved_state_owes_nothing() {
     let mut old: SimState = serde_json::from_value(json).unwrap();
     assert!(old.activated.is_empty(), "the field defaults empty");
     old.migrate();
-    assert!(old.activated.contains(&YOU));
+    assert!(old.activated.contains(&diorama_market::id::AccountId::from(YOU)));
     assert!(old.exists(YOU) && !old.exists(NEWCOMER));
     assert_eq!(old.activation_due(YOU, ME), Decimal::ZERO);
     assert!(old.activation_owed.is_empty());
-    old.activation_owed.insert(NEWCOMER);
+    old.activation_owed.insert(diorama_market::id::AccountId::from(NEWCOMER));
     assert_eq!(old.activation_due(NEWCOMER, ME), ACTIVATION_FEE);
     assert_eq!(old.activation_due(NEWCOMER, NEWCOMER), Decimal::ZERO);
     let again: SimState = serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
@@ -828,7 +828,7 @@ fn core_to_evm(sim: &Sim, feed: &MarketFeed, token: TokenRef<'_>, amount: &str) 
     };
     sim.debit_core_to_evm(
         &CoreToEvm {
-            from: ME,
+            from: ME.into(),
             destination,
             token,
             amount: dec(amount),
@@ -958,7 +958,7 @@ fn a_deposited_account_pays_its_activation_on_its_first_outbound_transfer() {
 fn a_deposit_can_land_in_a_perp_dex_instead_of_spot() {
     let feed = feed();
     let sim = Sim::memory();
-    sim.credit_evm_deposit_to((ME, &Wallet::Perp(String::new())), USDC, dec("10"), &feed)
+    sim.credit_evm_deposit_to((ME.into(), &Wallet::Perp(String::new())), USDC, dec("10"), &feed)
         .unwrap();
     assert_eq!(perp_of(&sim, ME, ""), dec("10"));
     assert_eq!(spot_of(&sim, ME, USDC), Decimal::ZERO);
@@ -971,14 +971,14 @@ fn a_deposit_can_land_in_a_perp_dex_instead_of_spot() {
     // The account exists from now on and owes its activation, as for a spot deposit.
     assert!(owes(&sim, ME));
 
-    sim.credit_evm_deposit_to((ME, &Wallet::Perp("xyz".into())), USDC, dec("4"), &feed)
+    sim.credit_evm_deposit_to((ME.into(), &Wallet::Perp("xyz".into())), USDC, dec("4"), &feed)
         .unwrap();
     assert_eq!(perp_of(&sim, ME, "xyz"), dec("4"));
     assert_eq!(perp_of(&sim, ME, ""), dec("10"));
     assert_eq!(deltas(&sim, ME)[1]["destinationDex"], "xyz");
 
     // The spot wallet stays the default of the plain deposit.
-    sim.credit_evm_deposit_to((ME, &Wallet::Spot), USDC, dec("1"), &feed)
+    sim.credit_evm_deposit_to((ME.into(), &Wallet::Spot), USDC, dec("1"), &feed)
         .unwrap();
     assert_eq!(spot_of(&sim, ME, USDC), dec("1"));
     assert_eq!(deltas(&sim, ME)[2]["type"], "spotTransfer");
@@ -1263,7 +1263,7 @@ fn the_precompile_answers_follow_the_sims_core_state() {
     let feed = feed();
     let sim = Sim::memory();
     spot(&sim, ME, USDC, "12.5");
-    sim.credit_evm_deposit_to((ME, &Wallet::Perp(String::new())), USDC, dec("10"), &feed)
+    sim.credit_evm_deposit_to((ME.into(), &Wallet::Perp(String::new())), USDC, dec("10"), &feed)
         .unwrap();
     let tokens = [TokenInfo {
         index: 0,

@@ -721,7 +721,7 @@ pub(crate) fn resting_in(
 ) -> Result<Vec<crate::sim::order::RestingOrder>> {
     let mut rows: Vec<_> = state
         .sim
-        .resting_orders(Some(user))?
+        .resting_orders(Some(user.into()))?
         .into_iter()
         .filter(|r| scope.covers(&r.coin))
         .collect();
@@ -1542,7 +1542,7 @@ mod tests {
         use rust_decimal::Decimal;
         let row = |side: Side, tpsl: Tpsl, is_market: bool, px: &str, trig: bool| RestingOrder {
             oid: 1,
-            account: Address::ZERO,
+            account: Address::ZERO.into(),
             coin: "BTC".into(),
             side,
             px: Decimal::from(100),

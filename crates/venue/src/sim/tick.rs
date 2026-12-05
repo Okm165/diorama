@@ -12,7 +12,7 @@ use super::ledger::{FillRecord, Liquidity};
 use super::Sim;
 use crate::error::{Error, Result};
 use crate::feed::{MarketFeed, Prices};
-use alloy_primitives::Address;
+use diorama_market::id::AccountId;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
 
@@ -157,7 +157,7 @@ impl Sim {
 
     /// (a) `scheduleCancel`: the dead-man's switch cancels everything due.
     pub(crate) fn fire_scheduled_cancels(&self, now_ms: u64) -> Result<()> {
-        let due: Vec<Address> = self.with_state(|st| {
+        let due: Vec<AccountId> = self.with_state(|st| {
             Ok(st
                 .scheduled_cancels
                 .iter()
@@ -411,7 +411,7 @@ impl Sim {
                 },
             },
         )?;
-        self.credit_builder(builder, crate::feed::dex::dex_of_coin(&r.coin))?;
+        self.credit_builder(builder, diorama_market::scope::scope_of(&r.coin))?;
         self.fill_resting_pub(r.oid, take, r.px)?;
         self.metrics.orders_filled_total.fetch_add(1, Ordering::Relaxed);
         self.metrics.fees_charged_total.fetch_add(1, Ordering::Relaxed);
@@ -465,7 +465,7 @@ impl Sim {
         let effect = self.with_account_now(r.account, feed, |account| {
             crate::sim::account::apply_fill(account, &facts, meta.as_ref())
         })?;
-        self.credit_builder(facts.builder, crate::feed::dex::dex_of_coin(&r.coin))?;
+        self.credit_builder(facts.builder, diorama_market::scope::scope_of(&r.coin))?;
         self.record_fill(
             r.account,
             &FillRecord {

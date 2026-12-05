@@ -17,11 +17,12 @@
 //! Time is the **sim clock**, like funding's boundaries: a scripted `advance`
 //! moves fills and funding payments together, so a reader orders them on one
 //! axis.
+use diorama_market::id::AccountId;
 use super::account::{Account, FillFacts};
 use super::order::Side;
 use super::Sim;
 use crate::wire::decimal_nano;
-use alloy_primitives::{Address, B128};
+use alloy_primitives::B128;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -107,7 +108,8 @@ pub(crate) struct FillLiquidation {
 }
 
 impl FillLiquidation {
-    pub(crate) fn new(user: Address, mark_px: Decimal, method: LiquidationMethod) -> Self {
+    pub(crate) fn new(user: impl Into<AccountId>, mark_px: Decimal, method: LiquidationMethod) -> Self {
+        let user: AccountId = user.into();
         Self {
             liquidated_user: format!("{user:#x}"),
             mark_px,
@@ -353,7 +355,8 @@ impl Sim {
     /// health signal, and no fill is guessed. The `/info` and ws reads adopt
     /// it with the API steps.
     #[allow(dead_code)]
-    pub(crate) fn user_fills(&self, user: Address) -> Option<Vec<UserFill>> {
+    pub(crate) fn user_fills(&self, user: impl Into<AccountId>) -> Option<Vec<UserFill>> {
+        let user: AccountId = user.into();
         let state = self.state.lock().ok()?;
         let account = state.accounts.get(&user)?;
         Some(account.fills.iter().cloned().collect())
@@ -363,7 +366,8 @@ impl Sim {
     /// first; `None` when the sim never touched the address. The `/info` and
     /// ws reads adopt it with the API steps.
     #[allow(dead_code)]
-    pub(crate) fn user_fundings(&self, user: Address, start_ms: u64) -> Option<Vec<UserFunding>> {
+    pub(crate) fn user_fundings(&self, user: impl Into<AccountId>, start_ms: u64) -> Option<Vec<UserFunding>> {
+        let user: AccountId = user.into();
         let state = self.state.lock().ok()?;
         let account = state.accounts.get(&user)?;
         Some(
@@ -381,9 +385,10 @@ impl Sim {
     /// read before the lock (`clock()` takes the same mutex).
     pub(super) fn record_fill(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         fill: &FillRecord<'_>,
     ) -> crate::error::Result<()> {
+        let address: AccountId = address.into();
         let time = self.clock(crate::now_ms())?;
         self.with_state(|st| {
             if let Some(account) = st.accounts.get_mut(&address) {
@@ -399,6 +404,7 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Address;
     use crate::sim::order::{Order, Tif};
     use crate::sim::{Deal, DealClass};
     use crate::wire::{L2Book, Level, Meta};
@@ -641,7 +647,7 @@ mod tests {
         let fill = sim
             .liquidate_position(
                 &feed,
-                a,
+                a.into(),
                 &crate::sim::order::LiquidationClose {
                     coin: "ETH",
                     size: dec("2"),
@@ -763,9 +769,9 @@ mod tests {
         state.migrate();
         let a = Address::repeat_byte(0xaa);
         assert_eq!(state.next_tid, 0);
-        assert!(state.accounts[&a].fills.is_empty());
-        assert!(state.accounts[&a].fundings.is_empty());
-        assert_eq!(state.accounts[&a].perp_balance(""), dec("12"));
+        assert!(state.accounts[&diorama_market::id::AccountId::from(a)].fills.is_empty());
+        assert!(state.accounts[&diorama_market::id::AccountId::from(a)].fundings.is_empty());
+        assert_eq!(state.accounts[&diorama_market::id::AccountId::from(a)].perp_balance(""), dec("12"));
 
         let mut next_tid = state.next_tid;
         let facts = FillFacts::close("ETH", Side::Buy, dec("1"), dec("2"), 1);
@@ -779,7 +785,7 @@ mod tests {
             liquidity: Liquidity::Maker,
             fee_token: "USDC",
         };
-        let account = state.accounts.get_mut(&a).unwrap();
+        let account = state.accounts.get_mut(&diorama_market::id::AccountId::from(a)).unwrap();
         record_fill(account, &mut next_tid, 9, &fill);
         record_funding(
             &mut account.fundings,
@@ -797,9 +803,9 @@ mod tests {
         let mut back: crate::sim::SimState = serde_json::from_str(&json).unwrap();
         back.migrate();
         assert_eq!(back, state);
-        assert_eq!(back.accounts[&a].perp_balance(""), dec("12"));
+        assert_eq!(back.accounts[&diorama_market::id::AccountId::from(a)].perp_balance(""), dec("12"));
         assert_eq!(back.next_tid, 1);
-        assert_eq!(back.accounts[&a].fills[0].dir, "Close Short");
+        assert_eq!(back.accounts[&diorama_market::id::AccountId::from(a)].fills[0].dir, "Close Short");
     }
 
     /// Touched is the registry's notion: an address with no account answers

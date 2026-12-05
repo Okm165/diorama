@@ -3,7 +3,7 @@
 //! between dexes (the real venue keeps one clearinghouse per user and dex).
 use super::account::{DexLedger, Position, SpotEntry};
 use super::order::{Order, Tif};
-use super::{feed_with_funding, meta_of, meta_with, Deal, DealClass, DexKey, Sim, SimState};
+use super::{feed_with_funding, meta_of, meta_with, Deal, DealClass, ScopeKey, Sim, SimState};
 use crate::feed::MarketFeed;
 use crate::wire::{L2Book, Level, LeverageType, SpotMeta, SpotToken, UserAbstraction};
 use alloy_primitives::Address;
@@ -189,7 +189,7 @@ fn funding_defers_per_dex_and_pays_into_the_dex_ledger() {
     let mut account = super::account::Account::default();
     for dex in ["", "flx"] {
         account.perps.insert(
-            dex.to_string(),
+            diorama_market::scope::Scope::from(dex),
             DexLedger {
                 balance: Decimal::ZERO,
                 funded_at_ms: 3_600_000,
@@ -357,11 +357,11 @@ fn an_old_state_file_loads_into_the_default_dex_ledger() {
     state.migrate();
     let a = Address::repeat_byte(0xaa);
     let b = Address::repeat_byte(0xbb);
-    assert_eq!(state.accounts[&a].perp_balance(""), dec("12.5"));
-    assert_eq!(state.accounts[&a].funded_at_ms(""), 3_600_000);
-    assert_eq!(state.accounts[&b].perp_balance(""), dec("-3"));
-    assert_eq!(state.liq_cooldown_until[&DexKey::new(a, "")], 99);
-    assert_eq!(state.waterfall_retry_after[&DexKey::new(b, "")], 7);
+    assert_eq!(state.accounts[&diorama_market::id::AccountId::from(a)].perp_balance(""), dec("12.5"));
+    assert_eq!(state.accounts[&diorama_market::id::AccountId::from(a)].funded_at_ms(""), 3_600_000);
+    assert_eq!(state.accounts[&diorama_market::id::AccountId::from(b)].perp_balance(""), dec("-3"));
+    assert_eq!(state.liq_cooldown_until[&ScopeKey::new(a, "")], 99);
+    assert_eq!(state.waterfall_retry_after[&ScopeKey::new(b, "")], 7);
 
     // Migrating again is a no-op, and the legacy keys are not written back.
     let mut again = state.clone();
@@ -375,7 +375,7 @@ fn an_old_state_file_loads_into_the_default_dex_ledger() {
 
     // A builder dex's key round-trips as `address|dex`.
     let mut with_dex = state.clone();
-    with_dex.liq_cooldown_until.insert(DexKey::new(a, "flx"), 5);
+    with_dex.liq_cooldown_until.insert(ScopeKey::new(a, "flx"), 5);
     let text = serde_json::to_string(&with_dex).unwrap();
     let mut back: SimState = serde_json::from_str(&text).unwrap();
     back.migrate();

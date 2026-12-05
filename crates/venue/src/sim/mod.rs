@@ -52,6 +52,8 @@ mod transfer_matrix_tests;
 pub(crate) mod validate;
 pub(crate) mod waterfall;
 
+use diorama_market::id::AccountId;
+use diorama_market::scope::Scope;
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
 use account::{Account, Accounts, Liquidation};
@@ -134,22 +136,22 @@ pub(crate) struct SimState {
     pub terminal: std::collections::BTreeMap<u64, crate::sim::order::TerminalOrder>,
     /// The nonce sets (the venue's rule: the 100 highest per signer).
     #[serde(default)]
-    pub nonces: std::collections::BTreeMap<Address, std::collections::BTreeSet<u64>>,
+    pub nonces: std::collections::BTreeMap<AccountId, std::collections::BTreeSet<u64>>,
     /// `scheduleCancel` deadlines per account (the dead-man's switch).
     #[serde(default)]
-    pub scheduled_cancels: std::collections::BTreeMap<Address, u64>,
+    pub scheduled_cancels: std::collections::BTreeMap<AccountId, u64>,
     /// The 30 s cooldown after a partial liquidation (docs: during it, market
     /// liquidation orders are for the entire position). Per (account, dex):
     /// the waterfall runs one cross leg per dex.
     #[serde(default)]
-    pub liq_cooldown_until: std::collections::BTreeMap<DexKey, u64>,
+    pub liq_cooldown_until: std::collections::BTreeMap<ScopeKey, u64>,
     /// The next instant the waterfall may retry an account's dex whose rescue
     /// found no executable action (a refused book close with an empty ADL).
     /// Without this the thin venue retries at the tick cadence forever,
     /// measured at 1 Hz for 63 minutes, and floods the log with the same
     /// refusal.
     #[serde(default)]
-    pub waterfall_retry_after: std::collections::BTreeMap<DexKey, u64>,
+    pub waterfall_retry_after: std::collections::BTreeMap<ScopeKey, u64>,
     /// The previous tick's mark per coin (ADL closes at the previous mark).
     #[serde(default)]
     pub prev_marks: std::collections::BTreeMap<String, Decimal>,
@@ -159,19 +161,19 @@ pub(crate) struct SimState {
     /// account a state file already carries is folded in on load
     /// ([`SimState::migrate`]).
     #[serde(default)]
-    pub activated: std::collections::BTreeSet<Address>,
+    pub activated: std::collections::BTreeSet<AccountId>,
     /// The accounts that owe the 1 USDC activation fee (Circle: earmarked when
     /// the account is first funded by a deposit or an inbound transfer, charged
     /// on its first outbound transfer, then cleared). Never set by `deal`,
     /// seeds or `/control`, and empty in a state saved before the fee existed:
     /// an existing address owes nothing.
     #[serde(default)]
-    pub activation_owed: std::collections::BTreeSet<Address>,
+    pub activation_owed: std::collections::BTreeSet<AccountId>,
     /// The transfer ledger per account (`userNonFundingLedgerUpdates` rows
     /// the sim writes): history only, bounded, never read by the account math.
     #[serde(default)]
     pub transfer_ledger:
-        std::collections::BTreeMap<Address, std::collections::VecDeque<fees::LedgerUpdate>>,
+        std::collections::BTreeMap<AccountId, std::collections::VecDeque<fees::LedgerUpdate>>,
     /// The ledger rows' hash counter.
     #[serde(default)]
     pub next_ledger_id: u64,
@@ -181,7 +183,7 @@ impl SimState {
     /// Fold what an older state file carries into the current shape: every
     /// account's single `perp_balance` and `funded_at_ms` become its default
     /// dex's ledger (the waterfall maps need no fold: a bare address key
-    /// already reads as the default dex, see [`DexKey`]). Every account a
+    /// already reads as the default dex, see [`ScopeKey`]). Every account a
     /// saved state carries exists: only accounts created from now on can owe
     /// an activation.
     pub(crate) fn migrate(&mut self) {
@@ -189,54 +191,55 @@ impl SimState {
             account.migrate_legacy();
             account.normalize_agent_bindings();
         }
-        let known: Vec<Address> = self.accounts.keys().copied().collect();
+        let known: Vec<AccountId> = self.accounts.keys().copied().collect();
         self.activated.extend(known);
     }
 }
 
-/// A map key of one account's one dex (`""` = the default dex): the waterfall's
-/// cooldown and retry state is per clearinghouse. Persisted as a plain string:
-/// the default dex is the bare address, byte-for-byte the key a state file
-/// written before per-dex clearinghouses carries (so those files load as the
-/// default dex's entries), a builder dex is `address|dex`.
+/// A map key of one account's one collateral scope (`""` = the default
+/// scope): the waterfall's cooldown and retry state is per clearinghouse.
+/// Persisted as a plain string: the default scope is the bare account,
+/// byte-for-byte the key a state file written before per-dex clearinghouses
+/// carries (so those files load as the default scope's entries), another
+/// scope is `account|scope`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct DexKey {
-    pub address: Address,
-    pub dex: String,
+pub(crate) struct ScopeKey {
+    pub account: AccountId,
+    pub scope: Scope,
 }
 
-impl DexKey {
-    pub(crate) fn new(address: Address, dex: &str) -> Self {
+impl ScopeKey {
+    pub(crate) fn new(account: impl Into<AccountId>, scope: &str) -> Self {
         Self {
-            address,
-            dex: dex.to_string(),
+            account: account.into(),
+            scope: Scope::from(scope),
         }
     }
 }
 
-impl Serialize for DexKey {
+impl Serialize for ScopeKey {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        if self.dex.is_empty() {
-            self.address.serialize(serializer)
+        if self.scope.is_default() {
+            self.account.serialize(serializer)
         } else {
-            serializer.collect_str(&format_args!("{}|{}", self.address, self.dex))
+            serializer.collect_str(&format_args!("{}|{}", self.account, self.scope))
         }
     }
 }
 
-impl<'de> Deserialize<'de> for DexKey {
+impl<'de> Deserialize<'de> for ScopeKey {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        let (address, dex) = text.split_once('|').unwrap_or((text.as_str(), ""));
-        let address = address
-            .parse::<Address>()
+        let (account, scope) = text.split_once('|').unwrap_or((text.as_str(), ""));
+        let account = account
+            .parse::<AccountId>()
             .map_err(serde::de::Error::custom)?;
-        Ok(Self::new(address, dex))
+        Ok(Self::new(account, scope))
     }
 }
 
@@ -377,7 +380,8 @@ impl Sim {
 
     /// The account, or `None` when it was never touched (the caller passes
     /// the read through to the real venue).
-    pub(crate) fn account(&self, address: Address) -> Result<Option<Account>> {
+    pub(crate) fn account(&self, address: impl Into<AccountId>) -> Result<Option<Account>> {
+        let address: AccountId = address.into();
         self.with_state(|state| Ok(state.accounts.get(&address).cloned()))
     }
 
@@ -386,7 +390,7 @@ impl Sim {
     /// action 9), else its own account. `None` when it is neither — the
     /// venue's "User or API Wallet … does not exist". An API wallet two
     /// accounts registered is refused by name rather than guessed.
-    pub(crate) fn signer_account(&self, signer: Address) -> Result<Option<Address>> {
+    pub(crate) fn signer_account(&self, signer: Address) -> Result<Option<AccountId>> {
         self.with_state(|state| {
             let mut owners = state
                 .accounts
@@ -398,7 +402,10 @@ impl Sim {
                 (Some(_), Some(_)) => Err(crate::error::Error::bad_request(format!(
                     "venue-sim: API wallet {signer} is registered by more than one account"
                 ))),
-                (None, _) => Ok(state.accounts.contains_key(&signer).then_some(signer)),
+                (None, _) => {
+                    let own = AccountId::from(signer);
+                    Ok(state.accounts.contains_key(&own).then_some(own))
+                }
             }
         })
     }
@@ -516,9 +523,10 @@ impl Sim {
     /// persist now). A debit never creates: it reads through `get_mut`.
     fn with_account<T>(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         f: impl FnOnce(&mut Account) -> Result<T>,
     ) -> Result<T> {
+        let address: AccountId = address.into();
         let mut state = self.state.lock()?;
         f(state.accounts.entry(address).or_default())
     }
@@ -547,10 +555,11 @@ impl Sim {
     /// when `f` refused, because the funding accrued before it stands.
     fn with_account_now<T>(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         feed: &MarketFeed,
         f: impl FnOnce(&mut Account) -> Result<T>,
     ) -> Result<T> {
+        let address: AccountId = address.into();
         let clock = self.clock(crate::now_ms())?;
         self.with_account(address, |account| {
             funding::accrue_funding(account, feed, clock)?;
@@ -566,9 +575,10 @@ impl Sim {
     /// flag — this is the plain mutation.
     fn mutate_account(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         f: impl FnOnce(&mut Account) -> Result<()>,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         self.with_account(address, f)?;
         self.touch();
         Ok(())
@@ -635,7 +645,8 @@ impl Sim {
     /// balances. The field names are the patch shape's (`userAbstraction`,
     /// `spotBalances`). An all-empty seed is refused: it would silently
     /// register a zero account.
-    pub(crate) fn set_account(&self, address: Address, seed: AccountSeed) -> Result<()> {
+    pub(crate) fn set_account(&self, address: impl Into<AccountId>, seed: AccountSeed) -> Result<()> {
+        let address: AccountId = address.into();
         if seed.is_empty() {
             return Err(Error::bad_request("the patch is empty (no field named)"));
         }
@@ -678,7 +689,8 @@ impl Sim {
     /// positions. This is the explicit recovery door for a scenario write that
     /// must not survive into the next measurement; it is destructive by design
     /// and the route requires `{"confirm":"clear_account"}`.
-    pub(crate) fn clear_account(&self, address: Address) -> Result<bool> {
+    pub(crate) fn clear_account(&self, address: impl Into<AccountId>) -> Result<bool> {
+        let address: AccountId = address.into();
         let removed = self.with_state(|state| Ok(state.accounts.remove(&address).is_some()))?;
         if removed {
             tracing::warn!(account = %address, "control: account cleared (fixture and balances removed)");
@@ -692,7 +704,8 @@ impl Sim {
     /// patch (a mode or a deliberate fixture) whose state is the intended live
     /// state; it must never be used to launder a balance mutation. A destructive
     /// balance patch is cleared with [`Self::clear_account`] and re-funded.
-    pub(crate) fn clear_control_fixture(&self, address: Address) -> Result<bool> {
+    pub(crate) fn clear_control_fixture(&self, address: impl Into<AccountId>) -> Result<bool> {
+        let address: AccountId = address.into();
         let cleared = self.with_account(address, |account| Ok(account.control.take().is_some()))?;
         if cleared {
             tracing::warn!(
@@ -705,7 +718,8 @@ impl Sim {
     }
 
     /// The account's control fixture (the merged patch), when set.
-    pub(crate) fn control_fixture(&self, address: Address) -> Result<Option<AccountSeed>> {
+    pub(crate) fn control_fixture(&self, address: impl Into<AccountId>) -> Result<Option<AccountSeed>> {
+        let address: AccountId = address.into();
         Ok(self
             .state
             .lock()?
@@ -723,10 +737,11 @@ impl Sim {
     #[cfg(test)]
     pub(crate) fn credit_spot(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         token: TokenRef<'_>,
         amount: Decimal,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         // Read the clock *before* taking the state lock: `clock()` locks the
         // same mutex, and a std Mutex is not reentrant.
         let clock = self.clock(crate::now_ms())?;
@@ -756,10 +771,11 @@ impl Sim {
     /// refuse a withdrawal the venue's own rule allows.
     pub(crate) fn usd_class_transfer(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         transfer: &ClassTransfer<'_>,
         feed: &MarketFeed,
     ) -> Result<Applied> {
+        let address: AccountId = address.into();
         let clock = self.clock(crate::now_ms())?;
         let applied = self.with_account(address, |account| {
             // The **API layer** refuses a user-signed class transfer for a unified
@@ -816,7 +832,7 @@ impl Sim {
     /// `userNonFundingLedgerUpdates` row) and the sender's existence.
     fn record_class_transfer(
         &self,
-        address: Address,
+        address: AccountId,
         transfer: &ClassTransfer<'_>,
         clock: u64,
     ) -> Result<()> {
@@ -843,7 +859,8 @@ impl Sim {
     /// the revoked key kept authenticating (measured 2026-11-23: after the
     /// full liquidation waterfall, the old agent's signed order still resolved
     /// to the account).
-    pub fn note_agent(&self, address: Address, wallet: Address, name: &str) -> Result<()> {
+    pub fn note_agent(&self, address: impl Into<AccountId>, wallet: Address, name: &str) -> Result<()> {
+        let address: AccountId = address.into();
         self.mutate_account(address, |account| {
             match account.agents.iter_mut().find(|a| a.name == name) {
                 Some(binding) => binding.wallet = wallet,
@@ -859,7 +876,8 @@ impl Sim {
     /// The account's registered API wallets, in registration order — the
     /// `extraAgents` read's own source. Empty for an account that never
     /// registered one, which is the account's state, not a read failure.
-    pub fn agents_of(&self, address: Address) -> Vec<(Address, String)> {
+    pub fn agents_of(&self, address: impl Into<AccountId>) -> Vec<(Address, String)> {
+        let address: AccountId = address.into();
         self.with_state(|state| {
             Ok(state
                 .accounts
@@ -877,10 +895,11 @@ impl Sim {
     /// approval of 0 revokes it.
     pub(crate) fn approve_builder_fee(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         builder: Address,
         max_fee_rate: u64,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         self.mutate_account(address, |account| {
             if max_fee_rate == 0 {
                 account.builder_approvals.remove(&builder);
@@ -896,9 +915,10 @@ impl Sim {
     /// never touched the account.
     pub(crate) fn max_builder_fee(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         builder: Address,
     ) -> Result<Option<u64>> {
+        let address: AccountId = address.into();
         self.with_state(|state| {
             Ok(state
                 .accounts
@@ -912,10 +932,11 @@ impl Sim {
     /// The refusals are the venue's envelope text (`err` response).
     pub(crate) fn authorize_builder(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         builder: Address,
         f: u64,
     ) -> Result<order::BuilderFee> {
+        let address: AccountId = address.into();
         let cap = self.rules.fees.builder_cap;
         if f > cap {
             return Err(Error::bad_request(format!(
@@ -941,10 +962,11 @@ impl Sim {
     /// collateral token.
     pub(crate) fn set_mode(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         mode: crate::wire::UserAbstraction,
         feed: &MarketFeed,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         account::refuse_unmodeled_mode(mode)?;
         self.mutate_account(address, |account| {
             // The switch to unified is a one-way merge of the perp ledgers into
@@ -1037,7 +1059,7 @@ impl Sim {
 
     /// The addresses with Core account state (the bridge's pre-block set for
     /// the docs' CoreWriter pre-existence rule).
-    pub(crate) fn account_addresses(&self) -> Result<std::collections::HashSet<Address>> {
+    pub(crate) fn account_addresses(&self) -> Result<std::collections::HashSet<AccountId>> {
         Ok(self.state.lock()?.accounts.keys().copied().collect())
     }
 
@@ -1048,13 +1070,14 @@ impl Sim {
     /// not published).
     pub(crate) fn update_isolated_margin(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         coin: &str,
         ntli: i64,
         feed: &MarketFeed,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         let meta = feed.registry_for_coin(coin);
-        let dex = crate::feed::dex::dex_of_coin(coin);
+        let dex = diorama_market::scope::scope_of(coin);
         let delta = Decimal::from(ntli) / Decimal::from(1_000_000);
         if delta < Decimal::ZERO && account::strict_isolated(coin, meta.as_ref()) {
             return Err(crate::error::Error::bad_request(
@@ -1102,7 +1125,8 @@ impl Sim {
     /// accepted in the window (T − 2 d, T + 1 d); a duplicate is refused by
     /// name. Called only when the body carries a nonce (their harness's
     /// nonce-less shape stays accepted — the devnet's impersonation analogue).
-    pub(crate) fn use_nonce(&self, signer: Address, nonce: u64, now_ms: u64) -> Result<()> {
+    pub(crate) fn use_nonce(&self, signer: impl Into<AccountId>, nonce: u64, now_ms: u64) -> Result<()> {
+        let signer: AccountId = signer.into();
         const TWO_DAYS_MS: u64 = 2 * 24 * 60 * 60 * 1_000;
         const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1_000;
         self.mutate_state(|st| {
@@ -1334,13 +1358,13 @@ mod tests {
         sim.note_agent(account, agent_a, "trading").unwrap();
         assert_eq!(sim.agents_of(account), vec![(agent_a, "trading".to_string())]);
         // The venue's signer lookup resolves the live agent...
-        assert_eq!(sim.signer_account(agent_a).unwrap(), Some(account));
+        assert_eq!(sim.signer_account(agent_a).unwrap(), Some(account.into()));
         // ...the rotation retires it...
         sim.note_agent(account, dead, "trading").unwrap();
         assert_eq!(sim.agents_of(account), vec![(dead, "trading".to_string())]);
         assert_eq!(sim.signer_account(agent_a).unwrap(), None, "the superseded wallet's authority died with its row");
         // ...and the dead binding itself still reads (nobody holds its key).
-        assert_eq!(sim.signer_account(dead).unwrap(), Some(account));
+        assert_eq!(sim.signer_account(dead).unwrap(), Some(account.into()));
     }
 
     /// A state file the wallet-dedup era wrote carries both rows (the agent and
@@ -1352,14 +1376,14 @@ mod tests {
         let agent_a = Address::new([1u8; 20]);
         let dead = address!("000000000000000000000000000000000000dEAD");
         let mut state = SimState::default();
-        let entry = state.accounts.entry(account).or_default();
+        let entry = state.accounts.entry(account.into()).or_default();
         entry.agents = vec![
             account::AgentWallet { wallet: agent_a, name: "trading".to_string() },
             account::AgentWallet { wallet: dead, name: "trading".to_string() },
         ];
         state.migrate();
         assert_eq!(
-            state.accounts[&account].agents,
+            state.accounts[&diorama_market::id::AccountId::from(account)].agents,
             vec![account::AgentWallet { wallet: dead, name: "trading".to_string() }],
             "the last row per name is the newest binding"
         );
@@ -1513,7 +1537,7 @@ mod tests {
             )
             .unwrap();
             sim.spot_send(
-                (a, Address::repeat_byte(0xbb)),
+                (a.into(), Address::repeat_byte(0xbb).into()),
                 TokenRef {
                     index: 0,
                     coin: "USDC",
@@ -2138,10 +2162,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(sim.signer_account(owner).unwrap(), Some(owner));
+        assert_eq!(sim.signer_account(owner).unwrap(), Some(owner.into()));
         assert_eq!(sim.signer_account(agent).unwrap(), None);
         sim.note_agent(owner, agent, "bot").unwrap();
-        assert_eq!(sim.signer_account(agent).unwrap(), Some(owner));
+        assert_eq!(sim.signer_account(agent).unwrap(), Some(owner.into()));
 
         // A second account registering the same wallet is ambiguous: refused
         // rather than guessed.

@@ -15,6 +15,7 @@
 //! venue's boundary: the ADL's opposite side is the sim's accounts, not the
 //! real venue's whole book — an empty ranking leaves the position for the
 //! next tick (named in the log).
+use diorama_market::id::AccountId;
 use diorama_market::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
 use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
@@ -22,9 +23,8 @@ use super::order::{CancelSpeed, LiquidationClose};
 use super::rules::{Action, BookClose, ClosePrice, Idle, Partial};
 use super::{Account, Sim};
 use crate::error::Result;
-use crate::feed::dex::dex_of_coin;
+use diorama_market::scope::scope_of;
 use crate::feed::MarketFeed;
-use alloy_primitives::Address;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
 
@@ -99,7 +99,7 @@ impl Sim {
 
     /// The accounts snapshot (the decision loop mutates state, so it iterates
     /// a copy).
-    fn account_snapshot(&self) -> Result<Vec<(Address, Account)>> {
+    fn account_snapshot(&self) -> Result<Vec<(AccountId, Account)>> {
         self.with_state(|st| {
             Ok(st
                 .accounts
@@ -124,7 +124,7 @@ impl Sim {
     fn check_account(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         account: &Account,
         now_ms: u64,
     ) -> Result<Option<Liquidation>> {
@@ -181,7 +181,7 @@ impl Sim {
     fn check_dex(
         &self,
         feed: &MarketFeed,
-        target: (Address, &str),
+        target: (AccountId, &str),
         account: &Account,
         now_ms: u64,
     ) -> Result<(Vec<String>, Decimal)> {
@@ -189,7 +189,7 @@ impl Sim {
         // A rescue that found no executable action backs off for one partial
         // cooldown. Without it the thin venue retries the same refused close
         // every tick (measured at 1 Hz for 63 minutes) and floods the log.
-        let key = super::DexKey::new(address, dex);
+        let key = super::ScopeKey::new(address, dex);
         let retry_after =
             self.with_state(|state| Ok(state.waterfall_retry_after.get(&key).copied()))?;
         if retry_after.is_some_and(|until| now_ms < until) {
@@ -234,7 +234,7 @@ impl Sim {
     ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         for (coin, p) in &account.positions {
-            if p.leverage != crate::wire::LeverageType::Isolated || dex_of_coin(coin) != pass.dex {
+            if p.leverage != crate::wire::LeverageType::Isolated || scope_of(coin) != pass.dex {
                 continue;
             }
             let Some(facts) = v.facts.get(coin) else {
@@ -326,7 +326,7 @@ impl Sim {
     /// pass's dex are canceled (the venue's own cancel, holds released).
     fn cancel_dex_orders(&self, pass: &Pass<'_>) -> Result<()> {
         for order in self.resting_orders(Some(pass.address))? {
-            if dex_of_coin(&order.coin) == pass.dex && pass.feed.spot_pair(&order.coin).is_none() {
+            if scope_of(&order.coin) == pass.dex && pass.feed.spot_pair(&order.coin).is_none() {
                 self.cancel(pass.address, &order.coin, order.oid, CancelSpeed::Normal)?;
             }
         }
@@ -340,7 +340,7 @@ impl Sim {
     /// this short pause.
     fn defer_waterfall(&self, pass: &Pass<'_>) -> Result<()> {
         let retry_after_ms = self.rules.ladder.retry_after_ms;
-        let key = super::DexKey::new(pass.address, pass.dex);
+        let key = super::ScopeKey::new(pass.address, pass.dex);
         self.with_state(|state| {
             state
                 .waterfall_retry_after
@@ -369,7 +369,7 @@ impl Sim {
         close: &BookClose,
         figures: (Decimal, Decimal),
     ) -> Result<Vec<String>> {
-        let key = super::DexKey::new(pass.address, pass.dex);
+        let key = super::ScopeKey::new(pass.address, pass.dex);
         let cooldown =
             self.with_state(|state| Ok(state.liq_cooldown_until.get(&key).copied().unwrap_or(0)))?;
         let cooldown = if pass.now_ms < cooldown {
@@ -468,7 +468,7 @@ impl Sim {
     /// The backstop: the vault takes the positions and margin over — the
     /// maintenance is not returned, so the trader ends at zero equity
     /// (docs). The vault's entry is the mark.
-    fn backstop(&self, pass: &Pass<'_>, leg: Leg<'_>, vault: Address) -> Result<Vec<String>> {
+    fn backstop(&self, pass: &Pass<'_>, leg: Leg<'_>, vault: AccountId) -> Result<Vec<String>> {
         let closed = self.vault_take(pass, leg, vault)?;
         self.metrics
             .backstop_liquidations_total
@@ -488,7 +488,7 @@ impl Sim {
         &self,
         pass: &Pass<'_>,
         leg: Leg<'_>,
-        vault_address: Address,
+        vault_address: AccountId,
     ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         // The ledger's stamp: read before the lock (`clock()` takes it).
@@ -625,7 +625,7 @@ impl Sim {
     fn adl_close_pair(
         &self,
         feed: &MarketFeed,
-        parties: (Address, Address),
+        parties: (AccountId, AccountId),
         fills: (&account::FillFacts, &account::FillFacts),
         meta: Option<&Registry>,
     ) -> Result<()> {
@@ -665,15 +665,15 @@ impl Sim {
     fn adl_ranking(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         target: AdlTarget<'_>,
-    ) -> Result<Vec<(Decimal, Address, Decimal, Decimal)>> {
+    ) -> Result<Vec<(Decimal, AccountId, Decimal, Decimal)>> {
         let AdlTarget {
             coin,
             prev_mark,
             direction,
         } = target;
-        let mut ranked: Vec<(Decimal, Address, Decimal, Decimal)> = Vec::new();
+        let mut ranked: Vec<(Decimal, AccountId, Decimal, Decimal)> = Vec::new();
         self.with_state(|st| {
             for (other, oa) in st.accounts.iter() {
                 if *other == address {
@@ -685,7 +685,7 @@ impl Sim {
                 if op.direction() == direction || op.szi.is_zero() {
                     continue;
                 }
-                let ov = account::view(oa, feed, &self.rules, dex_of_coin(coin))?;
+                let ov = account::view(oa, feed, &self.rules, scope_of(coin))?;
                 if ov.margin_summary.account_value <= Decimal::ZERO {
                     continue;
                 }
@@ -806,7 +806,7 @@ fn zero_price_of(
 fn vault_take_coin(
     vault: &mut Account,
     me: &mut Account,
-    target: (Address, &str),
+    target: (AccountId, &str),
     feed: &MarketFeed,
     stamp: (&mut u64, u64),
 ) -> Option<Decimal> {
@@ -919,7 +919,7 @@ struct AdlTarget<'a> {
 /// the wall clock the cooldown compares and the feed every step prices from.
 struct Pass<'a> {
     feed: &'a MarketFeed,
-    address: Address,
+    address: AccountId,
     /// The dex whose clearinghouse this pass walks (`""` = the default dex).
     dex: &'a str,
     account: &'a Account,
@@ -933,7 +933,7 @@ impl Pass<'_> {
     /// within the dex's own coins (another dex's position is another
     /// clearinghouse's and never moves with this one).
     fn owns(&self, leg: Leg<'_>, coin: &str, p: &account::Position) -> bool {
-        dex_of_coin(coin) == self.dex && leg.holds(coin, p)
+        scope_of(coin) == self.dex && leg.holds(coin, p)
     }
 }
 
@@ -998,6 +998,7 @@ pub(super) fn attempt_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Address;
     use crate::hyperliquid::BACKSTOP;
 
     /// Hyperliquid's book close partial rule (the first rung's).

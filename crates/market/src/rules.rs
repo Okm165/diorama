@@ -11,7 +11,7 @@
 use crate::margin::MaintenanceTier;
 use crate::money::{add, div, mul, sub};
 use crate::{Error, Result};
-use alloy_primitives::Address;
+use crate::id::AccountId;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
@@ -264,7 +264,7 @@ pub enum Action {
     /// Close the leg's positions with orders to the book.
     BookClose(BookClose),
     /// The vault takes the leg's positions and margin over at the mark.
-    Backstop { vault: Address },
+    Backstop { vault: AccountId },
     /// Close against the opposite side's accounts at the previous mark.
     Adl,
 }

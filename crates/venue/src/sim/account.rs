@@ -18,13 +18,15 @@ use super::ledger::{shared, FillEffect, UserFill, UserFunding};
 use super::rules::{MarginSchedule, Rules, TransferRule};
 use super::seed::AccountSeed;
 use crate::error::{Error, Result};
-use crate::feed::dex::dex_of_coin;
+use diorama_market::scope::scope_of;
 use crate::feed::{MarketFeed, Prices};
 use crate::wire::{
     decimal_nano, AssetCtx, AssetPosition, ClearinghouseState, CumFunding, Leverage, LeverageType,
     MarginSummary, Position as WirePosition, PositionKind, SpotBalance, UserAbstraction,
 };
 use alloy_primitives::Address;
+use diorama_market::id::AccountId;
+use diorama_market::scope::Scope;
 use diorama_market::margin::{maintenance_of, tier_at};
 pub(crate) use diorama_market::margin::{
     solve_liquidation_px, zero_price, LiquidationLeg, MaintenanceTier, ZeroPriceLeg,
@@ -74,7 +76,7 @@ pub(crate) struct Account {
     /// margin of different dexes never shares: each ledger funds only its own
     /// dex's positions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub perps: BTreeMap<String, DexLedger>,
+    pub perps: BTreeMap<Scope, DexLedger>,
     /// The single USDC balance a state file written before the per-dex
     /// ledgers carries. Read on load and folded into `perps[""]` by
     /// [`Account::migrate_legacy`]; never written back.
@@ -147,21 +149,21 @@ fn default_mode() -> UserAbstraction {
 /// caller holding a borrow of the account's positions can still settle cash
 /// (a disjoint-field borrow, which a method on the whole account is not).
 pub(crate) fn credit_ledger(
-    perps: &mut BTreeMap<String, DexLedger>,
+    perps: &mut BTreeMap<Scope, DexLedger>,
     dex: &str,
     amount: Decimal,
     what: &'static str,
 ) -> Result<Decimal> {
-    let ledger = perps.entry(dex.to_string()).or_default();
+    let ledger = perps.entry(Scope::from(dex)).or_default();
     ledger.balance = add(ledger.balance, amount, what)?;
     Ok(ledger.balance)
 }
 
 /// The ledger map of a default-dex-only account (the tests' shorthand).
 #[cfg(test)]
-pub(crate) fn default_perps(balance: Decimal, funded_at_ms: u64) -> BTreeMap<String, DexLedger> {
+pub(crate) fn default_perps(balance: Decimal, funded_at_ms: u64) -> BTreeMap<Scope, DexLedger> {
     BTreeMap::from([(
-        String::new(),
+        Scope::DEFAULT,
         DexLedger {
             balance,
             funded_at_ms,
@@ -184,7 +186,7 @@ impl Account {
             return;
         }
         self.perps.insert(
-            String::new(),
+            Scope::DEFAULT,
             DexLedger {
                 balance: balance.unwrap_or_default(),
                 funded_at_ms: stamp.unwrap_or_default(),
@@ -221,7 +223,7 @@ impl Account {
 
     /// The dex's ledger, created empty on first touch.
     pub(crate) fn ledger_mut(&mut self, dex: &str) -> &mut DexLedger {
-        self.perps.entry(dex.to_string()).or_default()
+        self.perps.entry(Scope::from(dex)).or_default()
     }
 
     /// The dex's balance for mutation (the ledger is created on first touch).
@@ -280,7 +282,7 @@ impl Account {
     /// alone. Returns whether anything moved.
     pub(crate) fn fold_ledgers_into_spot(&mut self, feed: &MarketFeed) -> Result<bool> {
         let mut any = false;
-        let dexs: Vec<String> = self.perps.keys().cloned().collect();
+        let dexs: Vec<String> = self.perps.keys().map(|s| s.as_str().to_string()).collect();
         for dex in dexs {
             let token = feed.collateral_token_of(&dex);
             let Some(coin) = feed.token_name(token) else {
@@ -421,7 +423,7 @@ impl Account {
             .positions
             .iter()
             .filter(|(_, p)| !p.szi.is_zero())
-            .map(|(coin, _)| dex_of_coin(coin))
+            .map(|(coin, _)| scope_of(coin))
             .collect();
         dexs.into_iter().map(str::to_string).collect()
     }
@@ -429,11 +431,12 @@ impl Account {
     /// The dexes the account has a clearinghouse in: one with a ledger (it was
     /// funded or traded) or a position. Sorted, `""` first.
     pub(crate) fn dexs_with_activity(&self) -> Vec<String> {
-        let mut dexs: std::collections::BTreeSet<String> = self.perps.keys().cloned().collect();
+        let mut dexs: std::collections::BTreeSet<String> =
+            self.perps.keys().map(|s| s.as_str().to_string()).collect();
         dexs.extend(
             self.positions
                 .keys()
-                .map(|coin| dex_of_coin(coin).to_string()),
+                .map(|coin| scope_of(coin).to_string()),
         );
         dexs.into_iter().collect()
     }
@@ -1114,7 +1117,7 @@ pub(crate) fn view(
     for (coin, p) in &account.positions {
         // Flat rows are dropped from the served state (the consumer's gate): a
         // zero-size position is a closed one, not a row.
-        if p.szi.is_zero() || dex_of_coin(coin) != dex {
+        if p.szi.is_zero() || scope_of(coin) != dex {
             continue;
         }
         let facts = PositionFacts::of(coin, p, feed, margining)?;
@@ -1209,7 +1212,7 @@ pub(crate) fn clearinghouse(
         || account
             .positions
             .keys()
-            .any(|coin| dex_of_coin(coin) == dex && feed.market_is_owned(coin));
+            .any(|coin| scope_of(coin) == dex && feed.market_is_owned(coin));
     Ok(ClearinghouseState {
         margin_summary: v.margin_summary,
         cross_margin_summary: v.cross_margin_summary,
@@ -1477,7 +1480,7 @@ fn pooled_margin(
     let mut tokens: BTreeMap<String, u32> = BTreeMap::new();
     let mut total = Decimal::ZERO;
     for (coin, p) in &account.positions {
-        let dex = dex_of_coin(coin);
+        let dex = scope_of(coin);
         if Some(dex) == except || p.szi.is_zero() {
             continue;
         }
@@ -1578,7 +1581,7 @@ fn spot_margined_dexs(
         .positions
         .iter()
         .filter(|(_, p)| !p.szi.is_zero())
-        .map(|(coin, _)| dex_of_coin(coin).to_string())
+        .map(|(coin, _)| scope_of(coin).to_string())
         .filter(|dex| feed.collateral_token_of(dex) == token)
         .collect()
 }
@@ -1590,7 +1593,7 @@ fn spot_margined_dexs(
 pub(crate) fn dex_margin(account: &Account, dex: &str) -> Result<(Decimal, Decimal)> {
     let (mut margin, mut isolated) = (Decimal::ZERO, Decimal::ZERO);
     for (coin, p) in &account.positions {
-        if p.szi.is_zero() || dex_of_coin(coin) != dex {
+        if p.szi.is_zero() || scope_of(coin) != dex {
             continue;
         }
         margin = add(margin, p.margin_used, "dex margin on the token")?;
@@ -1921,7 +1924,7 @@ pub(crate) fn apply_fill(
         .unwrap_or(Decimal::ZERO);
     refuse_non_reducing(old, signed, fill)?;
     // The fill settles in its own dex's clearinghouse.
-    let dex = dex_of_coin(&fill.coin).to_string();
+    let dex = scope_of(&fill.coin).to_string();
     let position = account
         .positions
         .entry(fill.coin.clone())
@@ -2016,7 +2019,7 @@ fn release_isolated_margin(
         released,
         "isolated margin release",
     )?;
-    account.credit_perp(dex_of_coin(coin), released, "isolated margin release")?;
+    account.credit_perp(scope_of(coin), released, "isolated margin release")?;
     Ok(())
 }
 
@@ -2149,7 +2152,7 @@ pub(crate) fn liquidate_if_needed(
     let closed: Vec<String> = account
         .positions
         .keys()
-        .filter(|coin| dex_of_coin(coin) == dex)
+        .filter(|coin| scope_of(coin) == dex)
         .cloned()
         .collect();
     let mut realized = Decimal::ZERO;
@@ -2160,7 +2163,7 @@ pub(crate) fn liquidate_if_needed(
             realized = add(realized, p.unrealized_pnl(facts.mark)?, "realized PnL")?;
         }
     }
-    account.positions.retain(|coin, _| dex_of_coin(coin) != dex);
+    account.positions.retain(|coin, _| scope_of(coin) != dex);
     account.credit_perp(dex, realized, "liquidated balance")?;
     account.settle(feed)?;
     Ok(Some(Liquidation {
@@ -2233,7 +2236,7 @@ pub(crate) fn ctx_of(feed: &MarketFeed, coin: &str) -> Option<AssetCtx> {
 }
 
 /// The address-keyed registry type (shared by the sim state and the API).
-pub(crate) type Accounts = BTreeMap<Address, Account>;
+pub(crate) type Accounts = BTreeMap<AccountId, Account>;
 
 #[cfg(test)]
 pub(crate) mod tests {

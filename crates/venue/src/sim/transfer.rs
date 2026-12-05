@@ -24,6 +24,7 @@
 //! account pays the 1 USDC activation fee on top of the amount (Circle's rule;
 //! the debt is set when the account first receives funds), and a Core to EVM
 //! transfer costs the HyperEVM gas.
+use diorama_market::id::AccountId;
 use super::account::{self, Account};
 use super::fees::{self, Paid, RowKind, TransferRow, ACTIVATION_FEE, QUOTE_TOKEN};
 use super::rules::Rules;
@@ -74,8 +75,8 @@ impl Wallet {
 /// One `sendAsset` applied: `amount` of `token` from `from`'s `source` wallet
 /// to `to`'s `destination` wallet.
 pub(crate) struct AssetSend<'a> {
-    pub from: Address,
-    pub to: Address,
+    pub from: AccountId,
+    pub to: AccountId,
     pub token: TokenRef<'a>,
     pub amount: Decimal,
     pub source: Wallet,
@@ -321,7 +322,7 @@ fn apply_send(
 /// the token's system address `destination` (the bridge completes it on the
 /// EVM side).
 pub(crate) struct CoreToEvm<'a> {
-    pub from: Address,
+    pub from: AccountId,
     pub destination: Address,
     pub token: TokenRef<'a>,
     pub amount: Decimal,
@@ -473,7 +474,7 @@ impl Sim {
     /// the rules refuse it (logged with the reason).
     pub(crate) fn spot_send(
         &self,
-        (from, to): (Address, Address),
+        (from, to): (AccountId, AccountId),
         token: TokenRef<'_>,
         amount: Decimal,
         (kind, feed): (RowKind, &MarketFeed),
@@ -510,11 +511,12 @@ impl Sim {
     /// a different, silent ledger rule).
     pub(crate) fn core_to_evm_amount_net_of_gas(
         &self,
-        from: Address,
+        from: impl Into<AccountId>,
         token: TokenRef<'_>,
         amount: Decimal,
         feed: &MarketFeed,
     ) -> Result<Decimal> {
+        let from: AccountId = from.into();
         let net = self.with_state(|state| {
             let Some(account) = state.accounts.get(&from) else {
                 return Ok(amount);
@@ -574,11 +576,12 @@ impl Sim {
     /// transfer (Circle's rule), and the address exists from now on.
     pub(crate) fn credit_evm_deposit(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         token: TokenRef<'_>,
         amount: Decimal,
         feed: &MarketFeed,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         self.credit_evm_deposit_to((address, &Wallet::Spot), token, amount, feed)
     }
 
@@ -587,7 +590,7 @@ impl Sim {
     /// CoreDepositWallet call named a `destinationDex`.
     pub(crate) fn credit_evm_deposit_to(
         &self,
-        (address, wallet): (Address, &Wallet),
+        (address, wallet): (AccountId, &Wallet),
         token: TokenRef<'_>,
         amount: Decimal,
         feed: &MarketFeed,
@@ -620,7 +623,7 @@ impl Sim {
                     Wallet::Spot => RowKind::SpotTransfer,
                     Wallet::Perp(_) => RowKind::Send,
                 },
-                user: system,
+                user: system.into(),
                 destination: address,
                 dexes: (SPOT_DEX_NAME, wallet.dex_name()),
                 token: token.coin,
@@ -659,7 +662,7 @@ fn book_core_to_evm(
     let row = TransferRow {
         kind: t.kind,
         user: t.from,
-        destination: t.destination,
+        destination: t.destination.into(),
         dexes: (SPOT_DEX_NAME, SPOT_DEX_NAME),
         token: t.token.coin,
         amount: t.amount,

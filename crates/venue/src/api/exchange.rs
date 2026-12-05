@@ -455,7 +455,10 @@ fn signed_account(
         };
     }
     match state.sim.signer_account(signer) {
-        Ok(Some(account)) => Ok((signer, account)),
+        Ok(Some(account)) => account
+            .evm()
+            .map(|owner| (signer, owner))
+            .ok_or_else(|| format!("venue-sim: {signer:#x} acts for a non-EVM account {account}")),
         Ok(None) => Err(format!("User or API Wallet {signer:#x} does not exist.")),
         Err(e) => Err(e.to_string()),
     }
@@ -832,7 +835,7 @@ fn fill_status(
     }
     match action
         .to_order(|a| state.feed.coin_of_asset(a))
-        .and_then(|o| state.sim.place_with_builder(&state.feed, user, &o, builder))
+        .and_then(|o| state.sim.place_with_builder(&state.feed, user.into(), &o, builder))
     {
         Ok(placed) => match (placed.fill, placed.resting) {
             (Some(fill), _) => OrderStatus::Filled(FilledInfo {
@@ -1291,12 +1294,12 @@ mod tests {
             (OWNER.parse().unwrap(), BUILDER.parse().unwrap());
         let (_, agent) = key(0x11);
         let (_, stranger) = key(0x22);
-        assert_eq!(state.sim.signer_account(owner).unwrap(), Some(owner));
+        assert_eq!(state.sim.signer_account(owner).unwrap(), Some(owner.into()));
         assert_eq!(state.sim.signer_account(agent).unwrap(), None);
         assert_eq!(state.sim.signer_account(stranger).unwrap(), None);
 
         state.sim.note_agent(owner, agent, "agent").unwrap();
-        assert_eq!(state.sim.signer_account(agent).unwrap(), Some(owner));
+        assert_eq!(state.sim.signer_account(agent).unwrap(), Some(owner.into()));
 
         state.sim.note_agent(builder, agent, "agent").unwrap();
         let refusal = state.sim.signer_account(agent).unwrap_err().to_string();
@@ -1306,7 +1309,7 @@ mod tests {
     fn balance(state: &ApiState, who: &str) -> Decimal {
         state
             .sim
-            .account(who.parse().unwrap())
+            .account(who.parse::<Address>().unwrap())
             .unwrap()
             .unwrap()
             .perp_balance("")
@@ -1974,7 +1977,7 @@ mod tests {
         });
         let out = post(&state, body).await;
         assert_eq!(out["status"], "ok", "{out}");
-        assert_eq!(state.sim.signer_account(agent).unwrap(), Some(me));
+        assert_eq!(state.sim.signer_account(agent).unwrap(), Some(me.into()));
         let out = post(
             &state,
             send(&agent_key, &|_| r#"{"type":"noop"}"#.to_string()),
@@ -2266,7 +2269,7 @@ mod tests {
         )
         .await;
         assert_eq!(out["status"], "ok", "{out}");
-        let resting = state.sim.resting_orders(Some(who)).unwrap();
+        let resting = state.sim.resting_orders(Some(who.into())).unwrap();
         assert_eq!(resting.len(), 2);
         assert!(resting.iter().all(|r| r.coin == "xyz:TSLA"));
         let oid = out["response"]["data"]["statuses"][0]["resting"]["oid"]
@@ -2281,7 +2284,7 @@ mod tests {
         )
         .await;
         assert_eq!(out["status"], "ok", "{out}");
-        let resting = state.sim.resting_orders(Some(who)).unwrap();
+        let resting = state.sim.resting_orders(Some(who.into())).unwrap();
         assert!(
             resting.iter().any(|r| r.px == dec("151")) && resting.len() == 2,
             "{resting:?}"
@@ -2296,7 +2299,7 @@ mod tests {
         )
         .await;
         assert_eq!(out["status"], "ok", "{out}");
-        let resting = state.sim.resting_orders(Some(who)).unwrap();
+        let resting = state.sim.resting_orders(Some(who.into())).unwrap();
         let moved = resting
             .iter()
             .find(|r| r.px == dec("152"))
@@ -2316,7 +2319,7 @@ mod tests {
         )
         .await;
         assert_eq!(out["response"]["data"]["statuses"][0], "success", "{out}");
-        assert!(state.sim.resting_orders(Some(who)).unwrap().is_empty());
+        assert!(state.sim.resting_orders(Some(who.into())).unwrap().is_empty());
 
         // The dead-man's switch is accepted against the account's resting
         // orders on the dex too: it closes them when its time comes.
@@ -2333,7 +2336,7 @@ mod tests {
         )
         .await;
         assert_eq!(out["status"], "ok", "{out}");
-        assert_eq!(state.sim.resting_orders(Some(who)).unwrap().len(), 1);
+        assert_eq!(state.sim.resting_orders(Some(who.into())).unwrap().len(), 1);
     }
 
     fn order_action_json(order: &str) -> String {

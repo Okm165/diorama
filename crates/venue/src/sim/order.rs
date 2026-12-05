@@ -13,13 +13,14 @@
 //! verified (the devnet has no keys — the anvil-impersonation analogue), and
 //! the depth is the served book's (the live book minus what the devnet
 //! already consumed, so a second order sees the first one's impact).
+use diorama_market::id::AccountId;
 use diorama_market::instrument::Registry;
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::rules::DeployerScale;
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use crate::error::{Error, Result};
-use crate::feed::dex::dex_of_coin;
+use diorama_market::scope::scope_of;
 use crate::feed::{Consumption, MarketFeed};
 use crate::wire::L2Book;
 use alloy_primitives::Address;
@@ -467,7 +468,7 @@ pub(crate) struct BuilderCharge {
 /// placement step needs, kept as one argument.
 #[derive(Debug, Clone, Copy)]
 struct Placer {
-    address: Address,
+    address: AccountId,
     builder: Option<BuilderFee>,
 }
 
@@ -489,7 +490,7 @@ pub(crate) struct SpotHold {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RestingOrder {
     pub oid: u64,
-    pub account: Address,
+    pub account: AccountId,
     pub coin: String,
     /// The side (`isBuy`/`is_buy` in pre-enum state files; the aliases and
     /// the tolerant `Side` deserializer migrate them).
@@ -604,8 +605,8 @@ impl Sim {
     /// immediate take against the served book *and* the devnet's own resting
     /// orders (fees on both sides), the remainder resting (Gtc/Alo), or the
     /// trigger armed (no walk; the tick fires it when the mark crosses).
-    pub(crate) fn place(&self, feed: &MarketFeed, address: Address, req: &Order) -> Result<Placed> {
-        self.place_with_builder(feed, address, req, None)
+    pub(crate) fn place(&self, feed: &MarketFeed, address: impl Into<AccountId>, req: &Order) -> Result<Placed> {
+        self.place_with_builder(feed, address.into(), req, None)
     }
 
     /// `place` for an order that carries a builder fee: the approval and the
@@ -616,7 +617,7 @@ impl Sim {
     pub(crate) fn place_with_builder(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         req: &Order,
         builder: Option<BuilderFee>,
     ) -> Result<Placed> {
@@ -720,7 +721,7 @@ impl Sim {
     fn require_marketable_gtc_margin(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         req: &Order,
     ) -> Result<()> {
         if req.tif == Tif::Gtc && !req.reduce_only {
@@ -978,7 +979,7 @@ impl Sim {
                     feed.consume(c.clone())?;
                 }
             }
-            self.credit_builder(builder, dex_of_coin(&req.coin))?;
+            self.credit_builder(builder, scope_of(&req.coin))?;
             self.metrics
                 .orders_filled_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1112,7 +1113,7 @@ impl Sim {
                     fee_token: if side == Side::Buy { &base.name } else { &quote.name },
                 },
             )?;
-            self.credit_builder(builder, dex_of_coin(&req.coin))?;
+            self.credit_builder(builder, scope_of(&req.coin))?;
             self.metrics
                 .orders_filled_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1168,7 +1169,7 @@ impl Sim {
     fn pre_place_refusals(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         req: &Order,
         meta: Option<&Registry>,
     ) -> Result<()> {
@@ -1193,7 +1194,7 @@ impl Sim {
     /// refused now rather than resting into a fill it could never make. A
     /// flat account has nothing to reduce, and the position's own side would
     /// increase it.
-    fn reduce_only_refusal(&self, address: Address, req: &Order) -> Result<()> {
+    fn reduce_only_refusal(&self, address: AccountId, req: &Order) -> Result<()> {
         if !req.reduce_only {
             return Ok(());
         }
@@ -1210,7 +1211,8 @@ impl Sim {
 
     /// The account's signed position in `coin` (0 when none): the reduce-only
     /// guard's and the passive-fill lane's shared read.
-    pub(crate) fn position_szi(&self, address: Address, coin: &str) -> Result<Decimal> {
+    pub(crate) fn position_szi(&self, address: impl Into<AccountId>, coin: &str) -> Result<Decimal> {
+        let address: AccountId = address.into();
         Ok(self
             .account(address)?
             .and_then(|a| a.positions.get(coin).map(|p| p.szi))
@@ -1225,7 +1227,7 @@ impl Sim {
         let leverage = self.leverage_for(r.account, &r.coin, meta.as_ref())?;
         let requirement = order_requirement(r.sz, feed.mark_or(&r.coin, r.px), leverage, r.reduce)?;
         let Some(available) =
-            self.available_for(feed, r.account, dex_of_coin(&r.coin), Some(r.oid))?
+            self.available_for(feed, r.account, scope_of(&r.coin), Some(r.oid))?
         else {
             // A resting order whose account vanished has nothing to re-margin
             // against: cancel it at match time, never fill it unmargined.
@@ -1262,10 +1264,11 @@ impl Sim {
     pub(crate) fn require_order_margin(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: impl Into<AccountId>,
         req: &Order,
         resting_at: (Decimal, Decimal),
     ) -> Result<()> {
+        let address: AccountId = address.into();
         if req.reduce_only {
             return Ok(());
         }
@@ -1274,7 +1277,7 @@ impl Sim {
         let leverage = self.leverage_for(address, &req.coin, meta.as_ref())?;
         let requirement =
             order_requirement(sz, feed.mark_or(&req.coin, px), leverage, Reduce::Any)?;
-        let Some(available) = self.available_for(feed, address, dex_of_coin(&req.coin), None)?
+        let Some(available) = self.available_for(feed, address, scope_of(&req.coin), None)?
         else {
             return Err(Error::bad_request(format!(
                 "account {address} is not simulated (deal or seed it before placing orders)"
@@ -1295,10 +1298,11 @@ impl Sim {
     pub(crate) fn available_for(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: impl Into<AccountId>,
         dex: &str,
         exclude_oid: Option<u64>,
     ) -> Result<Option<Decimal>> {
+        let address: AccountId = address.into();
         let Some(account) = self.account(address)? else {
             return Ok(None);
         };
@@ -1321,14 +1325,15 @@ impl Sim {
     /// orders reserve against its ledger.
     pub(crate) fn reserved_margin(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         exclude_oid: Option<u64>,
         feed: &MarketFeed,
         dex: &str,
     ) -> Result<Decimal> {
+        let account: AccountId = account.into();
         let mut total = Decimal::ZERO;
         for r in self.resting_orders(Some(account))? {
-            if Some(r.oid) == exclude_oid || r.reduce == Reduce::Only || dex_of_coin(&r.coin) != dex
+            if Some(r.oid) == exclude_oid || r.reduce == Reduce::Only || scope_of(&r.coin) != dex
             {
                 continue;
             }
@@ -1352,7 +1357,7 @@ impl Sim {
     pub(crate) fn liquidate_position(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         close: &LiquidationClose<'_>,
     ) -> Result<Fill> {
         let coin = close.coin;
@@ -1475,7 +1480,8 @@ impl Sim {
     /// fee; each maker's account is settled at their own price with the maker
     /// fee (no opening probe: the venue reserves margin at placement).
     #[cfg(test)]
-    pub(crate) fn order(&self, feed: &MarketFeed, address: Address, req: &Order) -> Result<Fill> {
+    pub(crate) fn order(&self, feed: &MarketFeed, address: impl Into<AccountId>, req: &Order) -> Result<Fill> {
+        let address: AccountId = address.into();
         self.order_with_builder(
             feed,
             Placer {
@@ -1519,7 +1525,7 @@ impl Sim {
             builder: placer.builder.map(|b| b.charge(notional)).transpose()?,
         };
         let effect = self.land_fill(feed, address, &facts, meta.as_ref())?;
-        self.credit_builder(facts.builder, dex_of_coin(&req.coin))?;
+        self.credit_builder(facts.builder, scope_of(&req.coin))?;
         let oid = self.next_oid()?;
         self.record_fill(
             address,
@@ -1589,7 +1595,7 @@ impl Sim {
                     let effect = self.with_account_now(*maker, feed, |account| {
                         super::account::apply_fill(account, &facts, meta)
                     })?;
-                    self.credit_builder(facts.builder, dex_of_coin(&req.coin))?;
+                    self.credit_builder(facts.builder, scope_of(&req.coin))?;
                     self.record_fill(
                         *maker,
                         &FillRecord {
@@ -1656,7 +1662,7 @@ impl Sim {
 
     /// The taker's own crossing resting orders are expired (the venue's
     /// self-trade rule: expire-maker, never a self-match).
-    fn expire_self_crossing(&self, account: Address, feed: &MarketFeed, req: &Order) -> Result<()> {
+    fn expire_self_crossing(&self, account: AccountId, feed: &MarketFeed, req: &Order) -> Result<()> {
         let mine = self.resting_orders(Some(account))?;
         for r in mine {
             if r.coin != req.coin || r.side == req.side() || r.trigger.is_some() {
@@ -1703,7 +1709,7 @@ impl Sim {
             return Ok(());
         };
         self.with_state(|st| {
-            if let Some(account) = st.accounts.get_mut(&charge.builder) {
+            if let Some(account) = st.accounts.get_mut(&AccountId::from(charge.builder)) {
                 account.credit_perp(dex, charge.amount, "builder fee credit")?;
             }
             Ok(())
@@ -1717,11 +1723,12 @@ impl Sim {
     /// immediately, and kept for the next one.
     pub(crate) fn set_leverage(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         coin: &str,
         setting: super::account::LeverageSetting,
         meta: Option<&Registry>,
     ) -> Result<()> {
+        let address: AccountId = address.into();
         let super::account::LeverageSetting { mode, leverage } = setting;
         validate_leverage(coin, mode, leverage, meta)?;
         self.with_account(address, |account| {
@@ -1734,7 +1741,7 @@ impl Sim {
                 // ledger (a disjoint borrow of the account's `perps`).
                 let ledger = account
                     .perps
-                    .entry(dex_of_coin(coin).to_string())
+                    .entry(diorama_market::scope::Scope::from(scope_of(coin)))
                     .or_default();
                 switch_position_mode(&mut ledger.balance, p, mode, leverage)?;
             }
@@ -1749,7 +1756,7 @@ impl Sim {
         &self,
         feed: &MarketFeed,
         meta: Option<&Registry>,
-        address: Address,
+        address: AccountId,
         req: &Order,
     ) -> Result<Option<&'static str>> {
         let Some(table) = meta.and_then(|m| m.margin_table(&req.coin)) else {
@@ -1785,7 +1792,7 @@ impl Sim {
     /// 1000 is enforced; the volume bonus is not modeled (a named
     /// simplification — without it the limit subsumes the page's rule that a
     /// reduce-only or trigger order is rejected once 1000 others are open).
-    fn open_order_limit_refusal(&self, address: Address) -> Result<Option<String>> {
+    fn open_order_limit_refusal(&self, address: AccountId) -> Result<Option<String>> {
         let open = self.resting_orders(Some(address))?.len();
         if open >= OPEN_ORDER_LIMIT {
             return Ok(Some(format!(
@@ -1798,7 +1805,7 @@ impl Sim {
     fn oi_cap_refusal(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         req: &Order,
     ) -> Result<Option<&'static str>> {
         let old = self
@@ -1807,7 +1814,7 @@ impl Sim {
             .unwrap_or(Decimal::ZERO);
         let signed = req.size * req.side().sign();
         let increases = super::account::same_direction(old, signed);
-        let Some(caps) = feed.open_interest_caps_of(dex_of_coin(&req.coin)) else {
+        let Some(caps) = feed.open_interest_caps_of(scope_of(&req.coin)) else {
             // The cap set is unknown until the venue answers. Fail closed for
             // orders that could increase open interest; a risk-reducing order
             // cannot be the one the cap refuses.
@@ -1842,7 +1849,7 @@ impl Sim {
     }
 
     /// Every resting order, or one account's (`openOrders`).
-    pub(crate) fn resting_orders(&self, account: Option<Address>) -> Result<Vec<RestingOrder>> {
+    pub(crate) fn resting_orders(&self, account: Option<AccountId>) -> Result<Vec<RestingOrder>> {
         self.with_state(|st| {
             Ok(st
                 .resting
@@ -1909,11 +1916,12 @@ impl Sim {
     /// the order is known.
     pub(crate) fn cancel(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         coin: &str,
         oid: u64,
         speed: CancelSpeed,
     ) -> Result<()> {
+        let account: AccountId = account.into();
         self.cancel_with(
             account,
             coin,
@@ -1926,7 +1934,8 @@ impl Sim {
     }
 
     /// The match-time margin cancel (the venue's `marginCanceled` status).
-    pub(crate) fn margin_cancel(&self, account: Address, coin: &str, oid: u64) -> Result<()> {
+    pub(crate) fn margin_cancel(&self, account: impl Into<AccountId>, coin: &str, oid: u64) -> Result<()> {
+        let account: AccountId = account.into();
         self.cancel_with(
             account,
             coin,
@@ -1942,7 +1951,8 @@ impl Sim {
     /// status (docs' order-status list); the fill belongs to the resulting
     /// market order, which carries the trigger's cloid. Serving `canceled`
     /// here would read as the user's cancel on every fired stop.
-    pub(crate) fn mark_triggered(&self, account: Address, coin: &str, oid: u64) -> Result<()> {
+    pub(crate) fn mark_triggered(&self, account: impl Into<AccountId>, coin: &str, oid: u64) -> Result<()> {
+        let account: AccountId = account.into();
         self.cancel_with(
             account,
             coin,
@@ -1956,7 +1966,7 @@ impl Sim {
 
     /// The cancel's one home: move the resting order to the terminal history
     /// under the given status.
-    fn cancel_with(&self, account: Address, coin: &str, oid: u64, mode: CancelMode) -> Result<()> {
+    fn cancel_with(&self, account: AccountId, coin: &str, oid: u64, mode: CancelMode) -> Result<()> {
         let CancelMode { status, speed } = mode;
         self.with_state(|st| match st.resting.get(&oid) {
             Some(r) if r.account == account && r.coin == coin => {
@@ -1999,11 +2009,12 @@ impl Sim {
     /// `cancelByCloid`: the same, addressed by the client id.
     pub(crate) fn cancel_by_cloid(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         coin: &str,
         cloid: alloy_primitives::B128,
         speed: CancelSpeed,
     ) -> Result<()> {
+        let account: AccountId = account.into();
         let oid = self.with_state(|st| {
             Ok(st
                 .resting
@@ -2023,9 +2034,10 @@ impl Sim {
     /// record (filled/canceled).
     pub(crate) fn resting_by_oid(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         oid: u64,
     ) -> Result<Option<RestingOrder>> {
+        let account: AccountId = account.into();
         self.with_state(|st| {
             Ok(st
                 .resting
@@ -2037,9 +2049,10 @@ impl Sim {
 
     pub(crate) fn terminal_by_oid(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         oid: u64,
     ) -> Result<Option<TerminalOrder>> {
+        let account: AccountId = account.into();
         self.with_state(|st| {
             Ok(st
                 .terminal
@@ -2053,8 +2066,9 @@ impl Sim {
     /// `historicalOrders` serves (the handler puts them newest first).
     pub(crate) fn order_history(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
     ) -> Result<(Vec<RestingOrder>, Vec<TerminalOrder>)> {
+        let account: AccountId = account.into();
         self.with_state(|st| {
             Ok((
                 st.resting
@@ -2073,9 +2087,10 @@ impl Sim {
 
     pub(crate) fn resting_by_cloid(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         cloid: alloy_primitives::B128,
     ) -> Result<Option<RestingOrder>> {
+        let account: AccountId = account.into();
         self.with_state(|st| {
             Ok(st
                 .resting
@@ -2087,9 +2102,10 @@ impl Sim {
 
     pub(crate) fn terminal_by_cloid(
         &self,
-        account: Address,
+        account: impl Into<AccountId>,
         cloid: alloy_primitives::B128,
     ) -> Result<Option<TerminalOrder>> {
+        let account: AccountId = account.into();
         self.with_state(|st| {
             Ok(st
                 .terminal
@@ -2101,7 +2117,8 @@ impl Sim {
 
     /// `scheduleCancel`: a dead-man's switch — at `time` (ms) every resting
     /// order of the account is canceled (the tick enforces it).
-    pub(crate) fn schedule_cancel(&self, account: Address, when: ScheduleCancel) -> Result<u64> {
+    pub(crate) fn schedule_cancel(&self, account: impl Into<AccountId>, when: ScheduleCancel) -> Result<u64> {
+        let account: AccountId = account.into();
         let now = crate::now_ms();
         let t = self.mutate_state(|st| match when {
             ScheduleCancel::Clear => {
@@ -2147,7 +2164,7 @@ impl Sim {
     fn land_fill(
         &self,
         feed: &MarketFeed,
-        address: Address,
+        address: AccountId,
         facts: &super::account::FillFacts,
         meta: Option<&Registry>,
     ) -> Result<super::ledger::FillEffect> {
@@ -2159,7 +2176,7 @@ impl Sim {
         self.with_account_now(address, feed, |account| {
             let mut probe = account.clone();
             super::account::apply_fill(&mut probe, facts, meta)?;
-            let dex = dex_of_coin(&coin);
+            let dex = scope_of(&coin);
             let view = super::account::view(&probe, feed, &self.rules, dex)?;
             // The post-fill check reads the same unified fold as placement:
             // the perp summary alone is zero for a unified account whose
@@ -2190,10 +2207,11 @@ impl Sim {
     /// described.
     pub(crate) fn leverage_for(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         coin: &str,
         meta: Option<&Registry>,
     ) -> Result<u32> {
+        let address: AccountId = address.into();
         Ok(self.leverage_setting_for(address, coin, meta)?.leverage)
     }
 
@@ -2202,10 +2220,11 @@ impl Sim {
     /// venue keeps the setting beyond the position), else the venue's default.
     pub(crate) fn leverage_setting_for(
         &self,
-        address: Address,
+        address: impl Into<AccountId>,
         coin: &str,
         meta: Option<&Registry>,
     ) -> Result<super::account::LeverageSetting> {
+        let address: AccountId = address.into();
         let state = self.state.lock()?;
         let account = state.accounts.get(&address);
         if let Some(p) = account.and_then(|a| a.positions.get(coin)) {
@@ -2256,7 +2275,7 @@ pub(crate) enum Candidate {
     Live(Consumption),
     Maker {
         oid: u64,
-        maker: Address,
+        maker: AccountId,
         px: Decimal,
         sz: Decimal,
     },
@@ -2300,7 +2319,7 @@ pub(crate) fn crosses(feed: &MarketFeed, req: &Order, resting: &[RestingOrder]) 
 impl Sim {
     /// The account's signed position on the coin, or `None` when the account
     /// is unknown or flat — the input the minimum-value exception reads.
-    fn signed_position(&self, address: Address, coin: &str) -> Result<Option<Decimal>> {
+    fn signed_position(&self, address: AccountId, coin: &str) -> Result<Option<Decimal>> {
         Ok(self
             .account(address)?
             .and_then(|account| account.positions.get(coin).map(|p| p.szi)))
@@ -2374,11 +2393,11 @@ fn merge_candidates(
     book: &L2Book,
     req: &Order,
     resting: &[RestingOrder],
-) -> Vec<(Decimal, Origin, u64, Address, Decimal)> {
+) -> Vec<(Decimal, Origin, u64, AccountId, Decimal)> {
     let side = req.side().book_index();
-    let mut candidates: Vec<(Decimal, Origin, u64, Address, Decimal)> = book.levels[side]
+    let mut candidates: Vec<(Decimal, Origin, u64, AccountId, Decimal)> = book.levels[side]
         .iter()
-        .map(|l| (l.px, Origin::Book, 0u64, Address::ZERO, l.sz))
+        .map(|l| (l.px, Origin::Book, 0u64, AccountId::Evm(Address::ZERO), l.sz))
         .collect();
     for r in resting
         .iter()
@@ -2974,7 +2993,7 @@ mod tests {
         let sim = Sim::memory();
         let resting = RestingOrder {
             oid: 1,
-            account: Address::repeat_byte(0xaa),
+            account: Address::repeat_byte(0xaa).into(),
             coin: "ETH".into(),
             side: Side::Buy,
             px: "100".parse().unwrap(),
@@ -3951,7 +3970,7 @@ mod tests {
         let fill = sim
             .liquidate_position(
                 &feed,
-                a,
+                a.into(),
                 &LiquidationClose {
                     coin: "ETH",
                     size: "1".parse().unwrap(),
@@ -4652,7 +4671,7 @@ mod tests {
             .is_none());
 
         // 2 at 101 = 202 notional; 50 tenths of a bp = 0.05% = 0.101.
-        sim.place_with_builder(&feed, a, &ioc(Side::Buy, "2"), Some(carried))
+        sim.place_with_builder(&feed, a.into(), &ioc(Side::Buy, "2"), Some(carried))
             .unwrap();
         let fee_taker = dec("202") * taker_fee();
         let fee_builder = dec("0.101");
@@ -4682,7 +4701,7 @@ mod tests {
         let (sim, a) = funded_sim(&feed, "1000");
         let builder = Address::repeat_byte(0xcc);
         let carried = BuilderFee { builder, f: 100 };
-        sim.place_with_builder(&feed, a, &ioc(Side::Buy, "1"), Some(carried))
+        sim.place_with_builder(&feed, a.into(), &ioc(Side::Buy, "1"), Some(carried))
             .unwrap();
         // 101 notional at 0.1% = 0.101.
         assert_eq!(
@@ -4711,12 +4730,12 @@ mod tests {
             ..ioc(Side::Buy, "1")
         };
         let oid = sim
-            .place_with_builder(&feed, maker, &rest, Some(carried))
+            .place_with_builder(&feed, maker.into(), &rest, Some(carried))
             .unwrap()
             .resting
             .unwrap();
         assert_eq!(
-            sim.resting_orders(Some(maker)).unwrap()[0].builder,
+            sim.resting_orders(Some(maker.into())).unwrap()[0].builder,
             Some(carried),
             "the resting order keeps its builder"
         );
@@ -4758,7 +4777,7 @@ mod tests {
             tif: Tif::Gtc,
             ..ioc(Side::Buy, "1")
         };
-        sim.place_with_builder(&feed, a, &rest, Some(carried))
+        sim.place_with_builder(&feed, a.into(), &rest, Some(carried))
             .unwrap();
         feed.put_book(
             book("ETH", &[("99", "5")], &[("100", "5")]),
@@ -5076,7 +5095,7 @@ mod tests {
         let mut state: crate::sim::SimState = serde_json::from_str(old).unwrap();
         state.migrate();
         let a = Address::repeat_byte(0xaa);
-        assert!(state.accounts[&a].builder_approvals.is_empty());
+        assert!(state.accounts[&diorama_market::id::AccountId::from(a)].builder_approvals.is_empty());
         let json = serde_json::to_value(&state).unwrap();
         assert!(
             json["accounts"]["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
@@ -5088,13 +5107,13 @@ mod tests {
         let builder = Address::repeat_byte(0xbb);
         state
             .accounts
-            .get_mut(&a)
+            .get_mut(&diorama_market::id::AccountId::from(a))
             .unwrap()
             .builder_approvals
             .insert(builder, 70);
         let resting = RestingOrder {
             oid: 1,
-            account: a,
+            account: a.into(),
             coin: "ETH".into(),
             side: Side::Buy,
             px: dec("100"),
@@ -5125,7 +5144,7 @@ mod tests {
         let mut loaded: crate::sim::SimState = serde_json::from_str(&text).unwrap();
         loaded.migrate();
         assert_eq!(loaded, state);
-        assert_eq!(loaded.accounts[&a].builder_approvals[&builder], 70);
+        assert_eq!(loaded.accounts[&diorama_market::id::AccountId::from(a)].builder_approvals[&builder], 70);
         assert_eq!(
             loaded.resting[&1].builder,
             Some(BuilderFee { builder, f: 5 })

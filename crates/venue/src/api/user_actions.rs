@@ -106,8 +106,8 @@ fn transfer(
         .sim
         .send_asset(
             &AssetSend {
-                from,
-                to,
+                from: from.into(),
+                to: to.into(),
                 token: TokenRef { index, coin: &name },
                 amount,
                 source,

@@ -16,16 +16,17 @@ use super::rules::{
 use super::{meta_of, Sim};
 use crate::feed::MarketFeed;
 use crate::wire::{L2Book, Level as BookLevel, LeverageType};
-use alloy_primitives::Address;
+use diorama_market::id::AccountId;
 use rust_decimal::Decimal;
 
 fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-/// The insurance fund's account (any address: the rules name it).
-const LLP: Address = Address::repeat_byte(0x11);
-const TRADER: Address = Address::repeat_byte(0xa1);
+/// The insurance fund's account and a trader's: Lighter keys its accounts by
+/// index, and so do these (any index: the rules name the LLP's).
+const LLP: AccountId = AccountId::Index(1);
+const TRADER: AccountId = AccountId::Index(281_474_976_710_655);
 
 /// A Lighter-shaped venue: the liquidation fee is a flat rate here (Lighter
 /// takes up to 1 % of the improvement over the zero price; not modelled).
@@ -142,11 +143,11 @@ impl Venue {
         assert_eq!(fill.avg_px, dec("100.1"));
     }
 
-    fn balance(&self, who: Address) -> Decimal {
+    fn balance(&self, who: AccountId) -> Decimal {
         self.sim.account(who).unwrap().unwrap().perp_balance("")
     }
 
-    fn szi(&self, who: Address) -> Option<Decimal> {
+    fn szi(&self, who: AccountId) -> Option<Decimal> {
         let account = self.sim.account(who).unwrap()?;
         account.positions.get("ETH").map(|p| p.szi)
     }

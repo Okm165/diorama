@@ -37,6 +37,7 @@ use crate::sim::{Sim, TokenRef};
 use crate::wire::UserAbstraction;
 use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, U256};
+use diorama_market::id::AccountId;
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_rpc_types_trace::geth::{CallFrame, GethTrace, TraceResult};
 use corewriter::{CoreAction, CORE_WRITER};
@@ -246,7 +247,7 @@ impl Bridge {
             tracing::info!("venue bridge: L1 read precompile mocks installed");
         }
         let mut wanted = std::collections::HashMap::new();
-        for user in self.sim.account_addresses()? {
+        for user in self.sim.account_addresses()?.into_iter().filter_map(AccountId::evm) {
             let Some(account) = self.sim.account(user)? else {
                 continue;
             };
@@ -346,7 +347,12 @@ impl Bridge {
         // The docs' pre-existence rule (interaction timings): the snapshot is
         // taken *before* this block's credits, so an EVM→Core transfer that
         // initializes an account in the same block still cannot act.
-        let pre_block = self.sim.account_addresses()?;
+        let pre_block: std::collections::HashSet<Address> = self
+            .sim
+            .account_addresses()?
+            .into_iter()
+            .filter_map(AccountId::evm)
+            .collect();
 
         // One call-trace read per block: the EVM→Core deposit routes and the
         // contract-internal CoreWriter calls share it. A trace fault degrades
@@ -531,7 +537,7 @@ impl Bridge {
         };
         let (recipient, wallet) = self.deposit_destination(&credit, transfer.value, site);
         self.sim.credit_evm_deposit_to(
-            (recipient, &wallet),
+            (recipient.into(), &wallet),
             TokenRef {
                 index: credit.token.index,
                 coin: &credit.token.name,
@@ -855,7 +861,7 @@ impl Bridge {
             return Ok(());
         };
         let applied = self.sim.spot_send(
-            (caller, destination),
+            (caller.into(), destination.into()),
             TokenRef {
                 index: info.index,
                 coin: &info.name,
@@ -962,7 +968,7 @@ impl Bridge {
             // owed activation), then complete on the EVM side.
             let applied = self.sim.debit_core_to_evm(
                 &CoreToEvm {
-                    from: caller,
+                    from: caller.into(),
                     destination,
                     token: TokenRef {
                         index: info.index,
@@ -981,7 +987,7 @@ impl Bridge {
             self.complete_core_to_evm(&caller, info, amount).await?;
         } else {
             let applied = self.sim.spot_send(
-                (caller, destination),
+                (caller.into(), destination.into()),
                 TokenRef {
                     index: info.index,
                     coin: &info.name,
@@ -1021,8 +1027,8 @@ impl Bridge {
             return Ok(());
         };
         let send = crate::sim::transfer::AssetSend {
-            from: caller,
-            to: destination,
+            from: caller.into(),
+            to: destination.into(),
             token: TokenRef {
                 index: info.index,
                 coin: &info.name,

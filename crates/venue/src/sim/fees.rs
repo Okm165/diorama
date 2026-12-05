@@ -30,10 +30,10 @@
 //! Choices where the sources are silent: a move between one's own wallets is
 //! not an outbound transfer (it pays nothing and keeps the debt), and the
 //! funding helpers (`deal`, seeds, `/control`) do not create the debt.
+use diorama_market::id::AccountId;
 use super::account::Account;
 use super::{SimState, TokenRef};
 use crate::feed::MarketFeed;
-use alloy_primitives::Address;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -105,14 +105,17 @@ fn holds_anything(account: &Account) -> bool {
 impl SimState {
     /// Whether the address exists on the venue: it was activated (received or
     /// held something) or the sim holds a funded account for it.
-    pub(crate) fn exists(&self, who: Address) -> bool {
+    pub(crate) fn exists(&self, who: impl Into<AccountId>) -> bool {
+        let who: AccountId = who.into();
         self.activated.contains(&who) || self.accounts.get(&who).is_some_and(holds_anything)
     }
 
     /// The activation fee a send from `from` to `to` pays now: 1 USDC when
     /// `from` still owes its account's activation. Where the funds go does not
     /// matter; a move to oneself is not an outbound transfer.
-    pub(crate) fn activation_due(&self, from: Address, to: Address) -> Decimal {
+    pub(crate) fn activation_due(&self, from: impl Into<AccountId>, to: impl Into<AccountId>) -> Decimal {
+        let from: AccountId = from.into();
+        let to: AccountId = to.into();
         if from != to && self.activation_owed.contains(&from) {
             ACTIVATION_FEE
         } else {
@@ -125,7 +128,7 @@ impl SimState {
     /// its own; both addresses exist from now on.
     pub(crate) fn settle_activation(
         &mut self,
-        (from, to): (Address, Address),
+        (from, to): (AccountId, AccountId),
         new_recipient: bool,
     ) {
         if from != to {
@@ -141,7 +144,7 @@ impl SimState {
     /// Append `delta` to the ledger of every party (once each), stamped `time`.
     pub(crate) fn record_ledger(
         &mut self,
-        parties: &[Address],
+        parties: &[AccountId],
         time: u64,
         delta: &serde_json::Value,
     ) {
@@ -151,7 +154,7 @@ impl SimState {
             hash: format!("0x{:064x}", self.next_ledger_id),
             delta: delta.clone(),
         };
-        let mut seen: Vec<Address> = Vec::new();
+        let mut seen: Vec<AccountId> = Vec::new();
         for party in parties {
             if seen.contains(party) {
                 continue;
@@ -194,8 +197,8 @@ pub(crate) struct Paid {
 /// One transfer's facts for its ledger row.
 pub(crate) struct TransferRow<'a> {
     pub kind: RowKind,
-    pub user: Address,
-    pub destination: Address,
+    pub user: AccountId,
+    pub destination: AccountId,
     /// `sourceDex` / `destinationDex` (`""` default dex, `"spot"`).
     pub dexes: (&'a str, &'a str),
     pub token: &'a str,
@@ -233,9 +236,10 @@ impl TransferRow<'_> {
 /// first. `None` when the sim never held an account for the address.
 pub(crate) fn rows_of(
     state: &SimState,
-    user: Address,
+    user: impl Into<AccountId>,
     (start_ms, end_ms): (u64, Option<u64>),
 ) -> Option<Vec<LedgerUpdate>> {
+        let user: AccountId = user.into();
     if !state.accounts.contains_key(&user) && !state.transfer_ledger.contains_key(&user) {
         return None;
     }
@@ -264,9 +268,11 @@ impl super::Sim {
     #[allow(dead_code)]
     pub(crate) fn pre_transfer(
         &self,
-        destination: Address,
-        source: Address,
+        destination: impl Into<AccountId>,
+        source: impl Into<AccountId>,
     ) -> crate::error::Result<PreTransfer> {
+        let destination: AccountId = destination.into();
+        let source: AccountId = source.into();
         self.with_state(|state| {
             let exists = state.exists(destination);
             Ok(PreTransfer {
@@ -284,9 +290,10 @@ impl super::Sim {
     #[allow(dead_code)]
     pub(crate) fn ledger_updates(
         &self,
-        user: Address,
+        user: impl Into<AccountId>,
         window: (u64, Option<u64>),
     ) -> Option<Vec<LedgerUpdate>> {
+        let user: AccountId = user.into();
         let state = self.state.lock().ok()?;
         rows_of(&state, user, window)
     }

@@ -13,7 +13,9 @@
 //!   liquidation price of a leg, the zero price of a liquidation close;
 //! - [`money`]: checked arithmetic, every fault named;
 //! - [`side`]: the side an order takes and the direction a position holds;
-//! - [`hold`]: a held price's provenance in the price plane.
+//! - [`hold`]: a held price's provenance in the price plane;
+//! - [`id`]: an account's identity, whatever key its venue uses;
+//! - [`scope`]: a collateral scope (one clearinghouse of an account).
 //!
 //! Nothing here does IO, reads a clock or names a venue: time is handed in,
 //! and each venue's adapter (`diorama-venue` for Hyperliquid) supplies its
@@ -22,10 +24,12 @@
 //! moves that bring the rest of the engine here.
 pub mod error;
 pub mod hold;
+pub mod id;
 pub mod instrument;
 pub mod margin;
 pub mod money;
 pub mod rules;
+pub mod scope;
 pub mod side;
 
 pub use error::{Error, Result};
@@ -71,5 +75,7 @@ mod design_assertions {
         is_normal::<crate::hold::Hold>();
         is_normal::<crate::hold::JournalEntry>();
         is_normal::<crate::instrument::Registry>();
+        is_normal::<crate::id::AccountId>();
+        is_normal::<crate::scope::Scope>();
     }
 }

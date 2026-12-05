@@ -907,8 +907,8 @@ async fn the_transfer_ledger_and_the_activation_check_have_the_venues_shapes() {
         .credit_spot(user, usdc, Decimal::from(100))
         .unwrap();
     let send = AssetSend {
-        from: user,
-        to: other,
+        from: user.into(),
+        to: other.into(),
         token: usdc,
         amount: Decimal::from(10),
         source: Wallet::Spot,
@@ -923,7 +923,7 @@ async fn the_transfer_ledger_and_the_activation_check_have_the_venues_shapes() {
     .await;
     state
         .sim
-        .spot_send((other, third), usdc, Decimal::from(5), (RowKind::SpotTransfer, &state.feed))
+        .spot_send((other.into(), third.into()), usdc, Decimal::from(5), (RowKind::SpotTransfer, &state.feed))
         .unwrap();
     state
         .sim

@@ -5,7 +5,7 @@
 use super::account::{add, credit_ledger, mul, Account};
 use super::ledger::{record_funding, UserFunding};
 use crate::error::Result;
-use crate::feed::dex::dex_of_coin;
+use diorama_market::scope::scope_of;
 use crate::feed::{MarketFeed, Prices};
 #[cfg(test)]
 use rust_decimal::Decimal;
@@ -52,7 +52,7 @@ fn dex_is_priced(account: &Account, feed: &MarketFeed, dex: &str) -> bool {
     account
         .positions
         .keys()
-        .filter(|coin| dex_of_coin(coin) == dex)
+        .filter(|coin| scope_of(coin) == dex)
         .all(|coin| feed.required_prices(coin).is_some() && feed.funding(coin).is_some())
 }
 
@@ -85,7 +85,7 @@ fn accrue_dex(account: &mut Account, feed: &MarketFeed, dex: &str, to_ms: u64) -
     }
     let mut moved = 0;
     for (coin, p) in account.positions.iter_mut() {
-        if dex_of_coin(coin) != dex {
+        if scope_of(coin) != dex {
             continue;
         }
         let Some(Prices { oracle, .. }) = feed.required_prices(coin) else {

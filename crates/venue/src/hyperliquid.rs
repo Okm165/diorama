@@ -7,6 +7,7 @@ use diorama_market::rules::{
     Partial, Rates, Rules, Rung, Share, TransferRule,
 };
 use alloy_primitives::Address;
+use diorama_market::id::AccountId;
 use rust_decimal::Decimal;
 
 /// The liquidator vault (docs' HLP address): the backstop that takes
@@ -69,7 +70,9 @@ fn ladder() -> Ladder {
             },
             Rung {
                 below: Level::Maintenance(Share { num: 2, den: 3 }),
-                action: Action::Backstop { vault: BACKSTOP },
+                action: Action::Backstop {
+                    vault: AccountId::Evm(BACKSTOP),
+                },
                 idle: Idle::Defer,
             },
         ],

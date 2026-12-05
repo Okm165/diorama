@@ -9,7 +9,7 @@ use super::account::{
     Position, SpotEntry, COST_BASIS,
 };
 use crate::error::Result;
-use crate::feed::dex::dex_of_coin;
+use diorama_market::scope::scope_of;
 use crate::feed::MarketFeed;
 use crate::wire::{AssetPosition, LeverageType, MarginSummary, SpotBalance, UserAbstraction};
 use rust_decimal::Decimal;
@@ -232,7 +232,7 @@ impl AccountSeed {
             let has_open_positions = account
                 .positions
                 .iter()
-                .any(|(coin, position)| dex_of_coin(coin) == dex && !position.szi.is_zero());
+                .any(|(coin, position)| scope_of(coin) == dex && !position.szi.is_zero());
             if self.asset_positions.is_none() && has_open_positions {
                 return Err(crate::error::Error::bad_request(
                     "a marginSummary patch on an account with open positions must also name assetPositions: the summary's accountValue cannot be checked against an unnamed book",
@@ -308,7 +308,7 @@ fn isolated_margin_total(account: &Account, dex: &str) -> Decimal {
     account
         .positions
         .iter()
-        .filter(|(coin, _)| dex_of_coin(coin) == dex)
+        .filter(|(coin, _)| scope_of(coin) == dex)
         .map(|(_, position)| position.isolated_margin)
         .fold(Decimal::ZERO, |sum, margin| sum + margin)
 }
@@ -378,7 +378,7 @@ fn cost_basis_total(account: &Account, dex: &str) -> Result<Decimal> {
     account
         .positions
         .iter()
-        .filter(|(coin, _)| dex_of_coin(coin) == dex)
+        .filter(|(coin, _)| scope_of(coin) == dex)
         .try_fold(Decimal::ZERO, |acc, (_, p)| {
             add(acc, p.cost_basis()?, COST_BASIS)
         })
@@ -406,15 +406,15 @@ fn apply_positions(account: &mut Account, positions: &[AssetPosition], dex: &str
     // A patch is one dex's state: a row of another dex is a mislabelled seed.
     if let Some(stray) = positions
         .iter()
-        .find(|row| dex_of_coin(&row.position.coin) != dex)
+        .find(|row| scope_of(&row.position.coin) != dex)
     {
         return Err(crate::error::Error::bad_request(format!(
             "position {} belongs to dex `{}`, not the patch's dex `{dex}` (name the dex in the patch)",
             stray.position.coin,
-            dex_of_coin(&stray.position.coin)
+            scope_of(&stray.position.coin)
         )));
     }
-    account.positions.retain(|coin, _| dex_of_coin(coin) != dex);
+    account.positions.retain(|coin, _| scope_of(coin) != dex);
     for asset in positions {
         let p = &asset.position;
         let entry = match p.entry_px {
