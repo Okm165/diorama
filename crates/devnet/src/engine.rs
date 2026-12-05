@@ -340,21 +340,45 @@ impl<'a> FollowStatus<'a> {
         }
         *last = now;
         let lag = self.source_head.saturating_sub(self.followed);
-        let guard = match (self.guard, lag) {
-            (GapGuard::Paused, _) => "paused",
-            (GapGuard::Clear, 0) => "idle",
-            (GapGuard::Clear, _) => "following",
-        };
-        tracing::info!(
-            mirror,
-            via = self.via,
-            source_head = self.source_head,
-            followed = self.followed,
-            lag_blocks = lag,
-            applied = self.applied,
-            guard,
-            "follow status"
-        );
+        let behind = self.followed.saturating_sub(self.source_head);
+        let guard = follow_state(self.guard, self.source_head, self.followed);
+        if behind > 0 {
+            // the source unwound blocks the mirror still holds, or stopped on a stale view: the mirror cannot
+            // follow until it is past them again, and must not read as caught up
+            tracing::warn!(
+                mirror,
+                via = self.via,
+                source_head = self.source_head,
+                followed = self.followed,
+                behind_blocks = behind,
+                applied = self.applied,
+                guard,
+                "follow status: the source is behind the mirror"
+            );
+        } else {
+            tracing::info!(
+                mirror,
+                via = self.via,
+                source_head = self.source_head,
+                followed = self.followed,
+                lag_blocks = lag,
+                applied = self.applied,
+                guard,
+                "follow status"
+            );
+        }
+    }
+}
+
+/// What the follow is doing, from the guard and the two heads: paused by the guard; idle when the mirror holds
+/// the source's head; following when the source is ahead; and source-behind when the source reports a head
+/// below what the mirror already applied (an unwind, or a source stuck on a stale view), which is never idle.
+pub fn follow_state(guard: GapGuard, source_head: u64, followed: u64) -> &'static str {
+    match guard {
+        GapGuard::Paused => "paused",
+        GapGuard::Clear if source_head < followed => "source-behind",
+        GapGuard::Clear if source_head == followed => "idle",
+        GapGuard::Clear => "following",
     }
 }
 
@@ -776,5 +800,33 @@ mod tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod follow_state_tests {
+    use super::{follow_state, GapGuard};
+
+    /// On 4 Dec 2026 the mainnet mirror's source (a reth node) unwound to block 26,560,467 after the mirror
+    /// had applied 26,560,500, and stayed there; the follow reported `idle` for hours, the state of a mirror
+    /// caught up. A source below the mirror is its own state.
+    #[test]
+    fn a_source_behind_the_mirror_is_never_idle() {
+        assert_eq!(
+            follow_state(GapGuard::Clear, 26_560_467, 26_560_500),
+            "source-behind"
+        );
+        assert_eq!(
+            follow_state(GapGuard::Clear, 26_560_500, 26_560_500),
+            "idle"
+        );
+        assert_eq!(
+            follow_state(GapGuard::Clear, 26_560_502, 26_560_500),
+            "following"
+        );
+        assert_eq!(
+            follow_state(GapGuard::Paused, 26_560_467, 26_560_500),
+            "paused"
+        );
     }
 }
