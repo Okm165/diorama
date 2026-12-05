@@ -19,6 +19,8 @@
 //!   engine's own orders took;
 //! - [`plane`]: one venue's price plane — the followed values with the
 //!   scenario's owned values on top;
+//! - [`premium`]: a funding rate derived from the book's premium over the
+//!   index (Lighter's);
 //! - [`market`]: a venue's market as the engine reads it (its plane and its
 //!   listing), implemented by each venue's adapter;
 //! - [`mode`]: how a position and an account are margined;
@@ -45,6 +47,7 @@ pub mod market;
 pub mod mode;
 pub mod money;
 pub mod plane;
+pub mod premium;
 pub mod rules;
 pub mod scope;
 pub mod side;

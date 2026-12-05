@@ -49,6 +49,8 @@ fn instrument(meta: &Meta, asset: &AssetInfo) -> Instrument {
             .as_deref()
             .and_then(|scale| scale.parse().ok()),
         growth_mode: asset.growth_mode.as_deref() == Some("enabled"),
+        // The fee schedule and the deployer scale decide the rates.
+        fee_rates: None,
     }
 }
 

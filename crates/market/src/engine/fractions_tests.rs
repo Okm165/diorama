@@ -327,3 +327,29 @@ fn a_zero_price_limit_never_rounds_worse_than_the_zero_price() {
     assert_eq!(round_to_tick(Some(&figures), "BTC", dec("12345.67"), false), dec("12345"));
     assert_eq!(round_to_tick(None, "X", dec("1.23456789"), true), dec("1.23456789"));
 }
+
+/// A market that lists its own taker and maker rates is charged them,
+/// whatever the venue's schedule says (here: no fee at all).
+#[test]
+fn a_market_listing_its_own_rates_is_charged_them() {
+    let own = crate::rules::Rates {
+        taker: dec("0.0002"),
+        maker: dec("0.00002"),
+    };
+    let market = Fixture::new(vec![crate::instrument::Instrument {
+        fee_rates: Some(own),
+        ..fractions_market("ETH", ETH)
+    }]);
+    market.quote("ETH", "100", "0.1");
+    let venue = Venue {
+        sim: Sim::new(super::SimState::default(), None, (1024, rules()), clock),
+        market,
+    };
+    venue.deposit("100");
+    venue.long("ETH", "10", 20);
+    // 10 × 100.1 = 1001 at 2 bp.
+    assert_eq!(venue.sim.user_fills(TRADER).unwrap()[0].fee, dec("0.2002"));
+    let meta = venue.market.registry_for_lookup("ETH");
+    let rates = super::order::perp_rates(&rules().fees, meta.as_ref(), "ETH");
+    assert_eq!(rates, own);
+}

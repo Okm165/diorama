@@ -269,6 +269,7 @@ mod tests {
             delisted: false,
             deployer_scale: None,
             growth_mode: false,
+            fee_rates: None,
         };
         let tiers = schedule
             .tiers(&btc, &[(Decimal::ZERO, 20), (dec("10000"), 10)])

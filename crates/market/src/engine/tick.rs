@@ -454,12 +454,7 @@ impl Sim {
             reduce: r.reduce,
             fee: crate::engine::account::mul(
                 notional,
-                self.rules.fees.perp.maker
-                    * crate::engine::order::dex_fee_multiplier(
-                        &self.rules.fees.deployer,
-                        meta.as_ref(),
-                        &r.coin,
-                    ),
+                crate::engine::order::perp_rates(&self.rules.fees, meta.as_ref(), &r.coin).maker,
                 "maker fee",
             )?,
             builder: r.builder.map(|b| b.charge(notional)).transpose()?,

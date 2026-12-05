@@ -17,7 +17,7 @@ use crate::mode::MarginMode;
 use crate::id::AccountId;
 use crate::instrument::Registry;
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
-use crate::rules::{CloseFee, DeployerScale};
+use crate::rules::{CloseFee, DeployerScale, FeeSchedule, Rates};
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use crate::{Error, Result};
@@ -390,6 +390,20 @@ pub fn dex_fee_multiplier(
     let scale = asset.and_then(|a| a.deployer_scale);
     let growth = asset.is_some_and(|a| a.growth_mode);
     deployer.multiplier(scale, growth)
+}
+
+/// The perp rates `coin` trades at: the market's own when its listing names
+/// them (Lighter's per-market `taker_fee`/`maker_fee`), else the schedule's
+/// base rates scaled by the market's deployer ([`dex_fee_multiplier`]).
+pub fn perp_rates(fees: &FeeSchedule, meta: Option<&Registry>, coin: &str) -> Rates {
+    if let Some(own) = meta.and_then(|m| m.instrument(coin)).and_then(|a| a.fee_rates) {
+        return own;
+    }
+    let scale = dex_fee_multiplier(&fees.deployer, meta, coin);
+    Rates {
+        taker: fees.perp.taker * scale,
+        maker: fees.perp.maker * scale,
+    }
 }
 
 /// One liquidation close the ladder sends to the book: the coin, the size,
@@ -1548,8 +1562,7 @@ impl Sim {
             reduce: req.reduce(),
             fee: super::account::mul(
                 notional,
-                self.rules.fees.perp.taker
-                    * dex_fee_multiplier(&self.rules.fees.deployer, meta.as_ref(), &req.coin),
+                perp_rates(&self.rules.fees, meta.as_ref(), &req.coin).taker,
                 "taker fee",
             )?,
             builder: placer.builder.map(|b| b.charge(notional)).transpose()?,
@@ -1616,8 +1629,7 @@ impl Sim {
                         reduce,
                         fee: super::account::mul(
                             notional,
-                            self.rules.fees.perp.maker
-                                * dex_fee_multiplier(&self.rules.fees.deployer, meta, &req.coin),
+                            perp_rates(&self.rules.fees, meta, &req.coin).maker,
                             "maker fee",
                         )?,
                         builder: builder.map(|b| b.charge(notional)).transpose()?,

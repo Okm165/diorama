@@ -11,6 +11,7 @@
 //! (unlisted: a permanent refusal), and a listed instrument.
 use crate::margin::MaintenanceTier;
 use crate::money::div;
+use crate::rules::Rates;
 use crate::{Error, Result};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -46,6 +47,10 @@ pub struct Instrument {
     /// A deployer-scaled market in growth mode (it pays the schedule's growth
     /// share of its scaled fee).
     pub growth_mode: bool,
+    /// The market's own taker and maker rates when its listing names them
+    /// (Lighter's per-market `taker_fee`/`maker_fee`); `None`: the venue's
+    /// schedule decides ([`crate::engine::order::perp_rates`]).
+    pub fee_rates: Option<Rates>,
 }
 
 /// One market's margin requirements as fractions of its notional (Lighter's
