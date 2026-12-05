@@ -9,8 +9,8 @@ pool. After the first such swap the pool stops following mainnet, and its price
 drifts for as long as the epoch lasts.
 
 Measured on the live mirror, 2026-11-26, pool `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640`
-(USDC/WETH 0.05 %), read at 15:31Z, 85 minutes after the first DALOC swap touched
-it at 14:05:48Z:
+(USDC/WETH 0.05 %), read at 15:31Z, 85 minutes after the first mirror swap
+touched it at 14:05:48Z:
 
 | | mirror | mainnet |
 |---|---|---|
@@ -50,15 +50,13 @@ once:
   holder's balance there has followed mainnet since the pin, the pool's
   included. This part predates any swap.
 
-Two statements in the tree rest on the first of these being impossible:
+One statement in the tree rests on the first of these being impossible:
 
 - `config/scenario.toml`: "Chain 1 names no pool on purpose. Its pools are
   forked mainnet pools the engine mirrors from the source at every block, so
   they already carry the real market's arbitrage."
-- the consumer's seed registry (`tools/seed/cli/src/mirror.rs` in the DALOC
-  monorepo) refuses an arbitrage row on chain 1: "its pools follow mainnet".
 
-Both are true only until the first mirror swap.
+That is true only until the first mirror swap.
 
 ## What is rejected
 

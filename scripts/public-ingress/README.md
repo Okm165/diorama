@@ -43,7 +43,8 @@ It needs three things on the host:
    and one transaction's call tree, internal operations and revert data. Each
    answered in about 3 ms on both mirrors (2026-11-26). Everything else stays
    refused.
-2. `~/.config/diorama/public-ingress.env` with the two public RPC URLs:
+2. `~/.config/diorama/public-ingress.env` (it already names the checkout,
+   see "Install") with the two public RPC URLs:
    `MAINNET_PUBLIC_RPC_URL=https://mainnet-1.<tailnet>.ts.net` and
    `HYPEREVM_PUBLIC_RPC_URL=https://hyperliquid-1.<tailnet>.ts.net`.
 3. The units `diorama-explorer-mainnet` (127.0.0.1:31571) and
@@ -108,12 +109,14 @@ a `message` telling the tester to retry. The log line is a WARNING
 (`drip INCOMPLETE`). `GET /faucet/health` probes both upstreams per chain, `rpc`
 and `engine`, and answers 503 if either is down.
 
-The consumer's gateway advertises the faucet URL as
-`deployment.mirror_faucet_url` on `GET /v1/config`, on a mirror deployment only.
-
 ## Install
 
+Every unit finds the checkout through `DIORAMA_ROOT` in
+`~/.config/diorama/public-ingress.env`, so the units are the same on any host:
+
 ```sh
+mkdir -p ~/.config/diorama
+echo "DIORAMA_ROOT=$PWD" >> ~/.config/diorama/public-ingress.env   # from the checkout's root
 cp scripts/public-ingress/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now diorama-public-rpc-mainnet diorama-public-rpc-venue diorama-public-rpc-reth \

@@ -588,7 +588,7 @@ mod tests {
 
     /// An account whose address only begins with `0x20` is a depositor like any other: its transfer to a
     /// system address is bound for Core and credited to it, and a transfer to it is no deposit (measured
-    /// 2026-12-04: the mirror's DALOC account `0x20f6…` lost a 1,000 USDC deposit to the `xyz` dex this way).
+    /// 2026-12-04: an account `0x20f6…` on the mirror lost a 1,000 USDC deposit to the `xyz` dex this way).
     #[test]
     fn an_address_that_only_begins_with_0x20_is_no_system_address() {
         let ours = address!("20f679b97ab83a4228a622ddaf47aec85e0c7cc8");

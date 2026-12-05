@@ -83,12 +83,12 @@ same API is published on the tailnet Funnel:
 
 ```sh
 # this host (NodePort)
-export DALOC_VENUE_INFO_URL=http://<node-ip>:31090
+export VENUE_INFO_URL=http://<node-ip>:31090
 # another machine on the tailnet
-export DALOC_VENUE_INFO_URL=https://venue.<tailnet>.ts.net
+export VENUE_INFO_URL=https://venue.<tailnet>.ts.net
 ```
 
-Orders are signed Hyperliquid actions posted to `$DALOC_VENUE_INFO_URL/exchange`
+Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`
 (the account is the margin agent's EVM address; a devnet envelope may carry
 `user` explicitly). Spot is served symmetrically: `spotMeta` /
 `spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
@@ -98,9 +98,7 @@ Orders are signed Hyperliquid actions posted to `$DALOC_VENUE_INFO_URL/exchange`
 
 The in-cluster name (`http://venue-sim.diorama-venue.svc.cluster.local:8090`)
 and a loopback forward (`kubectl -n diorama-venue port-forward svc/venue-sim
-18100:8090`) still work. There is no order route on the consumer API by
-design — DALOC reads the venue's account and book state; it does not proxy
-trades.
+18100:8090`) still work.
 
 ```sh
 # the market list (the asset index `a` in an order comes from here)
@@ -442,9 +440,10 @@ make ast-scope   # fn/struct size and nesting analysis
 `${VAR}` reference in any TOML, no config env or Secret in the manifests, the
 specialization build fails loudly when absent, the two mirrors stay
 structurally symmetric, no machine-specific literal survives in a tracked
-manifest, the live audit gates the merged shape, and the move's two cluster
+manifest, the live audit gates the merged shape, the move's two cluster
 facts stay single-valued (one StorageClass object fanned out to every claim,
-one registry component for the four repo images).
+one registry component for the four repo images), and the tracked tree names
+no consumer outside `docs/archive/`.
 
 **The gates run on a fresh clone.** `make config-check` and `make config-lint`
 both fall back to the tracked `*.example` templates for the files a host owns

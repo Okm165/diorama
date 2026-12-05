@@ -1347,7 +1347,7 @@ fn a_full_core_to_evm_transfer_moves_everything_less_the_in_kind_gas() {
 }
 
 /// **The unified pool identity closes on books the order lane itself built**
-/// (`daloc-client`'s `reconcile_unified` gate): an isolated short on the
+/// (the served-figure reconciliation of a unified account): an isolated short on the
 /// default dex and a cross short on `xyz`, both funded from spot after the
 /// unified switch emptied the ledgers, at a moved mark — then the same book
 /// after a round trip back to flat. The isolated short is the measured

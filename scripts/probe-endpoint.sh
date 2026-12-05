@@ -5,7 +5,7 @@
 # the Diorama boot audit: a pinned eth_call against the WHYPE RedStone feed
 # whose answer provably moves. Classifies every endpoint as
 #   TRUE-ARCHIVE | LATEST-ONLY (POISONED) | REFUSING | UNKNOWN
-# and tests the rest of the wire shape the daloc/Diorama stacks need.
+# and tests the rest of the wire shape the mirror's follow needs.
 #
 # Usage:
 #   probe-endpoint.sh https://hyperliquid.drpc.org [https://.../info BASE_URL]

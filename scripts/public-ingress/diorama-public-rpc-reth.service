@@ -3,7 +3,8 @@ Description=Public method-allowlist RPC for the chain-1 source the mirror forks 
 After=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/public-rpc-guard.py --listen 127.0.0.1:31557 --upstream-spec %h/workshop/daloc/Diorama/config/instances/diorama-mainnet/specialization.toml --allow-chain-id 1
+EnvironmentFile=%h/.config/diorama/public-ingress.env
+ExecStart=/usr/bin/python3 -I ${DIORAMA_ROOT}/scripts/public-rpc-guard.py --listen 127.0.0.1:31557 --upstream-spec ${DIORAMA_ROOT}/config/instances/diorama-mainnet/specialization.toml --allow-chain-id 1
 Restart=always
 RestartSec=3
 

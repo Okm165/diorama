@@ -6,7 +6,8 @@ After=network-online.target diorama-mirror-kube-proxy.service
 Wants=diorama-mirror-kube-proxy.service
 
 [Service]
-ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/mirror-faucet.py --listen 127.0.0.1:31560 --config %h/workshop/daloc/Diorama/config/faucet.toml
+EnvironmentFile=%h/.config/diorama/public-ingress.env
+ExecStart=/usr/bin/python3 -I ${DIORAMA_ROOT}/scripts/mirror-faucet.py --listen 127.0.0.1:31560 --config ${DIORAMA_ROOT}/config/faucet.toml
 StateDirectory=diorama-mirror-faucet
 Restart=always
 RestartSec=5

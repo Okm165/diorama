@@ -114,8 +114,8 @@ pub(crate) struct ChainHealth {
     pub token_messenger: Address,
     /// The transmitter whose `MessageSent` log this chain's watcher filters on
     /// — the one address where a wrong value is **silent** (the watcher sees
-    /// no logs and has nothing to be wrong about). An integration client (the
-    /// DALOC relay's boot check) compares this against the transmitter its own
+    /// no logs and has nothing to be wrong about). An integration client (a
+    /// relay's boot check) compares this against the transmitter its own
     /// deployment records; a disagreement is a wiring drift, not a style.
     pub message_transmitter: Address,
 }

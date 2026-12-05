@@ -7,7 +7,7 @@ After=network-online.target
 [Service]
 # MAINNET_PUBLIC_RPC_URL: the chain's public RPC URL, this host's fact.
 EnvironmentFile=%h/.config/diorama/public-ingress.env
-ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/mirror-explorer.py --chain 1 --listen 127.0.0.1:31571 --rpc-url ${MAINNET_PUBLIC_RPC_URL}
+ExecStart=/usr/bin/python3 -I ${DIORAMA_ROOT}/scripts/mirror-explorer.py --chain 1 --listen 127.0.0.1:31571 --rpc-url ${MAINNET_PUBLIC_RPC_URL}
 ExecStop=/usr/bin/podman stop --time 5 diorama-explorer-1
 Restart=always
 RestartSec=5

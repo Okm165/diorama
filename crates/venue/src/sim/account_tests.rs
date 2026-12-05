@@ -823,8 +823,8 @@ fn isolated_liquidation_price_formula() {
     assert_eq!(liq.round_dp(3), Decimal::new(2_866_269, 3));
 }
 
-/// The served terms of a unified account's USDC pool, as the consumer
-/// reads them (`daloc-client::margin_venue::reconcile_unified`).
+/// The served terms of a unified account's USDC pool, as a client
+/// reconciles them from the served figures.
 pub(crate) struct Closure {
     /// `available + Σ (crossMaintenanceMarginUsed + Σ isolated marginUsed)
     /// − ((spot total − spot hold) + spot order reserve + Σ

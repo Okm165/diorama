@@ -189,17 +189,16 @@ spec:
               #                        as the fork cache fills: at N = 2000 it
               #                        reached 27 GiB in 5 h (2026-11-24).
               #   --transaction-block-keeper 100000  the receipt window.
-              #                        daloc re-proves confirmations after every
-              #                        keeper boot; a window shorter than that
-              #                        horizon turned pruning into "rewind"
-              #                        (measured 1 223 of 1 389 retirements were
-              #                        older than 3 h). 100 000 blocks is ~20 h at
-              #                        the measured 1.36 blk/s. Receipts, not
-              #                        state snapshots: the old 1e6 (every
-              #                        tx/block forever) was the OOM source
-              #                        (2026-11-02 02:19Z). daloc also stores a
-              #                        block witness per settlement, so pruning
-              #                        is no longer load-bearing for proof.
+              #                        A client re-proving confirmations after
+              #                        a restart reads receipts that old; a
+              #                        window shorter than that horizon turned
+              #                        pruning into "rewind" (measured 1 223 of
+              #                        1 389 retirements were older than 3 h).
+              #                        100 000 blocks is ~20 h at the measured
+              #                        1.36 blk/s. Receipts, not state
+              #                        snapshots: the old 1e6 (every tx/block
+              #                        forever) was the OOM source (2026-11-02
+              #                        02:19Z).
               #   --timeout 20000 --retries 1 --fork-retry-backoff 1000
               #                        the fork-request flags, set against the
               #                        forwarder's contract (anvil 1.8.6 defaults:
@@ -415,8 +414,8 @@ spec:
             # 2.07 GB, so the growth is the in-memory history: ~1.37 blocks/s ×
             # `--prune-history 10000` ≈ 2 h of full states at ~2.5 MB each,
             # which crosses 40 GiB before it plateaus (restart every ~2.4 h,
-            # continuous RPC timeouts in every DALOC service for the hour
-            # before each kill). 2000 states did not fix it (27 GiB at 5 h, no
+            # continuous RPC timeouts for every client in the hour before
+            # each kill). 2000 states did not fix it (27 GiB at 5 h, no
             # plateau): each retained state is a full copy, and the fork cache
             # inside every copy keeps growing. 500 states ≈ 6 min of history,
             # still 2.6× the oldest measured proof pin (max 138 s).
@@ -424,8 +423,8 @@ spec:
             # flat over three samples, memcg current 8.43 GB, peak 9.09 GB. The
             # 40 GiB limit was the materialization-spike ceiling from the 10 000
             # state era and is 42 % of a 94 GiB node whose committed limits sit
-            # at 85 %; a regression there takes daloc, the venue and the chain-1
-            # mirror down together. 20 GiB keeps 2.2× the measured peak and still
+            # at 85 %; a regression there takes every workload on the node, the
+            # venue and the chain-1 mirror included, down together. 20 GiB keeps 2.2× the measured peak and still
             # covers the largest fork-materialization spike measured (13.9 GiB,
             # 2026-11-18); the request is the honest scheduling figure, not the
             # limit's default.

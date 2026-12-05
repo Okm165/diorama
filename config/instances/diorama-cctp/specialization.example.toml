@@ -5,8 +5,8 @@
 # groups, state root, chains and lanes. It is mounted beside the gitignored
 # `specialization.toml`, which the loader merges over it key by key (tables
 # merge, arrays and values replace). That file names only this host's facts,
-# here the relay wallet's key (`[services.cctp_bridge] relay_key`; DALOC's
-# daloc-secret-cctp holds the same key); a product fact belongs here. No
+# here the relay wallet's key (`[services.cctp_bridge] relay_key`); a product
+# fact belongs here. No
 # `${VAR}` reference may appear in either.
 
 # Endpoint capability claims are verified endpoint-by-endpoint at boot (the

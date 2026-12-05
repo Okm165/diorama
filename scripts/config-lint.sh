@@ -53,7 +53,11 @@
 #      object it ships, and no rendered object carries another namespace;
 #   8. a live specialization differs from its template only in host facts
 #      (endpoints, fork pins/sources, the relay key), so a fresh clone that
-#      copies the template runs the same product.
+#      copies the template runs the same product;
+#   9. the tracked tree names no consumer (the PR template's rule: a choice is
+#      justified by the real chain, venue or bridge, never by one consumer).
+#      An earlier consumer's name is refused outside docs/archive/, where its
+#      records are kept as history.
 #
 # Exit: 0 clean, 1 with one line per violation.
 set -euo pipefail
@@ -433,5 +437,16 @@ for member in crates/* bins/*; do
   grep -E '^RUN for d in|^    && for d in' Dockerfile | grep -qw "$member" || bad "Dockerfile does not stub $member"
 done
 
-[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, the specialization build fails loudly when absent, mirrors symmetric, no machine literals, the live audit gates the merged shape"
+# 9. No consumer named in the tracked tree outside docs/archive/. The name is
+#    a pattern, so this file does not name it either; a tree that is not a git
+#    checkout has no tracked set to read and is not judged.
+if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  named=$(git -C "$ROOT" grep -n -I -i -e 'd[a]loc' -- . ':!docs/archive/' || true)
+  if [ -n "$named" ]; then
+    printf '%s\n' "$named" >&2
+    bad "the tracked tree names a consumer outside docs/archive/ (the lines above): say what the real chain, venue or bridge does instead"
+  fi
+fi
+
+[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, the specialization build fails loudly when absent, mirrors symmetric, no machine literals, the live audit gates the merged shape, no consumer named"
 exit "$fail"

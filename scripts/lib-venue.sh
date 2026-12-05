@@ -15,11 +15,11 @@
 #
 # What lives here: the simulator doors and the venue-shaped client gates
 # every venue-family script shares — `sim_account`, `sim_spot`, `identity_ok`
-# (the served-identity check daloc gates on) and `flatten_coin` (a proof's
-# rerunnable start).
+# (the clearinghouse identity the venue's own figures satisfy) and
+# `flatten_coin` (a proof's rerunnable start).
 #
-# Conventions (measured): the info plane serves daloc's shapes (8090) and the
-# control plane the /control/* verbs plus /metrics (8091).
+# Conventions (measured): the info plane serves Hyperliquid's shapes (8090) and
+# the control plane the /control/* verbs plus /metrics (8091).
 NS="${NS:-diorama-venue}"
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib-common.sh"
@@ -42,8 +42,9 @@ else:
 
 sim_account() { sipost /info "{\"type\":\"clearinghouseState\",\"user\":\"$1\"}"; }
 
-# The identity daloc gates on: accountValue == totalRawUsd + Σ signed
-# positionValue, exact within the served positionValue's 2dp rounding.
+# The clearinghouse identity the venue's figures satisfy: accountValue ==
+# totalRawUsd + Σ signed positionValue, exact within the served
+# positionValue's 2dp rounding.
 # Prints `ok` or the mismatch.
 identity_ok() {
   python3 -c "

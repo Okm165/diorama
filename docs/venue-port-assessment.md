@@ -77,4 +77,4 @@ Unrelated histories — port file by file, each step green
 (`cargo test -p diorama-venue`, `cargo clippy -p diorama-venue --all-targets
 -- -D warnings`) and verified against the live mirror (`/readyz`, freshness,
 a `venue-watch` beat on a coin outside the configured set) before the next.
-The venue image rolls separately from the daloc line, never multi-image.
+The venue image rolls separately from the other images, never multi-image.

@@ -8,8 +8,9 @@
 //! stack reads) had no symmetric control: chain 1's refresh is a manual script
 //! and chain 999's feed had none, so an adverse-scenario drill could not move a
 //! borrow-side price (measured 2026-11-13, DAWG-M15). This module gives both
-//! engines the same verbs over one feed shape — [`MirrorPriceFeed`], the
-//! runtime the refresh script installs — so a scenario owns an oracle with the
+//! engines the same verbs over one feed shape — `MirrorPriceFeed`
+//! (`crates/mainnet/assets/MirrorPriceFeed.sol`), the runtime the refresh
+//! script installs — so a scenario owns an oracle with the
 //! same semantics on T and V:
 //!
 //! * `crash`/`rally` move the answer by a percentage (0 < pct < 100);
@@ -23,8 +24,6 @@
 //! Every write is silent (`anvil_setStorageAt`), journaled for
 //! `/admin/rewind`, and marked devnet-owned so the shadow scanner cannot
 //! overwrite the scenario with the fork's value.
-//!
-//! [`MirrorPriceFeed`]: ../daloc_monorepo/contracts/test/mocks/MirrorPriceFeed.sol
 use crate::admin::AdminSurface;
 use crate::error::Result;
 use crate::journal::{JournalEntry, JournalSink};
