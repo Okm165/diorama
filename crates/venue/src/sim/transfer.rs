@@ -101,7 +101,7 @@ fn check_shape(send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()> {
         let Wallet::Perp(dex) = wallet else {
             continue;
         };
-        if feed.meta_of(dex).is_none() {
+        if feed.registry_of(dex).is_none() {
             return Err(refuse(format!(
                 "perp dex `{dex}` is not in the venue's dex registry"
             )));

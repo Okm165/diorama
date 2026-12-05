@@ -43,6 +43,7 @@ mod feeds;
 mod follow;
 mod http;
 mod hyperliquid;
+mod instruments;
 mod metrics;
 mod print_sync;
 mod profile;

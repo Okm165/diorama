@@ -13,6 +13,7 @@
 //! verified (the devnet has no keys — the anvil-impersonation analogue), and
 //! the depth is the served book's (the live book minus what the devnet
 //! already consumed, so a second order sees the first one's impact).
+use diorama_market::instrument::Registry;
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::rules::DeployerScale;
 use super::validate::{validate_order, validate_trigger_side};
@@ -303,7 +304,7 @@ fn switch_position_mode(
 /// isolated-only market (`noCross`/`strictIsolated`) isolated at that value.
 pub(crate) fn default_leverage(
     coin: &str,
-    meta: &crate::wire::Meta,
+    meta: &Registry,
 ) -> super::account::LeverageSetting {
     /// The venue's default leverage cap for a new account's coin.
     const DEFAULT_LEVERAGE_CAP: u32 = 20;
@@ -322,7 +323,7 @@ fn validate_leverage(
     coin: &str,
     mode: crate::wire::LeverageType,
     leverage: u32,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
 ) -> Result<()> {
     if leverage == 0 {
         return Err(Error::bad_request("leverage must be at least 1"));
@@ -380,14 +381,12 @@ pub(crate) fn maker_fee() -> Decimal {
 /// pays the base rates.
 pub(crate) fn dex_fee_multiplier(
     deployer: &DeployerScale,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
     coin: &str,
 ) -> Decimal {
-    let asset = meta.and_then(|m| m.universe.iter().find(|a| a.name == coin));
-    let scale = asset
-        .and_then(|a| a.deployer_fee_scale.as_deref())
-        .and_then(|s| s.parse::<Decimal>().ok());
-    let growth = asset.is_some_and(|a| a.growth_mode.as_deref() == Some("enabled"));
+    let asset = meta.and_then(|m| m.instrument(coin));
+    let scale = asset.and_then(|a| a.deployer_scale);
+    let growth = asset.is_some_and(|a| a.growth_mode);
     deployer.multiplier(scale, growth)
 }
 
@@ -627,7 +626,7 @@ impl Sim {
         if let Some(pair) = feed.spot_pair(&req.coin) {
             return self.place_spot(feed, placer, req, &pair);
         }
-        let meta = feed.meta_for_lookup(&req.coin);
+        let meta = feed.registry_for_lookup(&req.coin);
         let position_szi = self.signed_position(address, &req.coin)?;
         let capped = cap_reduce_only(req, position_szi);
         let req = capped.as_ref().unwrap_or(req);
@@ -1171,7 +1170,7 @@ impl Sim {
         feed: &MarketFeed,
         address: Address,
         req: &Order,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<()> {
         self.reduce_only_refusal(address, req)?;
         if let Some(reason) = self.open_order_limit_refusal(address)? {
@@ -1222,7 +1221,7 @@ impl Sim {
     /// margin (value minus the positions' margin minus the account's other
     /// open orders' reservations) must cover the order's own requirement.
     pub(crate) fn remargin_ok(&self, feed: &MarketFeed, r: &RestingOrder) -> Result<bool> {
-        let meta = feed.meta_for_lookup(&r.coin);
+        let meta = feed.registry_for_lookup(&r.coin);
         let leverage = self.leverage_for(r.account, &r.coin, meta.as_ref())?;
         let requirement = order_requirement(r.sz, feed.mark_or(&r.coin, r.px), leverage, r.reduce)?;
         let Some(available) =
@@ -1271,7 +1270,7 @@ impl Sim {
             return Ok(());
         }
         let (px, sz) = resting_at;
-        let meta = feed.meta_for_lookup(&req.coin);
+        let meta = feed.registry_for_lookup(&req.coin);
         let leverage = self.leverage_for(address, &req.coin, meta.as_ref())?;
         let requirement =
             order_requirement(sz, feed.mark_or(&req.coin, px), leverage, Reduce::Any)?;
@@ -1334,7 +1333,7 @@ impl Sim {
                 continue;
             }
             let leverage =
-                self.leverage_for(account, &r.coin, feed.meta_for_lookup(&r.coin).as_ref())?;
+                self.leverage_for(account, &r.coin, feed.registry_for_lookup(&r.coin).as_ref())?;
             let px = feed.mark_or(&r.coin, r.px);
             total = super::account::add(
                 total,
@@ -1357,7 +1356,7 @@ impl Sim {
         close: &LiquidationClose<'_>,
     ) -> Result<Fill> {
         let coin = close.coin;
-        let meta = feed.meta_for_lookup(coin);
+        let meta = feed.registry_for_lookup(coin);
         let direction = self
             .account(address)?
             .and_then(|a| {
@@ -1493,7 +1492,7 @@ impl Sim {
     #[allow(clippy::too_many_lines)] // one placement: validate, take, charge, credit
     fn order_with_builder(&self, feed: &MarketFeed, placer: Placer, req: &Order) -> Result<Fill> {
         let address = placer.address;
-        let meta = feed.meta_for_lookup(&req.coin);
+        let meta = feed.registry_for_lookup(&req.coin);
         let resting = self.resting_orders(None)?;
         // The plan's rule: resting orders are re-margined at match time (the
         // oracle moves after placement). A maker whose account cannot carry
@@ -1558,7 +1557,7 @@ impl Sim {
         feed: &MarketFeed,
         req: &Order,
         legs: &[Candidate],
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<Vec<Consumption>> {
         let mut consumed = Vec::new();
         for leg in legs {
@@ -1721,7 +1720,7 @@ impl Sim {
         address: Address,
         coin: &str,
         setting: super::account::LeverageSetting,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<()> {
         let super::account::LeverageSetting { mode, leverage } = setting;
         validate_leverage(coin, mode, leverage, meta)?;
@@ -1749,7 +1748,7 @@ impl Sim {
     fn tier_limit_refusal(
         &self,
         feed: &MarketFeed,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
         address: Address,
         req: &Order,
     ) -> Result<Option<&'static str>> {
@@ -1758,10 +1757,9 @@ impl Sim {
         };
         let leverage = self.leverage_for(address, &req.coin, meta)?;
         let bound = table
-            .margin_tiers
             .iter()
-            .filter(|t| t.max_leverage < leverage)
-            .map(|t| t.lower_bound)
+            .filter(|(_, max_leverage)| *max_leverage < leverage)
+            .map(|(lower_bound, _)| *lower_bound)
             .min();
         let Some(bound) = bound else {
             return Ok(None);
@@ -2151,7 +2149,7 @@ impl Sim {
         feed: &MarketFeed,
         address: Address,
         facts: &super::account::FillFacts,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<super::ledger::FillEffect> {
         let coin = facts.coin.clone();
         // The venue settles funding at the trade: accrue to now on the
@@ -2194,7 +2192,7 @@ impl Sim {
         &self,
         address: Address,
         coin: &str,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<u32> {
         Ok(self.leverage_setting_for(address, coin, meta)?.leverage)
     }
@@ -2206,7 +2204,7 @@ impl Sim {
         &self,
         address: Address,
         coin: &str,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<super::account::LeverageSetting> {
         let state = self.state.lock()?;
         let account = state.accounts.get(&address);
@@ -2225,7 +2223,7 @@ impl Sim {
         drop(state);
         let meta = meta.ok_or(crate::error::Error::Warming)?;
         let asset = meta
-            .asset(coin)
+            .instrument(coin)
             .ok_or_else(|| crate::error::Error::NotFound {
                 what: format!("asset `{coin}` in the live meta (leverage)"),
             })?;
@@ -2331,7 +2329,7 @@ fn cap_reduce_only(req: &Order, position_szi: Option<Decimal>) -> Option<Order> 
 /// limit (an `Ioc`; a resting tif takes the rest path instead).
 fn walk_served_book(
     feed: &MarketFeed,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
     req: &Order,
     resting: &[RestingOrder],
     position_szi: Option<Decimal>,
@@ -2931,11 +2929,11 @@ mod tests {
         );
         let (sim, a) = funded_sim(&feed, "1000");
         assert_eq!(
-            sim.leverage_for(a, "ETH", feed.meta().as_ref()).unwrap(),
+            sim.leverage_for(a, "ETH", feed.registry_of("").as_ref()).unwrap(),
             10
         );
         let err = sim
-            .leverage_for(a, "NOPE", feed.meta().as_ref())
+            .leverage_for(a, "NOPE", feed.registry_of("").as_ref())
             .unwrap_err();
         assert!(matches!(err, Error::NotFound { .. }), "{err}");
         let err = sim.leverage_for(a, "ETH", None).unwrap_err();
@@ -4110,7 +4108,7 @@ mod tests {
         let feed = feed_with_book(book("ETH", &[("100", "5")], &[("101", "5")]), meta);
         let (sim, a) = funded_sim(&feed, "1000");
         let setting = |mode, leverage| crate::sim::account::LeverageSetting { mode, leverage };
-        let meta = feed.meta();
+        let meta = feed.registry_of("");
         let err = sim
             .set_leverage(
                 a,
@@ -4239,7 +4237,7 @@ mod tests {
                 mode: crate::wire::LeverageType::Cross,
                 leverage: 40,
             },
-            feed.meta().as_ref(),
+            feed.registry_of("").as_ref(),
         )
         .unwrap();
         // 2M ETH at $100 = $200M > the 40× tier's $150M bound (and inside the
@@ -4586,7 +4584,8 @@ mod tests {
         meta.universe[1].deployer_fee_scale = Some("1.0".into());
         meta.universe[1].growth_mode = Some("enabled".into());
         meta.universe[2].deployer_fee_scale = Some("0.5".into());
-        let m = Some(&meta);
+        let registry = crate::instruments::registry(&meta);
+        let m = Some(&registry);
         assert_eq!(
             dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:X"),
             dec("2")
@@ -5001,7 +5000,8 @@ mod tests {
         let mut meta = meta_of(&[("BIG", 40), ("SMALL", 5), ("ISO", 10)]);
         meta.universe[2].margin_mode = Some(MarginMode::NoCross);
         meta.universe[2].only_isolated = Some(true);
-        let d = |c: &str| default_leverage(c, &meta);
+        let registry = crate::instruments::registry(&meta);
+        let d = |c: &str| default_leverage(c, &registry);
         assert_eq!(
             (d("BIG").mode, d("BIG").leverage),
             (LeverageType::Cross, 20)
@@ -5029,7 +5029,7 @@ mod tests {
                 mode: LeverageType::Isolated,
                 leverage: 5,
             },
-            feed.meta().as_ref(),
+            feed.registry_of("").as_ref(),
         )
         .unwrap();
         sim.place(&feed, a, &ioc(Side::Buy, "2")).unwrap();

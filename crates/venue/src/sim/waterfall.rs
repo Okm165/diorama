@@ -15,6 +15,7 @@
 //! venue's boundary: the ADL's opposite side is the sim's accounts, not the
 //! real venue's whole book — an empty ranking leaves the position for the
 //! next tick (named in the log).
+use diorama_market::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
 use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::order::{CancelSpeed, LiquidationClose};
@@ -548,7 +549,7 @@ impl Sim {
             if !pass.owns(leg, coin, p) {
                 continue;
             }
-            let meta = pass.feed.meta_for_lookup(coin);
+            let meta = pass.feed.registry_for_lookup(coin);
             if matches!(
                 self.adl_coin(pass, coin, p, meta.as_ref())?,
                 AdlOutcome::Acted
@@ -569,7 +570,7 @@ impl Sim {
         pass: &Pass<'_>,
         coin: &str,
         p: &account::Position,
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<AdlOutcome> {
         let Some(prev_mark) = self.with_state(|state| Ok(state.prev_marks.get(coin).copied()))?
         else {
@@ -626,7 +627,7 @@ impl Sim {
         feed: &MarketFeed,
         parties: (Address, Address),
         fills: (&account::FillFacts, &account::FillFacts),
-        meta: Option<&crate::wire::Meta>,
+        meta: Option<&Registry>,
     ) -> Result<()> {
         let (address, other) = parties;
         let (own, theirs) = fills;
@@ -835,7 +836,7 @@ fn vault_take_coin(
         fee: Decimal::ZERO,
         builder: None,
     };
-    let vault_effect = match account::apply_fill(vault, &facts, feed.meta_for_lookup(coin).as_ref())
+    let vault_effect = match account::apply_fill(vault, &facts, feed.registry_for_lookup(coin).as_ref())
     {
         // The takeover carries the liquidated position's own label (measured
         // live on the liquidator's fills), not an `Open`.
@@ -1503,7 +1504,7 @@ mod tests {
                 Decimal::from(100),
                 10,
             );
-            crate::sim::account::apply_fill(acc, &facts, feed.meta().as_ref())
+            crate::sim::account::apply_fill(acc, &facts, feed.registry_of("").as_ref())
         })
         .unwrap();
         let acc = sim.account(a).unwrap().unwrap();

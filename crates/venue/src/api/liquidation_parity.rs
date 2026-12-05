@@ -14,16 +14,17 @@
 //! the unified cases below feed as the equity.
 use crate::sim::account::{solve_liquidation_px, Direction, LiquidationLeg, Margining};
 use crate::wire::{AssetInfo, MarginTable, MarginTier, Meta};
+use diorama_market::instrument::Registry;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 const REAL: &str = include_str!("fixtures/real_liquidation.json");
 
 /// The captured meta read through Hyperliquid's margin schedule.
-fn margining(meta: &Meta) -> Margining<'_> {
+fn margining(registry: &Registry) -> Margining<'_> {
     Margining {
         schedule: &crate::hyperliquid::MARGIN,
-        meta: Some(meta),
+        meta: Some(registry),
     }
 }
 
@@ -86,7 +87,7 @@ fn close(sim: Decimal, real: Decimal, tolerance: &str) -> bool {
 /// count of priced positions and of `null` ones.
 #[allow(clippy::too_many_lines)] // one captured case: maintenance, then every position
 fn replay(case: &Value, equity: Decimal, tolerance: &str) -> (usize, usize) {
-    let meta = meta_of(case);
+    let meta = crate::instruments::registry(&meta_of(case));
     let positions: Vec<&Value> = case["state"]["assetPositions"]
         .as_array()
         .unwrap()
@@ -238,6 +239,7 @@ fn the_maintenance_deduction_keeps_the_requirement_continuous() {
             ],
         },
     )];
+    let meta = crate::instruments::registry(&meta);
     let at = |n: i64| margining(&meta).maintenance("X", Decimal::from(n)).unwrap();
     // 1/20 below the bound, 1/10 above it, minus 20M * (1/10 - 1/20) = 1M.
     assert_eq!(at(20_000_000), Decimal::from(1_000_000));

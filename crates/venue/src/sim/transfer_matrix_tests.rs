@@ -1367,7 +1367,7 @@ fn order_lane_unified_books_close_the_pool_identity() {
             mode: LeverageType::Isolated,
             leverage: 3,
         },
-        feed.meta_for_lookup("ETH").as_ref(),
+        feed.registry_for_lookup("ETH").as_ref(),
     )
     .unwrap();
     let sell = |coin: &str| Order {

@@ -627,7 +627,8 @@ impl Meta {
     }
 
     /// The asset's margin table: the table id resolved through the meta's
-    /// tables (the margin checks' shared lookup).
+    /// tables (the engine reads it through `crate::instruments`).
+    #[cfg(test)]
     pub(crate) fn margin_table(&self, coin: &str) -> Option<&MarginTable> {
         let id = self.asset(coin)?.margin_table_id?;
         self.margin_tables

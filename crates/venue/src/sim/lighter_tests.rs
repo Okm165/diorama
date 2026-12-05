@@ -131,7 +131,7 @@ impl Venue {
             mode: LeverageType::Cross,
             leverage: 50,
         };
-        let meta = self.feed.meta_for_lookup("ETH");
+        let meta = self.feed.registry_for_lookup("ETH");
         self.sim
             .set_leverage(TRADER, "ETH", setting, meta.as_ref())
             .unwrap();

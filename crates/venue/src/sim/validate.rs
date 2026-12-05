@@ -3,6 +3,7 @@
 //! and the trigger side — the refusals every door answers with (the walk, the
 //! resting paths, `/exchange`, the CoreWriter). Exercised through the lane's
 //! tests (order.rs).
+use diorama_market::instrument::Registry;
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
 use crate::error::{Error, Result};
 use crate::feed::{BookAge, MarketFeed};
@@ -15,7 +16,7 @@ use rust_decimal::Decimal;
 /// exception reads it: a reduce-only order that closes the position is exempt.
 pub(crate) fn validate_order(
     feed: &MarketFeed,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
     req: &Order,
     position_szi: Option<Decimal>,
 ) -> Result<()> {
@@ -26,7 +27,7 @@ pub(crate) fn validate_order(
     // retries. A *configured* market with no served data keeps the warming
     // shape: the two faults stay distinct, like the l2Book read's 200-null.
     if let Some(meta) = meta {
-        if meta.asset(&req.coin).is_none() {
+        if meta.instrument(&req.coin).is_none() {
             return Err(Error::NotFound {
                 what: format!("coin `{}` is not in the venue's meta", req.coin),
             });
@@ -45,9 +46,8 @@ pub(crate) fn validate_order(
     // orders will be accepted." (The settlement itself is the sim's
     // `settle_delisted` pass.)
     if meta
-        .and_then(|m| m.asset(&req.coin))
-        .and_then(|a| a.is_delisted)
-        .unwrap_or(false)
+        .and_then(|m| m.instrument(&req.coin))
+        .is_some_and(|a| a.delisted)
     {
         return Err(Error::bad_request(
             "After settlement, no new orders will be accepted.",
@@ -99,10 +99,10 @@ pub(crate) fn validate_price_band(feed: &MarketFeed, req: &Order) -> Result<()> 
 /// probe pins theirs (docs/INTEGRATION.md).
 pub(crate) fn validate_order_value(
     feed: &MarketFeed,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
     req: &Order,
 ) -> Result<()> {
-    let Some(asset) = meta.and_then(|m| m.asset(&req.coin)) else {
+    let Some(asset) = meta.and_then(|m| m.instrument(&req.coin)) else {
         return Ok(());
     };
     let market_cap = match asset.max_leverage {
@@ -142,8 +142,8 @@ pub(crate) const SPOT_MAX_DECIMALS: u32 = 8;
 /// The venue's tick/lot rules (the venue's docs): a size carries at most
 /// the asset's `szDecimals` decimals; a price at most 5 significant figures
 /// and at most `6 − szDecimals` decimals (an integer price is always valid).
-pub(crate) fn validate_tick_lot(meta: Option<&crate::wire::Meta>, req: &Order) -> Result<()> {
-    let Some(asset) = meta.and_then(|m| m.asset(&req.coin)) else {
+pub(crate) fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
+    let Some(asset) = meta.and_then(|m| m.instrument(&req.coin)) else {
         return Ok(());
     };
     let sz_dec = u32::from(asset.sz_decimals);

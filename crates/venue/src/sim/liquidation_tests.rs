@@ -130,7 +130,7 @@ impl Rig {
     /// Open a cross position at `leverage` through the order lane.
     fn open(&self, who: Address, coin: &str, order: (bool, &str, u32)) {
         let (is_buy, size, leverage) = order;
-        let meta = self.feed.meta_for_lookup(coin);
+        let meta = self.feed.registry_for_lookup(coin);
         self.sim
             .set_leverage(
                 who,
@@ -159,7 +159,7 @@ impl Rig {
     /// Switch an open position to isolated margin (the position parks its
     /// initial margin).
     fn isolate(&self, who: Address, coin: &str, leverage: u32) {
-        let meta = self.feed.meta_for_lookup(coin);
+        let meta = self.feed.registry_for_lookup(coin);
         self.sim
             .set_leverage(
                 who,

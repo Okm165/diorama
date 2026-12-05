@@ -1474,7 +1474,7 @@ pub(crate) fn active_asset_data(
     // own, else the account's last setting, else the venue's default (measured
     // on real accounts with no position: cross at min(max, 20), isolated with
     // `rawUsd: "0.0"` on an isolated-only market).
-    let meta = state.feed.meta_for_lookup(coin);
+    let meta = state.feed.registry_for_lookup(coin);
     let setting = state.sim.leverage_setting_for(user, coin, meta.as_ref())?;
     let raw_usd = (setting.mode == LeverageType::Isolated).then(|| {
         // The row's figure: the isolated equity less the signed position value.

@@ -5,6 +5,7 @@
 //! state persists when something moved. The passes are exercised through the
 //! lanes they act on (their tests live with the lanes: order.rs, waterfall.rs,
 //! account.rs).
+use diorama_market::instrument::Registry;
 use super::account::{self, Liquidation};
 use super::funding;
 use super::ledger::{FillRecord, Liquidity};
@@ -32,7 +33,7 @@ impl Sim {
             };
             // The meta lists every delisted coin of its dex; the lookup only
             // fails if the registry changed under us (skip the coin).
-            let Some(meta) = feed.meta_for_coin(&coin) else {
+            let Some(meta) = feed.registry_for_coin(&coin) else {
                 continue;
             };
             if !self.has_market_state(&coin)? {
@@ -79,7 +80,7 @@ impl Sim {
         feed: &MarketFeed,
         coin: &str,
         oracle: Decimal,
-        meta: &crate::wire::Meta,
+        meta: &Registry,
     ) -> Result<()> {
         for address in self.account_addresses()? {
             let Some(account) = self.account(address)? else {
@@ -131,7 +132,7 @@ impl Sim {
     /// without ever calling `advance` (funding steps at the hour). A warming
     /// market plane (no meta yet) is a no-op, not a fault storm.
     pub fn evaluate(&self, feed: &MarketFeed) -> Result<Vec<Liquidation>> {
-        if feed.meta().is_none() {
+        if feed.registry_of("").is_none() {
             return Ok(Vec::new());
         }
         let now = crate::now_ms();
@@ -438,7 +439,7 @@ impl Sim {
         take: Decimal,
         feed: &MarketFeed,
     ) -> Result<()> {
-        let meta = feed.meta_for_lookup(&r.coin);
+        let meta = feed.registry_for_lookup(&r.coin);
         let setting = self.leverage_setting_for(r.account, &r.coin, meta.as_ref())?;
         let notional = crate::sim::account::mul(take, r.px, "maker notional")?;
         let facts = crate::sim::account::FillFacts {

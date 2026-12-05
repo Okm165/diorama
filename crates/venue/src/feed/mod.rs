@@ -31,6 +31,7 @@ pub(crate) mod ws;
 
 use crate::error::Result;
 use crate::wire::{AllMids, AssetCtx, InfoRequest, L2Book, Meta, PerpDex};
+use diorama_market::instrument::Registry;
 use budget::Budget;
 use dex::{dex_of_coin, DexRegistry, PerpDexInfo};
 use hold::{Hold, JournalEntry, Posture, Scope, JOURNAL_LEN};
@@ -229,6 +230,9 @@ struct Cache {
     /// An absent dex = the market plane has not answered for it yet: the order
     /// lane refuses rather than treating an unknown cap set as "no caps".
     pub(crate) oi_caps: BTreeMap<String, Vec<String>>,
+    /// Each dex's meta read as the market core's instruments (`""` = the
+    /// default dex), rebuilt whenever its meta lands.
+    registries: BTreeMap<String, Registry>,
 }
 
 impl Cache {
@@ -294,6 +298,8 @@ impl Cache {
     /// Store one dex's meta (`""` = the default dex) and refresh the derived
     /// views it feeds.
     fn put_dex_meta(&mut self, dex: String, meta: Meta, now_ms: u64) {
+        self.registries
+            .insert(dex.clone(), crate::instruments::registry(&meta));
         if dex.is_empty() {
             self.meta = Some(meta);
         } else {
@@ -1404,6 +1410,30 @@ impl MarketFeed {
     /// One dex's meta (`""` = the default dex). `None` = the dex is unknown
     /// or has not landed: a named refusal, never a silent fallback to the
     /// default dex's universe.
+    /// One dex's instruments (`""` = the default dex): the registry the
+    /// engine margins against. `None` = the dex's meta has not landed.
+    pub(crate) fn registry_of(&self, dex: &str) -> Option<Registry> {
+        self.read().registries.get(dex).cloned()
+    }
+
+    /// The registry a per-coin lookup (margin tiers, leverage bounds, tick/lot,
+    /// delisting) resolves `coin` against: its dex's meta whether or not the
+    /// dex lists the coin (so an unknown coin of a known dex reads as
+    /// not-found, never as a warming plane), the default dex's meta when the
+    /// coin's dex is not cached (an unknown prefix is not-found there too).
+    /// `None` only while no meta has landed.
+    pub(crate) fn registry_for_lookup(&self, coin: &str) -> Option<Registry> {
+        self.registry_of(dex_of_coin(coin))
+            .or_else(|| self.registry_of(""))
+    }
+
+    /// The registry of `coin`'s dex when it lists the coin (see
+    /// [`Self::meta_for_coin`]).
+    pub(crate) fn registry_for_coin(&self, coin: &str) -> Option<Registry> {
+        self.registry_of(dex_of_coin(coin))
+            .filter(|registry| registry.instrument(coin).is_some())
+    }
+
     pub(crate) fn meta_of(&self, dex: &str) -> Option<Meta> {
         if dex.is_empty() {
             return self.meta();
@@ -1496,15 +1526,6 @@ impl MarketFeed {
             .filter(|meta| meta.asset(coin).is_some())
     }
 
-    /// The meta a per-coin lookup (margin tiers, leverage bounds, tick/lot,
-    /// delisting) resolves `coin` against: its dex's meta whether or not the
-    /// dex lists the coin (so an unknown coin of a known dex reads as
-    /// not-found, never as a warming plane), the default dex's meta when the
-    /// coin's dex is not cached (an unknown prefix is not-found there too).
-    /// `None` only while no meta has landed.
-    pub(crate) fn meta_for_lookup(&self, coin: &str) -> Option<Meta> {
-        self.meta_of(dex_of_coin(coin)).or_else(|| self.meta())
-    }
 
     /// The collateral token a dex margins against (`0` = USDC). A dex that
     /// has not landed reads as USDC: the same reading the default dex has.

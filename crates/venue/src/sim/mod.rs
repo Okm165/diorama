@@ -587,7 +587,7 @@ impl Sim {
         let now = crate::now_ms();
         let clock = self.clock(now)?;
         let dex = deal.dex.as_deref().unwrap_or("");
-        if !dex.is_empty() && feed.meta_of(dex).is_none() {
+        if !dex.is_empty() && feed.registry_of(dex).is_none() {
             return Err(Error::bad_request(format!(
                 "perp dex `{dex}` is not in the venue's dex registry"
             )));
@@ -1053,7 +1053,7 @@ impl Sim {
         ntli: i64,
         feed: &MarketFeed,
     ) -> Result<()> {
-        let meta = feed.meta_for_coin(coin);
+        let meta = feed.registry_for_coin(coin);
         let dex = crate::feed::dex::dex_of_coin(coin);
         let delta = Decimal::from(ntli) / Decimal::from(1_000_000);
         if delta < Decimal::ZERO && account::strict_isolated(coin, meta.as_ref()) {

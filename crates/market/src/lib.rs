@@ -7,6 +7,8 @@
 //!
 //! - [`rules`]: a venue's rules as closed data — its margin schedule, the
 //!   floor a transfer must leave, its liquidation ladder, its fees;
+//! - [`instrument`]: what the engine knows about one market, and a
+//!   collateral scope's listing of them;
 //! - [`margin`]: maintenance tiers, the requirement of a notional, the
 //!   liquidation price of a leg, the zero price of a liquidation close;
 //! - [`money`]: checked arithmetic, every fault named;
@@ -20,6 +22,7 @@
 //! moves that bring the rest of the engine here.
 pub mod error;
 pub mod hold;
+pub mod instrument;
 pub mod margin;
 pub mod money;
 pub mod rules;
@@ -67,5 +70,6 @@ mod design_assertions {
         is_normal::<crate::side::Side>();
         is_normal::<crate::hold::Hold>();
         is_normal::<crate::hold::JournalEntry>();
+        is_normal::<crate::instrument::Registry>();
     }
 }

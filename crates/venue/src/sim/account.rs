@@ -13,6 +13,7 @@
 //! ```
 //!
 //! (verified exact on the live sample, `wire::tests::live_sample_identity_holds`).
+use diorama_market::instrument::Registry;
 use super::ledger::{shared, FillEffect, UserFill, UserFunding};
 use super::rules::{MarginSchedule, Rules, TransferRule};
 use super::seed::AccountSeed;
@@ -1102,7 +1103,7 @@ pub(crate) fn view(
     rules: &Rules,
     dex: &str,
 ) -> Result<AccountView> {
-    let meta = feed.meta_of(dex);
+    let meta = feed.registry_of(dex);
     let margining = Margining {
         schedule: &rules.margin,
         meta: meta.as_ref(),
@@ -1738,7 +1739,7 @@ pub(crate) fn perp_transfer_bound(
 #[derive(Clone, Copy)]
 pub(crate) struct Margining<'a> {
     pub schedule: &'a MarginSchedule,
-    pub meta: Option<&'a crate::wire::Meta>,
+    pub meta: Option<&'a Registry>,
 }
 
 impl Margining<'_> {
@@ -1750,19 +1751,12 @@ impl Margining<'_> {
     pub(crate) fn tiers(self, coin: &str) -> Result<Vec<MaintenanceTier>> {
         let meta = self.meta.ok_or(crate::error::Error::Warming)?;
         let asset = meta
-            .asset(coin)
+            .instrument(coin)
             .ok_or_else(|| crate::error::Error::NotFound {
                 what: format!("asset `{coin}` in the live meta (maintenance rate)"),
             })?;
-        let mut leverages: Vec<(Decimal, u32)> = meta
-            .margin_table(coin)
-            .map(|t| {
-                t.margin_tiers
-                    .iter()
-                    .map(|tier| (tier.lower_bound, tier.max_leverage))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut leverages: Vec<(Decimal, u32)> =
+            meta.margin_table(coin).map(<[_]>::to_vec).unwrap_or_default();
         leverages.sort_by_key(|(lower_bound, _)| *lower_bound);
         // A table that does not start at zero (or no table) leaves the bottom
         // of the range to the asset's own max leverage.
@@ -1793,39 +1787,25 @@ impl Margining<'_> {
 /// removed by hand, and it is released proportionally as the position is
 /// closed. The flag is the live meta's (`onlyIsolated`); a warming meta or an
 /// unknown coin reads false.
-pub(crate) fn strict_isolated(coin: &str, meta: Option<&crate::wire::Meta>) -> bool {
-    let Some(a) = meta.and_then(|m| m.asset(coin)) else {
-        return false;
-    };
-    match a.margin_mode {
-        Some(crate::wire::MarginMode::StrictIsolated) => true,
-        // The deprecated alias, only when the live field is absent (docs:
-        // `onlyIsolated` "means either strictIsolated or noCross").
-        None => a.only_isolated.unwrap_or(false),
-        Some(_) => false,
-    }
+pub(crate) fn strict_isolated(coin: &str, meta: Option<&Registry>) -> bool {
+    meta.and_then(|m| m.instrument(coin))
+        .is_some_and(|a| a.isolation.strict())
 }
 
 /// Only isolated margin is allowed for the asset: the deprecated
 /// `onlyIsolated` flag or a live `strictIsolated`/`noCross` mode (docs:
 /// "noCross" "does not allow cross margin").
-pub(crate) fn isolated_only(coin: &str, meta: Option<&crate::wire::Meta>) -> bool {
-    let Some(a) = meta.and_then(|m| m.asset(coin)) else {
-        return false;
-    };
-    a.only_isolated.unwrap_or(false)
-        || matches!(
-            a.margin_mode,
-            Some(crate::wire::MarginMode::StrictIsolated | crate::wire::MarginMode::NoCross)
-        )
+pub(crate) fn isolated_only(coin: &str, meta: Option<&Registry>) -> bool {
+    meta.and_then(|m| m.instrument(coin))
+        .is_some_and(|a| a.isolation.isolated_only())
 }
 
 /// The coin's live max leverage — `None` when the live meta does not carry
 /// the coin (a seeded position in a coin no dex lists: the feed is
 /// warming). Callers pick their own bounded fallback; a fabricated default
 /// here would be a silent lie about a margin bound.
-pub(crate) fn max_leverage(coin: &str, meta: Option<&crate::wire::Meta>) -> Option<u32> {
-    meta.and_then(|m| m.asset(coin)).map(|a| a.max_leverage)
+pub(crate) fn max_leverage(coin: &str, meta: Option<&Registry>) -> Option<u32> {
+    meta.and_then(|m| m.instrument(coin)).map(|a| a.max_leverage)
 }
 
 /// An isolated position's liquidation price: its own margin plus its own pnl
@@ -1931,7 +1911,7 @@ impl FillFacts {
 pub(crate) fn apply_fill(
     account: &mut Account,
     fill: &FillFacts,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
 ) -> Result<FillEffect> {
     let signed = fill.size * fill.side.sign();
     let old = account
@@ -2009,7 +1989,7 @@ fn release_isolated_margin(
     coin: &str,
     old: Decimal,
     closed: Decimal,
-    meta: Option<&crate::wire::Meta>,
+    meta: Option<&Registry>,
 ) -> Result<()> {
     let Some(position) = account.positions.get_mut(coin) else {
         return Ok(());
@@ -2909,7 +2889,7 @@ pub(crate) mod tests {
         let meta = meta_with("ETH", 10);
         let err = Margining {
             schedule: &crate::hyperliquid::MARGIN,
-            meta: Some(&meta),
+            meta: Some(&crate::instruments::registry(&meta)),
         }
         .tiers("BTC")
         .unwrap_err();
@@ -2917,7 +2897,7 @@ pub(crate) mod tests {
         let zero = meta_with("BTC", 0);
         let err = Margining {
             schedule: &crate::hyperliquid::MARGIN,
-            meta: Some(&zero),
+            meta: Some(&crate::instruments::registry(&zero)),
         }
         .tiers("BTC")
         .unwrap_err();
@@ -2926,7 +2906,7 @@ pub(crate) mod tests {
         assert_eq!(
             Margining {
                 schedule: &crate::hyperliquid::MARGIN,
-                meta: Some(&meta)
+                meta: Some(&crate::instruments::registry(&meta))
             }
             .tiers("BTC")
             .unwrap()[0]
