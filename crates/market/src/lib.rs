@@ -17,6 +17,8 @@
 //!   engine's own orders took;
 //! - [`plane`]: one venue's price plane — the followed values with the
 //!   scenario's owned values on top;
+//! - [`market`]: a venue's market as the engine reads it (its plane and its
+//!   listing), implemented by each venue's adapter;
 //! - [`hold`]: a held price's provenance in the price plane;
 //! - [`id`]: an account's identity, whatever key its venue uses;
 //! - [`scope`]: a collateral scope (one clearinghouse of an account).
@@ -32,6 +34,7 @@ pub mod hold;
 pub mod id;
 pub mod instrument;
 pub mod margin;
+pub mod market;
 pub mod money;
 pub mod plane;
 pub mod rules;

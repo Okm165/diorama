@@ -24,7 +24,7 @@ use super::rules::{Action, BookClose, ClosePrice, Idle, Partial};
 use super::{Account, Sim};
 use crate::error::Result;
 use diorama_market::scope::scope_of;
-use crate::feed::MarketFeed;
+use diorama_market::market::Market;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
 
@@ -55,7 +55,7 @@ impl Sim {
     /// negative account value goes to ADL — the opposite side, ranked by
     /// `(mark/entry)·(notional/account_value)` at the previous mark, is
     /// closed against the underwater account.
-    pub fn check_all(&self, feed: &MarketFeed, now_ms: u64) -> Result<Vec<Liquidation>> {
+    pub fn check_all(&self, feed: &dyn Market, now_ms: u64) -> Result<Vec<Liquidation>> {
         // The maintenance is tiered from the live meta; with none (the feed
         // still warming) the requirement reads zero and no liquidation fires —
         // the pass fails open, never liquidating on an unknown requirement.
@@ -77,7 +77,7 @@ impl Sim {
     /// in its ledger), a deal or a send into a unified account's perp wallet.
     /// A control-owned account is a scenario input and keeps the shape its
     /// patch gave it, as in [`Self::check_account`].
-    fn settle_unified_accounts(&self, feed: &MarketFeed) -> Result<()> {
+    fn settle_unified_accounts(&self, feed: &dyn Market) -> Result<()> {
         let moved = self.with_state(|st| {
             let mut moved = false;
             for account in st.accounts.values_mut() {
@@ -123,7 +123,7 @@ impl Sim {
     /// acted-on coins aggregated.
     fn check_account(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         account: &Account,
         now_ms: u64,
@@ -180,7 +180,7 @@ impl Sim {
     /// equity (the unified fold) at the check.
     fn check_dex(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         target: (AccountId, &str),
         account: &Account,
         now_ms: u64,
@@ -624,7 +624,7 @@ impl Sim {
     /// as one close.
     fn adl_close_pair(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         parties: (AccountId, AccountId),
         fills: (&account::FillFacts, &account::FillFacts),
         meta: Option<&Registry>,
@@ -664,7 +664,7 @@ impl Sim {
     /// at the previous mark, descending (docs).
     fn adl_ranking(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         target: AdlTarget<'_>,
     ) -> Result<Vec<(Decimal, AccountId, Decimal, Decimal)>> {
@@ -807,7 +807,7 @@ fn vault_take_coin(
     vault: &mut Account,
     me: &mut Account,
     target: (AccountId, &str),
-    feed: &MarketFeed,
+    feed: &dyn Market,
     stamp: (&mut u64, u64),
 ) -> Option<Decimal> {
     let (address, coin) = target;
@@ -918,7 +918,7 @@ struct AdlTarget<'a> {
 /// One account's walk through the waterfall: the snapshot the check reads,
 /// the wall clock the cooldown compares and the feed every step prices from.
 struct Pass<'a> {
-    feed: &'a MarketFeed,
+    feed: &'a dyn Market,
     address: AccountId,
     /// The dex whose clearinghouse this pass walks (`""` = the default dex).
     dex: &'a str,
@@ -998,6 +998,7 @@ pub(super) fn attempt_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::MarketFeed;
     use alloy_primitives::Address;
     use crate::hyperliquid::BACKSTOP;
 

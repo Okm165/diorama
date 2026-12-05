@@ -121,6 +121,11 @@ pub enum Error {
     /// meta does not carry): named, 404 at the API.
     #[error("not found: {what}")]
     NotFound { what: String },
+
+    /// A fault the venue's own adapter reported through the market core
+    /// (its store, its source).
+    #[error("{reason}")]
+    MarketFault { reason: String },
 }
 
 /// The market core's faults, one to one onto this taxonomy's own variants:
@@ -133,6 +138,7 @@ impl From<diorama_market::Error> for Error {
             diorama_market::Error::DivideByZero { what } => Self::DivideByZero { what },
             diorama_market::Error::NotConfigured { what } => Self::NotConfigured { what },
             diorama_market::Error::NotFound { what } => Self::NotFound { what },
+            diorama_market::Error::Venue { reason } => Self::MarketFault { reason },
         }
     }
 }

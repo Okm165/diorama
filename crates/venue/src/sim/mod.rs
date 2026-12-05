@@ -55,7 +55,7 @@ pub(crate) mod waterfall;
 use diorama_market::id::AccountId;
 use diorama_market::scope::Scope;
 use crate::error::{Error, Result};
-use crate::feed::MarketFeed;
+use diorama_market::market::Market;
 use account::{Account, Accounts, Liquidation};
 use alloy_primitives::Address;
 use diorama_devnet::store;
@@ -556,7 +556,7 @@ impl Sim {
     fn with_account_now<T>(
         &self,
         address: impl Into<AccountId>,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         f: impl FnOnce(&mut Account) -> Result<T>,
     ) -> Result<T> {
         let address: AccountId = address.into();
@@ -593,7 +593,7 @@ impl Sim {
         Ok(out)
     }
 
-    pub(crate) fn deal(&self, feed: &MarketFeed, deal: &Deal) -> Result<Decimal> {
+    pub(crate) fn deal(&self, feed: &dyn Market, deal: &Deal) -> Result<Decimal> {
         let now = crate::now_ms();
         let clock = self.clock(now)?;
         let dex = deal.dex.as_deref().unwrap_or("");
@@ -773,7 +773,7 @@ impl Sim {
         &self,
         address: impl Into<AccountId>,
         transfer: &ClassTransfer<'_>,
-        feed: &MarketFeed,
+        feed: &dyn Market,
     ) -> Result<Applied> {
         let address: AccountId = address.into();
         let clock = self.clock(crate::now_ms())?;
@@ -964,7 +964,7 @@ impl Sim {
         &self,
         address: impl Into<AccountId>,
         mode: crate::wire::UserAbstraction,
-        feed: &MarketFeed,
+        feed: &dyn Market,
     ) -> Result<()> {
         let address: AccountId = address.into();
         account::refuse_unmodeled_mode(mode)?;
@@ -1026,7 +1026,7 @@ impl Sim {
     /// scenario's cadence behind the caller's back.
     pub(crate) fn advance(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         seconds: u64,
         blocks: u64,
     ) -> Result<AdvanceOutcome> {
@@ -1073,7 +1073,7 @@ impl Sim {
         address: impl Into<AccountId>,
         coin: &str,
         ntli: i64,
-        feed: &MarketFeed,
+        feed: &dyn Market,
     ) -> Result<()> {
         let address: AccountId = address.into();
         let meta = feed.registry_for_coin(coin);
@@ -1221,6 +1221,9 @@ fn stamp_funding_baseline(account: &mut Account, clock: u64) {
         }
     }
 }
+
+#[cfg(test)]
+use crate::feed::MarketFeed;
 
 /// Hyperliquid's rules: the tests' venue.
 #[cfg(test)]

@@ -11,7 +11,8 @@ use super::funding;
 use super::ledger::{FillRecord, Liquidity};
 use super::Sim;
 use crate::error::{Error, Result};
-use crate::feed::{MarketFeed, Prices};
+use crate::feed::Prices;
+use diorama_market::market::Market;
 use diorama_market::id::AccountId;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
@@ -26,7 +27,7 @@ impl Sim {
     ///
     /// Every dex's delisted coins settle (a builder dex's `xyz:TSLA` as much
     /// as the default dex's).
-    fn settle_delisted(&self, feed: &MarketFeed) -> Result<()> {
+    fn settle_delisted(&self, feed: &dyn Market) -> Result<()> {
         for coin in feed.delisted_coins() {
             let Some(oracle) = feed.oracle(&coin) else {
                 continue;
@@ -77,7 +78,7 @@ impl Sim {
     /// the served oracle (the docs' 1 h TWAP spot oracle, simplified).
     fn settle_market_positions(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         coin: &str,
         oracle: Decimal,
         meta: &Registry,
@@ -131,7 +132,7 @@ impl Sim {
     /// moved — so the consumer's set-and-read tests see live liquidation behavior
     /// without ever calling `advance` (funding steps at the hour). A warming
     /// market plane (no meta yet) is a no-op, not a fault storm.
-    pub fn evaluate(&self, feed: &MarketFeed) -> Result<Vec<Liquidation>> {
+    pub fn evaluate(&self, feed: &dyn Market) -> Result<Vec<Liquidation>> {
         if feed.registry_of("").is_none() {
             return Ok(Vec::new());
         }
@@ -149,7 +150,7 @@ impl Sim {
     /// armed triggers whose mark crossed execute, and resting orders the live
     /// book has crossed fill at their own price (they are the maker; the live
     /// levels they take are consumed — the impact lane).
-    pub(crate) fn run_resting(&self, feed: &MarketFeed, now_ms: u64) -> Result<()> {
+    pub(crate) fn run_resting(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
         self.fire_scheduled_cancels(now_ms)?;
         self.fire_triggers(feed)?;
         self.passive_fills(feed, now_ms)
@@ -196,7 +197,7 @@ impl Sim {
     /// (b) Triggers: fire when the mark crosses the trigger price; the
     /// trigger leaves the book first (a failed execution cancels it, as the
     /// venue's does — never a silent re-arm).
-    fn fire_triggers(&self, feed: &MarketFeed) -> Result<()> {
+    fn fire_triggers(&self, feed: &dyn Market) -> Result<()> {
         for r in self.resting_orders(None)? {
             let Some(t) = r.trigger else { continue };
             let Some(Prices { mark, .. }) = feed.required_prices(&r.coin) else {
@@ -251,7 +252,7 @@ impl Sim {
     /// the fill. With the maker's order displayed, that proxy double-counted
     /// (−2·take of displayed liquidity for one trade) and destroyed liquidity
     /// nobody took.
-    fn passive_fills(&self, feed: &MarketFeed, now_ms: u64) -> Result<()> {
+    fn passive_fills(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
         for r in self.resting_orders(None)? {
             if r.trigger.is_some() {
                 continue;
@@ -362,7 +363,7 @@ impl Sim {
         &self,
         r: &crate::sim::order::RestingOrder,
         take: Decimal,
-        feed: &MarketFeed,
+        feed: &dyn Market,
     ) -> Result<()> {
         let pair = feed.spot_pair(&r.coin).ok_or(Error::Warming)?;
         let base = feed.spot_token(pair.tokens[0]).ok_or(Error::Warming)?;
@@ -422,7 +423,7 @@ impl Sim {
     /// The passive path's re-margin check: probe the maker's post-fill
     /// account; on breach, cancel the resting order (the venue's
     /// `marginCanceled`) and report it so the caller skips the fill.
-    fn remargin_one(&self, feed: &MarketFeed, r: &crate::sim::order::RestingOrder) -> Result<()> {
+    fn remargin_one(&self, feed: &dyn Market, r: &crate::sim::order::RestingOrder) -> Result<()> {
         if self.remargin_ok(feed, r)? {
             return Ok(());
         }
@@ -437,7 +438,7 @@ impl Sim {
         &self,
         r: &crate::sim::order::RestingOrder,
         take: Decimal,
-        feed: &MarketFeed,
+        feed: &dyn Market,
     ) -> Result<()> {
         let meta = feed.registry_for_lookup(&r.coin);
         let setting = self.leverage_setting_for(r.account, &r.coin, meta.as_ref())?;
@@ -484,7 +485,7 @@ impl Sim {
     }
 
     /// Accrue funding for every account (the caller holds no lock).
-    pub(super) fn accrue_all(&self, feed: &MarketFeed, now_ms: u64) -> Result<()> {
+    pub(super) fn accrue_all(&self, feed: &dyn Market, now_ms: u64) -> Result<()> {
         let clock = self.clock(now_ms)?;
         let mut payments = 0u64;
         self.with_state(|state| {
@@ -503,7 +504,7 @@ impl Sim {
     }
 
     /// Record the marks the ADL step reads as "the previous mark".
-    pub(super) fn record_marks(&self, feed: &MarketFeed) -> Result<()> {
+    pub(super) fn record_marks(&self, feed: &dyn Market) -> Result<()> {
         self.with_state(|st| {
             // Every dex's coins: a builder dex's ADL close prices from the
             // same previous mark.

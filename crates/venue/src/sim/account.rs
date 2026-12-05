@@ -19,9 +19,10 @@ use super::rules::{MarginSchedule, Rules, TransferRule};
 use super::seed::AccountSeed;
 use crate::error::{Error, Result};
 use diorama_market::scope::scope_of;
-use crate::feed::{MarketFeed, Prices};
+use crate::feed::Prices;
+use diorama_market::market::Market;
 use crate::wire::{
-    decimal_nano, AssetCtx, AssetPosition, ClearinghouseState, CumFunding, Leverage, LeverageType,
+    decimal_nano, AssetPosition, ClearinghouseState, CumFunding, Leverage, LeverageType,
     MarginSummary, Position as WirePosition, PositionKind, SpotBalance, UserAbstraction,
 };
 use alloy_primitives::Address;
@@ -280,7 +281,7 @@ impl Account {
     /// account is under water, and that is the waterfall's to resolve, never a
     /// negative spot balance. A dex whose token the registry cannot name is left
     /// alone. Returns whether anything moved.
-    pub(crate) fn fold_ledgers_into_spot(&mut self, feed: &MarketFeed) -> Result<bool> {
+    pub(crate) fn fold_ledgers_into_spot(&mut self, feed: &dyn Market) -> Result<bool> {
         let mut any = false;
         let dexs: Vec<String> = self.perps.keys().map(|s| s.as_str().to_string()).collect();
         for dex in dexs {
@@ -335,9 +336,9 @@ impl Account {
     ///
     /// A resting order's reserve is never cut into, and a token the registry
     /// does not describe is left as it is. Returns whether a balance changed.
-    fn collateral_balance_to_wei(&mut self, feed: &MarketFeed) -> bool {
+    fn collateral_balance_to_wei(&mut self, feed: &dyn Market) -> bool {
         let mut tokens: Vec<u32> = feed
-            .dex_collateral_tokens()
+            .collateral_tokens()
             .into_iter()
             .map(|(_, token)| token)
             .collect();
@@ -372,7 +373,7 @@ impl Account {
     /// settlement: a unified account at its one balance
     /// ([`Self::settle_unified`]), any other at whole micro-dollars per dex
     /// ([`Self::perp_balances_to_micro`]). Returns whether anything changed.
-    pub(crate) fn settle(&mut self, feed: &MarketFeed) -> Result<bool> {
+    pub(crate) fn settle(&mut self, feed: &dyn Market) -> Result<bool> {
         if self.mode == UserAbstraction::UnifiedAccount {
             return self.settle_unified(feed);
         }
@@ -409,7 +410,7 @@ impl Account {
     /// the mode switch runs ([`Self::fold_ledgers_into_spot`]). A standard
     /// account's ledgers are its balances and stay where they are. Returns
     /// whether anything moved.
-    pub(crate) fn settle_unified(&mut self, feed: &MarketFeed) -> Result<bool> {
+    pub(crate) fn settle_unified(&mut self, feed: &dyn Market) -> Result<bool> {
         if self.mode != UserAbstraction::UnifiedAccount {
             return Ok(false);
         }
@@ -819,7 +820,7 @@ pub(crate) struct PositionFacts {
 }
 
 impl PositionFacts {
-    fn of(coin: &str, p: &Position, feed: &MarketFeed, margining: Margining<'_>) -> Result<Self> {
+    fn of(coin: &str, p: &Position, feed: &dyn Market, margining: Margining<'_>) -> Result<Self> {
         let Prices { mark, .. } =
             feed.required_prices(coin)
                 .ok_or_else(|| crate::error::Error::NoMarket {
@@ -1102,7 +1103,7 @@ fn withdrawable_of(
 /// crosses dexes.
 pub(crate) fn view(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
     dex: &str,
 ) -> Result<AccountView> {
@@ -1149,7 +1150,7 @@ pub(crate) fn view(
 /// the liquidation trigger are the same figure by construction.
 fn fill_cross_liquidation_px(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     dex: &str,
     v: &mut AccountView,
     margining: Margining<'_>,
@@ -1193,7 +1194,7 @@ fn fill_cross_liquidation_px(
 /// wall clock).
 pub(crate) fn clearinghouse(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
     dex: &str,
     time_ms: u64,
@@ -1212,7 +1213,7 @@ pub(crate) fn clearinghouse(
         || account
             .positions
             .keys()
-            .any(|coin| scope_of(coin) == dex && feed.market_is_owned(coin));
+            .any(|coin| scope_of(coin) == dex && feed.market_is_owned(coin, crate::now_ms()));
     Ok(ClearinghouseState {
         margin_summary: v.margin_summary,
         cross_margin_summary: v.cross_margin_summary,
@@ -1262,7 +1263,7 @@ pub(crate) fn identity_holds(state: &ClearinghouseState) -> bool {
 /// from the positions each read, so a seed round trip never stores it).
 pub(crate) fn served_hold(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     entry: &SpotEntry,
     token: u32,
 ) -> Result<Decimal> {
@@ -1278,7 +1279,7 @@ pub(crate) fn served_hold(
 /// the stored state.
 pub(crate) fn served_spot_balances(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
 ) -> Result<Vec<SpotBalance>> {
     let mut rows = spot_balances(account);
     for row in &mut rows {
@@ -1349,7 +1350,7 @@ pub(crate) const COLLATERAL_TOKEN: u32 = 0;
 /// is the whole tolerance.
 pub(crate) fn available_after_maintenance(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
 ) -> Result<Vec<(u32, Decimal)>> {
     pool_after_maintenance(account, feed, rules, decimal_nano::served)
@@ -1361,7 +1362,7 @@ pub(crate) fn available_after_maintenance(
 /// must not gain what a rounding adds.
 fn pool_after_maintenance(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
     term: fn(Decimal) -> Decimal,
 ) -> Result<Vec<(u32, Decimal)>> {
@@ -1397,7 +1398,7 @@ fn pool_after_maintenance(
     // debited it from the ledger) and ignored every unrealized pnl, so the
     // identity missed by `Σ isolated marginUsed + Σ cross uPnL` (measured
     // 2026-11-24: `0xc86c`'s isolated HYPE short, residual −3.647123333).
-    let mapped = feed.dex_collateral_tokens();
+    let mapped = feed.collateral_tokens();
     let position_dexs = account.position_dexs();
     let mut perp_free: BTreeMap<u32, Decimal> = BTreeMap::new();
     for dex in account.dexs_with_activity() {
@@ -1473,7 +1474,7 @@ fn spot_collateral(account: &Account, token: u32) -> Result<Decimal> {
 /// against `token`, except `except` (the dex under check).
 fn pooled_margin(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     token: u32,
     except: Option<&str>,
 ) -> Result<Decimal> {
@@ -1500,7 +1501,7 @@ fn pooled_margin(
 /// margins against the spot balance of its own `collateralToken`, and the
 /// balance is pooled across every dex sharing that token, so the margin the
 /// account's other dexes hold on the same token is not available to this one.
-fn unified_spot_available(account: &Account, feed: &MarketFeed, dex: &str) -> Result<Decimal> {
+fn unified_spot_available(account: &Account, feed: &dyn Market, dex: &str) -> Result<Decimal> {
     let token = feed.collateral_token_of(dex);
     sub(
         spot_collateral(account, token)?,
@@ -1514,7 +1515,7 @@ fn unified_spot_available(account: &Account, feed: &MarketFeed, dex: &str) -> Re
 /// `hold` rises with margin used). The served spot rows may read it per token;
 /// the order lane does not (it nets margin itself, see
 /// [`available_margin`]).
-pub(crate) fn unified_hold(account: &Account, feed: &MarketFeed, token: u32) -> Result<Decimal> {
+pub(crate) fn unified_hold(account: &Account, feed: &dyn Market, token: u32) -> Result<Decimal> {
     if account.mode != UserAbstraction::UnifiedAccount {
         return Ok(Decimal::ZERO);
     }
@@ -1548,7 +1549,7 @@ pub(crate) fn unified_hold(account: &Account, feed: &MarketFeed, token: u32) -> 
 /// in every shape.
 pub(crate) fn spot_funded_margin(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     token: u32,
     dex: &str,
 ) -> Result<Decimal> {
@@ -1574,7 +1575,7 @@ pub(crate) fn spot_funded_margin(
 /// per-dex shares.
 fn spot_margined_dexs(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     token: u32,
 ) -> std::collections::BTreeSet<String> {
     account
@@ -1613,7 +1614,7 @@ pub(crate) fn dex_margin(account: &Account, dex: &str) -> Result<(Decimal, Decim
 /// 0 (measured 2026-11-24: `0xc86c`'s isolated 3x HYPE short served hold `0.0`
 /// beside `marginUsed 3.647123333`); for a long it subtracted the notional and
 /// over-held a margin the ledger's cash already covered.
-fn spot_shortfall(account: &Account, feed: &MarketFeed, token: u32, dex: &str) -> Result<Decimal> {
+fn spot_shortfall(account: &Account, feed: &dyn Market, token: u32, dex: &str) -> Result<Decimal> {
     if feed.collateral_token_of(dex) != token {
         return Ok(Decimal::ZERO);
     }
@@ -1638,7 +1639,7 @@ fn spot_shortfall(account: &Account, feed: &MarketFeed, token: u32, dex: &str) -
 /// dex's token net of the margin the account's other dexes hold on that token.
 pub(crate) fn available_margin(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     dex: &str,
     view: &AccountView,
 ) -> Result<Decimal> {
@@ -1663,7 +1664,7 @@ pub(crate) fn available_margin(
 /// a spot-only unified account with a small perp position is not insolvent.
 pub(crate) fn unified_equity(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     dex: &str,
     view: &AccountView,
 ) -> Result<Decimal> {
@@ -1692,7 +1693,7 @@ pub(crate) fn unified_equity(
 /// exists to move.
 pub(crate) fn spot_bridge_bound(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
     token: u32,
 ) -> Result<Option<Decimal>> {
@@ -1723,7 +1724,7 @@ pub(crate) fn spot_bridge_bound(
 /// is [`available_after_maintenance`].
 pub(crate) fn perp_transfer_bound(
     account: &Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
     dex: &str,
 ) -> Option<Decimal> {
@@ -2133,7 +2134,7 @@ fn apply_reduction(position: &mut Position, old: Decimal, fill: &FillFacts) -> R
 #[cfg(test)]
 pub(crate) fn liquidate_if_needed(
     account: &mut Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     rules: &Rules,
     dex: &str,
 ) -> Result<Option<Liquidation>> {
@@ -2206,34 +2207,6 @@ pub(crate) fn mode_of(account: &Account) -> UserAbstraction {
     account.mode
 }
 
-/// The coin's live context for `activeAssetData`'s mark (the full live ctx
-/// when the feed has one, else a minimal shape from the composed prices).
-pub(crate) fn ctx_of(feed: &MarketFeed, coin: &str) -> Option<AssetCtx> {
-    // The feed keeps its contexts by coin name (builder coins included): a
-    // direct lookup, never a match on the mark and the oracle (two coins can
-    // share both and still carry their own open interest).
-    if let Some(ctx) = feed.ctx(coin) {
-        return Some(ctx);
-    }
-    let Prices { mark, oracle } = feed.required_prices(coin)?;
-    Some(AssetCtx {
-        // No funding source (neither an override nor the ctx cache) means this
-        // minimal ctx is not servable: a zero would be a silent lie (the
-        // caller — the WS lane — skips the push and retries on the next tick).
-        funding: feed.funding(coin)?,
-        open_interest: Decimal::ZERO,
-        prev_day_px: mark,
-        day_ntl_vlm: Decimal::ZERO,
-        premium: None,
-        oracle_px: oracle,
-        mark_px: mark,
-        mid_px: None,
-        impact_pxs: None,
-        day_base_vlm: Decimal::ZERO,
-        control_owned: feed.market_is_owned(coin),
-        funding_owned: feed.funding_is_owned(coin),
-    })
-}
 
 /// The address-keyed registry type (shared by the sim state and the API).
 pub(crate) type Accounts = BTreeMap<AccountId, Account>;
@@ -2241,6 +2214,7 @@ pub(crate) type Accounts = BTreeMap<AccountId, Account>;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::feed::MarketFeed;
     use crate::sim::{feed_with, feed_with_meta, meta_with, meta_with_table};
 
     /// The unified account's `tokenToAvailableAfterMaintenance` closes the consumer's
@@ -3358,11 +3332,11 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        assert!(ctx_of(&feed, "BTC").is_none());
+        assert!(crate::feed::ctx_of(&feed, "BTC").is_none());
         // With a funding source the ctx serves (the crash-lane shape: the
         // override wins over the absent cache).
         feed.own_funding("BTC", Decimal::new(125, 7), None).unwrap();
-        let ctx = ctx_of(&feed, "BTC").unwrap();
+        let ctx = crate::feed::ctx_of(&feed, "BTC").unwrap();
         assert_eq!(ctx.funding, Decimal::new(125, 7));
         assert_eq!(ctx.mark_px, Decimal::from(100));
         assert_eq!(ctx.oracle_px, Decimal::from(101));

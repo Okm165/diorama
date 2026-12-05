@@ -53,7 +53,7 @@ pub(crate) fn fast_snapshot(feed: &MarketFeed) -> BTreeMap<String, FastCtx> {
             let Some(mark) = feed.mark(&coin) else {
                 continue;
             };
-            let mid = crate::sim::account::ctx_of(feed, &coin)
+            let mid = crate::feed::ctx_of(feed, &coin)
                 .and_then(|ctx| ctx.mid_px)
                 .or_else(|| mids.get(&coin).copied());
             out.insert(coin, FastCtx { mark, mid });
@@ -202,7 +202,7 @@ pub(crate) fn pac_snapshot(feed: &MarketFeed) -> PacSnapshot {
                 .remove(&dex)?
                 .into_iter()
                 .map(|coin| {
-                    let ctx = crate::sim::account::ctx_of(feed, &coin).map(|c| PacCtx::of(&c));
+                    let ctx = crate::feed::ctx_of(feed, &coin).map(|c| PacCtx::of(&c));
                     (coin, ctx)
                 })
                 .collect();

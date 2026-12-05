@@ -54,6 +54,7 @@ const USDC_WEI_DECIMALS: u32 = 8;
 /// the prices a coin is priced from, a consumed level, a book's age).
 pub(crate) use diorama_market::book::{BookAge, Consumption};
 pub(crate) use diorama_market::plane::{Overrides, PriceOverride, Prices};
+use diorama_market::market::{Market, SpotPair, SpotToken};
 use diorama_market::plane::{PricePlane, Quote};
 
 /// The most market trades kept per coin. The venue's `trades` push carries only
@@ -509,13 +510,6 @@ impl MarketFeed {
         self.plane.last_quote_at(coin)
     }
 
-    /// The funding rate `coin` published at `boundary_ms` — what the venue
-    /// charges that boundary. `None` when this process holds no sample from
-    /// before it (a boot, a gap): the caller falls back to the current rate and
-    /// names the approximation.
-    pub(crate) fn funding_at(&self, coin: &str, boundary_ms: u64) -> Option<Decimal> {
-        self.plane.funding_at(coin, boundary_ms)
-    }
 
     /// Milliseconds since the last live `allMids` update, or `None` before the
     /// first one. The REST poller uses this to skip a mids read the socket has
@@ -933,11 +927,13 @@ impl MarketFeed {
 
     /// The coin's mark, or `fallback` when no mark has landed (the caller's
     /// standing price): the order lane's one read.
+    #[cfg(test)] // the engine reads it through `Market`; the feed's own tests here
     pub fn mark_or(&self, coin: &str, fallback: Decimal) -> Decimal {
         self.plane.mark_or(coin, fallback)
     }
 
     /// The coin's oracle price (funding and liquidations price from it).
+    #[cfg(test)] // the engine reads it through `Market`; the feed's own tests here
     pub fn oracle(&self, coin: &str) -> Option<Decimal> {
         self.plane.oracle(coin)
     }
@@ -1219,13 +1215,6 @@ impl MarketFeed {
             .or_else(|| (index == 0).then_some(USDC_WEI_DECIMALS))
     }
 
-    /// The token a fill on `coin` pays its fee in: the dex's collateral token
-    /// name (`USDC`, `USDH`, ...). A token the registry cannot name falls back
-    /// to its index, never to a USDC that would be wrong for the dex.
-    pub(crate) fn fee_token_of_coin(&self, coin: &str) -> String {
-        let token = self.collateral_token_of(dex_of_coin(coin));
-        self.token_name(token).unwrap_or_else(|| token.to_string())
-    }
 
     /// Whether `token` is the collateral token of some perp dex (USDC, the
     /// default dex's, always counts): a balance of it backs margin, so a
@@ -1625,6 +1614,112 @@ fn served_ctx(
     ctx.control_owned = price_owned;
     ctx.funding_owned = funding_owned;
     Some(ctx)
+}
+
+/// The coin's live context for `activeAssetData`'s mark (the full live ctx
+/// when the feed has one, else a minimal shape from the composed prices).
+pub(crate) fn ctx_of(feed: &MarketFeed, coin: &str) -> Option<AssetCtx> {
+    // The feed keeps its contexts by coin name (builder coins included): a
+    // direct lookup, never a match on the mark and the oracle (two coins can
+    // share both and still carry their own open interest).
+    if let Some(ctx) = feed.ctx(coin) {
+        return Some(ctx);
+    }
+    let Prices { mark, oracle } = feed.required_prices(coin)?;
+    Some(AssetCtx {
+        // No funding source (neither an override nor the ctx cache) means this
+        // minimal ctx is not servable: a zero would be a silent lie (the
+        // caller — the WS lane — skips the push and retries on the next tick).
+        funding: feed.funding(coin)?,
+        open_interest: Decimal::ZERO,
+        prev_day_px: mark,
+        day_ntl_vlm: Decimal::ZERO,
+        premium: None,
+        oracle_px: oracle,
+        mark_px: mark,
+        mid_px: None,
+        impact_pxs: None,
+        day_base_vlm: Decimal::ZERO,
+        control_owned: feed.market_is_owned(coin),
+        funding_owned: feed.funding_is_owned(coin),
+    })
+}
+
+/// Hyperliquid's market as the engine reads it: the plane this source
+/// writes, and the listing its documents carry (each dex's meta as a
+/// registry, the spot registry, the collateral tokens, the OI caps).
+impl Market for MarketFeed {
+    fn plane(&self) -> &PricePlane {
+        &self.plane
+    }
+
+    fn registry_of(&self, scope: &str) -> Option<Registry> {
+        MarketFeed::registry_of(self, scope)
+    }
+
+    fn collateral_token_of(&self, scope: &str) -> u32 {
+        MarketFeed::collateral_token_of(self, scope)
+    }
+
+    fn collateral_tokens(&self) -> Vec<(String, u32)> {
+        self.dex_collateral_tokens()
+    }
+
+    fn token_name(&self, index: u32) -> Option<String> {
+        MarketFeed::token_name(self, index)
+    }
+
+    fn wei_decimals_of(&self, index: u32) -> Option<u32> {
+        MarketFeed::wei_decimals_of(self, index)
+    }
+
+    fn open_interest_caps_of(&self, scope: &str) -> Option<Vec<String>> {
+        MarketFeed::open_interest_caps_of(self, scope)
+    }
+
+    fn delisted_coins(&self) -> Vec<String> {
+        MarketFeed::delisted_coins(self)
+    }
+
+    fn all_coins(&self) -> Vec<String> {
+        MarketFeed::all_coins(self)
+    }
+
+    fn spot_pair(&self, coin: &str) -> Option<SpotPair> {
+        MarketFeed::spot_pair(self, coin).map(|pair| SpotPair {
+            name: pair.name,
+            tokens: pair.tokens,
+        })
+    }
+
+    fn spot_token(&self, index: u32) -> Option<SpotToken> {
+        MarketFeed::spot_token(self, index).map(|token| SpotToken {
+            name: token.name,
+            index: token.index,
+            sz_decimals: token.sz_decimals,
+            wei_decimals: token.wei_decimals,
+        })
+    }
+
+    fn token_of(&self, coin: &str) -> Option<u32> {
+        MarketFeed::token_of(self, coin)
+    }
+
+    fn consume(&self, c: Consumption) -> diorama_market::Result<()> {
+        MarketFeed::consume(self, c).map_err(market_fault)
+    }
+}
+
+/// A fault of this adapter as the market core reports it: its arithmetic
+/// faults one to one, anything else (a store write) by its text.
+fn market_fault(error: crate::error::Error) -> diorama_market::Error {
+    match error {
+        crate::error::Error::Overflow { what } => diorama_market::Error::Overflow { what },
+        crate::error::Error::DivideByZero { what } => diorama_market::Error::DivideByZero { what },
+        other => diorama_market::Error::Venue {
+            reason: other.to_string(),
+        },
+    }
 }
 
 #[cfg(test)]

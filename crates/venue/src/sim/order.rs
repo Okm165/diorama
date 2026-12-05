@@ -21,8 +21,9 @@ use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use crate::error::{Error, Result};
 use diorama_market::scope::scope_of;
-use crate::feed::{Consumption, MarketFeed};
-use crate::wire::L2Book;
+use crate::feed::Consumption;
+use diorama_market::market::Market;
+use diorama_market::book::Book;
 use alloy_primitives::Address;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -605,7 +606,7 @@ impl Sim {
     /// immediate take against the served book *and* the devnet's own resting
     /// orders (fees on both sides), the remainder resting (Gtc/Alo), or the
     /// trigger armed (no walk; the tick fires it when the mark crosses).
-    pub(crate) fn place(&self, feed: &MarketFeed, address: impl Into<AccountId>, req: &Order) -> Result<Placed> {
+    pub(crate) fn place(&self, feed: &dyn Market, address: impl Into<AccountId>, req: &Order) -> Result<Placed> {
         self.place_with_builder(feed, address.into(), req, None)
     }
 
@@ -616,7 +617,7 @@ impl Sim {
     #[allow(clippy::too_many_lines)] // one placement decision: validate, take, rest the remainder, terminate
     pub(crate) fn place_with_builder(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         req: &Order,
         builder: Option<BuilderFee>,
@@ -720,7 +721,7 @@ impl Sim {
     /// checked on its fill, an ALO never crosses, a reduce-only needs no margin.
     fn require_marketable_gtc_margin(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         req: &Order,
     ) -> Result<()> {
@@ -787,10 +788,10 @@ impl Sim {
     )]
     fn place_spot(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         placer: Placer,
         req: &Order,
-        pair: &crate::wire::SpotPair,
+        pair: &diorama_market::market::SpotPair,
     ) -> Result<Placed> {
         if req.trigger.is_some() {
             return Err(Error::bad_request(
@@ -1027,7 +1028,7 @@ impl Sim {
     )]
     fn settle_spot_makers(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         req: &Order,
         legs: &[Candidate],
     ) -> Result<Decimal> {
@@ -1133,7 +1134,7 @@ impl Sim {
         placer: Placer,
         req: &Order,
         remainder: Decimal,
-        tokens: (&crate::wire::SpotToken, &crate::wire::SpotToken),
+        tokens: (&diorama_market::market::SpotToken, &diorama_market::market::SpotToken),
         carry: Option<RestCarry>,
     ) -> Result<Option<u64>> {
         if !matches!(req.tif, Tif::Gtc | Tif::Alo) || remainder <= Decimal::ZERO {
@@ -1168,7 +1169,7 @@ impl Sim {
     /// venue's refusal envelope.
     fn pre_place_refusals(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         req: &Order,
         meta: Option<&Registry>,
@@ -1222,7 +1223,7 @@ impl Sim {
     /// The match-time re-margin: the maker's *current* available
     /// margin (value minus the positions' margin minus the account's other
     /// open orders' reservations) must cover the order's own requirement.
-    pub(crate) fn remargin_ok(&self, feed: &MarketFeed, r: &RestingOrder) -> Result<bool> {
+    pub(crate) fn remargin_ok(&self, feed: &dyn Market, r: &RestingOrder) -> Result<bool> {
         let meta = feed.registry_for_lookup(&r.coin);
         let leverage = self.leverage_for(r.account, &r.coin, meta.as_ref())?;
         let requirement = order_requirement(r.sz, feed.mark_or(&r.coin, r.px), leverage, r.reduce)?;
@@ -1241,7 +1242,7 @@ impl Sim {
     #[allow(clippy::too_many_arguments)] // the market, the placer, the order, its remainder and the carried take are distinct inputs
     fn rest_remainder(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         placer: Placer,
         req: &Order,
         remainder: Decimal,
@@ -1263,7 +1264,7 @@ impl Sim {
     /// account cannot carry it.
     pub(crate) fn require_order_margin(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: impl Into<AccountId>,
         req: &Order,
         resting_at: (Decimal, Decimal),
@@ -1297,7 +1298,7 @@ impl Sim {
     /// `None` = no account state.
     pub(crate) fn available_for(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: impl Into<AccountId>,
         dex: &str,
         exclude_oid: Option<u64>,
@@ -1327,7 +1328,7 @@ impl Sim {
         &self,
         account: impl Into<AccountId>,
         exclude_oid: Option<u64>,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         dex: &str,
     ) -> Result<Decimal> {
         let account: AccountId = account.into();
@@ -1356,7 +1357,7 @@ impl Sim {
     #[allow(clippy::too_many_lines)] // the walk and its liquidation-ledger record: one close
     pub(crate) fn liquidate_position(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         close: &LiquidationClose<'_>,
     ) -> Result<Fill> {
@@ -1424,7 +1425,7 @@ impl Sim {
     /// now, canceling them (the venue's `marginCanceled` status).
     fn remargin_makers(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         req: &Order,
         resting: Vec<RestingOrder>,
     ) -> Result<Vec<RestingOrder>> {
@@ -1456,7 +1457,7 @@ impl Sim {
 
     /// A post-only placement: refuses with the venue's own string (and the
     /// bbo) when it would cross, else rests.
-    fn place_alo(&self, feed: &MarketFeed, placer: Placer, req: &Order) -> Result<u64> {
+    fn place_alo(&self, feed: &dyn Market, placer: Placer, req: &Order) -> Result<u64> {
         let Some(px) = req.limit_px else {
             return Err(Error::bad_request(
                 "Post only order needs a limit price (a market order cannot rest).",
@@ -1480,7 +1481,7 @@ impl Sim {
     /// fee; each maker's account is settled at their own price with the maker
     /// fee (no opening probe: the venue reserves margin at placement).
     #[cfg(test)]
-    pub(crate) fn order(&self, feed: &MarketFeed, address: impl Into<AccountId>, req: &Order) -> Result<Fill> {
+    pub(crate) fn order(&self, feed: &dyn Market, address: impl Into<AccountId>, req: &Order) -> Result<Fill> {
         let address: AccountId = address.into();
         self.order_with_builder(
             feed,
@@ -1496,7 +1497,7 @@ impl Sim {
     /// charged on this take's notional with the taker fee, and credited to
     /// the builder when it is a simulated account.
     #[allow(clippy::too_many_lines)] // one placement: validate, take, charge, credit
-    fn order_with_builder(&self, feed: &MarketFeed, placer: Placer, req: &Order) -> Result<Fill> {
+    fn order_with_builder(&self, feed: &dyn Market, placer: Placer, req: &Order) -> Result<Fill> {
         let address = placer.address;
         let meta = feed.registry_for_lookup(&req.coin);
         let resting = self.resting_orders(None)?;
@@ -1560,7 +1561,7 @@ impl Sim {
     /// live consumptions (the response's `consumed`).
     fn settle_legs(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         req: &Order,
         legs: &[Candidate],
         meta: Option<&Registry>,
@@ -1662,7 +1663,7 @@ impl Sim {
 
     /// The taker's own crossing resting orders are expired (the venue's
     /// self-trade rule: expire-maker, never a self-match).
-    fn expire_self_crossing(&self, account: AccountId, feed: &MarketFeed, req: &Order) -> Result<()> {
+    fn expire_self_crossing(&self, account: AccountId, feed: &dyn Market, req: &Order) -> Result<()> {
         let mine = self.resting_orders(Some(account))?;
         for r in mine {
             if r.coin != req.coin || r.side == req.side() || r.trigger.is_some() {
@@ -1754,7 +1755,7 @@ impl Sim {
     /// lower bound.
     fn tier_limit_refusal(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         meta: Option<&Registry>,
         address: AccountId,
         req: &Order,
@@ -1804,7 +1805,7 @@ impl Sim {
 
     fn oi_cap_refusal(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         req: &Order,
     ) -> Result<Option<&'static str>> {
@@ -2163,7 +2164,7 @@ impl Sim {
     /// order leaves no trace (all-or-nothing).
     fn land_fill(
         &self,
-        feed: &MarketFeed,
+        feed: &dyn Market,
         address: AccountId,
         facts: &super::account::FillFacts,
         meta: Option<&Registry>,
@@ -2283,14 +2284,14 @@ pub(crate) enum Candidate {
 
 /// The best opposite price the served book shows (the `bbo` in the venue's
 /// post-only refusal): the cheapest ask for a buy, the richest bid for a sell.
-pub(crate) fn bbo(feed: &MarketFeed, coin: &str, side: Side) -> Option<Decimal> {
+pub(crate) fn bbo(feed: &dyn Market, coin: &str, side: Side) -> Option<Decimal> {
     let book = feed.book(coin, crate::now_ms())?;
     book.levels[side.book_index()].first().map(|l| l.px)
 }
 
 /// Whether `req` would cross anything the served book (live levels *and*
 /// devnet resting orders) currently offers.
-pub(crate) fn crosses(feed: &MarketFeed, req: &Order, resting: &[RestingOrder]) -> bool {
+pub(crate) fn crosses(feed: &dyn Market, req: &Order, resting: &[RestingOrder]) -> bool {
     let Some(limit) = req.limit_px else {
         return true; // a market order always crosses
     };
@@ -2347,7 +2348,7 @@ fn cap_reduce_only(req: &Order, position_szi: Option<Decimal>) -> Option<Order> 
 /// consumed) and validate the request: positive size, real depth within the
 /// limit (an `Ioc`; a resting tif takes the rest path instead).
 fn walk_served_book(
-    feed: &MarketFeed,
+    feed: &dyn Market,
     meta: Option<&Registry>,
     req: &Order,
     resting: &[RestingOrder],
@@ -2390,7 +2391,7 @@ enum Origin {
 
 /// The merged opposite side, price-ordered: (px, origin, oid, maker, sz).
 fn merge_candidates(
-    book: &L2Book,
+    book: &Book,
     req: &Order,
     resting: &[RestingOrder],
 ) -> Vec<(Decimal, Origin, u64, AccountId, Decimal)> {
@@ -2423,7 +2424,7 @@ fn merge_candidates(
 /// a sell; the limit stops the walk. Returns (the consumed candidates, the
 /// filled size, the size-weighted average).
 fn walk(
-    book: &L2Book,
+    book: &Book,
     req: &Order,
     resting: &[RestingOrder],
 ) -> Result<(Vec<Candidate>, Decimal, Decimal)> {
@@ -2479,6 +2480,8 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::MarketFeed;
+    use crate::wire::L2Book;
     use crate::sim::{meta_of, meta_with, Deal, DealClass};
     use crate::wire::{Level, Meta};
 

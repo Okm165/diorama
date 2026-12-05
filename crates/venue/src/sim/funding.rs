@@ -6,7 +6,8 @@ use super::account::{add, credit_ledger, mul, Account};
 use super::ledger::{record_funding, UserFunding};
 use crate::error::Result;
 use diorama_market::scope::scope_of;
-use crate::feed::{MarketFeed, Prices};
+use crate::feed::Prices;
+use diorama_market::market::Market;
 #[cfg(test)]
 use rust_decimal::Decimal;
 
@@ -36,7 +37,7 @@ const HOUR_MS: u64 = 3_600_000;
 /// back only its own dex's accrual.
 pub(crate) fn accrue_funding(
     account: &mut Account,
-    feed: &MarketFeed,
+    feed: &dyn Market,
     to_ms: u64,
 ) -> Result<usize> {
     let mut moved = 0;
@@ -48,17 +49,17 @@ pub(crate) fn accrue_funding(
 
 /// Whether every position of `dex` has a live price and funding rate (the
 /// all-or-nothing gate of its accrual).
-fn dex_is_priced(account: &Account, feed: &MarketFeed, dex: &str) -> bool {
+fn dex_is_priced(account: &Account, feed: &dyn Market, dex: &str) -> bool {
     account
         .positions
         .keys()
         .filter(|coin| scope_of(coin) == dex)
-        .all(|coin| feed.required_prices(coin).is_some() && feed.funding(coin).is_some())
+        .all(|coin| feed.required_prices(coin).is_some() && feed.funding(coin, crate::now_ms()).is_some())
 }
 
 /// One dex's accrual (see [`accrue_funding`]): the number of payments moved.
 #[allow(clippy::too_many_lines)] // one dex's accrual: the boundary walk, the per-coin rate, the ledger post
-fn accrue_dex(account: &mut Account, feed: &MarketFeed, dex: &str, to_ms: u64) -> Result<usize> {
+fn accrue_dex(account: &mut Account, feed: &dyn Market, dex: &str, to_ms: u64) -> Result<usize> {
     let from = account.funded_at_ms(dex);
     if from == 0 {
         account.ledger_mut(dex).funded_at_ms = to_ms;
@@ -91,7 +92,7 @@ fn accrue_dex(account: &mut Account, feed: &MarketFeed, dex: &str, to_ms: u64) -
         let Some(Prices { oracle, .. }) = feed.required_prices(coin) else {
             continue;
         };
-        let Some(current) = feed.funding(coin) else {
+        let Some(current) = feed.funding(coin, crate::now_ms()) else {
             continue;
         };
         for boundary in first..=last {

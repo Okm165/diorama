@@ -6,7 +6,8 @@
 use diorama_market::instrument::Registry;
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
 use crate::error::{Error, Result};
-use crate::feed::{BookAge, MarketFeed};
+use crate::feed::BookAge;
+use diorama_market::market::Market;
 use rust_decimal::Decimal;
 
 /// The shared order validations — size, tick/lot, the $10 minimum, and the
@@ -15,7 +16,7 @@ use rust_decimal::Decimal;
 /// coin (`None` when the account is unknown or flat). Only the minimum-value
 /// exception reads it: a reduce-only order that closes the position is exempt.
 pub(crate) fn validate_order(
-    feed: &MarketFeed,
+    feed: &dyn Market,
     meta: Option<&Registry>,
     req: &Order,
     position_szi: Option<Decimal>,
@@ -61,7 +62,7 @@ pub(crate) fn validate_order(
     // than the shared window is not tradable — the fill would price off a
     // snapshot the venue has already left. A scripted book is the scenario's
     // present and never stale.
-    if let BookAge::Stale(age) = feed.book_age(&req.coin, crate::now_ms(), MarketFeed::MAX_STALE_MS)
+    if let BookAge::Stale(age) = feed.book_age(&req.coin, crate::now_ms(), diorama_market::plane::PricePlane::MAX_STALE_MS)
     {
         tracing::warn!(coin = %req.coin, age_ms = age, "order refused: stale book");
         return Err(Error::bad_request(format!(
@@ -75,7 +76,7 @@ pub(crate) fn validate_order(
 /// The venue's price band (docs: a limit more than 80 % away from the oracle
 /// is rejected — a pre-validation class error upstream; here it rides the
 /// order's own status with the same string).
-pub(crate) fn validate_price_band(feed: &MarketFeed, req: &Order) -> Result<()> {
+pub(crate) fn validate_price_band(feed: &dyn Market, req: &Order) -> Result<()> {
     let Some(px) = req.limit_px else {
         return Ok(());
     };
@@ -98,7 +99,7 @@ pub(crate) fn validate_price_band(feed: &MarketFeed, req: &Order) -> Result<()> 
 /// The venue's exact string is not pinned — this names our rule until a live
 /// probe pins theirs (docs/INTEGRATION.md).
 pub(crate) fn validate_order_value(
-    feed: &MarketFeed,
+    feed: &dyn Market,
     meta: Option<&Registry>,
     req: &Order,
 ) -> Result<()> {
@@ -195,7 +196,7 @@ pub(crate) fn validate_price(
 /// immediately. The mid is the served book's `(best bid + best ask) / 2`; a
 /// missing or one-sided book skips the check (the feed is warming).
 pub(crate) fn validate_trigger_side(
-    feed: &MarketFeed,
+    feed: &dyn Market,
     req: &Order,
     trigger: &Trigger,
 ) -> Result<()> {
@@ -250,7 +251,7 @@ fn closes_position(req: &Order, position_szi: Option<Decimal>) -> bool {
 /// reduce-only order that fully closes the position is exempt (see
 /// [`closes_position`]).
 pub(crate) fn validate_min_notional(
-    feed: &MarketFeed,
+    feed: &dyn Market,
     req: &Order,
     position_szi: Option<Decimal>,
 ) -> Result<()> {

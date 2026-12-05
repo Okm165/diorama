@@ -16,6 +16,10 @@ pub enum Error {
     #[error("{what} is not configured for this deployment")]
     NotConfigured { what: &'static str },
 
+    /// A fault the venue's adapter reported (its store, its source).
+    #[error("{reason}")]
+    Venue { reason: String },
+
     /// A parameter the instrument does not carry (a zero max leverage).
     #[error("not found: {what}")]
     NotFound { what: String },

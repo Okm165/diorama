@@ -915,7 +915,7 @@ fn push_frame(sub: &Subscription, state: &ApiState, now_ms: u64) -> Option<Strin
         Subscription::ActiveAssetCtx { coin } => WsPush::ActiveAssetCtx {
             data: CtxData {
                 coin: coin.clone(),
-                ctx: crate::sim::account::ctx_of(feed, coin)?,
+                ctx: crate::feed::ctx_of(feed, coin)?,
             },
         },
         // The composed book: scripted override over the live remainder, stamped
