@@ -143,6 +143,7 @@ pub const SPOT_MAX_DECIMALS: u32 = 8;
 /// The venue's tick/lot rules (the venue's docs): a size carries at most
 /// the asset's `szDecimals` decimals; a price at most 5 significant figures
 /// and at most `6 − szDecimals` decimals (an integer price is always valid).
+/// A market that lists its own price decimals holds a price to those alone.
 pub fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
     let Some(asset) = meta.and_then(|m| m.instrument(&req.coin)) else {
         return Ok(());
@@ -157,7 +158,39 @@ pub fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
     let Some(px) = req.limit_px else {
         return Ok(());
     };
-    validate_price(&req.coin, px, sz_dec, PERP_MAX_DECIMALS)
+    match asset.price_decimals {
+        Some(decimals) if px.scale() > u32::from(decimals) => {
+            tracing::warn!(coin = %req.coin, price = %px, decimals, "order refused: tick size");
+            Err(Error::bad_request("Price must be divisible by tick size."))
+        }
+        Some(_) => Ok(()),
+        None => validate_price(&req.coin, px, sz_dec, PERP_MAX_DECIMALS),
+    }
+}
+
+/// The valid perp limit nearest `px` on the side that only improves the
+/// order for its sender: up for a sell (`up`), down for a buy. The ladder's
+/// zero-price close is sent at it, so a fill is never worse than the zero
+/// price. A coin the registry does not list keeps `px`.
+pub fn round_to_tick(meta: Option<&Registry>, coin: &str, px: Decimal, up: bool) -> Decimal {
+    let Some(asset) = meta.and_then(|m| m.instrument(coin)) else {
+        return px;
+    };
+    let decimals = asset.price_decimals.map_or_else(
+        || {
+            let by_tick = PERP_MAX_DECIMALS.saturating_sub(u32::from(asset.sz_decimals));
+            let integer = px.trunc();
+            let digits = if integer.is_zero() { 0 } else { significant_digits(integer) };
+            by_tick.min(5u32.saturating_sub(digits))
+        },
+        u32::from,
+    );
+    let strategy = if up {
+        rust_decimal::RoundingStrategy::AwayFromZero
+    } else {
+        rust_decimal::RoundingStrategy::ToZero
+    };
+    px.round_dp_with_strategy(decimals, strategy)
 }
 
 /// The venue's price rule, one body for both lanes: at most 5 significant

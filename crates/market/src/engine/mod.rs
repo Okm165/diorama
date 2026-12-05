@@ -21,6 +21,10 @@
 //! The engine does no IO: it saves through the adapter's [`Saver`] and reads
 //! the adapter's clock.
 pub mod account;
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+mod fractions_tests;
 pub mod funding;
 pub mod ledger;
 pub mod metrics;

@@ -305,6 +305,8 @@ fn switch_position_mode(
 /// (measured on the real `activeAssetData` of accounts with no position, on
 /// every dex): cross at the asset's max leverage capped at 20x, and for an
 /// isolated-only market (`noCross`/`strictIsolated`) isolated at that value.
+/// A market listed with fractions caps it at what its own default initial
+/// fraction allows instead (Lighter's `default_initial_margin_fraction`).
 pub fn default_leverage(
     coin: &str,
     meta: &Registry,
@@ -312,13 +314,20 @@ pub fn default_leverage(
     /// The venue's default leverage cap for a new account's coin.
     const DEFAULT_LEVERAGE_CAP: u32 = 20;
     let max = super::account::max_leverage(coin, Some(meta)).unwrap_or(1);
+    // A market listed with fractions names its own default (its default
+    // initial fraction); an unreadable one falls back to the cap.
+    let cap = meta
+        .instrument(coin)
+        .and_then(|asset| asset.fractions)
+        .and_then(|fractions| fractions.default_leverage(coin).ok())
+        .unwrap_or(DEFAULT_LEVERAGE_CAP);
     super::account::LeverageSetting {
         mode: if super::account::isolated_only(coin, Some(meta)) {
             MarginMode::Isolated
         } else {
             MarginMode::Cross
         },
-        leverage: max.clamp(1, DEFAULT_LEVERAGE_CAP),
+        leverage: max.clamp(1, cap),
     }
 }
 

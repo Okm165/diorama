@@ -1,6 +1,7 @@
 //! An instrument: what the engine knows about one market — its name, its
-//! size scale, its leverage bounds and margin table, how it may be margined,
-//! whether it still trades, and how its fees scale. A [`Registry`] is one
+//! size scale, its leverage bounds and margin table or margin fractions, how
+//! it may be margined, whether it still trades, and how its fees scale. A
+//! [`Registry`] is one
 //! collateral scope's listing: its instruments and the token they margin
 //! against. Each venue's adapter builds its registries from the venue's own
 //! listing (Hyperliquid's `meta`, Lighter's `orderBookDetails`).
@@ -8,6 +9,10 @@
 //! The registry keeps the engine's three readings of a coin apart: no
 //! registry yet (the market plane is warming), a registry without the coin
 //! (unlisted: a permanent refusal), and a listed instrument.
+use crate::margin::MaintenanceTier;
+use crate::money::div;
+use crate::{Error, Result};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 /// One market as the engine margins and trades it.
@@ -18,12 +23,20 @@ pub struct Instrument {
     pub name: String,
     /// The decimals a size may carry.
     pub sz_decimals: u8,
+    /// The decimals a price may carry when the market lists its own
+    /// (Lighter's `price_decimals`); `None`: the venue's significant-figure
+    /// rule decides ([`crate::engine::validate::validate_tick_lot`]).
+    pub price_decimals: Option<u8>,
     /// The most leverage a position may take (the bottom tier's, when the
     /// instrument has a table).
     pub max_leverage: u32,
     /// The leverage table `(lower bound of notional, max leverage)`, as the
     /// venue lists it (unsorted; `None`: the instrument has none).
     pub margin_table: Option<Vec<(Decimal, u32)>>,
+    /// The market's own margin fractions, read by a
+    /// [`crate::rules::MarginSchedule::Fractions`] venue (`None`: the venue
+    /// margins by leverage table).
+    pub fractions: Option<Fractions>,
     pub isolation: Isolation,
     /// Delisted: positions are settled and no new order is accepted.
     pub delisted: bool,
@@ -33,6 +46,57 @@ pub struct Instrument {
     /// A deployer-scaled market in growth mode (it pays the schedule's growth
     /// share of its scaled fee).
     pub growth_mode: bool,
+}
+
+/// One market's margin requirements as fractions of its notional (Lighter's
+/// `orderBookDetails`: `default_initial_margin_fraction`,
+/// `min_initial_margin_fraction`, `maintenance_margin_fraction`,
+/// `closeout_margin_fraction`; docs.lighter.xyz, Liquidations & LLP:
+/// `C_i < M_i < I_i`). The initial fraction a position pays is the larger of
+/// the account's setting and `initial`; `default_initial` is the setting of
+/// an account that made none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fractions {
+    pub default_initial: Decimal,
+    /// The smallest initial fraction the market allows (its max leverage).
+    pub initial: Decimal,
+    pub maintenance: Decimal,
+    pub close_out: Decimal,
+}
+
+impl Fractions {
+    /// The one flat tier: the maintenance fraction as the rate, no
+    /// deduction, and the max leverage the initial fraction allows.
+    pub fn tier(&self, coin: &str) -> Result<MaintenanceTier> {
+        Ok(MaintenanceTier {
+            lower_bound: Decimal::ZERO,
+            max_leverage: leverage_of(coin, self.initial)?,
+            rate: self.maintenance,
+            deduction: Decimal::ZERO,
+        })
+    }
+
+    /// The leverage of an account that set none: what the default initial
+    /// fraction allows.
+    pub fn default_leverage(&self, coin: &str) -> Result<u32> {
+        leverage_of(coin, self.default_initial)
+    }
+}
+
+/// The leverage an initial fraction in `(0, 1]` allows (`⌊1 / fraction⌋`); any
+/// other fraction is a named refusal, never a leverage read from nothing.
+fn leverage_of(coin: &str, fraction: Decimal) -> Result<u32> {
+    if fraction <= Decimal::ZERO || fraction > Decimal::ONE {
+        return Err(Error::NotFound {
+            what: format!("an initial margin fraction in (0, 1] for `{coin}`"),
+        });
+    }
+    div(Decimal::ONE, fraction, "max leverage")?
+        .floor()
+        .to_u32()
+        .ok_or(Error::Overflow {
+            what: "max leverage",
+        })
 }
 
 /// How an instrument may be margined.

@@ -8,11 +8,11 @@
 //! fraction a decision compares is a [`Share`], compared by
 //! cross-multiplication and never divided. `docs/market-core.md` names the
 //! concepts and the moves.
+use crate::id::AccountId;
+use crate::instrument::{Fractions, Instrument};
 use crate::margin::MaintenanceTier;
 use crate::money::{add, div, mul, sub};
 use crate::{Error, Result};
-use crate::id::AccountId;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 /// One venue's rules: the four schedules the engine reads.
@@ -55,9 +55,9 @@ pub enum MarginSchedule {
     /// deduction keeps the requirement continuous across tiers
     /// (`deduction(n) = deduction(n−1) + lower_bound(n)·(rate(n) − rate(n−1))`).
     Tiered { maintenance: Share },
-    /// Three fractions of notional, one flat tier: the initial, the
-    /// maintenance and the close-out requirement (`close_out < maintenance <
-    /// initial`). The close-out fraction defines the ladder's
+    /// Each instrument's own [`Fractions`] of notional, one flat tier: the
+    /// initial, the maintenance and the close-out requirement (`close_out <
+    /// maintenance < initial`). The close-out fractions define the ladder's
     /// [`Level::CloseOut`].
     #[cfg_attr(
         not(test),
@@ -66,68 +66,49 @@ pub enum MarginSchedule {
             reason = "a Lighter shape: built by the tests until its adapter lands"
         )
     )]
-    Fractions(Fractions),
-}
-
-/// The three requirements of a [`MarginSchedule::Fractions`] venue, as
-/// fractions of notional.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Fractions {
-    pub initial: Decimal,
-    pub maintenance: Decimal,
-    pub close_out: Decimal,
+    Fractions,
 }
 
 impl MarginSchedule {
-    /// The maintenance tiers of `coin`, whose leverage table is `table`:
-    /// `(lower bound, max leverage)` ascending from zero (the caller reads it
-    /// from the instrument registry). A zero max leverage is a named refusal:
-    /// a requirement read as zero would let the liquidation check skip a real
+    /// The maintenance tiers of `instrument`, whose leverage table is
+    /// `table`: `(lower bound, max leverage)` ascending from zero (the caller
+    /// reads it from the instrument registry). A zero max leverage, or a
+    /// fractions venue's instrument without fractions, is a named refusal: a
+    /// requirement read as zero would let the liquidation check skip a real
     /// shortfall.
-    pub fn tiers(&self, coin: &str, table: &[(Decimal, u32)]) -> Result<Vec<MaintenanceTier>> {
+    pub fn tiers(
+        &self,
+        instrument: &Instrument,
+        table: &[(Decimal, u32)],
+    ) -> Result<Vec<MaintenanceTier>> {
         match self {
-            MarginSchedule::Tiered { maintenance } => tiered(coin, table, *maintenance),
-            MarginSchedule::Fractions(fractions) => Ok(vec![fractions.tier(coin)?]),
+            MarginSchedule::Tiered { maintenance } => tiered(&instrument.name, table, *maintenance),
+            MarginSchedule::Fractions => Ok(vec![fractions_of(instrument)?.tier(&instrument.name)?]),
         }
     }
 
-    /// The share of a leg's maintenance requirement its close-out requirement
-    /// is (`close_out / maintenance` of a flat schedule), compared as
-    /// `equity · maintenance < requirement · close_out`. A tiered schedule
-    /// has no close-out level: a ladder that names one is refused by name.
-    fn close_out_below(&self, equity: Decimal, maintenance: Decimal) -> Result<bool> {
+    /// The close-out requirement of `notional` of `instrument`: its close-out
+    /// fraction of the notional. `None` under a tiered schedule, which
+    /// defines no close-out level (a ladder that names one is refused by
+    /// name, [`Level::crossed`]).
+    pub fn close_out(&self, instrument: &Instrument, notional: Decimal) -> Result<Option<Decimal>> {
         match self {
-            MarginSchedule::Fractions(f) => Ok(mul(equity, f.maintenance, "close-out level")?
-                < mul(maintenance, f.close_out, "close-out level")?),
-            MarginSchedule::Tiered { .. } => Err(Error::NotConfigured {
-                what: "a close-out level (the tiered margin schedule defines none)",
-            }),
+            MarginSchedule::Fractions => Ok(Some(mul(
+                notional,
+                fractions_of(instrument)?.close_out,
+                "close-out requirement",
+            )?)),
+            MarginSchedule::Tiered { .. } => Ok(None),
         }
     }
 }
 
-impl Fractions {
-    /// The one flat tier: the maintenance fraction as the rate, no
-    /// deduction, and the max leverage the initial fraction allows.
-    fn tier(&self, coin: &str) -> Result<MaintenanceTier> {
-        if self.initial <= Decimal::ZERO || self.initial > Decimal::ONE {
-            return Err(Error::NotFound {
-                what: format!("an initial margin fraction in (0, 1] for `{coin}`"),
-            });
-        }
-        let max_leverage = div(Decimal::ONE, self.initial, "max leverage")?
-            .floor()
-            .to_u32()
-            .ok_or(Error::Overflow {
-                what: "max leverage",
-            })?;
-        Ok(MaintenanceTier {
-            lower_bound: Decimal::ZERO,
-            max_leverage,
-            rate: self.maintenance,
-            deduction: Decimal::ZERO,
-        })
-    }
+/// The fractions of an instrument a fractions venue margins (absent is a
+/// named refusal, never a zero requirement).
+fn fractions_of(instrument: &Instrument) -> Result<&Fractions> {
+    instrument.fractions.as_ref().ok_or_else(|| Error::NotFound {
+        what: format!("margin fractions for `{}` in the listing", instrument.name),
+    })
 }
 
 /// The tiers of a leverage table: rate `share / max leverage`, continuous.
@@ -220,7 +201,8 @@ pub struct Rung {
 pub enum Level {
     /// A share of the leg's maintenance requirement.
     Maintenance(Share),
-    /// The close-out requirement of a [`MarginSchedule::Fractions`] venue.
+    /// The leg's close-out requirement (a [`MarginSchedule::Fractions`]
+    /// venue's: the sum of its positions' close-out fractions of notional).
     #[cfg_attr(
         not(test),
         allow(
@@ -234,19 +216,30 @@ pub enum Level {
 }
 
 impl Level {
-    /// Whether a leg of `equity` against `maintenance` is below this level.
-    pub fn crossed(
-        self,
-        margin: &MarginSchedule,
-        equity: Decimal,
-        maintenance: Decimal,
-    ) -> Result<bool> {
+    /// Whether the leg is below this level.
+    pub fn crossed(self, leg: &LegFigures) -> Result<bool> {
         match self {
-            Level::Maintenance(share) => share.below(equity, maintenance),
-            Level::CloseOut => margin.close_out_below(equity, maintenance),
-            Level::Zero => Ok(equity < Decimal::ZERO),
+            Level::Maintenance(share) => share.below(leg.equity, leg.maintenance),
+            Level::CloseOut => {
+                let close_out = leg.close_out.ok_or(Error::NotConfigured {
+                    what: "a close-out level (the tiered margin schedule defines none)",
+                })?;
+                Ok(leg.equity < close_out)
+            }
+            Level::Zero => Ok(leg.equity < Decimal::ZERO),
         }
     }
+}
+
+/// One leg's figures a rung is judged on, read once before the walk (an
+/// action that closed nothing changed nothing): its equity, its maintenance
+/// requirement and its close-out requirement (`None` under a schedule that
+/// defines none).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegFigures {
+    pub equity: Decimal,
+    pub maintenance: Decimal,
+    pub close_out: Option<Decimal>,
 }
 
 /// What a rung does to the leg.
@@ -390,51 +383,83 @@ mod tests {
         assert!(Share::WHOLE.below(dec("2"), dec("3")).unwrap());
     }
 
-    /// A flat schedule is one tier: its maintenance fraction, no deduction,
-    /// and the leverage its initial fraction allows (2 % → 50×, 3.33 % → 30×).
-    #[test]
-    fn a_flat_schedule_is_one_tier() {
-        let lighter = |initial: &str| {
-            MarginSchedule::Fractions(Fractions {
+    /// An instrument margined by fractions (Lighter's BTC/ETH: 5 % default,
+    /// 2 % least initial, 1.2 % maintenance, 0.8 % close-out).
+    fn market(name: &str, initial: &str) -> Instrument {
+        Instrument {
+            name: name.into(),
+            sz_decimals: 4,
+            price_decimals: Some(2),
+            max_leverage: 50,
+            margin_table: None,
+            fractions: Some(Fractions {
+                default_initial: dec("0.05"),
                 initial: dec(initial),
                 maintenance: dec("0.012"),
                 close_out: dec("0.008"),
-            })
-        };
-        let tiers = lighter("0.02").tiers("BTC", &[]).unwrap();
+            }),
+            isolation: crate::instrument::Isolation::Any,
+            delisted: false,
+            deployer_scale: None,
+            growth_mode: false,
+        }
+    }
+
+    /// A flat schedule is one tier of the instrument's own fractions: its
+    /// maintenance fraction, no deduction, and the leverage its initial
+    /// fraction allows (2 % → 50×, 3.33 % → 30×); the default setting is
+    /// what the default fraction allows (5 % → 20×).
+    #[test]
+    fn a_flat_schedule_is_one_tier_of_the_instrument_s_fractions() {
+        let flat = MarginSchedule::Fractions;
+        let tiers = flat.tiers(&market("BTC", "0.02"), &[]).unwrap();
         assert_eq!(tiers.len(), 1);
         assert_eq!(tiers[0].rate, dec("0.012"));
         assert_eq!(tiers[0].max_leverage, 50);
         assert_eq!(
-            lighter("0.0333").tiers("X", &[]).unwrap()[0].max_leverage,
+            flat.tiers(&market("X", "0.0333"), &[]).unwrap()[0].max_leverage,
             30
         );
+        let fractions = market("BTC", "0.02").fractions.unwrap();
+        assert_eq!(fractions.default_leverage("BTC").unwrap(), 20);
         assert!(
-            lighter("0").tiers("X", &[]).is_err(),
+            flat.tiers(&market("X", "0"), &[]).is_err(),
             "a zero initial fraction is refused"
+        );
+        let unlisted = Instrument {
+            fractions: None,
+            ..market("X", "0.02")
+        };
+        assert!(
+            flat.tiers(&unlisted, &[]).is_err(),
+            "an instrument without fractions is refused, never margined at zero"
         );
     }
 
-    /// The close-out level is the flat schedule's; the tiered schedule has
-    /// none and refuses by name rather than reading a level it lacks.
+    /// The close-out requirement is the instrument's fraction of notional and
+    /// the leg is judged against it; the tiered schedule has none and refuses
+    /// by name rather than reading a level it lacks.
     #[test]
     fn the_close_out_level_belongs_to_the_flat_schedule() {
-        let flat = MarginSchedule::Fractions(Fractions {
-            initial: dec("0.02"),
-            maintenance: dec("0.012"),
-            close_out: dec("0.008"),
-        });
-        // Maintenance 12 on a 1000 notional: close-out is 8.
-        assert!(Level::CloseOut
-            .crossed(&flat, dec("7.99"), dec("12"))
-            .unwrap());
-        assert!(!Level::CloseOut.crossed(&flat, dec("8"), dec("12")).unwrap());
+        let flat = MarginSchedule::Fractions;
+        let close_out = flat.close_out(&market("ETH", "0.02"), dec("1000")).unwrap();
+        assert_eq!(close_out, Some(dec("8.000")));
+        let leg = |equity: &str| LegFigures {
+            equity: dec(equity),
+            maintenance: dec("12"),
+            close_out,
+        };
+        assert!(Level::CloseOut.crossed(&leg("7.99")).unwrap());
+        assert!(!Level::CloseOut.crossed(&leg("8")).unwrap());
         let tiered = MarginSchedule::Tiered {
             maintenance: Share { num: 1, den: 2 },
         };
-        assert!(Level::CloseOut
-            .crossed(&tiered, dec("1"), dec("12"))
-            .is_err());
+        assert_eq!(tiered.close_out(&market("ETH", "0.02"), dec("1000")).unwrap(), None);
+        let no_level = LegFigures {
+            close_out: None,
+            ..leg("1")
+        };
+        assert!(Level::CloseOut.crossed(&no_level).is_err());
     }
 
     /// The transfer floors: the larger of initial and a notional share, or

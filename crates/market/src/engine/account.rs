@@ -796,12 +796,14 @@ pub struct AccountView {
 }
 
 /// One position's derived facts: the feed's mark, the unsigned notional
-/// (`position_value`) and the maintenance requirement at that mark. Computed
-/// once, consumed by both the totals and the served row.
+/// (`position_value`), and the maintenance and close-out requirements at that
+/// mark (no close-out under a schedule that defines none). Computed once,
+/// consumed by both the totals and the served row.
 pub struct PositionFacts {
     pub mark: Decimal,
     pub value: Decimal,
     pub maintenance: Decimal,
+    pub close_out: Option<Decimal>,
 }
 
 impl PositionFacts {
@@ -813,10 +815,12 @@ impl PositionFacts {
                 })?;
         let value = p.position_value(mark)?;
         let maintenance = margining.maintenance(coin, value)?;
+        let close_out = margining.close_out(coin, value)?;
         Ok(Self {
             mark,
             value,
             maintenance,
+            close_out,
         })
     }
 }
@@ -1628,7 +1632,17 @@ impl Margining<'_> {
         {
             leverages.insert(0, (Decimal::ZERO, asset.max_leverage));
         }
-        self.schedule.tiers(coin, &leverages)
+        self.schedule.tiers(asset, &leverages)
+    }
+
+    /// The close-out requirement of a notional of `coin` (`None` under a
+    /// schedule that defines no close-out level).
+    pub fn close_out(self, coin: &str, notional: Decimal) -> Result<Option<Decimal>> {
+        let meta = self.meta.ok_or(Error::Warming)?;
+        let asset = meta.instrument(coin).ok_or_else(|| Error::NotFound {
+            what: format!("asset `{coin}` in the live meta (close-out requirement)"),
+        })?;
+        self.schedule.close_out(asset, notional)
     }
 
     /// The maintenance margin of a notional: `notional·rate − deduction` of

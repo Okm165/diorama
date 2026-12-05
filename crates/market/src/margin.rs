@@ -258,8 +258,20 @@ mod tests {
         let schedule = MarginSchedule::Tiered {
             maintenance: Share { num: 1, den: 2 },
         };
+        let btc = crate::instrument::Instrument {
+            name: "BTC".into(),
+            sz_decimals: 5,
+            price_decimals: None,
+            max_leverage: 20,
+            margin_table: None,
+            fractions: None,
+            isolation: crate::instrument::Isolation::Any,
+            delisted: false,
+            deployer_scale: None,
+            growth_mode: false,
+        };
         let tiers = schedule
-            .tiers("BTC", &[(Decimal::ZERO, 20), (dec("10000"), 10)])
+            .tiers(&btc, &[(Decimal::ZERO, 20), (dec("10000"), 10)])
             .unwrap();
         let below = tiers[0].rate * dec("10000") - tiers[0].deduction;
         let at = maintenance_of(&tiers, dec("10000")).unwrap();

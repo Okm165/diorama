@@ -36,8 +36,12 @@ fn instrument(meta: &Meta, asset: &AssetInfo) -> Instrument {
     Instrument {
         name: asset.name.clone(),
         sz_decimals: asset.sz_decimals,
+        // The venue's price rule is its significant-figure one.
+        price_decimals: None,
         max_leverage: asset.max_leverage,
         margin_table,
+        // Hyperliquid margins by leverage table, never by fractions.
+        fractions: None,
         isolation: isolation(asset),
         delisted: asset.is_delisted.unwrap_or(false),
         deployer_scale: asset

@@ -30,8 +30,6 @@ mod hl;
 #[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
-mod lighter_tests;
-#[cfg(test)]
 mod liquidation_tests;
 pub(crate) mod metrics;
 #[cfg(test)]

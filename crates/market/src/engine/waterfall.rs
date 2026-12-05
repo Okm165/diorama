@@ -21,7 +21,7 @@ use crate::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
 use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::order::{CancelSpeed, LiquidationClose};
-use crate::rules::{Action, BookClose, ClosePrice, Idle, Partial};
+use crate::rules::{Action, BookClose, ClosePrice, Idle, LegFigures, Partial};
 use super::{Account, Sim};
 use crate::Result;
 use crate::scope::scope_of;
@@ -211,9 +211,12 @@ impl Sim {
         // though the served `crossMarginSummary` excludes it. The order lane
         // trades against it; the waterfall must not liquidate the position it
         // just allowed.
-        let equity = account::unified_equity(pass.account, pass.feed, pass.dex, v)?;
-        let maintenance = v.cross_maintenance_margin_used;
-        self.rescue_leg(pass, Leg::Cross, (equity, maintenance))
+        let figures = LegFigures {
+            equity: account::unified_equity(pass.account, pass.feed, pass.dex, v)?,
+            maintenance: v.cross_maintenance_margin_used,
+            close_out: cross_close_out(pass, v)?,
+        };
+        self.rescue_leg(pass, Leg::Cross, figures)
     }
 
     /// The isolated legs: each position alone — its isolated margin plus its
@@ -238,11 +241,12 @@ impl Sim {
                 p.unrealized_pnl(facts.mark)?,
                 "isolated equity",
             )?;
-            closed.extend(self.rescue_leg(
-                pass,
-                Leg::Isolated(coin),
-                (equity, facts.maintenance),
-            )?);
+            let figures = LegFigures {
+                equity,
+                maintenance: facts.maintenance,
+                close_out: facts.close_out,
+            };
+            closed.extend(self.rescue_leg(pass, Leg::Isolated(coin), figures)?);
         }
         Ok(closed)
     }
@@ -262,23 +266,19 @@ impl Sim {
     /// happens"). A book that *did* act — a partial — waits out the cooldown:
     /// the next attempt is full-size.
     ///
-    /// `figures` is the leg's pre-attempt `(equity, maintenance)`: every rung
-    /// is judged on it, since an action that closed nothing changed nothing.
+    /// `figures` are the leg's pre-attempt figures: every rung is judged on
+    /// them, since an action that closed nothing changed nothing.
     fn rescue_leg(
         &self,
         pass: &Pass<'_>,
         leg: Leg<'_>,
-        figures: (Decimal, Decimal),
+        figures: LegFigures,
     ) -> Result<Vec<String>> {
-        let (equity, maintenance) = figures;
-        if equity >= maintenance {
+        if figures.equity >= figures.maintenance {
             return Ok(Vec::new());
         }
         for rung in &self.rules.ladder.rungs {
-            if !rung
-                .below
-                .crossed(&self.rules.margin, equity, maintenance)?
-            {
+            if !rung.below.crossed(&figures)? {
                 continue;
             }
             let closed = self.act(pass, leg, &rung.action, figures)?;
@@ -302,7 +302,7 @@ impl Sim {
         pass: &Pass<'_>,
         leg: Leg<'_>,
         action: &Action,
-        figures: (Decimal, Decimal),
+        figures: LegFigures,
     ) -> Result<Vec<String>> {
         match action {
             Action::CancelAll => {
@@ -360,7 +360,7 @@ impl Sim {
         pass: &Pass<'_>,
         leg: Leg<'_>,
         close: &BookClose,
-        figures: (Decimal, Decimal),
+        figures: LegFigures,
     ) -> Result<Vec<String>> {
         let key = super::ScopeKey::new(pass.address, pass.dex);
         let cooldown =
@@ -430,7 +430,11 @@ impl Sim {
                     tracing::warn!(account = %pass.address, coin = %coin, "liquidation close refused: the leg carries no zero price");
                     return Ok(CloseOutcome::Refused { fill: filled });
                 };
-                Some(px)
+                // A long closes by selling: its limit rounds up to the tick,
+                // a short's down, so no fill is worse than the zero price.
+                let sells = p.direction() == account::Direction::Long;
+                let meta = pass.feed.registry_for_lookup(coin);
+                Some(super::validate::round_to_tick(meta.as_ref(), coin, px, sells))
             }
         };
         let order = LiquidationClose {
@@ -752,12 +756,12 @@ impl CloseOutcome {
 }
 
 /// One rung's book close as the leg's attempt sees it: the close, whether the
-/// partial cooldown is running, and the leg's pre-attempt `(equity,
-/// maintenance)` (the zero price reads them).
+/// partial cooldown is running, and the leg's pre-attempt figures (the zero
+/// price reads its equity and maintenance).
 struct LegClose<'a> {
     close: &'a BookClose,
     cooldown: PartialCooldown,
-    figures: (Decimal, Decimal),
+    figures: LegFigures,
 }
 
 /// The position's zero price on its leg ([`account::zero_price`]): its own
@@ -767,21 +771,40 @@ fn zero_price_of(
     pass: &Pass<'_>,
     position: (&str, &account::Position),
     mark: Decimal,
-    figures: (Decimal, Decimal),
+    figures: LegFigures,
 ) -> Result<Option<Decimal>> {
     let (coin, p) = position;
     let Some(facts) = pass.view.facts.get(coin) else {
         return Ok(None);
     };
-    let (equity, maintenance) = figures;
     account::zero_price(&account::ZeroPriceLeg {
         direction: p.direction(),
         mark,
         size: p.szi.abs(),
         own_maintenance: facts.maintenance,
-        equity,
-        maintenance,
+        equity: figures.equity,
+        maintenance: figures.maintenance,
     })
+}
+
+/// The cross leg's close-out requirement: the sum of its positions' (Lighter's
+/// docs: `Σ S_i × mark_i × C_i`), zero with none; `None` when the schedule
+/// defines no close-out level.
+fn cross_close_out(pass: &Pass<'_>, v: &account::AccountView) -> Result<Option<Decimal>> {
+    let mut total = Some(Decimal::ZERO);
+    for (coin, p) in &pass.account.positions {
+        if !pass.owns(Leg::Cross, coin, p) {
+            continue;
+        }
+        let Some(facts) = v.facts.get(coin) else {
+            continue;
+        };
+        total = match (total, facts.close_out) {
+            (Some(sum), Some(own)) => Some(account::add(sum, own, "cross close-out")?),
+            _ => None,
+        };
+    }
+    Ok(total)
 }
 
 /// One position's backstop transfer: the vault takes it at the mark (the
