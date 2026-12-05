@@ -1,0 +1,453 @@
+//! `POST /api/v1/sendTx` (<https://docs.lighter.xyz/api/transactions/sendtx>):
+//! a form with `tx_type` and `tx_info`, the signed transaction as the JSON of
+//! lighter-go's `txtypes` structs (Go's default encoding: the field names as
+//! declared, `OrderInfo`'s promoted into `CreateOrder`;
+//! <https://github.com/elliottech/lighter-go/tree/main/types/txtypes>).
+//!
+//! Three types execute: `CreateOrder` (14), `CancelAllOrders` (16) and
+//! `Withdraw` (13, the secure withdrawal). Every one is checked as Lighter
+//! checks it before it queues — the account exists, the nonce is the API
+//! key's next, `ExpiredAt` has not passed — and refused in Lighter's codes
+//! otherwise. Signatures are **not** verified (the mirror holds no API key
+//! registry). An admitted transaction executes at once and is final: its
+//! record serves status 2 (executed), its nonce is spent, and an order the
+//! engine refuses is the order's own `canceled-…` status, not a refused
+//! transaction.
+use crate::error::{
+    Error, Result, INACTIVE_ORDER_BOOK, INVALID_EXPIRE_TIME, INVALID_NONCE, INVALID_TX_INFO, RESTRICTED_WITHDRAWAL,
+    UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH, WITHDRAWAL_TOO_LOW,
+};
+use crate::listing::{MarketDetail, USDC};
+use crate::state::{AccountRow, OrderRecord, TxRecord, Withdrawal};
+use crate::venue::Venue;
+use alloy_primitives::{keccak256, B128};
+use diorama_market::engine::order::{CancelSpeed, Order, Tif};
+use diorama_market::id::AccountId;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// `TxTypeL2Withdraw`.
+pub const WITHDRAW: u8 = 13;
+/// `TxTypeL2CreateOrder`.
+pub const CREATE_ORDER: u8 = 14;
+/// `TxTypeL2CancelAllOrders`.
+pub const CANCEL_ALL_ORDERS: u8 = 16;
+
+/// Order types (`LimitOrder`, `MarketOrder`); the trigger and TWAP types are
+/// not simulated.
+const LIMIT: u8 = 0;
+const MARKET: u8 = 1;
+/// Time in force (`ImmediateOrCancel`, `GoodTillTime`, `PostOnly`).
+const IOC: u8 = 0;
+const GTT: u8 = 1;
+const POST_ONLY: u8 = 2;
+/// `ImmediateCancelAll` (the scheduled forms are not simulated).
+const IMMEDIATE_CANCEL_ALL: u8 = 0;
+/// `AttributeTypeCancelAllMarketIndex`: a cancel-all scoped to one market.
+const CANCEL_ALL_MARKET: &str = "5";
+/// `AssetRouteType_Perps`.
+const ROUTE_PERPS: u8 = 0;
+/// `MinOrderIndex = MaxClientOrderIndex + 1 = 2^48`: order indexes start
+/// above every client order index.
+const MIN_ORDER_INDEX: i64 = 1 << 48;
+/// The least secure withdrawal: 1 USDC (docs, Deposits, Transfers and
+/// Withdrawals: "Minimum 1 USDC equiv."), in exchange units.
+const MIN_WITHDRAWAL: u64 = 1_000_000;
+
+/// `L2CreateOrderTxInfo` with its `OrderInfo` (the fields executed).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CreateOrder {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub market_index: i64,
+    pub client_order_index: i64,
+    pub base_amount: i64,
+    pub price: u32,
+    pub is_ask: u8,
+    #[serde(rename = "Type")]
+    pub kind: u8,
+    pub time_in_force: u8,
+    pub reduce_only: u8,
+    #[serde(default)]
+    pub trigger_price: u32,
+    #[serde(default)]
+    pub order_expiry: i64,
+    pub expired_at: i64,
+    pub nonce: i64,
+}
+
+/// `L2CancelAllOrdersTxInfo`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CancelAllOrders {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub time_in_force: u8,
+    #[serde(default)]
+    pub time: i64,
+    pub expired_at: i64,
+    pub nonce: i64,
+    #[serde(default, rename = "L2TxAttributes")]
+    pub attributes: Option<BTreeMap<String, i64>>,
+}
+
+/// `L2WithdrawTxInfo`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Withdraw {
+    pub from_account_index: i64,
+    pub api_key_index: u8,
+    pub asset_index: i16,
+    pub route_type: u8,
+    pub amount: u64,
+    pub expired_at: i64,
+    pub nonce: i64,
+}
+
+/// The fields every transaction is admitted on.
+#[derive(Debug, Clone, Copy)]
+struct Signer {
+    account: u64,
+    api_key: u8,
+    nonce: i64,
+    expired_at: i64,
+}
+
+/// What `sendTx` answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub tx_hash: String,
+    pub executed_at: u64,
+}
+
+/// What one execution did, for the transaction's `event_info`.
+struct Executed {
+    event: serde_json::Value,
+}
+
+impl Venue {
+    /// Admit and execute one transaction (see the module docs).
+    pub fn send_tx(&self, tx_type: u8, tx_info: &str) -> Result<Sent> {
+        match tx_type {
+            CREATE_ORDER => {
+                let tx: CreateOrder = parse(tx_info)?;
+                let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
+                let row = self.admit(signer)?;
+                let executed = self.create_order(&tx, signer.account)?;
+                self.commit((tx_type, tx_info), signer, row, &executed)
+            }
+            CANCEL_ALL_ORDERS => {
+                let tx: CancelAllOrders = parse(tx_info)?;
+                let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
+                let row = self.admit(signer)?;
+                let executed = self.cancel_all(&tx, signer.account)?;
+                self.commit((tx_type, tx_info), signer, row, &executed)
+            }
+            WITHDRAW => {
+                let tx: Withdraw = parse(tx_info)?;
+                let signer = signer(tx.from_account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
+                let row = self.admit(signer)?;
+                self.withdraw(&tx, signer, row, (tx_type, tx_info))
+            }
+            _ => Err(Error::rejected(UNSUPPORTED_TX_TYPE)),
+        }
+    }
+
+    /// Lighter's checks before a transaction queues: the account, the
+    /// expiry, the nonce.
+    fn admit(&self, signer: Signer) -> Result<AccountRow> {
+        let row = self.account_row(signer.account)?;
+        let now = i64::try_from(crate::now_ms()).unwrap_or(i64::MAX);
+        if signer.expired_at != 0 && signer.expired_at < now {
+            return Err(Error::rejected(INVALID_EXPIRE_TIME));
+        }
+        let next = self.read_state(|s| s.next_nonce(signer.account, signer.api_key));
+        if signer.nonce != next {
+            return Err(Error::rejected_with(INVALID_NONCE, &format!("expected {next}, got {}", signer.nonce)));
+        }
+        Ok(row)
+    }
+
+    /// Spend the nonce and record the executed transaction.
+    fn commit(&self, (tx_type, info): (u8, &str), signer: Signer, row: AccountRow, executed: &Executed) -> Result<Sent> {
+        let at_ms = crate::now_ms();
+        self.with_state(|s| {
+            s.spend_nonce(signer.account, signer.api_key, signer.nonce);
+            let sequence_index = s.next_sequence();
+            let hash = tx_hash(tx_type, info, sequence_index);
+            s.record_tx(TxRecord {
+                hash: hash.clone(),
+                tx_type,
+                info: info.to_string(),
+                event_info: executed.event.to_string(),
+                status: 2,
+                account_index: signer.account,
+                l1_address: row.l1_address,
+                nonce: signer.nonce,
+                expire_at: signer.expired_at,
+                api_key_index: signer.api_key,
+                sequence_index,
+                at_ms,
+            });
+            Ok(Sent {
+                tx_hash: hash,
+                executed_at: at_ms,
+            })
+        })
+    }
+
+    /// A `CreateOrder`: the order goes to the engine, and its outcome is the
+    /// order's record.
+    fn create_order(&self, tx: &CreateOrder, account: u64) -> Result<Executed> {
+        let detail = self.followed_market(tx.market_index)?;
+        let order = engine_order(tx, &detail)?;
+        let outcome = self.place(account, &order, tx.time_in_force);
+        let now = crate::now_ms();
+        let record = self.with_state(|s| {
+            let order_index = MIN_ORDER_INDEX + i64::try_from(s.next_sequence()).unwrap_or(i64::MAX - MIN_ORDER_INDEX);
+            let record = order_record(tx, &detail, (order_index, now), &outcome);
+            s.record_order(account, record.clone());
+            Ok(record)
+        })?;
+        Ok(Executed {
+            event: json!({
+                "order_index": record.order_index,
+                "client_order_index": record.client_order_index,
+                "status": record.status,
+                "filled_base_amount": record.filled_base.to_string(),
+                "filled_quote_amount": record.filled_quote.to_string(),
+            }),
+        })
+    }
+
+    /// The followed market with id `market_index`, or Lighter's refusal.
+    fn followed_market(&self, market_index: i64) -> Result<MarketDetail> {
+        let listing = self.market.listing().ok_or(diorama_market::Error::Warming)?;
+        u16::try_from(market_index)
+            .ok()
+            .and_then(|id| listing.by_id(id))
+            .filter(|m| self.market.followed().contains(&m.detail.symbol))
+            .map(|m| m.detail.clone())
+            .ok_or_else(|| Error::rejected(INACTIVE_ORDER_BOOK))
+    }
+
+    /// The order to the engine: an IOC takes, a GTT or post-only order may
+    /// rest. A refusal is the outcome, not a fault.
+    fn place(&self, account: u64, order: &Order, time_in_force: u8) -> Outcome {
+        let who = AccountId::Index(account);
+        let market = &*self.market;
+        let placed = if time_in_force == IOC {
+            self.sim.order(market, who, order).map(|fill| (Some(fill), None))
+        } else {
+            self.sim.place(market, who, order).map(|placed| (placed.fill, placed.resting))
+        };
+        match placed {
+            Ok((fill, resting)) => Outcome::Placed {
+                filled: fill.map(|f| (f.total_sz, f.avg_px)),
+                resting,
+            },
+            Err(e) => Outcome::Refused(e.to_string()),
+        }
+    }
+
+    /// A `CancelAllOrders` (immediate): every resting order of the account,
+    /// or of one market when the transaction names it.
+    fn cancel_all(&self, tx: &CancelAllOrders, account: u64) -> Result<Executed> {
+        if tx.time_in_force != IMMEDIATE_CANCEL_ALL {
+            return Err(Error::rejected_with(INVALID_TX_INFO, "a scheduled cancel-all is not simulated"));
+        }
+        let only = match tx.attributes.as_ref().and_then(|a| a.get(CANCEL_ALL_MARKET)) {
+            Some(id) => Some(self.followed_market(*id)?.symbol),
+            None => None,
+        };
+        let who = AccountId::Index(account);
+        let mut canceled = Vec::new();
+        for order in self.sim.resting_orders(Some(who))? {
+            if only.as_ref().is_some_and(|symbol| *symbol != order.coin) {
+                continue;
+            }
+            self.sim.cancel(who, &order.coin, order.oid, CancelSpeed::Normal)?;
+            canceled.push(order.oid);
+        }
+        self.with_state(|s| {
+            for record in s.orders.entry(account).or_default().iter_mut() {
+                if record.engine_oid.is_some_and(|oid| canceled.contains(&oid)) {
+                    record.status = "canceled".into();
+                    record.engine_oid = None;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Executed {
+            event: json!({ "canceled_orders": canceled.len() }),
+        })
+    }
+
+    /// A secure withdrawal (USDC, from the perps route): debited now, paid on
+    /// L1 to the account's owner once the batch interval has passed. Less
+    /// than 1 USDC, or more than the served `available_balance` (and the
+    /// collateral itself: unrealized gains stay), are Lighter's refusals.
+    fn withdraw(&self, tx: &Withdraw, signer: Signer, row: AccountRow, sent: (u8, &str)) -> Result<Sent> {
+        if u32::try_from(tx.asset_index).ok() != Some(USDC) || tx.route_type != ROUTE_PERPS {
+            return Err(Error::rejected(RESTRICTED_WITHDRAWAL));
+        }
+        if tx.amount < MIN_WITHDRAWAL {
+            return Err(Error::rejected(WITHDRAWAL_TOO_LOW));
+        }
+        let amount = crate::venue::usdc(u128::from(tx.amount))?;
+        let who = AccountId::Index(signer.account);
+        let account = self.sim.account(who)?.unwrap_or_default();
+        // What the account document serves as available: the cross value
+        // above the initial requirement (a healthy account stays healthy).
+        let (_, figures) = self.figures(&account)?;
+        if amount > figures.available.min(figures.collateral) {
+            return Err(Error::rejected(WITHDRAWAL_TOO_HIGH));
+        }
+        self.sim.with_account(who, |a| a.credit_perp("", -amount, "lighter withdrawal"))?;
+        self.sim.mark_dirty()?;
+        let executed = Executed {
+            event: json!({ "asset_index": tx.asset_index, "amount": tx.amount, "to": row.l1_address }),
+        };
+        let out = self.commit(sent, signer, row, &executed)?;
+        let claimable_at_ms = out.executed_at.saturating_add(self.settings.batch_interval_ms);
+        self.with_state(|s| {
+            s.withdrawals.push(Withdrawal {
+                account_index: signer.account,
+                l1_address: row.l1_address,
+                asset_index: USDC as u16,
+                amount: tx.amount,
+                claimable_at_ms,
+                tx_hash: out.tx_hash.clone(),
+                credited: false,
+            });
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// What the engine did with an order.
+enum Outcome {
+    Placed {
+        filled: Option<(Decimal, Decimal)>,
+        resting: Option<u64>,
+    },
+    Refused(String),
+}
+
+/// The transaction's JSON, or Lighter's refusal.
+fn parse<T: serde::de::DeserializeOwned>(tx_info: &str) -> Result<T> {
+    serde_json::from_str(tx_info).map_err(|e| Error::rejected_with(INVALID_TX_INFO, &e.to_string()))
+}
+
+/// The signer fields, the account index in range.
+fn signer(account: i64, api_key: u8, nonce: i64, expired_at: i64) -> Result<Signer> {
+    let account = u64::try_from(account).map_err(|_| Error::rejected(crate::error::INVALID_ACCOUNT_INDEX))?;
+    Ok(Signer {
+        account,
+        api_key,
+        nonce,
+        expired_at,
+    })
+}
+
+/// The transaction's hash: 40 bytes as 80 hex digits, Lighter's served form
+/// (`keccak256(tx_type ‖ tx_info)` and the sequence index; Lighter's own
+/// hash is its circuit's, which the mirror does not compute).
+fn tx_hash(tx_type: u8, info: &str, sequence: u64) -> String {
+    let mut preimage = vec![tx_type];
+    preimage.extend_from_slice(info.as_bytes());
+    let digest = keccak256(&preimage);
+    let mut bytes = digest.to_vec();
+    bytes.extend_from_slice(&sequence.to_be_bytes());
+    alloy_primitives::hex::encode(bytes)
+}
+
+/// The engine's order of a `CreateOrder`: the integer size and price at the
+/// market's decimals, the client order index as the order's client id.
+fn engine_order(tx: &CreateOrder, detail: &MarketDetail) -> Result<Order> {
+    if !matches!(tx.kind, LIMIT | MARKET) || !matches!(tx.time_in_force, IOC | GTT | POST_ONLY) {
+        let what = format!("order type {} with time in force {} is not simulated", tx.kind, tx.time_in_force);
+        return Err(Error::rejected_with(INVALID_TX_INFO, &what));
+    }
+    let tif = match tx.time_in_force {
+        GTT => Tif::Gtc,
+        POST_ONLY => Tif::Alo,
+        _ => Tif::Ioc,
+    };
+    Ok(Order {
+        coin: detail.symbol.clone(),
+        is_buy: tx.is_ask == 0,
+        size: Decimal::from(tx.base_amount) / detail.size_scale(),
+        limit_px: Some(Decimal::from(tx.price) / detail.price_scale()),
+        tif,
+        reduce_only: tx.reduce_only != 0,
+        cloid: client_id(tx.client_order_index),
+        trigger: None,
+    })
+}
+
+/// A client order index as the engine's client id (`None`: the nil index).
+#[must_use]
+pub fn client_id(client_order_index: i64) -> Option<B128> {
+    let index = u64::try_from(client_order_index).ok().filter(|i| *i > 0)?;
+    let mut bytes = [0u8; 16];
+    bytes[8..].copy_from_slice(&index.to_be_bytes());
+    Some(B128::from(bytes))
+}
+
+/// The order's record from its outcome.
+fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i64, u64), outcome: &Outcome) -> OrderRecord {
+    let initial_base = Decimal::from(tx.base_amount) / detail.size_scale();
+    let (status, filled_base, filled_quote, engine_oid) = match outcome {
+        Outcome::Placed { filled, resting } => {
+            let (size, avg) = filled.unwrap_or((Decimal::ZERO, Decimal::ZERO));
+            let status = match (resting, size == initial_base) {
+                (Some(_), _) => "open",
+                (None, true) => "filled",
+                (None, false) => "canceled-not-enough-liquidity",
+            };
+            (status.to_string(), size, size * avg, *resting)
+        }
+        Outcome::Refused(reason) => (refusal_status(reason).to_string(), Decimal::ZERO, Decimal::ZERO, None),
+    };
+    OrderRecord {
+        order_index,
+        client_order_index: tx.client_order_index,
+        market_id: detail.market_id,
+        symbol: detail.symbol.clone(),
+        initial_base,
+        price: Decimal::from(tx.price) / detail.price_scale(),
+        nonce: tx.nonce,
+        is_ask: tx.is_ask != 0,
+        kind: tx.kind,
+        time_in_force: tx.time_in_force,
+        reduce_only: tx.reduce_only != 0,
+        order_expiry: tx.order_expiry,
+        status,
+        filled_base,
+        filled_quote,
+        created_at: now,
+        updated_at: now,
+        engine_oid,
+    }
+}
+
+/// The order status of an engine refusal, in Lighter's names.
+fn refusal_status(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    if reason.contains("reduce only") {
+        "canceled-reduce-only"
+    } else if reason.contains("margin") {
+        "canceled-margin-not-allowed"
+    } else if reason.contains("post only") || reason.contains("would have immediately matched") {
+        "canceled-post-only"
+    } else if reason.contains("match") || reason.contains("liquidity") {
+        "canceled-not-enough-liquidity"
+    } else {
+        "canceled"
+    }
+}

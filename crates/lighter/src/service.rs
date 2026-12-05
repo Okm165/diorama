@@ -1,0 +1,95 @@
+//! The Lighter venue's processes, spawned into the simulator's runtime from
+//! its `[services.venue_sim.lighter]` section: the live source, the
+//! engine's self-advance tick, the Ethereum gateway (when the fork is
+//! configured) and the served API. The returned market is the venue's side
+//! of the process's price authority.
+use crate::error::Result;
+use crate::follow::{Follow, FollowPolicy};
+use crate::gateway::Gateway;
+use crate::market::LighterMarket;
+use crate::venue::{Settings, Venue};
+use diorama_config::LighterSection;
+use rust_decimal::Decimal;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What the simulator hands the venue besides its own section.
+#[derive(Debug, Clone)]
+pub struct Shared<'a> {
+    pub state_dir: &'a Path,
+    pub terminal_orders: usize,
+    pub tick: Duration,
+    pub rest_timeout: Duration,
+    pub rpc_timeout: Duration,
+}
+
+/// The running venue.
+pub struct Running {
+    pub market: Arc<LighterMarket>,
+    pub venue: Arc<Venue>,
+}
+
+/// Build the venue from its section and spawn its processes (see the
+/// module docs).
+pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
+    let market = Arc::new(LighterMarket::load(
+        shared.state_dir.join("lighter-feed.json"),
+        section.markets.clone(),
+    )?);
+    let settings = Settings {
+        llp: section.llp_account_index,
+        batch_interval_ms: section.batch_interval_secs.saturating_mul(1000),
+        terminal_orders: shared.terminal_orders,
+    };
+    let venue = Arc::new(Venue::load(shared.state_dir, market.clone(), settings)?);
+    let policy = FollowPolicy {
+        poll: Duration::from_millis(section.poll_interval_ms),
+        depth: section.book_depth,
+        impact_notional: Decimal::from(section.impact_notional_usd),
+        timeout: shared.rest_timeout,
+    };
+    tokio::spawn(Follow::new(market.clone(), &section.source_url, policy)?.run());
+    spawn_tick(venue.clone(), shared.tick);
+    spawn_gateway(section, &venue, shared.rpc_timeout)?;
+    let addr = format!("{}:{}", section.api.addr, section.api.port);
+    let router = crate::api::router(venue.clone());
+    tokio::spawn(async move {
+        if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", addr, router).await {
+            tracing::error!(error = %e, "lighter api stopped");
+        }
+    });
+    tracing::info!(
+        markets = %section.markets.join(" "),
+        api = %format!("{}:{}", section.api.addr, section.api.port),
+        source = %section.source_url,
+        gateway = section.ethereum_url.is_some(),
+        "lighter venue running"
+    );
+    Ok(Running { market, venue })
+}
+
+/// The engine's self-advance: funding, liquidations, persist.
+fn spawn_tick(venue: Arc<Venue>, tick: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(tick);
+        loop {
+            ticker.tick().await;
+            if let Err(e) = venue.tick() {
+                tracing::warn!(error = %e, "lighter tick failed; will retry");
+            }
+        }
+    });
+}
+
+/// The gateway, when the Ethereum fork is configured.
+fn spawn_gateway(section: &LighterSection, venue: &Arc<Venue>, timeout: Duration) -> Result<()> {
+    let Some(url) = &section.ethereum_url else {
+        tracing::warn!("services.venue_sim.lighter.ethereum_url is not set: no Lighter deposits or withdrawals");
+        return Ok(());
+    };
+    let rpc = diorama_anvil::Rpc::new(url, timeout)?;
+    let poll = Duration::from_millis(section.gateway_poll_interval_ms);
+    tokio::spawn(Gateway::new(rpc, section.zklighter, venue.clone(), poll).run());
+    Ok(())
+}

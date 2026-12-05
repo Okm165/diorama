@@ -108,6 +108,19 @@ impl ApiState {
         self
     }
 
+    /// Another venue in this process: the price controls reach it after this
+    /// feed (`None`: Hyperliquid alone).
+    #[must_use]
+    pub fn with_venue(self, holder: Option<Arc<dyn diorama_market::authority::PriceHolder>>) -> Self {
+        let Some(holder) = holder else {
+            return self;
+        };
+        Self {
+            prices: self.prices.with(holder),
+            ..self
+        }
+    }
+
     /// Attach the market websocket lane's pool so `/metrics` can expose its
     /// per-endpoint health. One pool per lane, not a second policy; the
     /// candle relays use the same venue endpoints.

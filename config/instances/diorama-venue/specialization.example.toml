@@ -212,6 +212,28 @@ state_dir = "/state"
 spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150", "@719"]
 markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "LIT", "LTC", "NEAR", "PUMP", "SOL", "SUI", "TAO", "UNI", "VVV", "XMR", "XRP", "ZEC", "ZRO", "para:TREAD", "xyz:AAPL", "xyz:AMD", "xyz:AMZN", "xyz:ANT", "xyz:ARM", "xyz:ASML", "xyz:BABA", "xyz:BRENTOIL", "xyz:CL", "xyz:COIN", "xyz:COPPER", "xyz:COST", "xyz:CRCL", "xyz:CXMT", "xyz:DRAM", "xyz:EUR", "xyz:EWY", "xyz:EWZ", "xyz:GME", "xyz:GOLD", "xyz:GOOGL", "xyz:HOOD", "xyz:INTC", "xyz:JPY", "xyz:KIOXIA", "xyz:KORU", "xyz:KR200", "xyz:LLY", "xyz:META", "xyz:MSFT", "xyz:MSTR", "xyz:MU", "xyz:NATGAS", "xyz:NBIS", "xyz:NFLX", "xyz:NVDA", "xyz:ORCL", "xyz:PALLADIUM", "xyz:PLATINUM", "xyz:PLTR", "xyz:RKLB", "xyz:SILVER", "xyz:SKHX", "xyz:SKHY", "xyz:SMSN", "xyz:SNDK", "xyz:SNXX", "xyz:SOXL", "xyz:SOXS", "xyz:SP500", "xyz:SPCX", "xyz:TLT", "xyz:TSLA", "xyz:TSM", "xyz:UNITREE", "xyz:URNM", "xyz:XLE", "xyz:XYZ100", "xyz:ZHIPU", "0G", "2Z", "ACE", "AIXBT", "ALGO", "ALT", "ANIME", "APEX", "AR", "ASTER", "ATOM", "AVAX", "AVNT", "AXS", "AZTEC", "BABY", "BANANA", "BERA", "BIGTIME", "BLUR", "BRETT", "BSV", "CAKE", "CASHCAT", "CC", "CELO", "CHIP", "CRV", "DASH", "DOT", "DYDX", "DYM", "EIGEN", "ETC", "FARTCOIN", "FET", "FIL", "FOGO", "GAS", "GMT", "GOAT", "GRASS", "HBAR", "HEMI", "HMSTR", "HYPER", "ICP", "IMX", "INIT", "INJ", "IO", "IOTA", "KAITO", "KAS", "kBONK", "kNEIRO", "kPEPE", "LAYER", "LDO", "LINEA", "MANTA", "ME", "MEGA", "MEME", "MET", "MINA", "MON", "MOODENG", "MOVE", "NOT", "NXPC", "ONDO", "OP", "ORDI", "PAXG", "PENDLE", "PENGU", "PEOPLE", "PNUT", "POL", "POLYX", "PONS", "POPCAT", "PROVE", "PURR", "PYTH", "RESOLV", "REZ", "SAGA", "SAND", "SKR", "SKY", "SOPH", "STABLE", "STBL", "STRK", "SUPER", "SUSHI", "SYRUP", "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS", "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM", "XPL", "XTEN", "xyz:AAOI", "xyz:BB", "xyz:BE", "xyz:BIRD", "xyz:BX", "xyz:CAMBRICON", "xyz:CBRS", "xyz:CRWD", "xyz:CRWV", "xyz:CVX", "xyz:DELL", "xyz:DKNG", "xyz:EWJ", "xyz:EWT", "xyz:GBP", "xyz:GEV", "xyz:HIMS", "xyz:HO", "xyz:HYUNDAI", "xyz:ICE", "xyz:JIO", "xyz:KSTR", "xyz:LITE", "xyz:LRCX", "xyz:NET", "xyz:NIFTY", "xyz:NOK", "xyz:OURA", "xyz:PANW", "xyz:PURRDAT", "xyz:QCOM", "xyz:QNT", "xyz:RDDT", "xyz:RIVN", "xyz:SHEIN", "xyz:SMH", "xyz:SOFTBANK", "xyz:TQQQ", "xyz:TWST", "xyz:USAR", "xyz:WDC", "xyz:XBI", "xyz:ZM", "YGG", "ZETA", "ZK", "ZORA"]
 
+# A Lighter venue on the same market core, beside Hyperliquid in this process
+# (`diorama-lighter`; docs/market-core.md, "Lighter"). Off in the template:
+# uncomment to run it. It follows Lighter's public REST market data for the
+# listed markets, serves Lighter's REST API on its own port, and — with
+# `ethereum_url` pointing at the Ethereum mirror's anvil (T) — credits
+# `ZkLighter.deposit` there and makes a secure withdrawal claimable through
+# `withdrawPendingBalance` after `batch_interval_secs`. The impact notional is
+# the deployment's: Lighter's funding docs do not give theirs.
+#
+# [services.venue_sim.lighter]
+# source_url = "https://mainnet.zklighter.elliot.ai"
+# markets = ["ETH", "BTC"]
+# poll_interval_ms = 2000
+# book_depth = 50
+# impact_notional_usd = 10000
+# api = { addr = "0.0.0.0", port = 8092 }
+# ethereum_url = "http://anvil-t:8545"
+# zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
+# batch_interval_secs = 300
+# gateway_poll_interval_ms = 2000
+# llp_account_index = 1
+
 # Keep the mirror's on-chain spot prints in step with the sim's own oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out
 # of the consuming indexer's two ingestion bounds (a round may not diverge

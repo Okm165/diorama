@@ -1,0 +1,35 @@
+[package]
+name = "diorama-lighter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The Lighter venue on the market core: its rules, its followed market, its REST shapes, its Ethereum gateway"
+
+[dependencies]
+# The market core: the engine, its rules, the price plane and authority.
+diorama-market = { path = "../market" }
+# The Ethereum fork's typed RPC (the gateway's logs, calls and storage writes).
+diorama-anvil = { path = "../anvil" }
+diorama-config = { path = "../config" }
+# The atomic JSON store the venue persists its state through.
+diorama-devnet = { path = "../devnet" }
+alloy-primitives = { workspace = true }
+alloy-rpc-types-eth = { workspace = true }
+alloy-sol-types = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The API tests drive the router as a service and send sendTx's form.
+tower = { version = "0.5", default-features = false, features = ["util"] }
+serde_urlencoded = "0.7"
+
+[lints]
+workspace = true

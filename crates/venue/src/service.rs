@@ -20,6 +20,7 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     let config = boot::service_config_or_exit(&args);
     let mut cfg = load_wiring(&config)?;
     let (chain, sim_section) = cfg.take_venue_sim()?;
+    let lighter = spawn_lighter(&sim_section)?;
     let Planes {
         feed,
         sim,
@@ -27,7 +28,7 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
         ws_pool,
         bridge_metrics,
         state,
-    } = build_planes(&cfg, &chain, &sim_section)?;
+    } = build_planes(&cfg, &chain, &sim_section, lighter)?;
 
     spawn_market_plane(&feed, api_client, ws_pool, &sim_section);
     spawn_plane_heartbeat(
@@ -72,12 +73,36 @@ struct Planes {
     state: Arc<crate::api::ApiState>,
 }
 
+/// The Lighter venue beside Hyperliquid, when the section configures one
+/// (`diorama-lighter`): its own source, engine, API and gateway, and its side
+/// of the price authority.
+fn spawn_lighter(
+    sim_section: &diorama_config::VenueSimSection,
+) -> crate::Result<Option<Arc<dyn diorama_market::authority::PriceHolder>>> {
+    let Some(section) = &sim_section.lighter else {
+        return Ok(None);
+    };
+    let shared = diorama_lighter::service::Shared {
+        state_dir: &sim_section.state_dir,
+        terminal_orders: sim_section.terminal_orders,
+        tick: Duration::from_millis(sim_section.tick_interval_ms),
+        rest_timeout: Duration::from_secs(sim_section.rest_timeout_secs),
+        rpc_timeout: Duration::from_secs(sim_section.rpc_timeout_secs),
+    };
+    let running = diorama_lighter::service::spawn(section, &shared).map_err(|e| crate::Error::MarketFault {
+        reason: format!("the lighter venue: {e}"),
+    })?;
+    Ok(Some(running.market))
+}
+
 /// Build the market/account planes and the API state from the instance's
-/// endpoint specs and the simulator section.
+/// endpoint specs and the simulator section; `lighter` joins the price
+/// authority.
 fn build_planes(
     cfg: &diorama_config::Instance,
     chain: &diorama_config::ChainVenue,
     sim_section: &diorama_config::VenueSimSection,
+    lighter: Option<Arc<dyn diorama_market::authority::PriceHolder>>,
 ) -> crate::Result<Planes> {
     let policy = cfg.endpoint_policy();
     let feed = Arc::new(
@@ -116,7 +141,8 @@ fn build_planes(
             Duration::from_millis(sim_section.tick_interval_ms),
         )?
         .with_ws_pool(ws_pool.clone())
-        .with_arbitrageur(build_arbitrageur(sim_section, &feed)?),
+        .with_arbitrageur(build_arbitrageur(sim_section, &feed)?)
+        .with_venue(lighter),
     );
     Ok(Planes {
         feed,
@@ -187,6 +213,10 @@ fn load_wiring(config: &std::path::Path) -> crate::Result<diorama_config::Instan
         values.push(&state_dir);
         values.push(sim.engine_admin_url.as_deref().unwrap_or_default());
         values.push(sim.anvil_url.as_deref().unwrap_or_default());
+        if let Some(lighter) = &sim.lighter {
+            values.push(&lighter.source_url);
+            values.push(lighter.ethereum_url.as_deref().unwrap_or_default());
+        }
         diorama_config::require_resolved_logged("venue simulator wiring", &values, &unresolved)?;
     }
     Ok(cfg)

@@ -1,0 +1,382 @@
+//! The venue's served API: Lighter's REST endpoints at Lighter's paths, with
+//! Lighter's query parameters and response shapes
+//! (<https://docs.lighter.xyz/api>). A missing or malformed parameter is
+//! Lighter's `20001 invalid param`; every refusal is its `ResultCode` with
+//! HTTP 400. The `authorization` header the private reads require is
+//! accepted and not checked (the mirror holds no API key registry).
+//!
+//! - `GET  /api/v1/orderBookDetails?market_id=&filter=`
+//! - `GET  /api/v1/orderBookOrders?market_id=&limit=`
+//! - `GET  /api/v1/account?by=index|l1_address&value=`
+//! - `GET  /api/v1/accountsByL1Address?l1_address=`
+//! - `GET  /api/v1/accountActiveOrders?account_index=&market_id=`
+//! - `GET  /api/v1/accountOrders?account_index=&client_order_indexes=`
+//! - `GET  /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=&limit=`
+//! - `GET  /api/v1/tx?by=hash|sequence_index&value=`
+//! - `GET  /api/v1/nextNonce?account_index=&api_key_index=`
+//! - `POST /api/v1/sendTx` (form: `tx_type`, `tx_info`, `price_protection`)
+//! - `GET  /api/v1/withdrawalDelay`
+use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_PARAM, TX_NOT_FOUND};
+use crate::listing::MarketDetail;
+use crate::render::{self, Live};
+use crate::state::{AccountRow, OrderRecord};
+use crate::venue::Venue;
+use crate::wire::{
+    Account, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, RespSendTx, RespWithdrawalDelay,
+    SimpleOrder, SubAccounts,
+};
+use alloy_primitives::Address;
+use axum::extract::{Form, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use diorama_market::id::AccountId;
+use diorama_market::market::Market;
+use rust_decimal::Decimal;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+type Params = Query<BTreeMap<String, String>>;
+
+/// The most client order indexes one `accountOrders` read may name (docs).
+const MAX_CLIENT_INDEXES: usize = 20;
+
+/// The router over `venue`.
+pub fn router(venue: Arc<Venue>) -> Router {
+    Router::new()
+        .route("/api/v1/orderBookDetails", get(order_book_details))
+        .route("/api/v1/orderBookOrders", get(order_book_orders))
+        .route("/api/v1/account", get(account))
+        .route("/api/v1/accountsByL1Address", get(accounts_by_l1_address))
+        .route("/api/v1/accountActiveOrders", get(account_active_orders))
+        .route("/api/v1/accountOrders", get(account_orders))
+        .route("/api/v1/accountOrderFills", get(account_order_fills))
+        .route("/api/v1/tx", get(tx))
+        .route("/api/v1/nextNonce", get(next_nonce))
+        .route("/api/v1/sendTx", post(send_tx))
+        .route("/api/v1/withdrawalDelay", get(withdrawal_delay))
+        .with_state(venue)
+}
+
+/// A required parameter, or Lighter's refusal.
+fn param<'a>(params: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
+    params
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| Error::rejected_with(INVALID_PARAM, name))
+}
+
+/// A required parameter parsed, or Lighter's refusal.
+fn parsed<T: std::str::FromStr>(params: &BTreeMap<String, String>, name: &str) -> Result<T> {
+    param(params, name)?
+        .parse()
+        .map_err(|_| Error::rejected_with(INVALID_PARAM, name))
+}
+
+/// An optional market id (absent, or Lighter's "all markets" 255).
+fn market_filter(params: &BTreeMap<String, String>) -> Result<Option<u16>> {
+    match params.get("market_id") {
+        None => Ok(None),
+        Some(_) => Ok(Some(parsed::<u16>(params, "market_id")?).filter(|id| *id != 255)),
+    }
+}
+
+/// The source's perp documents, each followed market's prices the plane's
+/// (a scenario's held price included).
+async fn order_book_details(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<serde_json::Value>> {
+    let listing = venue.market.listing().ok_or(diorama_market::Error::Warming)?;
+    let only = market_filter(&params)?;
+    let mut details = Vec::new();
+    for listed in &listing.markets {
+        if only.is_some_and(|id| id != listed.detail.market_id) {
+            continue;
+        }
+        let mut document = listed.document.clone();
+        let symbol = &listed.detail.symbol;
+        if venue.market.followed().contains(symbol) {
+            let prices = venue.market.required_prices(symbol);
+            if let (Some(prices), Some(fields)) = (prices, document.as_object_mut()) {
+                let places = u32::from(listed.detail.price_decimals);
+                fields.insert("mark_price".into(), text(prices.mark, places));
+                fields.insert("index_price".into(), text(prices.oracle, places));
+            }
+        }
+        details.push(document);
+    }
+    if only.is_some() && details.is_empty() {
+        return Err(Error::rejected(crate::error::INACTIVE_ORDER_BOOK));
+    }
+    Ok(Json(serde_json::json!({
+        "code": 200,
+        "order_book_details": details,
+        "spot_order_book_details": [],
+    })))
+}
+
+fn text(value: Decimal, places: u32) -> serde_json::Value {
+    serde_json::Value::String(format!("{:.*}", places as usize, value.round_dp(places)))
+}
+
+/// The served book (a scenario's included), one resting order per level.
+async fn order_book_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<OrderBookOrders>> {
+    let id: u16 = parsed(&params, "market_id")?;
+    let limit: usize = parsed(&params, "limit")?;
+    let detail = market_by_id(&venue, id)?;
+    let book = venue
+        .market
+        .book(&detail.symbol, crate::now_ms())
+        .ok_or_else(|| Error::rejected(crate::error::INACTIVE_ORDER_BOOK))?;
+    let side = |levels: &[diorama_market::book::Level], offset: i64| -> Vec<SimpleOrder> {
+        levels
+            .iter()
+            .take(limit)
+            .zip(0..)
+            .map(|(level, i)| SimpleOrder {
+                order_index: offset + i,
+                order_id: (offset + i).to_string(),
+                owner_account_index: 0,
+                initial_base_amount: format!("{:.*}", usize::from(detail.size_decimals), level.sz),
+                remaining_base_amount: format!("{:.*}", usize::from(detail.size_decimals), level.sz),
+                price: format!("{:.*}", usize::from(detail.price_decimals), level.px),
+                order_expiry: 0,
+                transaction_time: 0,
+            })
+            .collect()
+    };
+    let (bids, asks) = (side(&book.levels[0], 1 << 49), side(&book.levels[1], 1 << 48));
+    Ok(Json(OrderBookOrders {
+        code: 200,
+        total_asks: i64::try_from(asks.len()).unwrap_or(0),
+        asks,
+        total_bids: i64::try_from(bids.len()).unwrap_or(0),
+        bids,
+    }))
+}
+
+/// A listed market by id, or Lighter's refusal.
+fn market_by_id(venue: &Venue, id: u16) -> Result<MarketDetail> {
+    let listing = venue.market.listing().ok_or(diorama_market::Error::Warming)?;
+    listing
+        .by_id(id)
+        .map(|m| m.detail.clone())
+        .ok_or_else(|| Error::rejected(crate::error::INACTIVE_ORDER_BOOK))
+}
+
+/// The accounts a `by`/`value` pair names.
+fn accounts_named(venue: &Venue, params: &BTreeMap<String, String>) -> Result<Vec<(u64, AccountRow)>> {
+    let value = param(params, "value")?;
+    let named = match param(params, "by")? {
+        "index" => {
+            let index: u64 = value.parse().map_err(|_| Error::rejected_with(INVALID_PARAM, "value"))?;
+            vec![(index, venue.account_row(index)?)]
+        }
+        "l1_address" => owned_by(venue, value)?,
+        _ => return Err(Error::rejected_with(INVALID_PARAM, "by")),
+    };
+    if named.is_empty() {
+        return Err(Error::rejected(ACCOUNT_NOT_FOUND));
+    }
+    Ok(named)
+}
+
+/// Every account `address` owns.
+fn owned_by(venue: &Venue, address: &str) -> Result<Vec<(u64, AccountRow)>> {
+    let address: Address = address.parse().map_err(|_| Error::rejected(crate::error::INVALID_PARAM))?;
+    Ok(venue.read_state(|s| {
+        s.accounts
+            .iter()
+            .filter(|(_, row)| row.l1_address == address)
+            .map(|(index, row)| (*index, *row))
+            .collect()
+    }))
+}
+
+async fn account(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<DetailedAccounts>> {
+    let named = accounts_named(&venue, &params)?;
+    let accounts = named
+        .into_iter()
+        .map(|(index, row)| venue.detailed_account(index, row))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Json(DetailedAccounts {
+        code: 200,
+        total: i64::try_from(accounts.len()).unwrap_or(0),
+        accounts,
+    }))
+}
+
+async fn accounts_by_l1_address(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<SubAccounts>> {
+    let address = param(&params, "l1_address")?.to_string();
+    let owned = owned_by(&venue, &address)?;
+    if owned.is_empty() {
+        return Err(Error::rejected(ACCOUNT_NOT_FOUND));
+    }
+    let mut sub_accounts = Vec::new();
+    for (index, row) in owned {
+        let account = venue.sim.account(AccountId::Index(index))?.unwrap_or_default();
+        let (_, figures) = venue.figures(&account)?;
+        let pending = venue.sim.resting_orders(Some(AccountId::Index(index)))?.len();
+        let margin = render::margin(&figures);
+        sub_accounts.push(Account {
+            identity: render::identity(index, row, pending),
+            available_balance: margin.available_balance,
+            collateral: margin.collateral,
+        });
+    }
+    Ok(Json(SubAccounts {
+        code: 200,
+        l1_address: address,
+        sub_accounts,
+    }))
+}
+
+/// The account's index, which must exist.
+fn account_index(venue: &Venue, params: &BTreeMap<String, String>) -> Result<u64> {
+    let index: u64 = parsed(params, "account_index")?;
+    venue.account_row(index)?;
+    Ok(index)
+}
+
+impl Venue {
+    /// An order record's live state ([`Live`]).
+    pub fn live(&self, account: u64, record: &OrderRecord) -> Result<Live> {
+        let Some(oid) = record.engine_oid else {
+            return Ok(Live::of_record(record));
+        };
+        let who = AccountId::Index(account);
+        if let Some(resting) = self.sim.resting_by_oid(who, oid)? {
+            return Ok(Live::resting(&resting));
+        }
+        Ok(match self.sim.terminal_by_oid(who, oid)? {
+            Some(ended) => Live::ended(ended.status, ended.filled_sz, ended.avg_px),
+            None => Live::of_record(record),
+        })
+    }
+
+    /// The records rendered with their live state.
+    fn rendered(&self, account: u64, records: Vec<OrderRecord>) -> Result<Orders> {
+        let listing = self.market.listing().ok_or(diorama_market::Error::Warming)?;
+        let mut orders = Vec::new();
+        for record in records {
+            let Some(listed) = listing.by_id(record.market_id) else {
+                continue;
+            };
+            let live = self.live(account, &record)?;
+            orders.push(render::order(&record, &live, &listed.detail, account));
+        }
+        Ok(Orders { code: 200, orders })
+    }
+}
+
+/// The account's resting orders (one market's, when named).
+async fn account_active_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<Orders>> {
+    let index = account_index(&venue, &params)?;
+    let only = market_filter(&params)?;
+    let resting: Vec<u64> = venue
+        .sim
+        .resting_orders(Some(AccountId::Index(index)))?
+        .into_iter()
+        .map(|r| r.oid)
+        .collect();
+    let records = venue.read_state(|s| {
+        s.orders
+            .get(&index)
+            .map(|orders| {
+                orders
+                    .iter()
+                    .filter(|o| o.engine_oid.is_some_and(|oid| resting.contains(&oid)))
+                    .filter(|o| only.is_none_or(|id| id == o.market_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    Ok(Json(venue.rendered(index, records)?))
+}
+
+/// The account's orders by client order index (at most 20).
+async fn account_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<Orders>> {
+    let index = account_index(&venue, &params)?;
+    let wanted: Vec<i64> = param(&params, "client_order_indexes")?
+        .split(',')
+        .map(|i| i.trim().parse())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Error::rejected_with(INVALID_PARAM, "client_order_indexes"))?;
+    if wanted.is_empty() || wanted.len() > MAX_CLIENT_INDEXES {
+        return Err(Error::rejected_with(INVALID_PARAM, "client_order_indexes"));
+    }
+    let records = venue.read_state(|s| {
+        wanted
+            .iter()
+            .filter_map(|client| s.order_by_client(index, *client).cloned())
+            .collect()
+    });
+    Ok(Json(venue.rendered(index, records)?))
+}
+
+/// The account's fills in one market between two Unix seconds, newest
+/// first, at most `limit`.
+async fn account_order_fills(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<OrderFills>> {
+    let index = account_index(&venue, &params)?;
+    let id: u16 = parsed(&params, "market_id")?;
+    let limit: usize = parsed(&params, "limit")?;
+    let (from, to) = param(&params, "between_timestamps")?
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .ok_or_else(|| Error::rejected_with(INVALID_PARAM, "between_timestamps"))?;
+    let detail = market_by_id(&venue, id)?;
+    let records: Vec<OrderRecord> = venue.read_state(|s| s.orders.get(&index).map(|o| o.iter().cloned().collect()).unwrap_or_default());
+    let mut fills: Vec<_> = venue
+        .sim
+        .user_fills(AccountId::Index(index))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.coin == detail.symbol && (from * 1000..=to.saturating_mul(1000)).contains(&f.time))
+        .collect();
+    fills.sort_by_key(|f| std::cmp::Reverse(f.tid));
+    let fills = fills.iter().take(limit).map(|f| render::fill(f, &detail, &records)).collect();
+    Ok(Json(OrderFills {
+        code: 200,
+        market_id: id,
+        fills,
+    }))
+}
+
+async fn tx(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<crate::wire::EnrichedTx>> {
+    let value = param(&params, "value")?;
+    let record = match param(&params, "by")? {
+        "hash" => venue.read_state(|s| s.txs.get(value).cloned()),
+        "sequence_index" => {
+            let sequence: u64 = value.parse().map_err(|_| Error::rejected_with(INVALID_PARAM, "value"))?;
+            venue.read_state(|s| s.txs.values().find(|t| t.sequence_index == sequence).cloned())
+        }
+        _ => return Err(Error::rejected_with(INVALID_PARAM, "by")),
+    };
+    let record = record.ok_or_else(|| Error::rejected(TX_NOT_FOUND))?;
+    Ok(Json(render::tx(&record, venue.settings.batch_interval_ms)))
+}
+
+async fn next_nonce(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<NextNonce>> {
+    let index = account_index(&venue, &params)?;
+    let key: u8 = parsed(&params, "api_key_index")?;
+    Ok(Json(NextNonce {
+        code: 200,
+        nonce: venue.read_state(|s| s.next_nonce(index, key)),
+    }))
+}
+
+async fn send_tx(State(venue): State<Arc<Venue>>, Form(form): Form<BTreeMap<String, String>>) -> Result<Json<RespSendTx>> {
+    let tx_type: u8 = parsed(&form, "tx_type")?;
+    let tx_info = param(&form, "tx_info")?;
+    let sent = venue.send_tx(tx_type, tx_info)?;
+    Ok(Json(RespSendTx {
+        code: 200,
+        tx_hash: sent.tx_hash,
+        predicted_execution_time_ms: i64::try_from(sent.executed_at).unwrap_or(i64::MAX),
+    }))
+}
+
+/// The secure withdrawal's delay: the L1 batch interval.
+async fn withdrawal_delay(State(venue): State<Arc<Venue>>) -> Json<RespWithdrawalDelay> {
+    Json(RespWithdrawalDelay {
+        seconds: i64::try_from(venue.settings.batch_interval_ms / 1000).unwrap_or(i64::MAX),
+    })
+}

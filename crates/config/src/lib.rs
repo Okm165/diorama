@@ -49,7 +49,7 @@ pub use sections::{
     JournalSection,
     OracleWord,
     LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
-    Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
+    LighterSection, Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
 };
 
 use std::path::Path;
@@ -323,6 +323,24 @@ fn merge(base: &mut toml::Value, over: toml::Value) {
 
 #[cfg(test)]
 mod tests {
+    /// The Lighter section of the tracked venue template reads as the
+    /// section it documents (the template keeps it commented out).
+    #[test]
+    fn the_templates_lighter_section_reads() {
+        let template = include_str!("../../../config/instances/diorama-venue/specialization.example.toml");
+        let section: String = template
+            .lines()
+            .skip_while(|line| *line != "# [services.venue_sim.lighter]")
+            .skip(1)
+            .take_while(|line| line.starts_with("# ") && !line.starts_with("# ["))
+            .map(|line| format!("{}\n", &line[2..]))
+            .collect();
+        let lighter: crate::LighterSection = toml::from_str(&section).unwrap();
+        assert_eq!(lighter.markets, ["ETH", "BTC"]);
+        assert_eq!(lighter.api.port, 8092);
+        assert_eq!(lighter.llp_account_index, 1);
+    }
+
     use super::*;
     use alloy_primitives::U256;
 

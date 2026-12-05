@@ -276,6 +276,47 @@ pub struct VenueSimSection {
     /// control API (a simulator run without a devnet chain's pools).
     #[serde(default)]
     pub scenario_file: Option<PathBuf>,
+    /// A Lighter venue on the same market core, in the same process
+    /// (`diorama-lighter`). Absent = Hyperliquid alone.
+    #[serde(default)]
+    pub lighter: Option<LighterSection>,
+}
+
+/// `[services.venue_sim.lighter]`: the Lighter venue beside Hyperliquid —
+/// its live source, its served API, and its Ethereum gateway. Its state
+/// files live in the simulator's `state_dir` (`lighter.json`,
+/// `lighter-sim.json`, `lighter-feed.json`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LighterSection {
+    /// Lighter's public REST base the venue follows
+    /// (`https://mainnet.zklighter.elliot.ai`).
+    pub source_url: String,
+    /// The followed perp markets, by symbol: the only ones traded here.
+    pub markets: Vec<String>,
+    /// One pass of `orderBookDetails` and the followed books per interval.
+    pub poll_interval_ms: u64,
+    /// Resting orders asked per book side (`orderBookOrders` `limit`, at
+    /// most 250).
+    pub book_depth: u32,
+    /// The notional the funding premium's impact prices are taken at, in
+    /// USD (Lighter's docs do not give theirs: a deployment value).
+    pub impact_notional_usd: u64,
+    /// The served API (Lighter's REST paths and shapes).
+    pub api: HttpSection,
+    /// The Ethereum fork the gateway watches and writes (absent: no
+    /// deposits, no withdrawals).
+    #[serde(default)]
+    pub ethereum_url: Option<String>,
+    /// The `ZkLighter` proxy on Ethereum.
+    pub zklighter: Address,
+    /// How long a secure withdrawal waits for its L1 batch before it is
+    /// claimable (minutes on the mirror; hours on mainnet).
+    pub batch_interval_secs: u64,
+    /// The gateway's scan cadence.
+    pub gateway_poll_interval_ms: u64,
+    /// The LLP's (insurance fund's) account index.
+    pub llp_account_index: u64,
 }
 
 /// `[services.venue_sim.print_sync]`: the mirror's on-chain print follow.

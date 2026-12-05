@@ -1,0 +1,244 @@
+//! Lighter's listing: `GET /api/v1/orderBookDetails`
+//! (<https://docs.lighter.xyz/api/orders/orderbookdetails>) read as the
+//! market core's instruments. Each perp market's document is kept verbatim
+//! (the served `orderBookDetails` is the source's own document, its prices
+//! the plane's), and the fields the engine reads are typed beside it.
+//!
+//! Units, as the live document carries them (measured 2026-12-05, ETH):
+//! the four margin fractions are integers in 1/10 000 (`200` = 2 %); the
+//! fees, the liquidation fee, the funding clamps and the interest rate are
+//! decimal text in percent (`"1.0000"` = 1 %); the premium multiplier is in
+//! hundredths (`100` = 1).
+use crate::error::{Error, Result};
+use diorama_market::instrument::{Fractions, Instrument, Isolation, Registry};
+use diorama_market::premium::PremiumRule;
+use diorama_market::rules::Rates;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+
+/// The token every Lighter perp margins against: USDC, asset index 3
+/// (`USDC_ASSET_INDEX`, lighter-contracts `Config.sol`).
+pub const USDC: u32 = 3;
+/// The decimals a USDC amount is held in on the exchange (`OneUSDC =
+/// 1000000`, lighter-go `txtypes/constants.go`).
+pub const USDC_DECIMALS: u32 = 6;
+
+/// One perp market's fields the engine reads.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct MarketDetail {
+    pub symbol: String,
+    pub market_id: u16,
+    pub market_type: String,
+    pub status: String,
+    pub taker_fee: Decimal,
+    pub maker_fee: Decimal,
+    pub liquidation_fee: Decimal,
+    pub min_base_amount: Decimal,
+    pub min_quote_amount: Decimal,
+    pub size_decimals: u8,
+    pub price_decimals: u8,
+    pub mark_price: Decimal,
+    pub index_price: Decimal,
+    #[serde(flatten)]
+    pub margin: MarginFractions,
+    #[serde(flatten)]
+    pub funding: FundingParams,
+}
+
+/// A market's margin fractions, in 1/10 000.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct MarginFractions {
+    pub default_initial_margin_fraction: u16,
+    pub min_initial_margin_fraction: u16,
+    pub maintenance_margin_fraction: u16,
+    pub closeout_margin_fraction: u16,
+}
+
+/// A market's funding parameters (percent; the multiplier in hundredths).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+pub struct FundingParams {
+    pub funding_premium_multiplier: u32,
+    pub funding_clamp_small: Decimal,
+    pub funding_clamp_big: Decimal,
+    pub base_interest_rate: Decimal,
+}
+
+/// One listed perp market: its typed fields and its document as served.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub detail: MarketDetail,
+    pub document: serde_json::Value,
+}
+
+/// The perp markets the source lists.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Listing {
+    pub markets: Vec<Listed>,
+}
+
+/// The source's `orderBookDetails` response (its perp list; the spot list
+/// is not read).
+#[derive(Deserialize)]
+struct Details {
+    order_book_details: Vec<serde_json::Value>,
+}
+
+impl Listing {
+    /// Read an `orderBookDetails` response: every perp market whose fields
+    /// parse. A market that does not parse is named in the log and left out
+    /// (it is not tradable here), never guessed.
+    pub fn parse(body: &serde_json::Value) -> Result<Self> {
+        let details = Details::deserialize(body).map_err(|source| Error::Decode {
+            what: "orderBookDetails",
+            source,
+        })?;
+        let mut markets = Vec::new();
+        for document in details.order_book_details {
+            match MarketDetail::deserialize(&document) {
+                Ok(detail) if detail.market_type == "perp" => markets.push(Listed { detail, document }),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "lighter listing: a market's fields did not parse; left out"),
+            }
+        }
+        Ok(Self { markets })
+    }
+
+    /// The market named `symbol`.
+    #[must_use]
+    pub fn by_symbol(&self, symbol: &str) -> Option<&Listed> {
+        self.markets.iter().find(|m| m.detail.symbol == symbol)
+    }
+
+    /// The market with id `market_id`.
+    #[must_use]
+    pub fn by_id(&self, market_id: u16) -> Option<&Listed> {
+        self.markets.iter().find(|m| m.detail.market_id == market_id)
+    }
+
+    /// The registry of the `followed` markets (the ones whose books the
+    /// venue keeps): the only markets the engine prices and trades.
+    #[must_use]
+    pub fn registry(&self, followed: &[String]) -> Registry {
+        Registry {
+            instruments: self
+                .markets
+                .iter()
+                .filter(|m| followed.contains(&m.detail.symbol))
+                .filter_map(|m| instrument(&m.detail))
+                .collect(),
+            collateral_token: USDC,
+        }
+    }
+}
+
+impl MarketDetail {
+    /// The market's funding rule as fractions.
+    #[must_use]
+    pub fn premium_rule(&self) -> PremiumRule {
+        PremiumRule {
+            interest: percent(self.funding.base_interest_rate),
+            small_clamp: percent(self.funding.funding_clamp_small),
+            big_clamp: percent(self.funding.funding_clamp_big),
+            multiplier: Decimal::from(self.funding.funding_premium_multiplier) / Decimal::ONE_HUNDRED,
+        }
+    }
+
+    /// The scale of the market's integer prices (`10^price_decimals`).
+    #[must_use]
+    pub fn price_scale(&self) -> Decimal {
+        Decimal::from(10u64.pow(u32::from(self.price_decimals)))
+    }
+
+    /// The scale of the market's integer sizes (`10^size_decimals`).
+    #[must_use]
+    pub fn size_scale(&self) -> Decimal {
+        Decimal::from(10u64.pow(u32::from(self.size_decimals)))
+    }
+}
+
+/// A percent figure as a fraction.
+fn percent(value: Decimal) -> Decimal {
+    value / Decimal::ONE_HUNDRED
+}
+
+/// A fraction in 1/10 000.
+fn ten_thousandths(value: u16) -> Decimal {
+    Decimal::new(i64::from(value), 4)
+}
+
+/// One market as the engine's instrument (`None`: fractions the engine
+/// cannot margin by, named in the log).
+fn instrument(detail: &MarketDetail) -> Option<Instrument> {
+    let m = detail.margin;
+    let fractions = Fractions {
+        default_initial: ten_thousandths(m.default_initial_margin_fraction),
+        initial: ten_thousandths(m.min_initial_margin_fraction),
+        maintenance: ten_thousandths(m.maintenance_margin_fraction),
+        close_out: ten_thousandths(m.closeout_margin_fraction),
+    };
+    let tier = match fractions.tier(&detail.symbol) {
+        Ok(tier) => tier,
+        Err(e) => {
+            tracing::warn!(market = %detail.symbol, error = %e, "lighter listing: unusable margin fractions; left out");
+            return None;
+        }
+    };
+    Some(Instrument {
+        name: detail.symbol.clone(),
+        sz_decimals: detail.size_decimals,
+        price_decimals: Some(detail.price_decimals),
+        max_leverage: tier.max_leverage,
+        margin_table: None,
+        fractions: Some(fractions),
+        isolation: Isolation::Any,
+        delisted: detail.status != "active",
+        deployer_scale: None,
+        growth_mode: false,
+        fee_rates: Some(Rates {
+            taker: percent(detail.taker_fee),
+            maker: percent(detail.maker_fee),
+        }),
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The live ETH market's document (2026-12-05, trimmed of its chart).
+    pub(crate) const ETH: &str = r#"{"symbol":"ETH","market_id":0,"market_type":"perp","base_asset_id":0,"quote_asset_id":0,"status":"active","taker_fee":"0.0000","is_taker_fee_enabled":true,"maker_fee":"0.0000","is_maker_fee_enabled":true,"liquidation_fee":"1.0000","min_base_amount":"0.0020","min_quote_amount":"10.000000","order_quote_limit":"281474976.710655","supported_size_decimals":4,"supported_price_decimals":2,"supported_quote_decimals":6,"size_decimals":4,"price_decimals":2,"quote_multiplier":1,"default_initial_margin_fraction":500,"min_initial_margin_fraction":200,"maintenance_margin_fraction":120,"closeout_margin_fraction":80,"mark_price":"1396.93","index_price":"1397.57","last_trade_price":1396.47,"open_interest":38133.3598,"market_config":{"market_margin_mode":0,"insurance_fund_account_index":281474976710655,"liquidation_mode":0,"force_reduce_only":false,"trading_hours":"","hidden":false,"rfq_enabled":true},"funding_premium_multiplier":100,"funding_clamp_small":"0.0500","funding_clamp_big":"4.0000","base_interest_rate":"0.0100"}"#;
+
+    pub(crate) fn listing() -> Listing {
+        let body = format!(r#"{{"code":200,"order_book_details":[{ETH}],"spot_order_book_details":[]}}"#);
+        Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap()
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// The live document reads as the engine's instrument: 2 % least initial
+    /// (50x), 5 % default (20x), 1.2 % maintenance, 0.8 % close-out, two
+    /// price and four size decimals, zero fees; and as the docs' crypto
+    /// funding rule.
+    #[test]
+    fn the_live_document_reads_as_an_instrument_and_a_funding_rule() {
+        let listing = listing();
+        let registry = listing.registry(&["ETH".to_string()]);
+        let eth = registry.instrument("ETH").unwrap();
+        let fractions = eth.fractions.unwrap();
+        assert_eq!(
+            (fractions.default_initial, fractions.initial, fractions.maintenance, fractions.close_out),
+            (dec("0.05"), dec("0.02"), dec("0.012"), dec("0.008"))
+        );
+        assert_eq!((eth.max_leverage, eth.sz_decimals, eth.price_decimals), (50, 4, Some(2)));
+        assert_eq!(eth.fee_rates.unwrap().taker, Decimal::ZERO);
+        assert_eq!(registry.collateral_token, USDC);
+        let rule = listing.by_id(0).unwrap().detail.premium_rule();
+        assert_eq!(
+            (rule.interest, rule.small_clamp, rule.big_clamp, rule.multiplier),
+            (dec("0.0001"), dec("0.0005"), dec("0.04"), Decimal::ONE)
+        );
+        assert!(listing.registry(&[]).instruments.is_empty(), "only followed markets trade");
+    }
+}

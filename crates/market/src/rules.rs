@@ -59,13 +59,6 @@ pub enum MarginSchedule {
     /// initial, the maintenance and the close-out requirement (`close_out <
     /// maintenance < initial`). The close-out fractions define the ladder's
     /// [`Level::CloseOut`].
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     Fractions,
 }
 
@@ -153,13 +146,6 @@ pub enum TransferRule {
     /// The larger of the initial margin and `notional` of the open notional.
     InitialOrNotional { notional: Decimal },
     /// The initial margin.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     Initial,
 }
 
@@ -203,13 +189,6 @@ pub enum Level {
     Maintenance(Share),
     /// The leg's close-out requirement (a [`MarginSchedule::Fractions`]
     /// venue's: the sum of its positions' close-out fractions of notional).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     CloseOut,
     /// Zero equity.
     Zero,
@@ -246,13 +225,6 @@ pub struct LegFigures {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     /// Cancel the account's resting orders on the leg's dex. Closes nothing.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     CancelAll,
     /// Close the leg's positions with orders to the book.
     BookClose(BookClose),
@@ -281,13 +253,6 @@ pub enum Sequence {
     /// One position per pass, the largest maintenance requirement first
     /// (the next that lands, when one is refused); the next pass re-judges
     /// the leg before it closes another.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     OneByOne,
 }
 
@@ -299,13 +264,6 @@ pub enum CloseFee {
     Notional(Decimal),
     /// Up to `cap` of the close's notional, out of what the fill improved on
     /// the limit (a fill at the limit pays nothing), paid to `to`.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     Improvement { cap: Decimal, to: AccountId },
 }
 
@@ -326,13 +284,6 @@ pub enum VaultGuard {
     /// account closes each taken position at the mark, and the leg's equity
     /// follows once every position is taken. A refused position stays with
     /// the account for the next rung.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     InitialMargin,
 }
 
@@ -342,13 +293,6 @@ pub enum AdlPrice {
     /// The previous mark.
     PreviousMark,
     /// The underwater position's zero price on its leg.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     ZeroPrice,
 }
 
@@ -359,13 +303,6 @@ pub enum ClosePrice {
     Market,
     /// An IOC at the position's zero price: a fill there keeps the leg's
     /// equity-to-maintenance ratio, so any fill only improves it.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     ZeroPrice,
 }
 
@@ -411,13 +348,6 @@ pub struct Rates {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeployerScale {
     /// Every market pays the base rates.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a Lighter shape: built by the tests until its adapter lands"
-        )
-    )]
     Flat,
     /// A scale `s` multiplies the base by `1 + s` below 1 and by `2·s` from
     /// 1 up; a market in growth mode pays `growth` of that.

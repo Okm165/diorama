@@ -1,0 +1,106 @@
+//! Lighter's rules: the instance of the market core's schedules
+//! (`diorama_market::rules`) this venue runs. Every figure is Lighter's
+//! documented one, cited where it is read:
+//!
+//! - margin: each market's own fractions (`orderBookDetails`; the listing
+//!   reads them onto the instrument);
+//! - transfer: a withdrawal may leave no less than the initial margin
+//!   requirement ("Healthy Account: Account Value ≥ Initial Margin Req ... It
+//!   can execute any type of exchange operation as long as its position
+//!   remains healthy after the execution");
+//! - the ladder (Liquidations & LLP,
+//!   <https://docs.lighter.xyz/trading/liquidations-and-llp-insurance-fund>):
+//!   below close-out the LLP takes positions over in ascending unrealized pnl
+//!   while it keeps its initial margin, and what it refuses is auto-
+//!   deleveraged at the zero price; below maintenance the account's orders
+//!   are canceled and its positions closed one by one by IOCs at their zero
+//!   prices, the LLP taking up to 1 % of the close out of the improvement;
+//! - fees: each market's own rates (`taker_fee` / `maker_fee`); no spot,
+//!   no deployer scale, no builder fee.
+use diorama_market::id::AccountId;
+use diorama_market::rules::{
+    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
+    Ladder, Level, MarginSchedule, Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
+};
+use rust_decimal::Decimal;
+
+/// The liquidation fee's cap: "the liquidation engine takes up to 1%
+/// liquidation fee and sends it to LLP" (every market's `liquidation_fee`
+/// reads `"1.0000"` percent).
+const LIQUIDATION_FEE_CAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+
+/// How long a leg whose rescue found no executable action is left alone
+/// before the next attempt. Lighter's docs give no retry cadence; this is the
+/// engine's own pause, named here.
+const RETRY_AFTER_MS: u64 = 30_000;
+
+/// The venue's rules, the LLP at `llp`.
+#[must_use]
+pub fn rules(llp: AccountId) -> Rules {
+    let zero = Rates {
+        taker: Decimal::ZERO,
+        maker: Decimal::ZERO,
+    };
+    Rules {
+        margin: MarginSchedule::Fractions,
+        transfer: TransferRule::Initial,
+        ladder: ladder(llp),
+        fees: FeeSchedule {
+            perp: zero,
+            spot: zero,
+            deployer: DeployerScale::Flat,
+            builder_cap: 0,
+        },
+    }
+}
+
+/// The waterfall (see the module docs): full liquidation first, so a leg
+/// below close-out never takes the partial path.
+fn ladder(llp: AccountId) -> Ladder {
+    let rung = |below, action, idle| Rung { below, action, idle };
+    let maintenance = Level::Maintenance(Share::WHOLE);
+    let takeover = Backstop {
+        vault: llp,
+        guard: VaultGuard::InitialMargin,
+    };
+    let close = BookClose {
+        price: ClosePrice::ZeroPrice,
+        partial: None,
+        sequence: Sequence::OneByOne,
+        fee: CloseFee::Improvement {
+            cap: LIQUIDATION_FEE_CAP,
+            to: llp,
+        },
+    };
+    Ladder {
+        rungs: vec![
+            rung(Level::CloseOut, Action::Backstop(takeover), Idle::Escalate),
+            rung(Level::CloseOut, Action::Adl(AdlPrice::ZeroPrice), Idle::Defer),
+            rung(maintenance, Action::CancelAll, Idle::Escalate),
+            rung(maintenance, Action::BookClose(close), Idle::Defer),
+        ],
+        retry_after_ms: RETRY_AFTER_MS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cap is 1 %, and the LLP is the takeover's vault and the fee's
+    /// recipient.
+    #[test]
+    fn the_llp_takes_over_and_keeps_the_fee() {
+        assert_eq!(LIQUIDATION_FEE_CAP, Decimal::new(1, 2));
+        let rules = rules(AccountId::Index(1));
+        let named: Vec<_> = rules.ladder.rungs.iter().map(|r| r.action).collect();
+        assert!(matches!(named[0], Action::Backstop(Backstop { vault: AccountId::Index(1), .. })));
+        assert!(matches!(
+            named[3],
+            Action::BookClose(BookClose {
+                fee: CloseFee::Improvement { to: AccountId::Index(1), .. },
+                ..
+            })
+        ));
+    }
+}

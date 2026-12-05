@@ -1614,6 +1614,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "diorama-lighter"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rpc-types-eth",
+ "alloy-sol-types",
+ "axum",
+ "diorama-anvil",
+ "diorama-config",
+ "diorama-devnet",
+ "diorama-market",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "diorama-mainnet"
 version = "0.1.0"
 dependencies = [
@@ -1675,6 +1698,7 @@ dependencies = [
  "diorama-anvil",
  "diorama-config",
  "diorama-devnet",
+ "diorama-lighter",
  "diorama-market",
  "flate2",
  "futures-util",

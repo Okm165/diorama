@@ -1,0 +1,217 @@
+//! The Lighter venue: the market core's engine under Lighter's rules, over
+//! the venue's market, beside the state Lighter keeps around it
+//! ([`crate::state`]). Accounts are the engine's `AccountId::Index`; an
+//! account exists once a deposit has reached it (`ZkLighter.deposit` creates
+//! the account of a new L1 address: lighter-contracts
+//! `AdditionalZkLighter.sol`), and Lighter's LLP (the insurance fund,
+//! `INSURANCE_FUND_OPERATOR_ACCOUNT_INDEX = 1` in `Config.sol`) is the
+//! takeover vault and the liquidation fee's recipient.
+use crate::error::{Error, Result, ACCOUNT_NOT_FOUND};
+use crate::listing::USDC_DECIMALS;
+use crate::market::LighterMarket;
+use crate::state::{AccountRow, LighterState, Withdrawal};
+use alloy_primitives::Address;
+use diorama_market::engine::{Saver, Sim, SimState};
+use diorama_market::id::AccountId;
+use rust_decimal::Decimal;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+const STATE: &str = "lighter venue state";
+const ENGINE: &str = "lighter engine state";
+
+/// The venue's deployment figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// The LLP's account index.
+    pub llp: u64,
+    /// How long a secure withdrawal waits for its L1 batch (ms).
+    pub batch_interval_ms: u64,
+    /// The engine's bound on its terminal-order history.
+    pub terminal_orders: usize,
+}
+
+/// The venue (see the module docs).
+pub struct Venue {
+    pub market: Arc<LighterMarket>,
+    pub sim: Sim,
+    state: Mutex<LighterState>,
+    store: Option<PathBuf>,
+    pub settings: Settings,
+}
+
+impl Venue {
+    /// The venue resuming `dir`'s files (`lighter.json`, `lighter-sim.json`).
+    pub fn load(dir: &Path, market: Arc<LighterMarket>, settings: Settings) -> Result<Self> {
+        let path = dir.join("lighter.json");
+        let state = diorama_devnet::store::load::<LighterState>(&path, STATE)?.unwrap_or_default();
+        let engine_path = dir.join("lighter-sim.json");
+        let engine = diorama_devnet::store::load::<SimState>(&engine_path, ENGINE)?.unwrap_or_default();
+        let saver: Saver = Box::new(move |snapshot: &SimState| {
+            diorama_devnet::store::save(&engine_path, snapshot, ENGINE).map_err(|e| diorama_market::Error::Venue {
+                reason: e.to_string(),
+            })
+        });
+        let rules = crate::rules::rules(AccountId::Index(settings.llp));
+        Ok(Self {
+            market,
+            sim: Sim::new(engine, Some(saver), (settings.terminal_orders, rules), crate::now_ms),
+            state: Mutex::new(state),
+            store: Some(path),
+            settings,
+        })
+    }
+
+    /// A venue that persists nothing.
+    #[must_use]
+    pub fn memory(market: Arc<LighterMarket>, settings: Settings) -> Self {
+        let rules = crate::rules::rules(AccountId::Index(settings.llp));
+        Self {
+            market,
+            sim: Sim::new(SimState::default(), None, (settings.terminal_orders, rules), crate::now_ms),
+            state: Mutex::new(LighterState::default()),
+            store: None,
+            settings,
+        }
+    }
+
+    /// Read the state.
+    pub fn read_state<T>(&self, read: impl FnOnce(&LighterState) -> T) -> T {
+        read(&self.state.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Change the state and persist it (nothing is written when the change
+    /// fails).
+    pub fn with_state<T>(&self, change: impl FnOnce(&mut LighterState) -> Result<T>) -> Result<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = change(&mut state)?;
+        if let Some(path) = &self.store {
+            diorama_devnet::store::save(path, &*state, STATE)?;
+        }
+        Ok(out)
+    }
+
+    /// The account row of `index`, or Lighter's refusal.
+    pub fn account_row(&self, index: u64) -> Result<AccountRow> {
+        self.read_state(|s| s.accounts.get(&index).copied())
+            .ok_or_else(|| Error::rejected(ACCOUNT_NOT_FOUND))
+    }
+
+    /// The deposit `id` (its log) reached account `index`, owned by
+    /// `l1_address`: the account exists from now on, and `amount` (USDC's
+    /// exchange units, 10⁻⁶) is its collateral. `None`: the log was already
+    /// credited.
+    pub fn deposit(&self, id: &str, (index, l1_address): (u64, Address), amount: u128) -> Result<Option<Decimal>> {
+        let usdc = usdc(amount)?;
+        let now = crate::now_ms();
+        let fresh = self.with_state(|s| {
+            if !s.credit_once(id) {
+                return Ok(false);
+            }
+            s.accounts.entry(index).or_insert(AccountRow {
+                l1_address,
+                created_at: now,
+            });
+            Ok(true)
+        })?;
+        if !fresh {
+            return Ok(None);
+        }
+        self.sim
+            .with_account(AccountId::Index(index), |a| a.credit_perp("", usdc, "lighter deposit"))?;
+        self.sim.mark_dirty()?;
+        Ok(Some(usdc))
+    }
+
+    /// The secure withdrawals whose batch has passed at `now` and are not
+    /// yet credited on L1.
+    #[must_use]
+    pub fn due_withdrawals(&self, now: u64) -> Vec<Withdrawal> {
+        self.read_state(|s| {
+            s.withdrawals
+                .iter()
+                .filter(|w| !w.credited && w.claimable_at_ms <= now)
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The withdrawal of `tx_hash` is credited on L1.
+    pub fn credited(&self, tx_hash: &str) -> Result<()> {
+        self.with_state(|s| {
+            for w in s.withdrawals.iter_mut().filter(|w| w.tx_hash == tx_hash) {
+                w.credited = true;
+            }
+            Ok(())
+        })
+    }
+
+    /// The engine's self-advance: funding, liquidations, triggers.
+    pub fn tick(&self) -> Result<()> {
+        self.sim.evaluate(&*self.market)?;
+        Ok(())
+    }
+}
+
+/// An amount of USDC's exchange units as USDC.
+pub fn usdc(amount: u128) -> Result<Decimal> {
+    let units = i128::try_from(amount)
+        .ok()
+        .and_then(|units| Decimal::try_from_i128_with_scale(units, USDC_DECIMALS).ok())
+        .ok_or(diorama_market::Error::Overflow { what: "USDC amount" })?;
+    Ok(units.normalize())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A venue quoting ETH at 100 with a deep book at 99.9 / 100.1.
+    pub(crate) fn venue() -> Venue {
+        let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
+        market.put_listing(crate::listing::tests::listing());
+        quote(&market, "100");
+        let settings = Settings {
+            llp: 1,
+            batch_interval_ms: 60_000,
+            terminal_orders: 1024,
+        };
+        Venue::memory(market, settings)
+    }
+
+    /// Quote ETH at `px`, the book 0.1 either side, deep.
+    pub(crate) fn quote(market: &LighterMarket, px: &str) {
+        use diorama_market::book::{Book, Level};
+        use diorama_market::market::Market;
+        use diorama_market::plane::Quote;
+        let px: Decimal = px.parse().unwrap();
+        let now = crate::now_ms();
+        market
+            .plane()
+            .put_quote("ETH", Quote { mark: px, oracle: px, funding: Decimal::ZERO }, now);
+        let tenth = Decimal::new(1, 1);
+        let level = |px: Decimal| Level { px, sz: Decimal::from(1_000_000), n: 1 };
+        let book = Book {
+            coin: "ETH".into(),
+            time: now,
+            levels: [vec![level(px - tenth)], vec![level(px + tenth)]],
+            spread: None,
+        };
+        market.plane().put_book(book, now);
+    }
+
+    /// A deposit creates the account of a new L1 address and credits it in
+    /// USDC's exchange units, once per log; a second deposit keeps the owner.
+    #[test]
+    fn a_deposit_creates_the_account_and_credits_it() {
+        let venue = venue();
+        let owner = Address::repeat_byte(0x11);
+        assert!(venue.account_row(700).is_err());
+        assert_eq!(venue.deposit("a:0", (700, owner), 25_500_000).unwrap(), Some(Decimal::new(255, 1)));
+        assert_eq!(venue.deposit("a:0", (700, owner), 25_500_000).unwrap(), None, "one log credits once");
+        venue.deposit("b:1", (700, Address::repeat_byte(0x22)), 1_000_000).unwrap();
+        assert_eq!(venue.account_row(700).unwrap().l1_address, owner);
+        let account = venue.sim.account(AccountId::Index(700)).unwrap().unwrap();
+        assert_eq!(account.perp_balance(""), Decimal::new(265, 1));
+    }
+}
