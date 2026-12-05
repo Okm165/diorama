@@ -3,6 +3,42 @@
 This is the document the venue's own refusal messages cite. The mirror is a
 simulator that mirrors the real venue's `/info` and `/exchange` surface.
 
+## What a consumer may rely on
+
+Exactly what it would rely on in production: standard Ethereum JSON-RPC on
+each fork (chain ids 900000001 and 900000999, so nothing signed here is
+valid on a real chain), the real contracts at their real addresses,
+Hyperliquid's `/info`, `/exchange` and `/ws`, Lighter's REST API, and
+Circle's Iris v2 API, each in the real service's shapes. Where the mirror
+differs from the real service, the difference is a bug here or a row of the
+table below, never part of the contract. The controls (anvil cheatcodes, the
+engines' `/admin`, the simulator's and the bridge's `/control`, and the
+`make` verbs over them) are for tests: on their own ports, never reached by
+a consumer's product code. This repository names no consumer, reads no
+consumer's state, and justifies a choice by what the real chain, venue or
+bridge does, never by a consumer's rules.
+
+### Divergences from the real services
+
+| Surface | Real | Here |
+|---|---|---|
+| Hyperliquid signatures | verified | accepted, never verified; `user` may be named in the envelope |
+| CoreWriter orders and vault transfers | delayed a few seconds; sends at once | applied in log order, at once |
+| Hyperliquid fills | one per crossed level, at that level's price | one fill at the average price |
+| Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |
+| asset contexts | no `controlOwned`, `fundingOwned` | served while a scenario holds a price or funding |
+| a perp dex's `sendAsset` to a system address | unconfirmed | refused |
+| a CCTP deposit to a HIP-3 dex | credited to the sender's spot balance (Circle: the deposit wallet takes dex 0 or spot) | credited to the named dex |
+| chain clocks | slot time | T trails the parent by about two blocks; `/admin/time` offsets |
+| `safe`, `finalized` | the chain's | anvil's: 32 and 64 blocks back (on V, about 32 s where HyperEVM is one block) |
+| chain-999 pools | real flow | the fork's state plus one arbitrageur |
+| chain-999 HIP-3 price feeds | none | `MirrorPriceFeed` prints (`print_sync`) |
+| Iris pending | `"attestation": "PENDING"`, `status` | `null`, no `status` |
+| CCTP fee | per Circle's schedule, at most `maxFee` | `maxFee` |
+| CCTP attester | Circle's | a devnet key in the real transmitter's attester set; verification real |
+| Lighter order checks | its own: a 5 % fat-finger band, pre-liquidation | the shared engine's: Hyperliquid's $10 minimum and 80 % oracle band, no pre-liquidation |
+| Lighter, the rest | | `docs/market-core.md`, "What is not" |
+
 ## Endpoints
 
 - **`/info`** — every documented read: `meta`, `perpDexs`, `allMids`,

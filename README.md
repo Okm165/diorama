@@ -11,6 +11,9 @@ run on, and the CCTP bridge between them:
 - **diorama-cctp** — the standalone bridge that relays burns between the two
   mirrors.
 
+What a consumer may rely on, and every place the mirror differs from the real
+chains, venues and bridge: `docs/INTEGRATION.md`, "What a consumer may rely on".
+
 Every deployment value lives in one gitignored file per instance — the
 specialization — hardcoded, mounted into the pods as a file; everything
 tracked is a template that boots unchanged on another machine, with two
