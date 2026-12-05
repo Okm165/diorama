@@ -886,6 +886,53 @@ pub(crate) struct Level {
     pub n: u64,
 }
 
+/// The venue's book read as the market core's (the price plane keeps
+/// [`diorama_market::book::Book`]; this shape is the wire's, its decimals the
+/// venue's text).
+impl From<L2Book> for diorama_market::book::Book {
+    fn from(book: L2Book) -> Self {
+        let [bids, asks] = book.levels;
+        let side = |levels: Vec<Level>| {
+            levels
+                .into_iter()
+                .map(|l| diorama_market::book::Level {
+                    px: l.px,
+                    sz: l.sz,
+                    n: l.n,
+                })
+                .collect()
+        };
+        Self {
+            coin: book.coin,
+            time: book.time,
+            levels: [side(bids), side(asks)],
+            spread: book.spread,
+        }
+    }
+}
+
+impl From<diorama_market::book::Book> for L2Book {
+    fn from(book: diorama_market::book::Book) -> Self {
+        let [bids, asks] = book.levels;
+        let side = |levels: Vec<diorama_market::book::Level>| {
+            levels
+                .into_iter()
+                .map(|l| Level {
+                    px: l.px,
+                    sz: l.sz,
+                    n: l.n,
+                })
+                .collect()
+        };
+        Self {
+            coin: book.coin,
+            time: book.time,
+            levels: [side(bids), side(asks)],
+            spread: book.spread,
+        }
+    }
+}
+
 /// `activeAssetData`: per-coin leverage + trade limits for a user.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

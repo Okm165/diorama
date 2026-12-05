@@ -1,0 +1,762 @@
+//! The price plane: one venue's market values as the engine prices from them
+//! — the followed (live) values, and the scenario's owned values on top.
+//!
+//! - **Live**: each instrument's quote (mark, oracle, published funding
+//!   rate) and its funding-rate step history, each book with its served
+//!   instant and freshness stamp, and the mids. A venue's live source (its
+//!   `Follow`) writes these; while the plane is stalled (the staleness drill)
+//!   the source drops its writes ([`PricePlane::stalled`]).
+//! - **Owned** ([`Overrides`], persisted by the adapter): held prices with
+//!   their provenance ([`crate::hold`]), funding overrides with deadlines,
+//!   scripted books, and the engine's own consumed levels; plus the
+//!   scenario journal.
+//!
+//! Every read composes the two: an owned price wins over the live quote, a
+//! scripted book over the live book, consumptions are subtracted from
+//! whichever book is served — so the engine never prices from a different
+//! mark than the one the venue's served documents carry. Nothing here does
+//! IO or reads a clock: the caller hands in `now_ms`.
+use crate::book::{apply_consumptions, Book, BookAge, Consumption};
+use crate::hold::{Hold, JournalEntry, Posture, Scope, JOURNAL_LEN};
+use crate::{Error, Result};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// One funding hour: the grid the rate history is kept over (three hours).
+const FUNDING_HOUR_MS: u64 = 3_600_000;
+
+/// An owned mark and oracle.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PriceOverride {
+    pub mark: Decimal,
+    pub oracle: Decimal,
+}
+
+/// The prices the engine prices a coin from (mark and oracle, overrides
+/// applied).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prices {
+    pub mark: Decimal,
+    pub oracle: Decimal,
+}
+
+/// One instrument's followed quote.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quote {
+    pub mark: Decimal,
+    pub oracle: Decimal,
+    /// The venue's published funding rate (per its funding interval).
+    pub funding: Decimal,
+}
+
+/// The scenario's owned market values (persisted by the adapter).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Overrides {
+    /// Owned mark + oracle per coin.
+    #[serde(default)]
+    pub prices: BTreeMap<String, PriceOverride>,
+    /// Owned funding rate per coin.
+    #[serde(default)]
+    pub funding: BTreeMap<String, Decimal>,
+    /// Absolute epoch-millisecond deadlines for the funding overrides. A
+    /// missing entry is an override with no deadline; a present entry past
+    /// `now` is inert (the rate falls back to the live one) until the next
+    /// write clears it.
+    #[serde(default)]
+    pub funding_expires_ms: BTreeMap<String, u64>,
+    /// Scripted books per coin.
+    #[serde(default)]
+    pub books: BTreeMap<String, Book>,
+    /// The engine's consumed levels.
+    #[serde(default)]
+    pub consumptions: Vec<Consumption>,
+    /// The provenance of each held price: its posture (served owned or as a
+    /// market), its scope (every plane or the perp alone) and who asked. A
+    /// price with no entry is owned and asset-wide.
+    #[serde(default)]
+    pub holds: BTreeMap<String, Hold>,
+}
+
+impl Overrides {
+    /// Whether the scenario owns a **price input** of `coin` as served: an
+    /// owned held price, a scripted book that is not a market-posture move's
+    /// own, or the stalled live plane. A market-posture hold moves the same
+    /// mark, oracle and book and is not counted: that is the controlled-test
+    /// posture, and its scenario record is the hold itself.
+    #[must_use]
+    pub fn control_owns(&self, coin: &str, stalled: bool) -> bool {
+        let market = self
+            .holds
+            .get(coin)
+            .filter(|hold| hold.posture == Posture::Market);
+        let price = self.prices.contains_key(coin) && market.is_none();
+        let book = self.books.contains_key(coin) && !market.is_some_and(|hold| hold.book);
+        price || book || stalled
+    }
+
+    /// Whether `coin`'s funding override is in force at `now_ms`.
+    #[must_use]
+    pub fn funding_in_force(&self, coin: &str, now_ms: u64) -> bool {
+        self.funding.contains_key(coin)
+            && self
+                .funding_expires_ms
+                .get(coin)
+                .is_none_or(|deadline| *deadline > now_ms)
+    }
+}
+
+/// The followed values (never persisted: a cache, and a stale file would
+/// masquerade as fresh data).
+#[derive(Default)]
+struct Live {
+    quotes: BTreeMap<String, Quote>,
+    quote_at: BTreeMap<String, u64>,
+    /// Each coin's published funding-rate **step history** — `(at_ms, rate)`
+    /// ascending, the rate in force from `at_ms` until the next sample. A
+    /// venue's served rate is the running estimate of the current interval's
+    /// charge, so the charge for a boundary is the value **in force at** it,
+    /// captured as the value each write introduces. Bounded to three hours.
+    rate_samples: BTreeMap<String, VecDeque<(u64, Decimal)>>,
+    books: BTreeMap<String, Book>,
+    /// The served instant of the book (its last update).
+    book_at: BTreeMap<String, u64>,
+    /// The freshness stamp: the last update **or** the last confirmation by
+    /// the source (a quiet book on a live stream is current).
+    book_live_at: BTreeMap<String, u64>,
+    mids: BTreeMap<String, Decimal>,
+    mids_at: Option<u64>,
+    /// The coins whose live mark is their mid (markets with no quote of
+    /// their own: Hyperliquid's spot pairs).
+    mid_priced: BTreeSet<String>,
+}
+
+impl Live {
+    fn note_rate_sample(&mut self, coin: &str, at_ms: u64, rate: Decimal) {
+        let keep_from = at_ms.saturating_sub(3 * FUNDING_HOUR_MS);
+        let samples = self.rate_samples.entry(coin.to_owned()).or_default();
+        // A burst of updates inside one millisecond replaces rather than
+        // duplicates (the last write to that instant is what was served).
+        match samples.back_mut() {
+            Some(last) if last.0 == at_ms => last.1 = rate,
+            _ => samples.push_back((at_ms, rate)),
+        }
+        while samples.front().is_some_and(|(at, _)| *at < keep_from) {
+            samples.pop_front();
+        }
+    }
+
+    /// The rate in force at `at_ms`: the last sample stamped strictly before
+    /// it (a quote landing on the boundary millisecond already carries the
+    /// next interval's value).
+    fn rate_at(&self, coin: &str, at_ms: u64) -> Option<Decimal> {
+        self.rate_samples
+            .get(coin)?
+            .iter()
+            .rev()
+            .find(|(at, _)| *at < at_ms)
+            .map(|(_, rate)| *rate)
+    }
+}
+
+/// One venue's price plane (see the module docs).
+pub struct PricePlane {
+    live: RwLock<Live>,
+    overrides: RwLock<Overrides>,
+    journal: RwLock<VecDeque<JournalEntry>>,
+    /// The staleness drill's deadline (0 = not stalled).
+    stalled_until_ms: AtomicU64,
+}
+
+impl Default for PricePlane {
+    fn default() -> Self {
+        Self::new(Overrides::default(), VecDeque::new())
+    }
+}
+
+impl PricePlane {
+    /// The staleness window every consumer shares (readiness, the order
+    /// lane): live data older than this is stale — and stale is not
+    /// tradable.
+    pub const MAX_STALE_MS: u64 = 30_000;
+
+    /// A plane resuming the persisted owned values and journal.
+    #[must_use]
+    pub fn new(overrides: Overrides, journal: VecDeque<JournalEntry>) -> Self {
+        Self {
+            live: RwLock::new(Live::default()),
+            overrides: RwLock::new(overrides),
+            journal: RwLock::new(journal),
+            stalled_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    // ---- the staleness drill ---------------------------------------------
+
+    /// Hold the live plane for `seconds` from `now_ms` (0 clears); returns
+    /// the deadline (0 = not stalled).
+    pub fn stall(&self, seconds: u64, now_ms: u64) -> u64 {
+        let until = if seconds == 0 {
+            0
+        } else {
+            now_ms.saturating_add(seconds.saturating_mul(1_000))
+        };
+        self.stalled_until_ms.store(until, Ordering::Relaxed);
+        until
+    }
+
+    /// Whether the live plane is held at `now_ms`: the source drops its
+    /// writes; the scenario's own writes are never gated.
+    pub fn stalled(&self, now_ms: u64) -> bool {
+        let until = self.stalled_until_ms.load(Ordering::Relaxed);
+        until != 0 && now_ms < until
+    }
+
+    /// The stall's deadline while one is in force (0 = not stalled).
+    pub fn stalled_until(&self, now_ms: u64) -> u64 {
+        if self.stalled(now_ms) {
+            self.stalled_until_ms.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    // ---- live writes (the source) -----------------------------------------
+
+    /// One instrument's quote at `now_ms` (its funding sample with it).
+    pub fn put_quote(&self, coin: &str, quote: Quote, now_ms: u64) {
+        let mut live = self.live_mut();
+        live.note_rate_sample(coin, now_ms, quote.funding);
+        live.quote_at.insert(coin.to_string(), now_ms);
+        live.quotes.insert(coin.to_string(), quote);
+    }
+
+    /// A live book at `now_ms`. While the coin serves the live base, its
+    /// consumptions are re-scoped against it (records whose price the book
+    /// still carries stay, the rest are pruned); a scripted book owns the
+    /// coin until its hand-back and is neither refreshed nor pruned by the
+    /// live feed. Returns `(owned levels the live book met, pruned)` — zero
+    /// when the coin's book is scripted.
+    pub fn put_book(&self, book: Book, now_ms: u64) -> (usize, usize) {
+        let pruned = if self.read_overrides().books.contains_key(&book.coin) {
+            (0, 0)
+        } else {
+            self.prune_consumptions(&book)
+        };
+        let mut live = self.live_mut();
+        live.book_at.insert(book.coin.clone(), now_ms);
+        live.book_live_at.insert(book.coin.clone(), now_ms);
+        live.books.insert(book.coin.clone(), book);
+        pruned
+    }
+
+    /// The mids at `now_ms`.
+    pub fn put_mids(&self, mids: BTreeMap<String, Decimal>, now_ms: u64) {
+        let mut live = self.live_mut();
+        live.mids = mids;
+        live.mids_at = Some(now_ms);
+    }
+
+    /// The coins whose live mark is their mid.
+    pub fn set_mid_priced(&self, coins: BTreeSet<String>) {
+        self.live_mut().mid_priced = coins;
+    }
+
+    /// A source's stream is live for these coins' books: a quiet book on a
+    /// live stream is current (a venue pushes a book on change only).
+    pub fn confirm_books<'a>(&self, coins: impl IntoIterator<Item = &'a str>, now_ms: u64) {
+        let mut live = self.live_mut();
+        for coin in coins {
+            if live.books.contains_key(coin) {
+                live.book_live_at.insert(coin.to_string(), now_ms);
+            }
+        }
+    }
+
+    /// Drop a coin's cached live book (nobody wants it any more).
+    pub fn evict_book(&self, coin: &str) {
+        let mut live = self.live_mut();
+        live.books.remove(coin);
+        live.book_at.remove(coin);
+        live.book_live_at.remove(coin);
+    }
+
+    // ---- owned writes (the scenario) --------------------------------------
+
+    /// Hold `coin`'s mark and oracle with a provenance: the live quote keeps
+    /// landing underneath and is never served for the coin until
+    /// [`Self::clear_price`]. Returns the journal entry to record once the
+    /// owned values are persisted.
+    pub fn hold_price(
+        &self,
+        coin: &str,
+        price: PriceOverride,
+        hold: Hold,
+        now_ms: u64,
+    ) -> JournalEntry {
+        let entry = JournalEntry::hold(coin, price.mark, &hold, now_ms);
+        let mut o = self.write_overrides();
+        o.prices.insert(coin.to_string(), price);
+        o.holds.insert(coin.to_string(), hold);
+        entry
+    }
+
+    /// Hand `coin`'s price back to the live quote. The journal entry to
+    /// record, when a price was held.
+    pub fn clear_price(&self, coin: &str, now_ms: u64) -> Option<JournalEntry> {
+        let released = {
+            let mut o = self.write_overrides();
+            let hold = o.holds.remove(coin);
+            o.prices.remove(coin).map(|_| hold)
+        };
+        released.map(|hold| JournalEntry::release(coin, hold.as_ref(), now_ms))
+    }
+
+    /// Own `coin`'s funding rate, until `expires_ms` when given.
+    pub fn own_funding(&self, coin: &str, rate: Decimal, expires_ms: Option<u64>) {
+        let mut o = self.write_overrides();
+        o.funding.insert(coin.to_string(), rate);
+        match expires_ms {
+            Some(deadline) => {
+                o.funding_expires_ms.insert(coin.to_string(), deadline);
+            }
+            None => {
+                o.funding_expires_ms.remove(coin);
+            }
+        }
+    }
+
+    /// Hand `coin`'s funding rate back.
+    pub fn clear_funding(&self, coin: &str) {
+        let mut o = self.write_overrides();
+        o.funding.remove(coin);
+        o.funding_expires_ms.remove(coin);
+    }
+
+    /// Record one consumed level: sizes at the same (coin, side, price)
+    /// accumulate, exactly as a second order takes more of the same level.
+    pub fn consume(&self, c: Consumption) -> Result<()> {
+        let mut o = self.write_overrides();
+        match o
+            .consumptions
+            .iter_mut()
+            .find(|x| x.coin == c.coin && x.side == c.side && x.price == c.price)
+        {
+            Some(x) => {
+                x.size = x.size.checked_add(c.size).ok_or(Error::Overflow {
+                    what: "consumed level size",
+                })?;
+            }
+            None => o.consumptions.push(c),
+        }
+        Ok(())
+    }
+
+    /// The engine-owned book level count.
+    pub fn owned_levels(&self) -> u64 {
+        self.read_overrides().consumptions.len() as u64
+    }
+
+    /// Script `book` as the coin's base: a control write
+    /// (`moved_with_price` false) or the book a held price moves with it. A
+    /// new scripted base re-scopes the coin's consumptions. Returns the
+    /// pruned count.
+    pub fn script_book(&self, book: &Book, moved_with_price: bool) -> usize {
+        {
+            let mut o = self.write_overrides();
+            o.books.insert(book.coin.clone(), book.clone());
+            if let Some(hold) = o.holds.get_mut(&book.coin) {
+                hold.book = moved_with_price;
+            }
+        }
+        self.prune_consumptions(book).1
+    }
+
+    /// Hand `coin`'s book back to the live feed; its consumed levels drop
+    /// with it (they are part of what the scenario owned).
+    pub fn clear_book(&self, coin: &str) {
+        let mut o = self.write_overrides();
+        o.books.remove(coin);
+        if let Some(hold) = o.holds.get_mut(coin) {
+            hold.book = false;
+        }
+        o.consumptions.retain(|c| c.coin != coin);
+    }
+
+    /// Drop every owned value (the live values stay — they are the venue's,
+    /// not the scenario's). Returns the journal entry to record.
+    pub fn clear_overrides(&self, now_ms: u64) -> JournalEntry {
+        *self.write_overrides() = Overrides::default();
+        JournalEntry::reset(now_ms)
+    }
+
+    /// Append one journal entry (bounded); returns the journal to persist.
+    pub fn record(&self, entry: JournalEntry) -> VecDeque<JournalEntry> {
+        let mut journal = self.journal.write().unwrap_or_else(PoisonError::into_inner);
+        journal.push_back(entry);
+        while journal.len() > JOURNAL_LEN {
+            journal.pop_front();
+        }
+        journal.clone()
+    }
+
+    /// Prune the coin's consumptions against the base it will serve: records
+    /// whose price the base carries stay, the rest are pruned; returns (owned
+    /// levels the base met, pruned records).
+    fn prune_consumptions(&self, book: &Book) -> (usize, usize) {
+        let mut o = self.write_overrides();
+        let before = o.consumptions.len();
+        let mut met = 0usize;
+        o.consumptions.retain(|c| {
+            if c.coin != book.coin {
+                return true;
+            }
+            // Only 0 and 1 are sides. A persisted record outside them is
+            // corrupt: it cannot match a level, so it is pruned (fail closed).
+            let Some(levels) = book.levels.get(usize::from(c.side)) else {
+                return false;
+            };
+            let live = levels.iter().any(|l| l.px == c.price);
+            if live {
+                met += 1;
+            }
+            live
+        });
+        (met, before - o.consumptions.len())
+    }
+
+    // ---- composed reads ---------------------------------------------------
+
+    /// The owned values (a snapshot: the adapter persists and serves from
+    /// it).
+    pub fn overrides(&self) -> Overrides {
+        self.read_overrides().clone()
+    }
+
+    /// The scenario journal, oldest first.
+    pub fn journal(&self) -> Vec<JournalEntry> {
+        self.journal
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The coin's mark: the owned price wins, else the live quote.
+    pub fn mark(&self, coin: &str) -> Option<Decimal> {
+        if let Some(p) = self.read_overrides().prices.get(coin) {
+            return Some(p.mark);
+        }
+        self.live_mark(coin)
+    }
+
+    /// The coin's **live** mark, whatever a scenario holds: its quote's, or
+    /// its mid for a mid-priced market.
+    pub fn live_mark(&self, coin: &str) -> Option<Decimal> {
+        let live = self.live();
+        if let Some(quote) = live.quotes.get(coin) {
+            return Some(quote.mark);
+        }
+        if live.mid_priced.contains(coin) {
+            live.mids.get(coin).copied()
+        } else {
+            None
+        }
+    }
+
+    /// The coin's mark, or `fallback` when none has landed.
+    pub fn mark_or(&self, coin: &str, fallback: Decimal) -> Decimal {
+        self.mark(coin).unwrap_or(fallback)
+    }
+
+    /// The coin's oracle (funding and liquidations price from it).
+    pub fn oracle(&self, coin: &str) -> Option<Decimal> {
+        if let Some(p) = self.read_overrides().prices.get(coin) {
+            return Some(p.oracle);
+        }
+        self.live_oracle(coin)
+    }
+
+    /// The coin's **live** oracle, whatever a scenario holds.
+    pub fn live_oracle(&self, coin: &str) -> Option<Decimal> {
+        self.live().quotes.get(coin).map(|q| q.oracle)
+    }
+
+    /// The prices the engine prices a coin from. A coin with no live quote
+    /// and no override is a fault at the read that needs it, never a zero (a
+    /// zero mark would liquidate every position).
+    pub fn required_prices(&self, coin: &str) -> Option<Prices> {
+        Some(Prices {
+            mark: self.mark(coin)?,
+            oracle: self.oracle(coin)?,
+        })
+    }
+
+    /// The coin's published funding rate: an override in force wins, else
+    /// the live quote's.
+    pub fn funding(&self, coin: &str, now_ms: u64) -> Option<Decimal> {
+        {
+            let o = self.read_overrides();
+            if o.funding_in_force(coin, now_ms) {
+                if let Some(rate) = o.funding.get(coin) {
+                    return Some(*rate);
+                }
+            }
+        }
+        self.live().quotes.get(coin).map(|q| q.funding)
+    }
+
+    /// The live funding rate in force at `boundary_ms` (`None` with no
+    /// sample from before it: a boot, a gap).
+    pub fn funding_at(&self, coin: &str, boundary_ms: u64) -> Option<Decimal> {
+        self.live().rate_at(coin, boundary_ms)
+    }
+
+    /// Whether `coin`'s funding rate is owned and in force at `now_ms`.
+    pub fn funding_is_owned(&self, coin: &str, now_ms: u64) -> bool {
+        self.read_overrides().funding_in_force(coin, now_ms)
+    }
+
+    /// The coins whose funding rate is owned and in force at `now_ms`.
+    pub fn owned_funding(&self, now_ms: u64) -> Vec<String> {
+        let o = self.read_overrides();
+        o.funding
+            .keys()
+            .filter(|coin| o.funding_in_force(coin, now_ms))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a price input of `coin` is scenario-owned at `now_ms` (see
+    /// [`Overrides::control_owns`]; a stalled plane owns every coin).
+    pub fn market_is_owned(&self, coin: &str, now_ms: u64) -> bool {
+        self.read_overrides()
+            .control_owns(coin, self.stalled(now_ms))
+    }
+
+    /// The held oracle the harness's other planes follow for `coin`: the held
+    /// price when its scope is the whole asset, `None` when nothing holds it
+    /// or the hold is the perp's alone.
+    pub fn asset_hold_oracle(&self, coin: &str) -> Option<Decimal> {
+        let o = self.read_overrides();
+        let price = o.prices.get(coin)?;
+        let scope = o.holds.get(coin).map_or(Scope::Asset, |hold| hold.scope);
+        (scope == Scope::Asset).then_some(price.oracle)
+    }
+
+    /// The oracle the other planes follow: an asset-wide hold's, else live.
+    pub fn asset_oracle(&self, coin: &str) -> Option<Decimal> {
+        self.asset_hold_oracle(coin)
+            .or_else(|| self.live_oracle(coin))
+    }
+
+    /// Every held price with its provenance (a price held without one reads
+    /// as an owned, asset-wide hold of unknown age).
+    pub fn holds(&self) -> Vec<(String, PriceOverride, Hold)> {
+        let o = self.read_overrides();
+        o.prices
+            .iter()
+            .map(|(coin, price)| {
+                let hold = o.holds.get(coin).cloned().unwrap_or(Hold {
+                    since_ms: 0,
+                    ..Hold::owned("", 0)
+                });
+                (coin.clone(), *price, hold)
+            })
+            .collect()
+    }
+
+    /// The scripted books that are not a held price's own.
+    pub fn scripted_books(&self) -> Vec<String> {
+        let o = self.read_overrides();
+        o.books
+            .keys()
+            .filter(|coin| !o.holds.get(*coin).is_some_and(|hold| hold.book))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the served book has a scenario-owned base.
+    pub fn scripted_book(&self, coin: &str) -> bool {
+        self.read_overrides().books.contains_key(coin)
+    }
+
+    /// The number of owned values (held prices, funding overrides in force,
+    /// scripted books).
+    pub fn owned_count(&self, now_ms: u64) -> u64 {
+        let o = self.read_overrides();
+        let active_funding = o
+            .funding
+            .keys()
+            .filter(|coin| o.funding_in_force(coin, now_ms))
+            .count();
+        (o.prices.len() + active_funding + o.books.len()) as u64
+    }
+
+    /// The coin's book: the scripted book wins (stamped `now_ms`: it is the
+    /// scenario's present), else the live book at its last update; the
+    /// consumptions are subtracted from whichever is served.
+    pub fn book(&self, coin: &str, now_ms: u64) -> Option<Book> {
+        let overrides = self.read_overrides();
+        let base = if let Some(b) = overrides.books.get(coin) {
+            let mut b = b.clone();
+            b.time = now_ms;
+            b
+        } else {
+            let live = self.live();
+            let mut b = live.books.get(coin)?.clone();
+            if let Some(at) = live.book_at.get(coin) {
+                b.time = *at;
+            }
+            b
+        };
+        Some(apply_consumptions(base, &overrides.consumptions))
+    }
+
+    /// The served book's age: scripted, warming (no live base yet), fresh
+    /// within `max_ms`, or stale with its age. The freshness stamp is the
+    /// book's own (its last update or confirmation), never the quote's.
+    pub fn book_age(&self, coin: &str, now_ms: u64, max_ms: u64) -> BookAge {
+        if self.read_overrides().books.contains_key(coin) {
+            return BookAge::Scripted;
+        }
+        match self.live().book_live_at.get(coin).copied() {
+            None => BookAge::Warming,
+            Some(at) => {
+                let age = now_ms.saturating_sub(at);
+                if age > max_ms {
+                    BookAge::Stale(age)
+                } else {
+                    BookAge::Fresh
+                }
+            }
+        }
+    }
+
+    /// Whether the live plane holds a book for `coin`.
+    pub fn has_live_book(&self, coin: &str) -> bool {
+        self.live().books.contains_key(coin)
+    }
+
+    /// The live mids (no owned price applied).
+    pub fn live_mids(&self) -> BTreeMap<String, Decimal> {
+        self.live().mids.clone()
+    }
+
+    /// Milliseconds since the last mids update (`None` before the first).
+    pub fn mids_age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.live().mids_at.map(|at| now_ms.saturating_sub(at))
+    }
+
+    /// The instant of the coin's last live quote.
+    pub fn last_quote_at(&self, coin: &str) -> Option<u64> {
+        self.live().quote_at.get(coin).copied()
+    }
+
+    /// Milliseconds since the coin's last live quote (`None` = never seen).
+    pub fn stale_ms(&self, coin: &str, now_ms: u64) -> Option<u64> {
+        self.last_quote_at(coin).map(|at| now_ms.saturating_sub(at))
+    }
+
+    fn live(&self) -> RwLockReadGuard<'_, Live> {
+        self.live.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn live_mut(&self) -> RwLockWriteGuard<'_, Live> {
+        self.live.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read_overrides(&self) -> RwLockReadGuard<'_, Overrides> {
+        self.overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_overrides(&self) -> RwLockWriteGuard<'_, Overrides> {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::Level;
+
+    fn quote(mark: i64) -> Quote {
+        Quote {
+            mark: Decimal::from(mark),
+            oracle: Decimal::from(mark),
+            funding: Decimal::new(125, 7),
+        }
+    }
+
+    /// An owned price wins over the live quote and hands back on release; a
+    /// funding override is inert past its deadline.
+    #[test]
+    fn an_owned_value_wins_until_it_is_handed_back() {
+        let plane = PricePlane::default();
+        plane.put_quote("ETH", quote(100), 1);
+        let held = PriceOverride {
+            mark: Decimal::from(90),
+            oracle: Decimal::from(91),
+        };
+        let entry = plane.hold_price("ETH", held, Hold::owned("test", 2), 2);
+        assert_eq!(entry.at_ms, 2);
+        assert_eq!(plane.mark("ETH"), Some(Decimal::from(90)));
+        assert!(plane.market_is_owned("ETH", 3));
+        assert!(plane.clear_price("ETH", 4).is_some());
+        assert_eq!(plane.mark("ETH"), Some(Decimal::from(100)));
+        plane.own_funding("ETH", Decimal::ONE, Some(10));
+        assert_eq!(plane.funding("ETH", 9), Some(Decimal::ONE));
+        assert_eq!(plane.funding("ETH", 10), Some(Decimal::new(125, 7)));
+    }
+
+    /// A scripted book is served instead of the live one, and the live feed
+    /// does not prune its consumptions.
+    #[test]
+    fn a_scripted_book_owns_the_coin_until_handed_back() {
+        let plane = PricePlane::default();
+        let book = |px: i64| Book {
+            coin: "ETH".into(),
+            time: 0,
+            levels: [
+                vec![Level {
+                    px: Decimal::from(px),
+                    sz: Decimal::from(5),
+                    n: 1,
+                }],
+                vec![],
+            ],
+            spread: None,
+        };
+        plane.script_book(&book(99), false);
+        plane
+            .consume(Consumption {
+                coin: "ETH".into(),
+                side: 0,
+                price: Decimal::from(99),
+                size: Decimal::ONE,
+            })
+            .unwrap();
+        assert_eq!(
+            plane.put_book(book(50), 1),
+            (0, 0),
+            "the scripted base is not pruned"
+        );
+        let served = plane.book("ETH", 7).unwrap();
+        assert_eq!(served.time, 7);
+        assert_eq!(served.levels[0][0].sz, Decimal::from(4));
+        assert_eq!(plane.book_age("ETH", 7, 1), BookAge::Scripted);
+        plane.clear_book("ETH");
+        assert_eq!(plane.owned_levels(), 0);
+        assert_eq!(
+            plane.book("ETH", 7).unwrap().levels[0][0].px,
+            Decimal::from(50)
+        );
+    }
+}

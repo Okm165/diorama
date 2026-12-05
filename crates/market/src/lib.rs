@@ -13,6 +13,10 @@
 //!   liquidation price of a leg, the zero price of a liquidation close;
 //! - [`money`]: checked arithmetic, every fault named;
 //! - [`side`]: the side an order takes and the direction a position holds;
+//! - [`book`]: an order book as the engine reads it, and the levels the
+//!   engine's own orders took;
+//! - [`plane`]: one venue's price plane — the followed values with the
+//!   scenario's owned values on top;
 //! - [`hold`]: a held price's provenance in the price plane;
 //! - [`id`]: an account's identity, whatever key its venue uses;
 //! - [`scope`]: a collateral scope (one clearinghouse of an account).
@@ -22,12 +26,14 @@
 //! [`rules::Rules`] instance and its live source, served API and chain
 //! boundary. `docs/market-core.md` names the concepts and the order of the
 //! moves that bring the rest of the engine here.
+pub mod book;
 pub mod error;
 pub mod hold;
 pub mod id;
 pub mod instrument;
 pub mod margin;
 pub mod money;
+pub mod plane;
 pub mod rules;
 pub mod scope;
 pub mod side;
@@ -77,5 +83,7 @@ mod design_assertions {
         is_normal::<crate::instrument::Registry>();
         is_normal::<crate::id::AccountId>();
         is_normal::<crate::scope::Scope>();
+        is_normal::<crate::plane::PricePlane>();
+        is_normal::<crate::book::Book>();
     }
 }
