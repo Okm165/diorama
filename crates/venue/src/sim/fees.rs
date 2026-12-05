@@ -102,18 +102,43 @@ fn holds_anything(account: &Account) -> bool {
         || !account.fills.is_empty()
 }
 
-impl SimState {
+/// The transfer bookkeeping on the engine's state: which addresses exist,
+/// which owe their activation, and the `userNonFundingLedgerUpdates` rows.
+pub(crate) trait TransferBook {
     /// Whether the address exists on the venue: it was activated (received or
     /// held something) or the sim holds a funded account for it.
-    pub(crate) fn exists(&self, who: impl Into<AccountId>) -> bool {
-        let who: AccountId = who.into();
-        self.activated.contains(&who) || self.accounts.get(&who).is_some_and(holds_anything)
-    }
+    fn exists(&self, who: impl Into<AccountId>) -> bool;
 
     /// The activation fee a send from `from` to `to` pays now: 1 USDC when
     /// `from` still owes its account's activation. Where the funds go does not
     /// matter; a move to oneself is not an outbound transfer.
-    pub(crate) fn activation_due(&self, from: impl Into<AccountId>, to: impl Into<AccountId>) -> Decimal {
+    fn activation_due(&self, from: impl Into<AccountId>, to: impl Into<AccountId>) -> Decimal;
+
+    /// Book a send's two sides: the sender's debt, when it was charged, is
+    /// paid; a recipient that did not exist before (`new_recipient`) now owes
+    /// its own; both addresses exist from now on.
+    fn settle_activation(
+        &mut self,
+        arg1: (AccountId, AccountId),
+        new_recipient: bool,
+    );
+
+    /// Append `delta` to the ledger of every party (once each), stamped `time`.
+    fn record_ledger(
+        &mut self,
+        parties: &[AccountId],
+        time: u64,
+        delta: &serde_json::Value,
+    );
+}
+
+impl TransferBook for SimState {
+    fn exists(&self, who: impl Into<AccountId>) -> bool {
+        let who: AccountId = who.into();
+        self.activated.contains(&who) || self.accounts.get(&who).is_some_and(holds_anything)
+    }
+
+    fn activation_due(&self, from: impl Into<AccountId>, to: impl Into<AccountId>) -> Decimal {
         let from: AccountId = from.into();
         let to: AccountId = to.into();
         if from != to && self.activation_owed.contains(&from) {
@@ -123,10 +148,7 @@ impl SimState {
         }
     }
 
-    /// Book a send's two sides: the sender's debt, when it was charged, is
-    /// paid; a recipient that did not exist before (`new_recipient`) now owes
-    /// its own; both addresses exist from now on.
-    pub(crate) fn settle_activation(
+    fn settle_activation(
         &mut self,
         (from, to): (AccountId, AccountId),
         new_recipient: bool,
@@ -141,8 +163,7 @@ impl SimState {
         self.activated.insert(from);
     }
 
-    /// Append `delta` to the ledger of every party (once each), stamped `time`.
-    pub(crate) fn record_ledger(
+    fn record_ledger(
         &mut self,
         parties: &[AccountId],
         time: u64,
@@ -262,11 +283,31 @@ pub(crate) struct PreTransfer {
     pub destination_has_sent: bool,
 }
 
-impl super::Sim {
+/// The transfer reads: `preTransferCheck` and the ledger rows.
+pub(crate) trait LedgerRows {
     /// `preTransferCheck`: what a transfer from `source` to `destination`
     /// would meet now. The `/exchange` action adopts it with step 5.
     #[allow(dead_code)]
-    pub(crate) fn pre_transfer(
+    fn pre_transfer(
+        &self,
+        destination: impl Into<AccountId>,
+        source: impl Into<AccountId>,
+    ) -> diorama_market::Result<PreTransfer>;
+
+    /// The account's transfer rows for `userNonFundingLedgerUpdates`, oldest
+    /// first; `None` when the sim never held the address (the caller passes
+    /// the read through to the real venue). A poisoned lock also answers
+    /// `None`. The `/info` read adopts it with step 6.
+    #[allow(dead_code)]
+    fn ledger_updates(
+        &self,
+        user: impl Into<AccountId>,
+        window: (u64, Option<u64>),
+    ) -> Option<Vec<LedgerUpdate>>;
+}
+
+impl LedgerRows for super::Sim {
+    fn pre_transfer(
         &self,
         destination: impl Into<AccountId>,
         source: impl Into<AccountId>,
@@ -283,12 +324,7 @@ impl super::Sim {
         })
     }
 
-    /// The account's transfer rows for `userNonFundingLedgerUpdates`, oldest
-    /// first; `None` when the sim never held the address (the caller passes
-    /// the read through to the real venue). A poisoned lock also answers
-    /// `None`. The `/info` read adopts it with step 6.
-    #[allow(dead_code)]
-    pub(crate) fn ledger_updates(
+    fn ledger_updates(
         &self,
         user: impl Into<AccountId>,
         window: (u64, Option<u64>),

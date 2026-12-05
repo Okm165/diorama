@@ -405,6 +405,7 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::HyperliquidSim as _;
     use alloy_primitives::Address;
     use crate::sim::order::{Order, Tif};
     use crate::sim::{Deal, DealClass};

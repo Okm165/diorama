@@ -6,6 +6,8 @@
 //! `err` envelope. The effects are the sim's own (`sim::transfer`, the
 //! CoreWriter bridge's setters), so an HTTP transfer and its CoreWriter twin
 //! move the same ledgers by the same rules.
+use crate::sim::Transfers as _;
+use crate::sim::HyperliquidSim as _;
 use super::exchange::{default_ok, err_envelope};
 use super::ApiState;
 use crate::sim::fees::RowKind;

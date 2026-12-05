@@ -4,6 +4,8 @@
 //! [`super::fees`]: an account first funded by a deposit or an inbound
 //! transfer pays 1 USDC on top of its first outbound transfer (Circle), a Core
 //! to EVM transfer costs HyperEVM gas.
+use crate::sim::{LedgerRows as _, TransferBook as _, Transfers as _};
+use crate::sim::HyperliquidSim as _;
 use super::account::Account;
 use super::fees::{RowKind, ACTIVATION_FEE};
 use super::order::{Order, Tif};

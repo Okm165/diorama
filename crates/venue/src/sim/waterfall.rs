@@ -82,11 +82,7 @@ impl Sim {
         let moved = self.with_state(|st| {
             let mut moved = false;
             for account in st.accounts.values_mut() {
-                let scripted = account
-                    .control
-                    .as_ref()
-                    .is_some_and(super::seed::AccountSeed::changes_account_state);
-                if !scripted {
+                if !account.scripted {
                     moved |= account.settle(feed)?;
                 }
             }
@@ -135,11 +131,7 @@ impl Sim {
         // the account below maintenance and the backstop took a position that
         // the operator then enforced. The fixture is the provenance; skip the
         // whole account until the scenario clears it.
-        if account
-            .control
-            .as_ref()
-            .is_some_and(super::seed::AccountSeed::changes_account_state)
-        {
+        if account.scripted {
             tracing::debug!(
                 account = %address,
                 "waterfall: control-owned account skipped — a scenario patch is not a market state"

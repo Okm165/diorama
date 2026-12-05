@@ -16,7 +16,6 @@
 use diorama_market::instrument::Registry;
 use super::ledger::{shared, FillEffect, UserFill, UserFunding};
 use super::rules::{MarginSchedule, Rules, TransferRule};
-use super::seed::AccountSeed;
 use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
 use diorama_market::plane::Prices;
@@ -131,12 +130,17 @@ pub(crate) struct Account {
     /// venue's own behavior (the setting outlives the position).
     #[serde(default)]
     pub leverage_settings: BTreeMap<String, LeverageSetting>,
-    /// The control fixture: the merged `/control/state` patch, when the
-    /// harness has set one. The control surface serves it (what the scenario
-    /// set is what it reads back — the consumer's `resolved_equity` assertions);
-    /// `/info` never reads it.
+    /// The control fixture: the adapter's scenario patch (Hyperliquid's
+    /// merged `/control/state`), kept verbatim for the adapter to read back.
+    /// The engine never interprets it: [`Self::scripted`] is what it reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control: Option<AccountSeed>,
+    pub control: Option<serde_json::Value>,
+    /// A scenario patch wrote this account's balances or positions: it is a
+    /// simulation input, not a market state, and the waterfall leaves it
+    /// alone. The adapter sets it when it applies or clears a patch and when
+    /// it loads a state (never persisted: the fixture is the record).
+    #[serde(skip)]
+    pub scripted: bool,
 }
 
 fn default_mode() -> AccountMode {

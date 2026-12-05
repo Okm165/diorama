@@ -27,6 +27,8 @@ pub(crate) mod metrics;
 pub(crate) mod precompiles;
 pub(crate) mod system;
 
+use crate::sim::Transfers as _;
+use crate::sim::HyperliquidSim as _;
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
 use crate::sim::fees::RowKind;

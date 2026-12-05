@@ -59,6 +59,19 @@ pub(crate) struct AccountSeed {
     pub dex: Option<String>,
 }
 
+/// A persisted control fixture read back as the patch it is (`None`: none
+/// set, or a value that is not one).
+pub(crate) fn fixture_of(value: Option<serde_json::Value>) -> Option<AccountSeed> {
+    value.and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// The patch as the account keeps it.
+pub(crate) fn fixture_value(seed: &AccountSeed) -> Result<serde_json::Value> {
+    serde_json::to_value(seed).map_err(|e| Error::Venue {
+        reason: format!("control fixture: {e}"),
+    })
+}
+
 impl AccountSeed {
     /// Whether this patch changes the account's **balances or positions** (as
     /// opposed to a mode-only setup). A value-changing patch is a scenario

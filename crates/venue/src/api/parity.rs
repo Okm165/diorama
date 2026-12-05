@@ -17,6 +17,8 @@
 //! `wsErrors`, `dexOrder`); the ported session machinery is held to them
 //! below, shape for shape. Every captured info row and error case is
 //! compared: nothing is deferred.
+use crate::sim::Transfers as _;
+use crate::sim::HyperliquidSim as _;
 use super::ws::{pushes, request_reply, Live};
 use super::{info, ws_codec, ApiState};
 use crate::feed::MarketFeed;

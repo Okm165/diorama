@@ -74,10 +74,7 @@ pub(crate) fn clearinghouse(
     // flat account (5195) and a cash debit on a live one (4a) were served as
     // ordinary market observations. A mode-only setup patch is not a balance
     // write and keeps market provenance.
-    let control_owned = account
-        .control
-        .as_ref()
-        .is_some_and(crate::sim::seed::AccountSeed::changes_account_state)
+    let control_owned = account.scripted
         || account
             .positions
             .keys()

@@ -1351,6 +1351,7 @@ fn spot_state_of(state: &ApiState, user: Address) -> crate::error::Result<SpotCl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::HyperliquidSim as _;
     use crate::feed::ws::WsMessage;
     use crate::feed::MarketFeed;
     use crate::sim::{Deal, DealClass};

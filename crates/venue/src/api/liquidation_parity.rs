@@ -12,6 +12,7 @@
 //! 2e-13 median (largest 2e-8) on 1,704. Unified accounts margin against the
 //! venue's own `tokenToAvailableAfterMaintenance + maintenance`, which
 //! the unified cases below feed as the equity.
+use crate::sim::HyperliquidSim as _;
 use crate::sim::account::{solve_liquidation_px, Direction, LiquidationLeg, Margining};
 use crate::wire::{AssetInfo, MarginTable, MarginTier, Meta};
 use diorama_market::instrument::Registry;

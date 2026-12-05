@@ -24,6 +24,7 @@
 //! account pays the 1 USDC activation fee on top of the amount (Circle's rule;
 //! the debt is set when the account first receives funds), and a Core to EVM
 //! transfer costs the HyperEVM gas.
+use crate::sim::TransferBook as _;
 use diorama_market::id::AccountId;
 use super::account::{self, Account};
 use super::fees::{self, Paid, RowKind, TransferRow, ACTIVATION_FEE, QUOTE_TOKEN};
@@ -458,10 +459,81 @@ fn shortfall(
     Ok(None)
 }
 
-impl Sim {
+/// Hyperliquid's transfers on the engine: `sendAsset` / `spotSend`
+/// between wallets and accounts, and the HyperEVM bridge's two directions
+/// with their costs (the activation fee, the Core→EVM gas).
+pub(crate) trait Transfers {
     /// Apply one `sendAsset` (module docs). `Err(BadRequest)` is a refusal
     /// carrying its reason (nothing moved); any other error is a fault.
-    pub(crate) fn send_asset(&self, send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()> {
+    fn send_asset(&self, send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()>;
+
+    /// Core spot send (CoreWriter action 6, `spotSend`): the spot wallet to
+    /// another account's, with the same rules as `sendAsset`. `Refused` when
+    /// the rules refuse it (logged with the reason).
+    fn spot_send(
+        &self,
+        arg1: (AccountId, AccountId),
+        token: TokenRef<'_>,
+        amount: Decimal,
+        arg2: (RowKind, &MarketFeed),
+    ) -> Result<Applied>;
+
+    /// The amount a Core→EVM transfer of `amount` actually moves when the wallet
+    /// cannot pay the HyperEVM gas in HYPE (the mirror has no spot HYPE token, so
+    /// that is every wallet): the venue deducts the gas **in kind**, out of the
+    /// amount, exactly as a transfer of the whole balance must work on the real
+    /// venue (`recallAllFromCore` asks for `total − hold`, and a request refused
+    /// because the gas does not fit on top of it can never be made).
+    ///
+    /// Only the exact-full case is clamped: a request that fits the free balance
+    /// but not the gas is reduced by the gas; a request above the free balance is
+    /// left to the shortfall refusal (a partial fill of an over-request would be
+    /// a different, silent ledger rule).
+    fn core_to_evm_amount_net_of_gas(
+        &self,
+        from: impl Into<AccountId>,
+        token: TokenRef<'_>,
+        amount: Decimal,
+        feed: &MarketFeed,
+    ) -> Result<Decimal>;
+
+    /// Core to EVM: debit the sender's spot wallet for the amount, the HyperEVM
+    /// gas and any owed activation, and write the ledger row.    /// Core to EVM: debit the sender's spot wallet for the amount, the HyperEVM
+    /// gas and any owed activation, and write the ledger row. `Refused` (the
+    /// reason logged) when the wallet cannot pay; nothing moves then. The
+    /// bridge completes the transfer on the EVM side.
+    fn debit_core_to_evm(
+        &self,
+        t: &CoreToEvm<'_>,
+        feed: &MarketFeed,
+    ) -> Result<Applied>;
+
+    /// EVM to Core: credit a deposit to `address`'s spot wallet and write the
+    /// system address's ledger row. A deposit that creates the account is
+    /// credited in full; its activation is owed on its first outbound
+    /// transfer (Circle's rule), and the address exists from now on.
+    fn credit_evm_deposit(
+        &self,
+        address: impl Into<AccountId>,
+        token: TokenRef<'_>,
+        amount: Decimal,
+        feed: &MarketFeed,
+    ) -> Result<()>;
+
+    /// [`Self::credit_evm_deposit`] into `wallet`: the spot wallet for a plain
+    /// transfer to the system address, the perp clearinghouse when the
+    /// CoreDepositWallet call named a `destinationDex`.
+    fn credit_evm_deposit_to(
+        &self,
+        arg3: (AccountId, &Wallet),
+        token: TokenRef<'_>,
+        amount: Decimal,
+        feed: &MarketFeed,
+    ) -> Result<()>;
+}
+
+impl Transfers for Sim {
+    fn send_asset(&self, send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()> {
         check_shape(send, feed)?;
         let clock = self.clock(crate::now_ms())?;
         self.with_state(|state| apply_send(state, send, feed, &self.rules, clock))?;
@@ -469,10 +541,7 @@ impl Sim {
         Ok(())
     }
 
-    /// Core spot send (CoreWriter action 6, `spotSend`): the spot wallet to
-    /// another account's, with the same rules as `sendAsset`. `Refused` when
-    /// the rules refuse it (logged with the reason).
-    pub(crate) fn spot_send(
+    fn spot_send(
         &self,
         (from, to): (AccountId, AccountId),
         token: TokenRef<'_>,
@@ -498,18 +567,7 @@ impl Sim {
         }
     }
 
-    /// The amount a Core→EVM transfer of `amount` actually moves when the wallet
-    /// cannot pay the HyperEVM gas in HYPE (the mirror has no spot HYPE token, so
-    /// that is every wallet): the venue deducts the gas **in kind**, out of the
-    /// amount, exactly as a transfer of the whole balance must work on the real
-    /// venue (`recallAllFromCore` asks for `total − hold`, and a request refused
-    /// because the gas does not fit on top of it can never be made).
-    ///
-    /// Only the exact-full case is clamped: a request that fits the free balance
-    /// but not the gas is reduced by the gas; a request above the free balance is
-    /// left to the shortfall refusal (a partial fill of an over-request would be
-    /// a different, silent ledger rule).
-    pub(crate) fn core_to_evm_amount_net_of_gas(
+    fn core_to_evm_amount_net_of_gas(
         &self,
         from: impl Into<AccountId>,
         token: TokenRef<'_>,
@@ -539,12 +597,7 @@ impl Sim {
         Ok(net)
     }
 
-    /// Core to EVM: debit the sender's spot wallet for the amount, the HyperEVM
-    /// gas and any owed activation, and write the ledger row.    /// Core to EVM: debit the sender's spot wallet for the amount, the HyperEVM
-    /// gas and any owed activation, and write the ledger row. `Refused` (the
-    /// reason logged) when the wallet cannot pay; nothing moves then. The
-    /// bridge completes the transfer on the EVM side.
-    pub(crate) fn debit_core_to_evm(
+    fn debit_core_to_evm(
         &self,
         t: &CoreToEvm<'_>,
         feed: &MarketFeed,
@@ -570,11 +623,7 @@ impl Sim {
         Ok(applied)
     }
 
-    /// EVM to Core: credit a deposit to `address`'s spot wallet and write the
-    /// system address's ledger row. A deposit that creates the account is
-    /// credited in full; its activation is owed on its first outbound
-    /// transfer (Circle's rule), and the address exists from now on.
-    pub(crate) fn credit_evm_deposit(
+    fn credit_evm_deposit(
         &self,
         address: impl Into<AccountId>,
         token: TokenRef<'_>,
@@ -585,10 +634,7 @@ impl Sim {
         self.credit_evm_deposit_to((address, &Wallet::Spot), token, amount, feed)
     }
 
-    /// [`Self::credit_evm_deposit`] into `wallet`: the spot wallet for a plain
-    /// transfer to the system address, the perp clearinghouse when the
-    /// CoreDepositWallet call named a `destinationDex`.
-    pub(crate) fn credit_evm_deposit_to(
+    fn credit_evm_deposit_to(
         &self,
         (address, wallet): (AccountId, &Wallet),
         token: TokenRef<'_>,

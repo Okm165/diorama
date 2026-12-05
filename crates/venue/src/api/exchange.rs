@@ -8,6 +8,7 @@
 //! a body that is not JSON is a 400 and one that is not an action (a missing
 //! field, a tag the venue does not define) a 422, both plain text; everything
 //! else is HTTP 200 with `{"status":"err","response":"..."}`.
+use crate::sim::HyperliquidSim as _;
 use super::user_actions::{self, SendAsset};
 use super::ApiState;
 use crate::error::{Error, Result};

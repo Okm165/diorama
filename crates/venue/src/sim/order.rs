@@ -2481,6 +2481,7 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::HyperliquidSim as _;
     use crate::feed::MarketFeed;
     use crate::wire::L2Book;
     use crate::sim::{meta_of, meta_with, Deal, DealClass};

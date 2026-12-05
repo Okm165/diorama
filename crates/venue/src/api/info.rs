@@ -10,6 +10,8 @@
 //! HF checks. The few types whose empty shape this mirror does not model keep
 //! the verbatim passthrough. Market data is answered from the composed feed,
 //! so a crashed mark is the same number the sim priced with.
+use crate::sim::LedgerRows as _;
+use crate::sim::HyperliquidSim as _;
 use super::ApiState;
 use crate::error::{Error, Result};
 use crate::feed::dex::{dex_of_coin, ALL_DEXS};

@@ -1,6 +1,7 @@
 //! The per-(account, dex) clearinghouse: a builder dex's coins trade against
 //! that dex's own ledger, in its own collateral token, and nothing crosses
 //! between dexes (the real venue keeps one clearinghouse per user and dex).
+use crate::sim::HyperliquidSim as _;
 use super::account::{DexLedger, Position, SpotEntry};
 use super::order::{Order, Tif};
 use super::{feed_with_funding, meta_of, meta_with, Deal, DealClass, ScopeKey, Sim, SimState};
