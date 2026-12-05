@@ -21,7 +21,7 @@ use crate::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
 use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::order::{CancelSpeed, LiquidationClose};
-use crate::rules::{Action, BookClose, ClosePrice, Idle, LegFigures, Partial};
+use crate::rules::{Action, AdlPrice, Backstop, BookClose, ClosePrice, Idle, LegFigures, Partial, Sequence, VaultGuard};
 use super::{Account, Sim};
 use crate::Result;
 use crate::scope::scope_of;
@@ -310,8 +310,8 @@ impl Sim {
                 Ok(Vec::new())
             }
             Action::BookClose(close) => self.liquidate_via_book(pass, leg, close, figures),
-            Action::Backstop { vault } => self.backstop(pass, leg, *vault),
-            Action::Adl => self.adl(pass, leg),
+            Action::Backstop(backstop) => self.backstop(pass, leg, backstop, figures),
+            Action::Adl(price) => self.adl(pass, (leg, figures), *price),
         }
     }
 
@@ -377,14 +377,14 @@ impl Sim {
         };
         let mut closed = Vec::new();
         let mut fill = Fill::Whole;
-        for (coin, p) in &pass.account.positions {
-            if !pass.owns(leg, coin, p) {
-                continue;
-            }
+        for (coin, p) in close_order(pass, leg, close.sequence) {
             let outcome = self.liquidate_one(pass, (coin, p), &attempt)?;
             fill = fill.or(outcome.fill());
             if matches!(outcome, CloseOutcome::Landed { .. }) {
                 closed.push(coin.clone());
+                if close.sequence == Sequence::OneByOne {
+                    break;
+                }
             }
         }
         if let (Fill::Partial, Some(partial)) = (fill, close.partial) {
@@ -464,9 +464,19 @@ impl Sim {
 
     /// The backstop: the vault takes the positions and margin over — the
     /// maintenance is not returned, so the trader ends at zero equity
-    /// (docs). The vault's entry is the mark.
-    fn backstop(&self, pass: &Pass<'_>, leg: Leg<'_>, vault: AccountId) -> Result<Vec<String>> {
-        let closed = self.vault_take(pass, leg, vault)?;
+    /// (docs). The vault's entry is the mark. A guarded vault takes only what
+    /// keeps it above its initial margin ([`VaultGuard`]).
+    fn backstop(
+        &self,
+        pass: &Pass<'_>,
+        leg: Leg<'_>,
+        backstop: &Backstop,
+        figures: LegFigures,
+    ) -> Result<Vec<String>> {
+        let closed = match backstop.guard {
+            VaultGuard::TakesAll => self.vault_take(pass, leg, backstop.vault)?,
+            VaultGuard::InitialMargin => self.guarded_take(pass, leg, backstop.vault, figures)?,
+        };
         self.metrics
             .backstop_liquidations_total
             .fetch_add(1, Ordering::Relaxed);
@@ -538,23 +548,59 @@ impl Sim {
     }
 
     /// Step 3: ADL — the platform must stay solvent. The opposite side is
-    /// ranked by `(mark/entry)·(notional/account_value)` and closed at the
-    /// *previous* mark against the underwater account (docs).
-    fn adl(&self, pass: &Pass<'_>, leg: Leg<'_>) -> Result<Vec<String>> {
+    /// ranked by `(mark/entry)·(notional/account_value)` and closed against
+    /// the underwater account at the rung's price: the *previous* mark
+    /// (Hyperliquid's docs) or the underwater position's zero price.
+    fn adl(
+        &self,
+        pass: &Pass<'_>,
+        (leg, figures): (Leg<'_>, LegFigures),
+        price: AdlPrice,
+    ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         for (coin, p) in &pass.account.positions {
             if !pass.owns(leg, coin, p) {
                 continue;
             }
+            let Some(at) = self.adl_price(pass, (coin, p), price, figures)? else {
+                continue;
+            };
             let meta = pass.feed.registry_for_lookup(coin);
             if matches!(
-                self.adl_coin(pass, coin, p, meta.as_ref())?,
+                self.adl_coin(pass, (coin, p), at, meta.as_ref())?,
                 AdlOutcome::Acted
             ) {
                 closed.push(coin.clone());
             }
         }
         Ok(closed)
+    }
+
+    /// The `(ranked at, closed at)` prices of one coin's ADL: the previous
+    /// mark for both, or the current mark and the position's zero price.
+    /// `None` (named in the log) when the price is not known.
+    fn adl_price(
+        &self,
+        pass: &Pass<'_>,
+        position: (&str, &account::Position),
+        price: AdlPrice,
+        figures: LegFigures,
+    ) -> Result<Option<AdlAt>> {
+        let (coin, p) = position;
+        let at = match price {
+            AdlPrice::PreviousMark => self
+                .with_state(|state| Ok(state.prev_marks.get(coin).copied()))?
+                .map(|prev| AdlAt { rank: prev, close: prev }),
+            AdlPrice::ZeroPrice => match pass.feed.mark(coin) {
+                Some(mark) => zero_price_of(pass, position, mark, figures)?
+                    .map(|zero| AdlAt { rank: mark, close: zero }),
+                None => None,
+            },
+        };
+        if at.is_none() {
+            tracing::warn!(account = %pass.address, coin = %coin, szi = %p.szi, price = ?price, "ADL skipped: no price to close at yet");
+        }
+        Ok(at)
     }
 
     /// One coin's ADL: rank the opposite side and close it against the
@@ -565,15 +611,10 @@ impl Sim {
     fn adl_coin(
         &self,
         pass: &Pass<'_>,
-        coin: &str,
-        p: &account::Position,
+        (coin, p): (&str, &account::Position),
+        at: AdlAt,
         meta: Option<&Registry>,
     ) -> Result<AdlOutcome> {
-        let Some(prev_mark) = self.with_state(|state| Ok(state.prev_marks.get(coin).copied()))?
-        else {
-            tracing::warn!(account = %pass.address, coin = %coin, "ADL skipped: no previous mark recorded yet");
-            return Ok(AdlOutcome::Idle);
-        };
         let remaining = p.szi.abs();
         let direction = p.direction();
         let mut ranked = self.adl_ranking(
@@ -581,7 +622,7 @@ impl Sim {
             pass.address,
             AdlTarget {
                 coin,
-                prev_mark,
+                rank_at: at.rank,
                 direction,
             },
         )?;
@@ -599,14 +640,14 @@ impl Sim {
                 break;
             }
             let take = left.min(size);
-            // The counterparty closes at the previous mark; the underwater
+            // The counterparty closes at the rung's price; the underwater
             // account's side closes against it at the same price.
             let mine = direction.entry_side();
             let own =
-                account::FillFacts::close(coin, mine.flip(), take, prev_mark, p.leverage_value);
-            let theirs = account::FillFacts::close(coin, mine, take, prev_mark, 1);
+                account::FillFacts::close(coin, mine.flip(), take, at.close, p.leverage_value);
+            let theirs = account::FillFacts::close(coin, mine, take, at.close, 1);
             self.adl_close_pair(pass.feed, (pass.address, other), (&own, &theirs), meta)?;
-            tracing::warn!(account = %pass.address, other = %other, coin = %coin, sz = %take, px = %prev_mark, "ADL close at the previous mark");
+            tracing::warn!(account = %pass.address, other = %other, coin = %coin, sz = %take, px = %at.close, "ADL close");
             left = left.saturating_sub(take);
         }
         Ok(if left < remaining {
@@ -626,10 +667,27 @@ impl Sim {
         fills: (&account::FillFacts, &account::FillFacts),
         meta: Option<&Registry>,
     ) -> Result<()> {
+        self.close_pair(feed, parties, fills, (meta, None))?;
+        self.metrics
+            .adl_closes_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fill both sides of one pairwise close — the underwater account's own
+    /// side and the other party's — at the same price, each settled and
+    /// recorded (`tag`: the liquidation the records carry).
+    pub(super) fn close_pair(
+        &self,
+        feed: &dyn Market,
+        parties: (AccountId, AccountId),
+        fills: (&account::FillFacts, &account::FillFacts),
+        (meta, tag): (Option<&Registry>, Option<FillLiquidation>),
+    ) -> Result<()> {
         let (address, other) = parties;
         let (own, theirs) = fills;
-        // Each side realizes at the ADL price; a unified side settles it into
-        // its one balance like any other close.
+        // Each side realizes at the pair's price; a unified side settles it
+        // into its one balance like any other close.
         let close = |a: &mut account::Account, facts: &account::FillFacts| {
             let effect = account::apply_fill(a, facts, meta)?;
             a.settle(feed)?;
@@ -641,7 +699,7 @@ impl Sim {
             self.record_fill(
                 who,
                 &FillRecord {
-                    liquidation: None,
+                    liquidation: tag.clone(),
                     facts,
                     effect,
                     oid: 0,
@@ -651,14 +709,11 @@ impl Sim {
                 },
             )?;
         }
-        self.metrics
-            .adl_closes_total
-            .fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// The ADL ranking: the opposite side, `(mark/entry)·(notional/account_value)`
-    /// at the previous mark, descending (docs).
+    /// at the ranking's mark, descending (docs).
     fn adl_ranking(
         &self,
         feed: &dyn Market,
@@ -667,7 +722,7 @@ impl Sim {
     ) -> Result<Vec<(Decimal, AccountId, Decimal, Decimal)>> {
         let AdlTarget {
             coin,
-            prev_mark,
+            rank_at: prev_mark,
             direction,
         } = target;
         let mut ranked: Vec<(Decimal, AccountId, Decimal, Decimal)> = Vec::new();
@@ -922,33 +977,62 @@ fn record_loss(
     ledger::record_fill(me, next_tid, time, &my_fill);
 }
 
-/// The ADL ranking's target: the leg being closed (its coin, the previous
-/// mark, and the direction the underwater position holds).
+/// The ADL ranking's target: the leg being closed (its coin, the mark it is
+/// ranked at, and the direction the underwater position holds).
 #[derive(Debug, Clone, Copy)]
 struct AdlTarget<'a> {
     coin: &'a str,
-    prev_mark: Decimal,
+    rank_at: Decimal,
     direction: account::Direction,
+}
+
+/// One coin's ADL prices: the mark the opposite side is ranked at, and the
+/// price both sides close at.
+#[derive(Debug, Clone, Copy)]
+struct AdlAt {
+    rank: Decimal,
+    close: Decimal,
+}
+
+/// The leg's positions in the order a book close attempts them: as held, or
+/// for a one-by-one close the largest maintenance requirement first (a
+/// position the view carries no facts for comes last).
+fn close_order<'a>(
+    pass: &Pass<'a>,
+    leg: Leg<'_>,
+    sequence: Sequence,
+) -> Vec<(&'a String, &'a account::Position)> {
+    let mut owned: Vec<_> = pass
+        .account
+        .positions
+        .iter()
+        .filter(|(coin, p)| pass.owns(leg, coin, p))
+        .collect();
+    if sequence == Sequence::OneByOne {
+        let maintenance = |coin: &str| pass.view.facts.get(coin).map(|f| f.maintenance);
+        owned.sort_by_key(|(coin, _)| std::cmp::Reverse(maintenance(coin)));
+    }
+    owned
 }
 
 /// One account's walk through the waterfall: the snapshot the check reads,
 /// the wall clock the cooldown compares and the feed every step prices from.
-struct Pass<'a> {
-    feed: &'a dyn Market,
-    address: AccountId,
+pub(super) struct Pass<'a> {
+    pub(super) feed: &'a dyn Market,
+    pub(super) address: AccountId,
     /// The dex whose clearinghouse this pass walks (`""` = the default dex).
-    dex: &'a str,
-    account: &'a Account,
+    pub(super) dex: &'a str,
+    pub(super) account: &'a Account,
     now_ms: u64,
     /// The dex's view at the check: the positions' marks and maintenance.
-    view: &'a account::AccountView,
+    pub(super) view: &'a account::AccountView,
 }
 
 impl Pass<'_> {
     /// Whether `leg` of this pass's dex owns the position: the leg's scope,
     /// within the dex's own coins (another dex's position is another
     /// clearinghouse's and never moves with this one).
-    fn owns(&self, leg: Leg<'_>, coin: &str, p: &account::Position) -> bool {
+    pub(super) fn owns(&self, leg: Leg<'_>, coin: &str, p: &account::Position) -> bool {
         scope_of(coin) == self.dex && leg.holds(coin, p)
     }
 }
@@ -959,7 +1043,7 @@ impl Pass<'_> {
 /// the original isolated position."): the cross side — its positions and the
 /// cross balance — or one isolated position with its isolated margin.
 #[derive(Clone, Copy)]
-enum Leg<'a> {
+pub(super) enum Leg<'a> {
     Cross,
     Isolated(&'a str),
 }

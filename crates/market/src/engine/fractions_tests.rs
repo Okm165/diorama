@@ -1,10 +1,13 @@
 //! The engine under a venue that margins each market by its own fractions
 //! (Lighter's shape): a close-out level per leg, the initial-margin transfer
-//! floor, a ladder that cancels the account's orders and closes at the zero
-//! price below maintenance and hands the leg to the backstop vault below
-//! close-out. The figures are Lighter's documented ones (BTC/ETH: 2 %,
-//! 1.2 %, 0.8 %; docs.lighter.xyz, Liquidations & LLP); none of them is a
-//! Hyperliquid value.
+//! floor, and Lighter's waterfall (docs.lighter.xyz, Liquidations & LLP) —
+//! below maintenance the account's orders are canceled and its positions
+//! closed one by one by IOCs at their zero prices, the LLP taking up to 1 %
+//! of each out of the improvement; below close-out the LLP takes the
+//! positions over in ascending unrealized pnl while it keeps its initial
+//! margin, and what it refuses is deleveraged at the zero price. The figures
+//! are Lighter's documented ones (BTC/ETH: 2 %, 1.2 %, 0.8 %); none of them
+//! is a Hyperliquid value.
 use super::account::{self, LeverageSetting};
 use super::fixture::{clock, dec, fractions_market, Fixture, NOW};
 use super::order::{Order, Tif};
@@ -13,21 +16,23 @@ use crate::id::AccountId;
 use crate::market::Market;
 use crate::mode::MarginMode;
 use crate::rules::{
-    Action, BookClose, ClosePrice, DeployerScale, FeeSchedule, Idle, Ladder, Level, MarginSchedule,
-    Rates, Rules, Rung, Share, TransferRule,
+    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
+    Ladder, Level, MarginSchedule, Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
 use rust_decimal::Decimal;
 
-/// The insurance fund's account and a trader's, keyed by index.
+/// The insurance fund's account, a trader's and a counterparty's, keyed by
+/// index.
 const LLP: AccountId = AccountId::Index(1);
 const TRADER: AccountId = AccountId::Index(281_474_976_710_655);
+const OTHER: AccountId = AccountId::Index(7);
 
 /// ETH's fractions: 5 % default, 2 % least initial, 1.2 %, 0.8 %.
 const ETH: [&str; 4] = ["0.05", "0.02", "0.012", "0.008"];
 /// A thinner market's: 10 %, 3.33 %, 2 %, 1.2 %.
 const ALT: [&str; 4] = ["0.10", "0.0333", "0.02", "0.012"];
 
-/// The rules (the liquidation fee is a flat rate on the close's notional).
+/// The rules: Lighter's ladder, no trading fees.
 fn rules() -> Rules {
     let zero = Rates {
         taker: Decimal::ZERO,
@@ -41,17 +46,26 @@ fn rules() -> Rules {
     let close = BookClose {
         price: ClosePrice::ZeroPrice,
         partial: None,
-        fee: dec("0.001"),
+        sequence: Sequence::OneByOne,
+        fee: CloseFee::Improvement {
+            cap: dec("0.01"),
+            to: LLP,
+        },
     };
+    let llp = Backstop {
+        vault: LLP,
+        guard: VaultGuard::InitialMargin,
+    };
+    let below = Level::Maintenance(Share::WHOLE);
     Rules {
         margin: MarginSchedule::Fractions,
         transfer: TransferRule::Initial,
         ladder: Ladder {
             rungs: vec![
-                rung(Level::CloseOut, Action::Backstop { vault: LLP }, Idle::Escalate),
-                rung(Level::Zero, Action::Adl, Idle::Defer),
-                rung(Level::Maintenance(Share::WHOLE), Action::CancelAll, Idle::Escalate),
-                rung(Level::Maintenance(Share::WHOLE), Action::BookClose(close), Idle::Defer),
+                rung(Level::CloseOut, Action::Backstop(llp), Idle::Escalate),
+                rung(Level::CloseOut, Action::Adl(AdlPrice::ZeroPrice), Idle::Defer),
+                rung(below, Action::CancelAll, Idle::Escalate),
+                rung(below, Action::BookClose(close), Idle::Defer),
             ],
             retry_after_ms: 30_000,
         },
@@ -82,8 +96,12 @@ impl Venue {
     }
 
     fn deposit(&self, amount: &str) {
+        self.fund(TRADER, amount);
+    }
+
+    fn fund(&self, who: AccountId, amount: &str) {
         self.sim
-            .with_account(TRADER, |a| {
+            .with_account(who, |a| {
                 a.credit_perp("", dec(amount), "test deal")?;
                 Ok(())
             })
@@ -92,17 +110,20 @@ impl Venue {
 
     /// A long of `size` at `leverage`, cross, filled at the ask.
     fn long(&self, coin: &str, size: &str, leverage: u32) -> Decimal {
+        self.take(TRADER, (coin, true, size), leverage)
+    }
+
+    /// `who` takes `size` of `coin` at `leverage`, cross, from the book.
+    fn take(&self, who: AccountId, (coin, is_buy, size): (&str, bool, &str), leverage: u32) -> Decimal {
         let setting = LeverageSetting {
             mode: MarginMode::Cross,
             leverage,
         };
         let meta = self.market.registry_for_lookup(coin);
-        self.sim
-            .set_leverage(TRADER, coin, setting, meta.as_ref())
-            .unwrap();
+        self.sim.set_leverage(who, coin, setting, meta.as_ref()).unwrap();
         let fill = self
             .sim
-            .order(&self.market, TRADER, &order(coin, true, size, None, Tif::Ioc))
+            .order(&self.market, who, &order(coin, is_buy, size, None, Tif::Ioc))
             .unwrap();
         fill.avg_px
     }
@@ -160,7 +181,8 @@ fn a_flat_schedule_margins_the_view() {
 
 /// Below maintenance and above close-out the ladder cancels the account's
 /// orders, then closes the position by an IOC at its zero price — the book's
-/// bid is better, so it fills there — and charges the close's fee.
+/// bid is better, so it fills there — and the LLP takes 1 % of the close's
+/// notional out of the improvement.
 #[test]
 fn below_maintenance_orders_are_canceled_and_the_position_closes_at_the_zero_price() {
     let venue = Venue::new();
@@ -180,24 +202,64 @@ fn below_maintenance_orders_are_canceled_and_the_position_closes_at_the_zero_pri
     );
     assert_eq!(venue.szi(TRADER, "ETH"), None, "the position closed whole");
     // Zero price 98.2 − 11.784 × 11 / (10 × 11.784) = 97.1; the bid is 98.1.
-    // Realized 10 × (98.1 − 100.1) = −20, fee 981 × 0.1 % = 0.981.
-    assert_eq!(venue.balance(TRADER), dec("30") - dec("20") - dec("0.981"));
-    assert_eq!(venue.szi(LLP, "ETH"), None, "the LLP took nothing");
+    // Realized 10 × (98.1 − 100.1) = −20; the improvement is 10 × 1 = 10,
+    // so the fee is the cap, 981 × 1 % = 9.81.
+    assert_eq!(venue.balance(TRADER), dec("30") - dec("20") - dec("9.81"));
+    assert_eq!(venue.szi(LLP, "ETH"), None, "the LLP took no position");
+    assert_eq!(venue.balance(LLP), dec("9.81"), "the LLP keeps the fee");
 }
 
-/// Below close-out the LLP takes the leg over: its position and its margin.
+/// Below close-out the LLP takes the leg over at the mark: the position,
+/// and the leg's equity once nothing is left.
 #[test]
 fn below_close_out_the_llp_takes_the_leg() {
     let venue = Venue::new();
+    venue.fund(LLP, "1000");
     venue.open_long();
     // Mark 97.5: equity 30 − 26 = 4 < close-out 7.8.
     venue.market.quote("ETH", "97.5", "0.1");
     let out = venue.sim.check_all(&venue.market, NOW).unwrap();
     assert_eq!(out.len(), 1, "one liquidation");
     assert_eq!(venue.szi(TRADER, "ETH"), None);
-    assert_eq!(venue.balance(TRADER), Decimal::ZERO, "the margin went with it");
+    assert_eq!(venue.balance(TRADER), Decimal::ZERO, "the equity went with it");
     assert_eq!(venue.szi(LLP, "ETH"), Some(dec("10")), "the LLP holds the same side");
-    assert_eq!(venue.balance(LLP), dec("30"));
+    let llp = venue.sim.account(LLP).unwrap().unwrap();
+    assert_eq!(llp.positions["ETH"].entry_px, dec("97.5"), "taken at the mark");
+    assert_eq!(venue.balance(LLP), dec("1004"));
+}
+
+/// The LLP takes positions in ascending unrealized pnl only while it keeps
+/// its initial margin: the one it cannot carry stays with the account, which
+/// keeps its equity, and is deleveraged at its zero price against the
+/// opposite side once the account is below close-out again.
+#[test]
+fn what_the_llp_cannot_carry_is_deleveraged_at_the_zero_price() {
+    let venue = Venue::new();
+    venue.fund(LLP, "25");
+    venue.fund(OTHER, "1000");
+    assert_eq!(venue.take(OTHER, ("ALT", false, "100"), 30), dec("9.99"));
+    venue.deposit("60");
+    venue.long("ETH", "10", 50);
+    venue.long("ALT", "100", 30);
+    // Equity 60 − 45 − 1 = 14 < close-out 956 × 0.8 % + 1000 × 1.2 % = 19.648.
+    venue.market.quote("ETH", "95.6", "0.1");
+    venue.sim.check_all(&venue.market, NOW).unwrap();
+    // ETH (−45) goes first: 956 / 50 = 19.12 of margin fits in 25; ALT's
+    // 1000 / 30 on top does not.
+    assert_eq!(venue.szi(LLP, "ETH"), Some(dec("10")));
+    assert_eq!(venue.szi(LLP, "ALT"), None, "refused: the LLP would fall below its initial margin");
+    assert_eq!(venue.szi(TRADER, "ALT"), Some(dec("100")));
+    assert_eq!(venue.balance(TRADER), dec("15"), "ETH closed at the mark; the equity stays");
+    // ALT at 9.9: equity 15 − 11 = 4 < close-out 11.88; the LLP still
+    // refuses, and the short is deleveraged against the account at ALT's
+    // zero price, 9.9 × (1 − 2 % × 4 / 19.8) = 9.86.
+    venue.market.quote("ALT", "9.9", "0.01");
+    let out = venue.sim.check_all(&venue.market, NOW).unwrap();
+    assert_eq!(out.len(), 1, "one liquidation");
+    assert_eq!(venue.szi(TRADER, "ALT"), None);
+    assert_eq!(venue.szi(OTHER, "ALT"), None, "the opposite side closed against it");
+    // Realized 100 × (9.86 − 10.01) = −15.
+    assert_eq!(venue.balance(TRADER), Decimal::ZERO);
 }
 
 /// The close-out requirement is each market's own fraction of its notional,
@@ -225,7 +287,19 @@ fn the_close_out_level_sums_each_market_s_own_fraction() {
     assert_eq!(out.len(), 1, "one liquidation");
     assert_eq!(venue.szi(LLP, "ETH"), None, "the LLP took nothing");
     assert_eq!(venue.szi(LLP, "ALT"), None, "the LLP took nothing");
-    assert_eq!(venue.szi(TRADER, "ETH"), None, "closed through the book");
+    // One position per pass, the larger maintenance (ALT's 20) first: its
+    // zero price 9.867 rounds up to 9.87 and it fills at the bid, 9.99;
+    // realized −2, fee min(1 % × 999, 100 × 0.12) = 9.99.
+    assert_eq!(venue.szi(TRADER, "ALT"), None, "closed through the book");
+    assert_eq!(venue.szi(TRADER, "ETH"), Some(dec("10")), "one position per pass");
+    assert_eq!(venue.balance(TRADER), dec("60") - dec("2") - dec("9.99"));
+    // Equity 48.01 − 38 = 10.01 is still below ETH's 11.556: the next pass
+    // closes it at its zero price, 96.3 × (1 − 1.2 % × 10.01 / 11.556) →
+    // 95.30, filled at 96.2; the fee is the improvement, 10 × 0.90 = 9.
+    venue.sim.check_all(&venue.market, NOW).unwrap();
+    assert_eq!(venue.szi(TRADER, "ETH"), None);
+    assert_eq!(venue.balance(TRADER), dec("48.01") - dec("39") - dec("9.00"));
+    assert_eq!(venue.balance(LLP), dec("9.99") + dec("9.00"), "the LLP keeps both fees");
 }
 
 /// A zero-price limit rounds to the market's tick on the side that only

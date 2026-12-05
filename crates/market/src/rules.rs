@@ -257,19 +257,99 @@ pub enum Action {
     /// Close the leg's positions with orders to the book.
     BookClose(BookClose),
     /// The vault takes the leg's positions and margin over at the mark.
-    Backstop { vault: AccountId },
-    /// Close against the opposite side's accounts at the previous mark.
-    Adl,
+    Backstop(Backstop),
+    /// Close against the opposite side's accounts, at the price named.
+    Adl(AdlPrice),
 }
 
-/// A book close: at which price, in what slices, at what fee.
+/// A book close: at which price, in what slices, in what sequence, at what
+/// fee.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BookClose {
     pub price: ClosePrice,
     /// The slicing of a large close; `None` closes the whole position.
     pub partial: Option<Partial>,
-    /// The fee on the close's notional (a rate; zero charges nothing).
-    pub fee: Decimal,
+    pub sequence: Sequence,
+    pub fee: CloseFee,
+}
+
+/// Which of the leg's positions one book close attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sequence {
+    /// Every position of the leg, in one pass.
+    Together,
+    /// One position per pass, the largest maintenance requirement first
+    /// (the next that lands, when one is refused); the next pass re-judges
+    /// the leg before it closes another.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a Lighter shape: built by the tests until its adapter lands"
+        )
+    )]
+    OneByOne,
+}
+
+/// What a liquidation close is charged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CloseFee {
+    /// A rate on the close's notional (zero charges nothing), kept by no
+    /// one.
+    Notional(Decimal),
+    /// Up to `cap` of the close's notional, out of what the fill improved on
+    /// the limit (a fill at the limit pays nothing), paid to `to`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a Lighter shape: built by the tests until its adapter lands"
+        )
+    )]
+    Improvement { cap: Decimal, to: AccountId },
+}
+
+/// The vault a backstop hands the leg to, and what it may refuse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Backstop {
+    pub vault: AccountId,
+    pub guard: VaultGuard,
+}
+
+/// Which of the leg's positions the vault takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultGuard {
+    /// All of them, with the leg's margin.
+    TakesAll,
+    /// Each in ascending order of unrealized pnl, only while the vault's
+    /// account value stays at or above its initial margin after it; the
+    /// account closes each taken position at the mark, and the leg's equity
+    /// follows once every position is taken. A refused position stays with
+    /// the account for the next rung.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a Lighter shape: built by the tests until its adapter lands"
+        )
+    )]
+    InitialMargin,
+}
+
+/// The price an ADL close is made at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdlPrice {
+    /// The previous mark.
+    PreviousMark,
+    /// The underwater position's zero price on its leg.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a Lighter shape: built by the tests until its adapter lands"
+        )
+    )]
+    ZeroPrice,
 }
 
 /// The limit a book close is sent at.

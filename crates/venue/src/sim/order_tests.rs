@@ -1501,7 +1501,7 @@ fn a_liquidation_expires_the_accounts_own_crossing_order() {
                 coin: "ETH",
                 size: "1".parse().unwrap(),
                 limit: None,
-                fee: Decimal::ZERO,
+                fee: diorama_market::rules::CloseFee::Notional(Decimal::ZERO),
             },
         )
         .unwrap();

@@ -3,8 +3,9 @@
 //! documented or measured value; the engine reads them from [`rules`] and
 //! names none.
 use diorama_market::rules::{
-    Action, BookClose, ClosePrice, DeployerScale, FeeSchedule, Idle, Ladder, Level, MarginSchedule,
-    Partial, Rates, Rules, Rung, Share, TransferRule,
+    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
+    Ladder, Level, MarginSchedule, Partial, Rates, Rules, Rung, Sequence, Share, TransferRule,
+    VaultGuard,
 };
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
@@ -59,20 +60,22 @@ fn ladder() -> Ladder {
                         share: Decimal::new(2, 1),
                         cooldown_ms: 30_000,
                     }),
-                    fee: Decimal::ZERO,
+                    sequence: Sequence::Together,
+                    fee: CloseFee::Notional(Decimal::ZERO),
                 }),
                 idle: Idle::Escalate,
             },
             Rung {
                 below: Level::Zero,
-                action: Action::Adl,
+                action: Action::Adl(AdlPrice::PreviousMark),
                 idle: Idle::Defer,
             },
             Rung {
                 below: Level::Maintenance(Share { num: 2, den: 3 }),
-                action: Action::Backstop {
+                action: Action::Backstop(Backstop {
                     vault: AccountId::Evm(BACKSTOP),
-                },
+                    guard: VaultGuard::TakesAll,
+                }),
                 idle: Idle::Defer,
             },
         ],

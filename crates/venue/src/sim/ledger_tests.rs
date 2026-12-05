@@ -253,7 +253,7 @@ fn a_liquidation_close_is_recorded() {
                 coin: "ETH",
                 size: dec("2"),
                 limit: None,
-                fee: Decimal::ZERO,
+                fee: diorama_market::rules::CloseFee::Notional(Decimal::ZERO),
             },
         )
         .unwrap();

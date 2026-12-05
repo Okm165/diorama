@@ -17,7 +17,7 @@ use crate::mode::MarginMode;
 use crate::id::AccountId;
 use crate::instrument::Registry;
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
-use crate::rules::DeployerScale;
+use crate::rules::{CloseFee, DeployerScale};
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use crate::{Error, Result};
@@ -393,12 +393,12 @@ pub fn dex_fee_multiplier(
 }
 
 /// One liquidation close the ladder sends to the book: the coin, the size,
-/// the limit (`None`: a market order) and the fee rate on its notional.
+/// the limit (`None`: a market order) and what it is charged.
 pub struct LiquidationClose<'a> {
     pub coin: &'a str,
     pub size: Decimal,
     pub limit: Option<Decimal>,
-    pub fee: Decimal,
+    pub fee: CloseFee,
 }
 
 impl LiquidationClose<'_> {
@@ -417,14 +417,39 @@ impl LiquidationClose<'_> {
         }
     }
 
-    /// The fee on a fill of `size` at `px` (zero when the rate is: nothing
-    /// is charged, as a close with no fee always was).
-    fn fee_on(&self, size: Decimal, px: Decimal) -> Result<Decimal> {
-        if self.fee.is_zero() {
+    /// The fee on a fill of `size` at `px` by an order on `side`: a rate on
+    /// the notional (zero when the rate is: nothing is charged, as a close
+    /// with no fee always was), or up to a cap of it out of the fill's
+    /// improvement on the limit (none without a limit, none at the limit).
+    fn fee_on(&self, size: Decimal, px: Decimal, by: Side) -> Result<Decimal> {
+        let rate = match self.fee {
+            CloseFee::Notional(rate) | CloseFee::Improvement { cap: rate, .. } => rate,
+        };
+        if rate.is_zero() || size.is_zero() {
             return Ok(Decimal::ZERO);
         }
         let notional = super::account::mul(size, px, super::account::FILL_NOTIONAL)?;
-        super::account::mul(notional, self.fee, "liquidation fee")
+        let charged = super::account::mul(notional, rate, "liquidation fee")?;
+        let CloseFee::Improvement { .. } = self.fee else {
+            return Ok(charged);
+        };
+        let Some(limit) = self.limit else {
+            return Ok(Decimal::ZERO);
+        };
+        let better = match by {
+            Side::Sell => super::account::sub(px, limit, "liquidation improvement")?,
+            Side::Buy => super::account::sub(limit, px, "liquidation improvement")?,
+        };
+        let improvement = super::account::mul(better.max(Decimal::ZERO), size, "liquidation improvement")?;
+        Ok(charged.min(improvement))
+    }
+
+    /// Who the fee is paid to (`None`: no one keeps it).
+    fn fee_to(&self) -> Option<AccountId> {
+        match self.fee {
+            CloseFee::Notional(_) => None,
+            CloseFee::Improvement { to, .. } => Some(to),
+        }
     }
 }
 
@@ -1379,18 +1404,12 @@ impl Sim {
         // docs sentence; the close is a market order to the book).
         self.expire_self_crossing(address, feed, &req)?;
         let resting = self.resting_orders(None)?;
-        let (legs, filled, avg_px) =
-            walk_served_book(
-                feed,
-                meta.as_ref(),
-                &req,
-                &resting,
-                self.signed_position(address, coin)?,
-            )?;
+        let held = self.signed_position(address, coin)?;
+        let (legs, filled, avg_px) = walk_served_book(feed, meta.as_ref(), &req, &resting, held)?;
         let leverage = self.leverage_for(address, coin, meta.as_ref())?;
         let mut facts =
             super::account::FillFacts::close(coin, req.side(), filled, avg_px, leverage);
-        facts.fee = close.fee_on(filled, avg_px)?;
+        facts.fee = close.fee_on(filled, avg_px, req.side())?;
         let effect = self.with_account_now(address, feed, |account| {
             super::account::apply_fill(account, &facts, meta.as_ref())
         })?;
@@ -1412,6 +1431,7 @@ impl Sim {
             },
         )?;
         self.settle_legs(feed, &req, &legs, meta.as_ref())?;
+        self.pay_close_fee(close, facts.fee)?;
         self.mark_dirty()?;
         Ok(Fill {
             total_sz: filled,
@@ -1419,6 +1439,16 @@ impl Sim {
             consumed: Vec::new(),
             oid,
         })
+    }
+
+    /// Pay a liquidation close's fee to whoever the close names (no one: it
+    /// was only charged).
+    fn pay_close_fee(&self, close: &LiquidationClose<'_>, fee: Decimal) -> Result<()> {
+        let Some(to) = close.fee_to().filter(|_| !fee.is_zero()) else {
+            return Ok(());
+        };
+        self.with_account(to, |a| a.credit_perp(scope_of(close.coin), fee, "liquidation fee"))?;
+        Ok(())
     }
 
     /// Drop the resting orders whose makers cannot carry their fill right
