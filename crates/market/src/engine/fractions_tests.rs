@@ -17,7 +17,8 @@ use crate::market::Market;
 use crate::mode::MarginMode;
 use crate::rules::{
     Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
-    Ladder, Level, MarginSchedule, Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
+    Ladder, Level, MarginSchedule, MaxValue, OrderRules, Rates, Rules, Rung, Sequence, Share,
+    TransferRule, VaultGuard,
 };
 use rust_decimal::Decimal;
 
@@ -74,6 +75,11 @@ fn rules() -> Rules {
             spot: zero,
             deployer: DeployerScale::Flat,
             builder_cap: 0,
+        },
+        orders: OrderRules {
+            minimum: None,
+            oracle_band: None,
+            max_value: None,
         },
     }
 }
@@ -155,6 +161,38 @@ fn order(coin: &str, is_buy: bool, size: &str, limit_px: Option<&str>, tif: Tif)
         cloid: None,
         trigger: None,
     }
+}
+
+/// The lane checks only the order rules the venue names. With none named (a
+/// venue that judges an order at its API), an IOC worth $1 and a bid resting
+/// at a twentieth of the oracle trade; a minimum, a band and a cap named
+/// refuse them, and the order above the cap, by the venue's own strings.
+#[test]
+fn the_lane_checks_only_the_order_rules_the_venue_names() {
+    let venue = Venue::new();
+    venue.deposit("1000");
+    let dollar = order("ETH", true, "0.01", Some("101"), Tif::Ioc);
+    let far = order("ETH", true, "3", Some("5"), Tif::Gtc);
+    assert_eq!(venue.sim.order(&venue.market, TRADER, &dollar).unwrap().avg_px, dec("100.1"));
+    assert!(venue.sim.place(&venue.market, TRADER, &far).unwrap().resting.is_some());
+    let named = OrderRules {
+        minimum: Some(dec("10")),
+        oracle_band: Some(dec("0.8")),
+        max_value: Some(MaxValue {
+            tiers: &[(0, 1_000)],
+            limit_multiple: 1,
+        }),
+    };
+    let meta = venue.market.registry_for_lookup("ETH");
+    let refusal = |o: &Order| {
+        super::validate::validate_order(&venue.market, meta.as_ref(), &named, o, None)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(refusal(&dollar), "Order must have minimum value of $10.");
+    assert_eq!(refusal(&far), "Order price too far from oracle");
+    let large = order("ETH", true, "11", Some("100"), Tif::Ioc);
+    assert!(refusal(&large).contains("exceeds the maximum 1000"), "{}", refusal(&large));
 }
 
 /// A flat schedule margins the view: maintenance is the market's fraction

@@ -16,11 +16,17 @@
 //!   are canceled and its positions closed one by one by IOCs at their zero
 //!   prices, the LLP taking up to 1 % of the close out of the improvement;
 //! - fees: each market's own rates (`taker_fee` / `maker_fee`); no spot,
-//!   no deployer scale, no builder fee.
+//!   no deployer scale, no builder fee;
+//! - orders: judged at the API before the transaction queues (Order Types &
+//!   Matching, "Price Checks"; Core Concepts, "Integer prices and sizes"):
+//!   the market's own minimums for an order that may rest, and the
+//!   fat-finger band ([`FAT_FINGER`]) for a limit order (`crate::tx`). The
+//!   matching makes none of the engine lane's order checks.
 use diorama_market::id::AccountId;
 use diorama_market::rules::{
     Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
-    Ladder, Level, MarginSchedule, Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
+    Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung, Sequence, Share, TransferRule,
+    VaultGuard,
 };
 use rust_decimal::Decimal;
 
@@ -29,6 +35,12 @@ use rust_decimal::Decimal;
 /// `liquidation_fee: "1.0000"` (percent; 2026-12-05); MKR lists `"0.0000"`
 /// and is charged the venue's 1 % here: the cap is not read per market.
 const LIQUIDATION_FEE_CAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+
+/// The fat-finger band (Order Types & Matching, "Price Checks"): an ask at
+/// least `max(mark, best bid) × (1 − 5 %)`, a bid at most
+/// `min(mark, best ask) × (1 + 5 %)`, the mark alone when the book has no
+/// best on that side. A new perps limit order outside it is refused `21733`.
+pub const FAT_FINGER: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
 
 /// How long a leg whose rescue found no executable action is left alone
 /// before the next attempt. Lighter's docs give no retry cadence; this is the
@@ -51,6 +63,12 @@ pub fn rules(llp: AccountId) -> Rules {
             spot: zero,
             deployer: DeployerScale::Flat,
             builder_cap: 0,
+        },
+        // Judged at the API instead (the module docs).
+        orders: OrderRules {
+            minimum: None,
+            oracle_band: None,
+            max_value: None,
         },
     }
 }

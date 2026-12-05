@@ -180,7 +180,13 @@ fn prevalidate(
             .as_ref()
             .and_then(|a| a.positions.get(&order.coin).map(|p| p.szi));
         if let Err(e) =
-            crate::sim::validate::validate_order(&state.feed, meta.as_ref(), &order, position_szi)
+            crate::sim::validate::validate_order(
+                &state.feed,
+                meta.as_ref(),
+                &state.sim.rules().orders,
+                &order,
+                position_szi,
+            )
         {
             let reason = e.to_string();
             if reason.contains("too far from oracle") {

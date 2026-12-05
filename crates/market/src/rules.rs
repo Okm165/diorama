@@ -15,13 +15,57 @@ use crate::money::{add, div, mul, sub};
 use crate::{Error, Result};
 use rust_decimal::Decimal;
 
-/// One venue's rules: the four schedules the engine reads.
+/// One venue's rules: the five schedules the engine reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rules {
     pub margin: MarginSchedule,
     pub transfer: TransferRule,
     pub ladder: Ladder,
     pub fees: FeeSchedule,
+    pub orders: OrderRules,
+}
+
+/// What the order lane refuses before an order trades, as the venue refuses
+/// it while it matches. A venue that judges an order at its API, before the
+/// transaction queues, answers there in its adapter, and its lane checks
+/// none of these (Lighter's minimums and fat-finger band:
+/// `crates/lighter/src/tx.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrderRules {
+    /// The least notional an order may carry (its size at its limit, else
+    /// at the mark); a reduce-only order that closes its position is exempt.
+    /// `None`: no minimum.
+    pub minimum: Option<Decimal>,
+    /// The farthest a limit may be from the oracle, as a share of the
+    /// oracle. `None`: no band.
+    pub oracle_band: Option<Decimal>,
+    /// The most an order may be worth. `None`: no cap.
+    pub max_value: Option<MaxValue>,
+}
+
+/// An order's largest value by its instrument's max leverage: the cap of
+/// the first tier whose leverage the instrument reaches (`tiers` as
+/// `(leverage, cap in USD)` by descending leverage, the last at 0), and
+/// `limit_multiple` times it for a limit order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaxValue {
+    pub tiers: &'static [(u32, u64)],
+    pub limit_multiple: u32,
+}
+
+impl MaxValue {
+    /// The most an order on an instrument of `max_leverage` may be worth, a
+    /// limit order or not (`None`: no tier reaches it, no cap).
+    pub fn cap(&self, max_leverage: u32, limit: bool) -> Result<Option<Decimal>> {
+        let Some(&(_, cap)) = self.tiers.iter().find(|(leverage, _)| max_leverage >= *leverage) else {
+            return Ok(None);
+        };
+        let cap = Decimal::from(cap);
+        if !limit {
+            return Ok(Some(cap));
+        }
+        Ok(Some(mul(cap, Decimal::from(self.limit_multiple), "limit value cap")?))
+    }
 }
 
 /// A fraction `num / den` of a requirement. A decision compares it by
@@ -486,6 +530,25 @@ mod tests {
             TransferRule::Initial.floor(dec("1000"), dec("50")).unwrap(),
             dec("50")
         );
+    }
+
+    /// An order's cap is its tier's, the first whose leverage the instrument
+    /// reaches, and a limit order's the multiple of it; no tier, no cap.
+    #[test]
+    fn an_orders_cap_is_its_leverage_tiers() {
+        let caps = MaxValue {
+            tiers: &[(25, 30_000_000), (10, 2_000_000), (0, 500_000)],
+            limit_multiple: 10,
+        };
+        assert_eq!(caps.cap(40, false).unwrap(), Some(dec("30000000")));
+        assert_eq!(caps.cap(25, false).unwrap(), Some(dec("30000000")));
+        assert_eq!(caps.cap(20, false).unwrap(), Some(dec("2000000")));
+        assert_eq!(caps.cap(3, true).unwrap(), Some(dec("5000000")));
+        let from_ten = MaxValue {
+            tiers: &[(10, 1)],
+            limit_multiple: 10,
+        };
+        assert_eq!(from_ten.cap(5, true).unwrap(), None);
     }
 
     /// A flat fee schedule never scales; a scaled one follows the deployer.

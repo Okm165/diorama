@@ -134,6 +134,52 @@ async fn a_refused_order_is_a_canceled_order_in_an_executed_transaction() {
     assert_eq!(get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await.1["nonce"], 1);
 }
 
+/// The next nonce of the test's API key.
+async fn next_nonce(venue: &Arc<Venue>) -> Value {
+    get(venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await.1["nonce"].clone()
+}
+
+/// ETH's minimums (0.0020 ETH, 10 USDC) hold an order that may rest: a
+/// good-till-time bid below either is Lighter's 21706 at the API and spends
+/// no nonce. A taker is not held to them, and there is no $10 minimum: an
+/// IOC worth $5 fills.
+#[tokio::test]
+async fn a_resting_order_is_held_to_the_markets_minimums_and_a_taker_is_not() {
+    let venue = funded();
+    let refused = |base| create_order(0, (1, base, 9_900), (0, 1, 0));
+    assert_eq!(send(&venue, 14, &refused(10)).await.1["code"], 21_706, "0.0010 ETH < 0.0020");
+    assert_eq!(send(&venue, 14, &refused(500)).await.1["code"], 21_706, "0.05 × 99 = 4.95 USDC < 10");
+    assert_eq!(next_nonce(&venue).await, 0);
+    let (status, sent) = send(&venue, 14, &create_order(0, (2, 500, 10_100), (0, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=2").await;
+    assert_eq!(orders["orders"][0]["status"], "filled", "{orders}");
+    assert_eq!(send(&venue, 14, &create_order(1, (3, 1_100, 9_900), (0, 1, 0))).await.0, StatusCode::OK, "10.89 USDC rests");
+}
+
+/// The fat-finger band around ETH at 100 (99.9 / 100.1): a limit bid above
+/// `min(100, 100.1) × 1.05 = 105` or a limit ask below `max(100, 99.9) ×
+/// 0.95 = 95` is Lighter's 21733 at the API and spends no nonce; the band's
+/// edges trade, and a market order's worst price is not held to it.
+#[tokio::test]
+async fn a_limit_order_outside_the_fat_finger_band_is_refused() {
+    let venue = funded();
+    let ask = |nonce, client, price| {
+        let mut order = create_order(nonce, (client, 10_000, price), (0, 0, 0));
+        order["IsAsk"] = json!(1);
+        order
+    };
+    assert_eq!(send(&venue, 14, &create_order(0, (1, 10_000, 10_501), (0, 0, 0))).await.1["code"], 21_733);
+    assert_eq!(send(&venue, 14, &ask(0, 2, 9_499)).await.1["code"], 21_733);
+    assert_eq!(next_nonce(&venue).await, 0);
+    assert_eq!(send(&venue, 14, &create_order(0, (3, 10_000, 10_500), (0, 0, 0))).await.0, StatusCode::OK);
+    assert_eq!(send(&venue, 14, &ask(1, 4, 9_500)).await.0, StatusCode::OK);
+    assert_eq!(send(&venue, 14, &create_order(2, (5, 10_000, 11_000), (1, 0, 0))).await.0, StatusCode::OK);
+    let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=3,4,5").await;
+    let statuses: Vec<&str> = orders["orders"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["filled"; 3], "{orders}");
+}
+
 /// A good-till-time bid below the book rests (open, its remainder whole),
 /// and an immediate `CancelAllOrders` cancels it.
 #[tokio::test]

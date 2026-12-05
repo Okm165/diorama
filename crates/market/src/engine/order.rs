@@ -17,7 +17,7 @@ use crate::mode::MarginMode;
 use crate::id::AccountId;
 use crate::instrument::Registry;
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
-use crate::rules::{CloseFee, DeployerScale, FeeSchedule, Rates};
+use crate::rules::{CloseFee, DeployerScale, FeeSchedule, OrderRules, Rates};
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use crate::{Error, Result};
@@ -671,7 +671,7 @@ impl Sim {
         let position_szi = self.signed_position(address, &req.coin)?;
         let capped = cap_reduce_only(req, position_szi);
         let req = capped.as_ref().unwrap_or(req);
-        validate_order(feed, meta.as_ref(), req, position_szi)?;
+        validate_order(feed, meta.as_ref(), &self.rules().orders, req, position_szi)?;
         self.pre_place_refusals(feed, address, req, meta.as_ref())?;
         // A trigger arms instead of walking.
         if let Some(trigger) = req.trigger {
@@ -1419,7 +1419,8 @@ impl Sim {
         self.expire_self_crossing(address, feed, &req)?;
         let resting = self.resting_orders(None)?;
         let held = self.signed_position(address, coin)?;
-        let (legs, filled, avg_px) = walk_served_book(feed, meta.as_ref(), &req, &resting, held)?;
+        let checks = (meta.as_ref(), &self.rules().orders);
+        let (legs, filled, avg_px) = walk_served_book(feed, checks, &req, &resting, held)?;
         let leverage = self.leverage_for(address, coin, meta.as_ref())?;
         let mut facts =
             super::account::FillFacts::close(coin, req.side(), filled, avg_px, leverage);
@@ -1549,7 +1550,8 @@ impl Sim {
         // the fill is canceled (the venue's `marginCanceled`), never filled.
         let resting = self.remargin_makers(feed, req, resting)?;
         let position_szi = self.signed_position(address, &req.coin)?;
-        let (legs, filled, avg_px) = walk_served_book(feed, meta.as_ref(), req, &resting, position_szi)?;
+        let checks = (meta.as_ref(), &self.rules().orders);
+        let (legs, filled, avg_px) = walk_served_book(feed, checks, req, &resting, position_szi)?;
         let setting = self.leverage_setting_for(address, &req.coin, meta.as_ref())?;
         let notional = super::account::mul(filled, avg_px, super::account::FILL_NOTIONAL)?;
         let facts = super::account::FillFacts {
@@ -2386,18 +2388,19 @@ fn cap_reduce_only(req: &Order, position_szi: Option<Decimal>) -> Option<Order> 
 }
 
 /// Walk the served book (the live depth minus what the devnet already
-/// consumed) and validate the request: positive size, real depth within the
-/// limit (an `Ioc`; a resting tif takes the rest path instead).
+/// consumed) and validate the request against the listing and the venue's
+/// order rules (`checks`): positive size, real depth within the limit (an
+/// `Ioc`; a resting tif takes the rest path instead).
 fn walk_served_book(
     feed: &dyn Market,
-    meta: Option<&Registry>,
+    (meta, orders): (Option<&Registry>, &OrderRules),
     req: &Order,
     resting: &[RestingOrder],
     position_szi: Option<Decimal>,
 ) -> Result<(Vec<Candidate>, Decimal, Decimal)> {
     let capped = cap_reduce_only(req, position_szi);
     let req = capped.as_ref().unwrap_or(req);
-    validate_order(feed, meta, req, position_szi)?;
+    validate_order(feed, meta, orders, req, position_szi)?;
     let now = feed.now_ms();
     let book = feed.book(&req.coin, now).ok_or(Error::Warming)?;
     let (legs, filled, avg_px) = walk(&book, req, resting)?;

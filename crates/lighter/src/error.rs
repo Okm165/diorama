@@ -38,6 +38,10 @@ pub const WITHDRAWAL_TOO_LOW: Code = Code::new(21_116, "withdrawal amount is too
 pub const WITHDRAWAL_TOO_HIGH: Code = Code::new(21_117, "withdrawal amount is too high");
 /// `AppErrRestrictedWithdrawal`.
 pub const RESTRICTED_WITHDRAWAL: Code = Code::new(21_137, "Withdrawals are restricted for this asset");
+/// `AppErrInvalidOrderAmount`.
+pub const INVALID_ORDER_AMOUNT: Code = Code::new(21_706, "invalid order base or quote amount");
+/// `AppErrFatFingerPrice`.
+pub const FAT_FINGER_PRICE: Code = Code::new(21_733, "order price flagged as an accidental price");
 /// `AppErrTxNotFound`.
 pub const TX_NOT_FOUND: Code = Code::new(21_500, "transaction not found");
 /// `AppErrInvalidTxInfo`.

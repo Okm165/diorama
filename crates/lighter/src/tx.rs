@@ -8,21 +8,26 @@
 //! `Withdraw` (13, the secure withdrawal). Every one is checked as Lighter
 //! checks it before it queues — the account exists, the nonce is the API
 //! key's next, `ExpiredAt` has not passed — and refused in Lighter's codes
-//! otherwise. Signatures are **not** verified (the mirror holds no API key
-//! registry). An admitted transaction executes at once and is final: its
-//! record serves status 2 (executed), its nonce is spent, and an order the
-//! engine refuses is the order's own `canceled-…` status, not a refused
-//! transaction.
+//! otherwise. A `CreateOrder` is also held to Lighter's order checks at the
+//! API: the market's minimums for an order that may rest, and the fat-finger
+//! band for a limit order (`crate::rules`). Signatures are **not** verified
+//! (the mirror holds no API key registry). An admitted transaction executes
+//! at once and is final: its record serves status 2 (executed), its nonce is
+//! spent, and an order the engine refuses is the order's own `canceled-…`
+//! status, not a refused transaction.
 use crate::error::{
-    Error, Result, INACTIVE_ORDER_BOOK, INVALID_EXPIRE_TIME, INVALID_NONCE, INVALID_TX_INFO, RESTRICTED_WITHDRAWAL,
-    UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH, WITHDRAWAL_TOO_LOW,
+    Error, Result, FAT_FINGER_PRICE, INACTIVE_ORDER_BOOK, INVALID_EXPIRE_TIME, INVALID_NONCE, INVALID_ORDER_AMOUNT,
+    INVALID_TX_INFO, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH, WITHDRAWAL_TOO_LOW,
 };
 use crate::listing::{MarketDetail, USDC};
+use crate::rules::FAT_FINGER;
 use crate::state::{AccountRow, OrderRecord, TxRecord, Withdrawal};
 use crate::venue::Venue;
 use alloy_primitives::{keccak256, B128};
-use diorama_market::engine::order::{CancelSpeed, Order, Tif};
+use diorama_market::engine::order::{bbo, CancelSpeed, Order, Side, Tif};
 use diorama_market::id::AccountId;
+use diorama_market::market::Market;
+use diorama_market::money::mul;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
@@ -204,6 +209,7 @@ impl Venue {
     fn create_order(&self, tx: &CreateOrder, account: u64) -> Result<Executed> {
         let detail = self.followed_market(tx.market_index)?;
         let order = engine_order(tx, &detail)?;
+        self.price_checks(tx, &detail, &order)?;
         let outcome = self.place(account, &order, tx.time_in_force);
         let now = crate::now_ms();
         let record = self.with_state(|s| {
@@ -221,6 +227,27 @@ impl Venue {
                 "filled_quote_amount": record.filled_quote.to_string(),
             }),
         })
+    }
+
+    /// Lighter's checks of a new order at its API, before the transaction
+    /// queues, so a refusal spends no nonce (Core Concepts, "When a rejected
+    /// transaction consumes its nonce"): an order that may rest is at least
+    /// the market's `min_base_amount` and `min_quote_amount` ("Minimums apply
+    /// to maker orders"; `21706`), and a limit order's price is inside the
+    /// fat-finger band (`21733`; a market order's price is its worst price
+    /// and is not checked).
+    fn price_checks(&self, tx: &CreateOrder, detail: &MarketDetail, order: &Order) -> Result<()> {
+        let price = Decimal::from(tx.price) / detail.price_scale();
+        if tx.time_in_force != IOC {
+            let quote = mul(order.size, price, "order quote amount")?;
+            if order.size < detail.min_base_amount || quote < detail.min_quote_amount {
+                return Err(Error::rejected(INVALID_ORDER_AMOUNT));
+            }
+        }
+        if tx.kind == LIMIT && !within_fat_finger(&*self.market, &order.coin, order.is_buy, price)? {
+            return Err(Error::rejected(FAT_FINGER_PRICE));
+        }
+        Ok(())
     }
 
     /// The followed market with id `market_index`, or Lighter's refusal.
@@ -364,6 +391,22 @@ fn tx_hash(tx_type: u8, info: &str, sequence: u64) -> String {
     let mut bytes = digest.to_vec();
     bytes.extend_from_slice(&sequence.to_be_bytes());
     alloy_primitives::hex::encode(bytes)
+}
+
+/// Whether a limit price is inside the fat-finger band ([`FAT_FINGER`]): a
+/// bid at most `min(mark, best ask) × (1 + band)`, an ask at least
+/// `max(mark, best bid) × (1 − band)`, the mark alone when the book has no
+/// best on that side. A market without a mark is warming.
+fn within_fat_finger(market: &dyn Market, coin: &str, is_buy: bool, price: Decimal) -> Result<bool> {
+    let mark = market.mark(coin).ok_or(diorama_market::Error::Warming)?;
+    // `bbo` is the best opposite price: the best ask for a bid, the best bid for an ask.
+    if is_buy {
+        let reference = bbo(market, coin, Side::Buy).map_or(mark, |ask| ask.min(mark));
+        Ok(price <= mul(reference, Decimal::ONE + FAT_FINGER, "fat-finger band")?)
+    } else {
+        let reference = bbo(market, coin, Side::Sell).map_or(mark, |bid| bid.max(mark));
+        Ok(price >= mul(reference, Decimal::ONE - FAT_FINGER, "fat-finger band")?)
+    }
 }
 
 /// The engine's order of a `CreateOrder`: the integer size and price at the

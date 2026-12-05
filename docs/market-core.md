@@ -21,7 +21,7 @@ silent.
 
 | Concept | Owner | Is |
 |---|---|---|
-| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
+| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
 | `Share`, `LegFigures` | `market::rules` | a fraction compared by cross-multiplication; a leg's equity, maintenance and close-out requirement |
 | `Instrument`, `Registry`, `Fractions`, `Isolation` | `market::instrument` | one market as the engine margins and trades it (scales, leverage table or fractions, fee rates, price decimals); one collateral scope's listing |
 | `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the liquidation price of a leg, the zero price of a close |
@@ -53,6 +53,13 @@ rates is charged them (`engine::order::perp_rates`).
 `TransferRule::InitialOrNotional { notional }` is HL's (`max(initial, 10 % of
 notional)` stays behind); `TransferRule::Initial` is the plain floor.
 
+`OrderRules` is what the order lane refuses as the venue matches: a
+`minimum` notional (a reduce-only order that closes its position exempt),
+an `oracle_band`, and a `max_value` by the instrument's max leverage
+(`MaxValue { tiers, limit_multiple }`); each `None` checks nothing. A venue
+that judges an order at its API, before the transaction queues, does so in
+its adapter and names none here (Lighter: below).
+
 The `Ladder` is walked only below maintenance. Each rung names a level
 (`Maintenance(share)`, `CloseOut`, `Zero`), an action and what an idle
 action does (`Escalate` or `Defer` for `retry_after_ms`); the first crossed
@@ -79,6 +86,7 @@ rung whose action closes something ends the walk. The actions:
 | transfer | `InitialOrNotional { 0.1 }` | `Initial` |
 | ladder | below maintenance: `BookClose { Market, 20 % above $100k with a 30 s cooldown, Together, Notional(0) }`, escalate; below zero: `Adl(PreviousMark)`, defer; below ⅔ maintenance: `Backstop { HLP, TakesAll }`, defer; retry after 30 s | below close-out: `Backstop { LLP, InitialMargin }`, escalate, then `Adl(ZeroPrice)`, defer; below maintenance: `CancelAll`, escalate, then `BookClose { ZeroPrice, whole, OneByOne, Improvement { 1 %, LLP } }`, defer; retry after 30 s |
 | fees | perp 4.5/1.5 bp, spot 7/4 bp, HIP-3 deployer scale, builder cap 10 bp | each market's own rates (`taker_fee`/`maker_fee`: 0 on all 254 perps, 2026-12-05); no spot, no deployer scale, no builder fee |
+| orders | in the lane: $10 minimum, 80 % oracle band, $30M / $5M / $2M / $500k by max leverage (25×, 20×, 10×, below), 10× for a limit | none in the lane; at the API: the market's `min_base_amount` and `min_quote_amount` for an order that may rest (`21706`), the 5 % fat-finger band for a limit order (`21733`) |
 | funding | the venue's published rate | derived: `market::premium` from the followed book and index |
 
 ## The seam
@@ -119,7 +127,7 @@ the primary's asset-wide hold, as before.
 | 4 | The price plane and the `Market` trait | `18be915`, `f09a4fc` |
 | 5 | A core error and a neutral account view | `cbff5f3`, `72eb494` |
 | 6 | The engine moved into the core | `14ca799`, `6fe0a5f`, `159f415` |
-| 7 | The rest of HL's values as data (the $10 minimum, the 80 % oracle band, the max order value by leverage, 1,000 open orders, the funding interval, the activation fee, Core→EVM gas) | not done |
+| 7 | The rest of HL's values as data: the $10 minimum, the 80 % oracle band and the max order value by leverage (`OrderRules`); 1,000 open orders, the funding interval, the activation fee and Core→EVM gas not done | in part (`OrderRules`) |
 | 8 | Lighter | `e55769c` (fractions, close-out), `e0086fa` (its ladder), `098caaa` (fees, premium funding), `0ce0da9` (price authority), `8af84e0` (the venue), `1d0ae93` (the LLP) |
 
 ## Lighter
@@ -161,7 +169,15 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   market or one (`L2TxAttributes` 5); `Withdraw` (13), secure, USDC on the
   perps route. Each is admitted as Lighter admits it: the account exists
   (`21100`), `ExpiredAt` has not passed (`20011`), the nonce is the API
-  key's next (`21104`, per account and key, from 0). An admitted
+  key's next (`21104`, per account and key, from 0). A `CreateOrder` is
+  also held to Lighter's price checks at the API: an order that may rest
+  (good-till-time, post-only) is at least the market's `min_base_amount`
+  and `min_quote_amount` (`21706`), and a limit order's price is inside the
+  fat-finger band, an ask at least `max(mark, best bid) × 0.95`, a bid at
+  most `min(mark, best ask) × 1.05` (`21733`). Those refusals spend no
+  nonce. The engine's lane makes none of Hyperliquid's order checks on a
+  Lighter order (no $10 minimum, no oracle band, no max value by
+  leverage). An admitted
   transaction executes at once: `tx` serves status 2 (executed) — a safe
   fact for the reader — and the nonce is spent. An order the engine refuses
   is the order's own `canceled-…` status, not a refused transaction.
@@ -184,10 +200,14 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   sub-accounts, transfers, fast withdrawals, spot markets, public pools,
   staking, RFQ, integrators, binary options. A GTT order rests until it is
   canceled or filled: its `OrderExpiry` is recorded, not enforced.
-- Pre-liquidation (an account between its initial and maintenance
-  requirements may only reduce): the engine's order lane admits an order on
-  its own margin check, which reads the initial margin at entry
+- Pre-liquidation (`21111`: an account between its initial and maintenance
+  requirements may only trade so that no position grows and its account
+  value to maintenance ratio does not fall): Lighter judges it on the
+  trade's result, which the engine's lane does not compute; the lane admits
+  an order on its own margin check, which reads the initial margin at entry
   (`size · entry / leverage`) where Lighter reads it at the mark.
+- The limit-order mark filter (`21734`; Lighter publishes no threshold) and
+  `price_protection=false` (`sendTx` always checks the fat-finger band).
 - Open-interest limits, the order quote limit, `force_reduce_only`, trading
   hours, and Lighter's volume quotas and speed bumps (an order executes at
   once).
@@ -201,6 +221,8 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 
 | Silent on | The venue |
 |---|---|
+| whether a taker is held to the market's minimums ("Minimums apply to maker orders") | an order that may rest (good-till-time, post-only) is; an IOC or market order is not |
+| whether a market order's worst price is held to the fat-finger band (it "applies to new perps limit orders") | it is not |
 | the order in which a partial liquidation closes positions ("a heuristic") | the largest maintenance requirement first, one landed close per pass; the next pass re-judges the leg |
 | the price an LLP takeover happens at | the mark; the leg's equity moves to the LLP once every position is taken, and stays with the account while one is refused |
 | how the LLP's initial margin is measured for its guard | its account value against its margin used, after the takeover |
@@ -309,6 +331,7 @@ harness forwards it to the host on 31092.
 - The ADL ranking is Hyperliquid's formula for both venues.
 - `dex:COIN` is still Hyperliquid's spelling of a collateral scope; Lighter
   has one scope, the default.
-- Move 7: Hyperliquid's order rules are still code in the engine (Lighter's
-  orders pass through them: the $10 minimum, the oracle band, the
-  significant-figure rule where a market lists no price decimals).
+- Move 7: the rest of Hyperliquid's values are still code (1,000 open
+  orders, the funding interval, the activation fee, Core→EVM gas, the
+  significant-figure rule where a market lists no price decimals). Lighter
+  lists its price decimals, so the last never reaches its orders.

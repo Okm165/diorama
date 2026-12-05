@@ -4,8 +4,8 @@
 //! names none.
 use diorama_market::rules::{
     Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
-    Ladder, Level, MarginSchedule, Partial, Rates, Rules, Rung, Sequence, Share, TransferRule,
-    VaultGuard,
+    Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial, Rates, Rules, Rung, Sequence,
+    Share, TransferRule, VaultGuard,
 };
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
@@ -37,6 +37,24 @@ pub(crate) fn rules() -> Rules {
         },
         ladder: ladder(),
         fees: fees(),
+        orders: orders(),
+    }
+}
+
+/// The order lane's checks. The minimum (exchange docs' error sample: "Order
+/// must have minimum value of $10."), a reduce-only order that closes its
+/// position exempt; the price band (a limit more than 80 % away from the
+/// oracle is rejected: "Order price too far from oracle"); the max order
+/// value by max leverage (contract specifications: $30M at 25× or more, $5M
+/// at 20×, $2M at 10×, $500k below; a limit order 10× that).
+fn orders() -> OrderRules {
+    OrderRules {
+        minimum: Some(Decimal::TEN),
+        oracle_band: Some(Decimal::new(8, 1)),
+        max_value: Some(MaxValue {
+            tiers: &[(25, 30_000_000), (20, 5_000_000), (10, 2_000_000), (0, 500_000)],
+            limit_multiple: 10,
+        }),
     }
 }
 

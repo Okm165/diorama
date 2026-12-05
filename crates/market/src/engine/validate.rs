@@ -1,23 +1,25 @@
-//! The order lane's shared rules: size, tick/lot, the $10 minimum, the
-//! freshness window, the oracle band, the max order value by leverage tier,
-//! and the trigger side — the refusals every door answers with (the walk, the
+//! The order lane's shared rules: size, tick/lot, the freshness window, the
+//! trigger side, and the venue's own minimum, oracle band and max order value
+//! (its [`OrderRules`]) — the refusals every door answers with (the walk, the
 //! resting paths, `/exchange`, the CoreWriter). Exercised through the lane's
 //! tests (order.rs).
 use crate::instrument::Registry;
+use crate::rules::{MaxValue, OrderRules};
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
 use crate::{Error, Result};
 use crate::book::BookAge;
 use crate::market::Market;
 use rust_decimal::Decimal;
 
-/// The shared order validations — size, tick/lot, the $10 minimum, and the
-/// freshness window — used by the walk and every resting path.
+/// The shared order validations — size, tick/lot, the venue's order rules,
+/// and the freshness window — used by the walk and every resting path.
 /// `position_szi` is the account's current signed position on the order's
 /// coin (`None` when the account is unknown or flat). Only the minimum-value
 /// exception reads it: a reduce-only order that closes the position is exempt.
 pub fn validate_order(
     feed: &dyn Market,
     meta: Option<&Registry>,
+    orders: &OrderRules,
     req: &Order,
     position_szi: Option<Decimal>,
 ) -> Result<()> {
@@ -55,9 +57,9 @@ pub fn validate_order(
         ));
     }
     validate_tick_lot(meta, req)?;
-    validate_min_notional(feed, req, position_szi)?;
-    validate_price_band(feed, req)?;
-    validate_order_value(feed, meta, req)?;
+    validate_min_notional(feed, orders.minimum, req, position_szi)?;
+    validate_price_band(feed, orders.oracle_band, req)?;
+    validate_order_value(feed, meta, orders.max_value, req)?;
     // The freshness discipline (stale ≠ absent): a live-sourced book older
     // than the shared window is not tradable — the fill would price off a
     // snapshot the venue has already left. A scripted book is the scenario's
@@ -73,11 +75,11 @@ pub fn validate_order(
     Ok(())
 }
 
-/// The venue's price band (docs: a limit more than 80 % away from the oracle
-/// is rejected — a pre-validation class error upstream; here it rides the
-/// order's own status with the same string).
-pub fn validate_price_band(feed: &dyn Market, req: &Order) -> Result<()> {
-    let Some(px) = req.limit_px else {
+/// The venue's price band: a limit farther than `band` of the oracle from it
+/// is rejected (a pre-validation class error upstream; here it rides the
+/// order's own status with the same string). No band, no check.
+pub fn validate_price_band(feed: &dyn Market, band: Option<Decimal>, req: &Order) -> Result<()> {
+    let (Some(px), Some(share)) = (req.limit_px, band) else {
         return Ok(());
     };
     let Some(oracle) = feed.oracle(&req.coin) else {
@@ -87,35 +89,27 @@ pub fn validate_price_band(feed: &dyn Market, req: &Order) -> Result<()> {
         return Ok(());
     }
     let distance = (px - oracle).abs();
-    let band = super::account::mul(oracle, Decimal::new(8, 1), "oracle band")?;
+    let band = super::account::mul(oracle, share, "oracle band")?;
     if distance > band {
         return Err(Error::bad_request("Order price too far from oracle"));
     }
     Ok(())
 }
 
-/// The venue's max order value by the asset's max leverage (docs, §16.3:
-/// $30M ≥25× / $5M / $2M / $500k; a limit order may be 10× the market cap).
-/// The venue's exact string is not pinned — this names our rule until a live
-/// probe pins theirs (docs/INTEGRATION.md).
+/// The venue's max order value by the asset's max leverage (`max`: the
+/// venue's tiers; no tiers, no cap). The venue's exact string is not pinned —
+/// this names our rule until a live probe pins theirs (docs/INTEGRATION.md).
 pub fn validate_order_value(
     feed: &dyn Market,
     meta: Option<&Registry>,
+    max: Option<MaxValue>,
     req: &Order,
 ) -> Result<()> {
-    let Some(asset) = meta.and_then(|m| m.instrument(&req.coin)) else {
+    let (Some(asset), Some(max)) = (meta.and_then(|m| m.instrument(&req.coin)), max) else {
         return Ok(());
     };
-    let market_cap = match asset.max_leverage {
-        l if l >= 25 => Decimal::from(30_000_000u64),
-        l if l >= 20 => Decimal::from(5_000_000u64),
-        l if l >= 10 => Decimal::from(2_000_000u64),
-        _ => Decimal::from(500_000u64),
-    };
-    let cap = if req.limit_px.is_some() {
-        super::account::mul(market_cap, Decimal::from(10), "limit value cap")?
-    } else {
-        market_cap
+    let Some(cap) = max.cap(asset.max_leverage, req.limit_px.is_some())? else {
+        return Ok(());
     };
     let Some(px) = req
         .limit_px
@@ -127,8 +121,7 @@ pub fn validate_order_value(
     let value = super::account::mul(req.size, px, "order value")?;
     if value > cap {
         return Err(Error::bad_request(format!(
-            "Order value {value} exceeds the maximum for this asset's leverage (docs: $30M \
-             ≥25x / $5M / $2M / $500k; a limit order may be 10x the market cap)"
+            "Order value {value} exceeds the maximum {cap} for this asset's leverage"
         )));
     }
     Ok(())
@@ -278,16 +271,20 @@ fn closes_position(req: &Order, position_szi: Option<Decimal>) -> bool {
 }
 
 /// The venue's minimum order value: a perp order's notional (size × the
-/// limit, else the mark) is at least $10. The refusal is the venue's own
-/// string from the exchange docs' error sample ("Order must have minimum
+/// limit, else the mark) is at least `minimum`. The refusal is the venue's
+/// own string from the exchange docs' error sample ("Order must have minimum
 /// value of $10."), so a client matching on it sees the real message. A
 /// reduce-only order that fully closes the position is exempt (see
-/// [`closes_position`]).
+/// [`closes_position`]). No minimum, no check.
 pub fn validate_min_notional(
     feed: &dyn Market,
+    minimum: Option<Decimal>,
     req: &Order,
     position_szi: Option<Decimal>,
 ) -> Result<()> {
+    let Some(minimum) = minimum else {
+        return Ok(());
+    };
     if closes_position(req, position_szi) {
         return Ok(());
     }
@@ -297,8 +294,10 @@ pub fn validate_min_notional(
         let mark = feed.mark(&req.coin).ok_or(Error::Warming)?;
         super::account::mul(req.size, mark, "order notional")?
     };
-    if notional < Decimal::from(10) {
-        return Err(Error::bad_request("Order must have minimum value of $10."));
+    if notional < minimum {
+        return Err(Error::bad_request(format!(
+            "Order must have minimum value of ${minimum}."
+        )));
     }
     Ok(())
 }

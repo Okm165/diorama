@@ -35,7 +35,7 @@ bridge does, never by a consumer's rules.
 | Iris pending | `"attestation": "PENDING"`, `status` | `null`, no `status` |
 | CCTP fee | per Circle's schedule, at most `maxFee` | `maxFee` |
 | CCTP attester | Circle's | a devnet key in the real transmitter's attester set; verification real |
-| Lighter order checks | its own: a 5 % fat-finger band, pre-liquidation | the shared engine's: Hyperliquid's $10 minimum and 80 % oracle band, no pre-liquidation |
+| Lighter order checks | the market's minimums, the 5 % fat-finger band, a mark filter (`21734`), pre-liquidation (`21111`) | the minimums and the band; no mark filter (its threshold is not published), no pre-liquidation |
 | Lighter, the rest | | `docs/market-core.md`, "What is not" |
 
 ## Endpoints
