@@ -394,7 +394,7 @@ environment's.
    `make logs-check` (no new WARN/ERROR classes), `make smoke INSTANCE=…` (the
    venue and the mainnet suites), `make mirror-freshness` (all four planes lag
    in seconds), `make substrate-attest` (read-only invariants: cursors, pins,
-   contract code, bridge, DB, host). The contract-level proof is the protocol
+   the chain-999 pools, bridge, host). The contract-level proof is the protocol
    side's `preflight-all.sh` (both chains' catalog + signer bindings).
 9. **The protocol deployment, in this order** (nothing the other way: its env
    points *into* these services and no manifest here points at it — the only

@@ -396,7 +396,7 @@ smoke: ## End-to-end smoke test of the selected mirror (mainnet, venue)
 mirror-freshness: ## One view of the execution, market-data, venue and relay planes
 	./scripts/mirror-freshness.sh
 
-substrate-attest: ## Read-only substrate invariants: cursors, pins, contract code, bridge, DB, host
+substrate-attest: ## Read-only substrate invariants: cursors, pins, the chain-999 pools, bridge, host
 	./scripts/substrate-attest.sh
 
 logs-check: ## Deep log scan: warnings/errors per component (last 30 min, normalized)

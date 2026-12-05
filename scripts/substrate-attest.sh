@@ -5,16 +5,14 @@
 #
 #   1. both mirrors' follow cursors are within their observation bounds;
 #   2. the venue simulator's market plane is fresh;
-#   3. the chain-1 and chain-999 consumer deployments have code at the
-#      configured addresses (a re-fork that moved the pin past the deployment
-#      epoch leaves every address codeless — the 2026-11-02 and 2026-11-07
-#      failure);
+#   3. the chain-999 pools the scenario table names stay with the venue;
 #   4. the CCTP bridge is readable and its parked set is named;
-#   5. Postgres answers and is not near its connection ceiling;
-#   6. the host has memory and CPU headroom.
+#   5. the host has memory and CPU headroom.
 #
-# It never writes, restarts, deploys, or sends a transaction. Exit non-zero
-# when any hard invariant fails; WARNs are printed but do not fail the pass.
+# It attests the mirror alone: what a deployment on top of it runs is that
+# deployment's to check. It never writes, restarts, deploys, or sends a
+# transaction. Exit non-zero when any hard invariant fails; WARNs are printed
+# but do not fail the pass.
 #
 # Usage: scripts/substrate-attest.sh
 set -uo pipefail
@@ -24,12 +22,6 @@ K="${KUBECTL:-kubectl}"
 NS_MAINNET="${NS_MAINNET:-diorama-mainnet}"
 NS_VENUE="${NS_VENUE:-diorama-venue}"
 NS_CCTP="${NS_CCTP:-diorama-cctp}"
-NS_CONSUMER="${NS_CONSUMER:-daloc}"
-PGUSER="${PGUSER:-daloc}"
-PGDATABASE="${PGDATABASE:-daloc}"
-# The consumer's chain registry: the file its gateway names in its own
-# environment (CHAIN_REGISTRY_FILE), unless a path is given here.
-CONSUMER_REGISTRY_PATH="${CONSUMER_REGISTRY_PATH:-}"
 # Conservative decision bounds. Override per deployment only with a recorded
 # reason: these are the values the research conclusions rely on.
 MAINNET_LAG_BOUND="${MAINNET_LAG_BOUND:-60}"
@@ -59,7 +51,7 @@ pods_ready() { # pods_ready <namespace>
 }
 
 echo "== pods =="
-for ns in "$NS_MAINNET" "$NS_VENUE" "$NS_CCTP" "$NS_CONSUMER"; do
+for ns in "$NS_MAINNET" "$NS_VENUE" "$NS_CCTP"; do
   if pods_ready "$ns"; then
     ok "$ns: all running pods ready"
   else
@@ -144,7 +136,7 @@ fi
 # MODE=market`, `make basis … MODE=market`) is served WITHOUT `controlOwned`,
 # so nothing in the market data says so. This pass names every one in force,
 # and every market-mode window of the last day (released ones too): the
-# consumer's price history, and the volatility it measures from it, carry a
+# served price history, and any volatility measured from it, carry a
 # market-mode move like a real one until it ages out.
 scenarios=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/scenarios 2>/dev/null </dev/null || true)
 if [ -z "$scenarios" ]; then
@@ -167,10 +159,10 @@ for h in held:
     scope = ", perp only (basis: the spot pair, the feeds and the pool stay on their sources)" if h["scope"] == "perp" else ""
     live = " (live oracle %s)" % h["live_oracle"] if h.get("live_oracle") else ""
     if h["posture"] == "market":
-        print("warn|venue %s HELD at %s%s by a MARKET-MODE scenario%s, %s, by %s: served WITHOUT controlOwned, so the consumer reads it as a market - evidence from this window is a scenario, not organic data (make price-reset ends it)"
+        print("warn|venue %s HELD at %s%s by a MARKET-MODE scenario%s, %s, by %s: served WITHOUT controlOwned, so the market data does not mark it - evidence from this window is a scenario, not organic data (make price-reset ends it)"
               % (h["coin"], h["mark"], live, scope, ago(h["since_ms"]), h["reason"] or "an unnamed caller"))
     else:
-        print("warn|venue %s HELD at %s%s by an owned scenario%s, %s, by %s: served controlOwned (the consumer refuses it as a risk input)"
+        print("warn|venue %s HELD at %s%s by an owned scenario%s, %s, by %s: served controlOwned"
               % (h["coin"], h["mark"], live, scope, ago(h["since_ms"]), h["reason"] or "an unnamed caller"))
 for coin in d.get("scripted_books", []):
     print("warn|venue %s book scripted by /control/set_book (served controlOwned)" % coin)
@@ -196,49 +188,15 @@ for e in d.get("journal", []):
 windows += [(start, None) for start in open_at.values()]
 for start, end in windows:
     if (end or now) < now - 86400000: continue
-    print("info|market-mode scenario on venue %s (%s) %s .. %s, by %s: in the consumer price history (and its measured volatility) like a real move until it ages out"
+    print("info|market-mode scenario on venue %s (%s) %s .. %s, by %s: in the served price history (and any volatility measured from it) like a real move until it ages out"
           % (start["coin"], start.get("scope", "asset"), utc(start["at_ms"]), utc(end) if end else "now", start.get("reason") or "an unnamed caller"))
 ')
 fi
 
-echo "== consumer deployment code =="
-[ -n "$CONSUMER_REGISTRY_PATH" ] \
-  || CONSUMER_REGISTRY_PATH=$("$K" -n "$NS_CONSUMER" exec deploy/gateway -- printenv CHAIN_REGISTRY_FILE 2>/dev/null | tr -d '\r')
-registry=$("$K" -n "$NS_CONSUMER" exec deploy/gateway -- cat "$CONSUMER_REGISTRY_PATH" 2>/dev/null || true)
-if [ -z "$registry" ]; then
-  warning "chain registry unreadable from the gateway; contract-code checks skipped"
-else
-  check_code() { # check_code <chain-namespace> <deployment> <label> <address>
-    local ns=$1 deploy=$2 label=$3 address=$4 code
-    [ -n "$address" ] && [ "$address" != "0x0000000000000000000000000000000000000000" ] || return 0
-    code=$("$K" -n "$ns" exec "deploy/$deploy" -- cast code "$address" --rpc-url http://localhost:8545 2>/dev/null | tr -d '\r\n')
-    if [ -n "$code" ] && [ "$code" != "0x" ]; then
-      ok "$label $address has code"
-    else
-      bad "$label $address is CODELESS"
-    fi
-  }
-  for key in CHAIN_1_HUB_ADDRESS CHAIN_1_UNDERWRITER_ADDRESS CHAIN_1_PROOF_EXECUTOR_ADDRESS CHAIN_1_LIQUIDATION_EXECUTOR_ADDRESS CHAIN_1_CM_ISSUER_ADDRESS CHAIN_1_DEBT_ISSUER_ADDRESS; do
-    address=$(printf '%s\n' "$registry" | sed -n "s/^${key}=//p")
-    check_code "$NS_MAINNET" anvil-t "$key" "$address"
-  done
-  for key in CHAIN_999_HUB_ADDRESS CHAIN_999_UNDERWRITER_ADDRESS CHAIN_999_PROOF_EXECUTOR_ADDRESS CHAIN_999_LIQUIDATION_EXECUTOR_ADDRESS CHAIN_999_UNIFIED_MARGIN_AGENT_FACTORY_ADDRESS; do
-    address=$(printf '%s\n' "$registry" | sed -n "s/^${key}=//p")
-    check_code "$NS_VENUE" anvil-v "$key" "$address"
-  done
-fi
-
-echo "== consumer sale pools =="
-# The pools the consumer prices and sells through: one per pair and fee tier
-# of its swap-rate feeds (the indexer's SWAP_RATE_FEEDS; its liquidation
-# executor and its close's interest swap sell through the same pools),
-# resolved on the factory of the quoter the registry names.
-#
-# Chain 1's pools are the source's, mirrored: a pool must be in the engine's
-# record of accounts followed from the pin (`covered` on its /status).
-# A pool outside the watch scope stays at the fork pin while the source trades
-# it; a watched pool not yet in the record is part the pin's state and part
-# the source's until the engine has adopted it.
+echo "== chain-999 pools =="
+# The pools the scenario table names (config/scenario.toml: `pool_999`, its
+# asset's token `token_999`, held to the row's first venue market). Chain 1
+# names none: its pools are the source's, mirrored at every block.
 #
 # Chain 999 mirrors no pool: the venue follow reads a watched account's
 # balance, nonce and code and the slots its closures declare, never a pool's
@@ -256,30 +214,21 @@ echo "== consumer sale pools =="
 #     outside - a declared writer that is not writing;
 #   * a pool a scenario holds away from the venue is named with the hold's
 #     owner and the seconds left (a warning: deliberate, and expiring);
-#   * a pool the table does not keep (`arbitrage = false`), or that no row
-#     names, or a simulator that serves no arbitrageur, is the old warning:
-#     nothing moves it between scenarios.
-feeds=$("$K" -n "$NS_CONSUMER" exec deploy/indexer -- printenv SWAP_RATE_FEEDS 2>/dev/null || true)
-pool_rows=$(printf '%s' "$feeds" | python3 -I -c '
-import json, sys
-try:
-    feeds = json.load(sys.stdin)
-except Exception:
-    raise SystemExit
-for feed in feeds:
-    for token_in, token_out in feed["pairs"]:
-        print(feed["chain_id"], token_in, token_out, feed["fee_tier"])
-' 2>/dev/null)
-if [ -z "$pool_rows" ] || [ -z "$registry" ]; then
-  bad "the consumer's swap-rate feeds or its registry are unreadable: its pools are not checked against the mirror"
+#   * a pool the table does not keep (`arbitrage = false`), or that the
+#     simulator's own table does not name, or a simulator that serves no
+#     arbitrageur, is a warning: nothing moves it between scenarios.
+pool_rows=$(python3 -I -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    table = tomllib.load(f)
+for row in table.get("asset", {}).values():
+    if row.get("pool_999"):
+        print(row["pool_999"], row["token_999"], (row.get("venue") or "-").split()[0])
+' "$(dirname "${BASH_SOURCE[0]}")/../config/scenario.toml" 2>/dev/null)
+if [ -z "$pool_rows" ]; then
+  info "config/scenario.toml names no chain-999 pool"
 else
-  t_cast() { "$K" -n "$NS_MAINNET" exec deploy/anvil-t -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
   v_cast() { "$K" -n "$NS_VENUE" exec deploy/anvil-v -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
-  covered=$("$K" -n "$NS_MAINNET" exec deploy/engine -- curl -sf localhost:8080/status 2>/dev/null \
-    | json '" ".join(d.get("covered") or [])' | tr 'A-F' 'a-f')
-  # The watch scope is the tracked template's; a live file may only carry host facts.
-  watched=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /etc/mirror/specialization.example.toml /etc/mirror/specialization.toml 2>/dev/null \
-    | awk '/^\[\[watchlist\]\]/ { f = 1; next } /^\[/ { f = 0 } f && /^address/ { gsub(/"/, "", $3); print tolower($3) }' | tr '\n' ' ')
   arbitrage=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/arbitrage 2>/dev/null </dev/null || true)
   arbitrage_row() { # arbitrage_row <pool> -> "<asset> <market> <arbitrage> <state> <interval_ms>", or nothing
     printf '%s' "$arbitrage" | python3 -I -c '
@@ -306,16 +255,6 @@ for row in doc.get("pools", []):
         if value is not None:
             print(value)
 ' "$1" "$2" 2>/dev/null
-  }
-  table_market() { # table_market <pool> -> the venue market this checkout's config/scenario.toml holds it to
-    python3 -I -c '
-import sys, tomllib
-with open(sys.argv[1], "rb") as f:
-    table = tomllib.load(f)
-for row in table.get("asset", {}).values():
-    if row.get("pool_999", "").lower() == sys.argv[2].lower():
-        print((row.get("venue") or "").split()[0])
-' "$(dirname "${BASH_SOURCE[0]}")/../config/scenario.toml" "$1" 2>/dev/null
   }
   venue_price() { # venue_price <market> -> the oracle price of a perp, the mid of a spot pair
     case "$1" in
@@ -347,40 +286,25 @@ band = Decimal(fee) / Decimal(1_000_000)
 print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), round(band * 100, 2), venue)
 ' "$sqrt" "$dec0" "$dec1" "$([ "${token0,,}" = "${base,,}" ] && echo 1 || echo 0)" "$venue" "$fee" 2>/dev/null
   }
-  while read -r chain token_in token_out fee; do
-    cast_on=t_cast; [ "$chain" = 1 ] || cast_on=v_cast
-    quoter=$(printf '%s\n' "$registry" | sed -n "s/^CHAIN_${chain}_SWAP_QUOTER_ADDRESS=//p")
-    factory=$($cast_on call "$quoter" 'factory()(address)')
-    pool=$($cast_on call "$factory" 'getPool(address,address,uint24)(address)' "$token_in" "$token_out" "$fee")
-    label="chain $chain $token_in -> $token_out fee $fee"
-    if [ -z "$pool" ] || [ "$pool" = "0x0000000000000000000000000000000000000000" ]; then
-      bad "$label: the factory of quoter ${quoter:-<none in the registry>} names no pool"
-      continue
-    fi
-    lower=$(printf '%s' "$pool" | tr 'A-F' 'a-f')
-    if [ "$chain" = 1 ]; then
-      case " $covered " in
-        *" $lower "*) ok "$label: pool $pool is followed from the pin" ; continue ;;
-      esac
-      case " $watched " in
-        *" $lower "*) bad "$label: pool $pool is watched and not yet adopted — part the pin's state, part the source's, until the engine logs 'watched accounts adopted'" ;;
-        *) bad "$label: pool $pool is not in the mainnet mirror's watch scope — it stays at the fork pin while the source trades it (add a [[watchlist]] entry to config/instances/diorama-mainnet/specialization.toml and apply)" ;;
-      esac
+  while read -r pool token_in table_market; do
+    fee=$(v_cast call "$pool" 'fee()(uint24)' | awk '{print $1}')
+    label="chain 999 ($table_market)"
+    if [ -z "$fee" ]; then
+      bad "$label: the pool answers no fee() - no pool at that address on V"
       continue
     fi
     set -- $(arbitrage_row "$pool")
-    asset=${1:-}; market=${2:-}; kept=${3:-}; state=${4:-}; interval_ms=${5:-}
+    asset=${1:-}; market=${2:-$table_market}; kept=${3:-}; state=${4:-}; interval_ms=${5:-}
     if [ -z "$arbitrage" ]; then
       # No report to name the pool's market: this checkout's table does, so
       # the distance is still measured.
-      market=$(table_market "$pool")
-      set -- $([ -z "$market" ] || pool_verdict "$pool" "$token_in" "$market" "$fee")
+      set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
       at=""; [ -z "${2:-}" ] || at=" at $2, ${3} % from the venue's $market price $5,"
       warning "$label: pool $pool$at has no standing writer — the venue simulator serves no arbitrageur (GET /control/arbitrage: an image older than it, or config/scenario.toml not mounted), so it is the fork pin's state plus the devnet's own swaps"
       continue
     fi
     if [ -z "$asset" ]; then
-      warning "$label: pool $pool has no writer — no row of the simulator's config/scenario.toml names it, so it is the fork pin's state plus the devnet's own swaps"
+      warning "$label: pool $pool has no writer — the simulator's mounted config/scenario.toml does not name it, so it is the fork pin's state plus the devnet's own swaps"
       continue
     fi
     set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
@@ -496,22 +420,6 @@ for ns in "$NS_MAINNET" "$NS_VENUE" "$NS_CCTP"; do
     warning "$ns: current pod restarts: $restarted"
   fi
 done
-
-echo "== database =="
-if "$K" -n "$NS_CONSUMER" exec deploy/postgres -- pg_isready -U "$PGUSER" >/dev/null 2>&1; then
-  ok "postgres answers"
-  active=$("$K" -n "$NS_CONSUMER" exec deploy/postgres -- psql -U "$PGUSER" -d "$PGDATABASE" -Atc 'select count(*) from pg_stat_activity' 2>/dev/null | tr -d '[:space:]')
-  maxconn=$("$K" -n "$NS_CONSUMER" exec deploy/postgres -- psql -U "$PGUSER" -d "$PGDATABASE" -Atc 'show max_connections' 2>/dev/null | tr -d '[:space:]')
-  if [ -n "$active" ] && [ -n "$maxconn" ]; then
-    if [ "$active" -ge $((maxconn * 8 / 10)) ]; then
-      bad "postgres connections ${active}/${maxconn} (>= 80%)"
-    else
-      ok "postgres connections ${active}/${maxconn}"
-    fi
-  fi
-else
-  bad "postgres is not answering"
-fi
 
 echo "== host =="
 avail_mb=$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
