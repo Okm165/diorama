@@ -16,6 +16,10 @@ spec:
   ports:
     - { name: info, port: 8090, targetPort: 8090 }
     - { name: control, port: 8091, targetPort: 8091 }
+    # Lighter's REST surface (`[services.venue_sim.lighter].api`): its order
+    # path signs nothing on the mirror, so it stays ClusterIP and reaches the
+    # host only through the harness's loopback forward.
+    - { name: lighter, port: 8092, targetPort: 8092 }
 ---
 # The public order path on a stable NodePort (31090 — the port the harness docs
 # already name) so the Funnel ingress and any host-side proxy point at the node,

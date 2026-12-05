@@ -46,6 +46,7 @@ spec:
           ports:
             - { name: info, containerPort: 8090 }
             - { name: control, containerPort: 8091 }
+            - { name: lighter, containerPort: 8092 }
           volumeMounts:
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
             # The scenario table (config/scenario.toml): the chain-999 pools

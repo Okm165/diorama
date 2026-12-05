@@ -290,7 +290,7 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 
 ### Running it
 
-`[services.venue_sim.lighter]` (commented in
+`[services.venue_sim.lighter]` (on in
 `config/instances/diorama-venue/specialization.example.toml`): `source_url`,
 `markets`, `poll_interval_ms`, `book_depth`, `impact_notional_usd`, `api
 {addr, port}`, `ethereum_url`, `zklighter`, `batch_interval_secs`,
@@ -298,7 +298,8 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 venue's files live in the simulator's `state_dir`: `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the gateway's cursor),
 `lighter-sim.json` (the engine) and `lighter-feed.json` (the owned prices
-and the journal). The k8s manifests do not yet expose the Lighter port.
+and the journal). The venue-sim Service exposes it as `lighter` (8092, ClusterIP); the
+harness forwards it to the host on 31092.
 
 ## What resisted
 
