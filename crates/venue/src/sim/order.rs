@@ -227,82 +227,7 @@ impl<'de> Deserialize<'de> for Reduce {
     }
 }
 
-/// Which way an order goes: the sim's own vocabulary. The wire keeps the
-/// venue's `is_buy` boolean (what the consumer sends); [`Side::of`] is the one
-/// conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Side {
-    Buy,
-    Sell,
-}
-
-impl<'de> Deserialize<'de> for Side {
-    /// Reads both spellings: the wire's `is_buy` flag — the compact payloads
-    /// and the pre-enum state files — and the enum's own snake_case name.
-    /// A persisted state outlives a code change; the deserializer migrates it.
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Flag(bool),
-            Named(String),
-        }
-        match Wire::deserialize(deserializer)? {
-            Wire::Flag(true) => Ok(Side::Buy),
-            Wire::Flag(false) => Ok(Side::Sell),
-            Wire::Named(name) => match name.as_str() {
-                "buy" => Ok(Side::Buy),
-                "sell" => Ok(Side::Sell),
-                other => Err(serde::de::Error::custom(format!("unknown side {other:?}"))),
-            },
-        }
-    }
-}
-
-impl Side {
-    /// The wire's `is_buy` flag, converted once at the boundary.
-    pub(crate) fn of(is_buy: bool) -> Self {
-        if is_buy {
-            Side::Buy
-        } else {
-            Side::Sell
-        }
-    }
-
-    /// The wire's `is_buy` flag (the venue's own shape).
-    pub(crate) fn is_buy(self) -> bool {
-        matches!(self, Side::Buy)
-    }
-
-    /// The opposite side (a close takes the side the position does not hold).
-    pub(crate) fn flip(self) -> Self {
-        match self {
-            Side::Buy => Side::Sell,
-            Side::Sell => Side::Buy,
-        }
-    }
-
-    /// The sign a fill of this side carries on the position (+1 buy, -1 sell).
-    pub(crate) fn sign(self) -> Decimal {
-        match self {
-            Side::Buy => Decimal::ONE,
-            Side::Sell => -Decimal::ONE,
-        }
-    }
-
-    /// The book side index the served depth uses: bids 0, asks 1 (the venue's
-    /// own l2Book order) — a buy consumes the asks, a sell the bids.
-    pub(crate) fn book_index(self) -> usize {
-        match self {
-            Side::Buy => 1,
-            Side::Sell => 0,
-        }
-    }
-}
+pub(crate) use diorama_market::side::Side;
 
 /// Move a finished order into the bounded terminal history (`orderStatus`
 /// answers for filled and canceled orders, as the venue's does).
@@ -473,6 +398,33 @@ pub(crate) struct LiquidationClose<'a> {
     pub size: Decimal,
     pub limit: Option<Decimal>,
     pub fee: Decimal,
+}
+
+impl LiquidationClose<'_> {
+    /// The reduce-only IOC that closes a position held in `direction`: at the
+    /// limit, or whatever the book gives (partial fills ok).
+    fn order(&self, direction: super::account::Direction) -> Order {
+        Order {
+            coin: self.coin.to_string(),
+            is_buy: direction.entry_side().flip().is_buy(),
+            size: self.size,
+            limit_px: self.limit,
+            tif: Tif::Ioc,
+            reduce_only: true,
+            cloid: None,
+            trigger: None,
+        }
+    }
+
+    /// The fee on a fill of `size` at `px` (zero when the rate is: nothing
+    /// is charged, as a close with no fee always was).
+    fn fee_on(&self, size: Decimal, px: Decimal) -> Result<Decimal> {
+        if self.fee.is_zero() {
+            return Ok(Decimal::ZERO);
+        }
+        let notional = super::account::mul(size, px, super::account::FILL_NOTIONAL)?;
+        super::account::mul(notional, self.fee, "liquidation fee")
+    }
 }
 
 /// Tenths of a basis point per unit: the fee rate is `f / 100_000`.
@@ -1416,16 +1368,7 @@ impl Sim {
             .ok_or_else(|| Error::NotFound {
                 what: format!("position {coin} for {address} (liquidation)"),
             })?;
-        let req = Order {
-            coin: coin.to_string(),
-            is_buy: direction.entry_side().flip().is_buy(), // close the position
-            size: close.size,
-            limit_px: close.limit, // none: whatever the book gives (partial fills ok)
-            tif: Tif::Ioc,
-            reduce_only: true,
-            cloid: None,
-            trigger: None,
-        };
+        let req = close.order(direction);
         // The venue's self-trade rule reaches this close too: the account's
         // own crossed resting orders are expired, not matched (the same
         // docs sentence; the close is a market order to the book).
@@ -1442,10 +1385,7 @@ impl Sim {
         let leverage = self.leverage_for(address, coin, meta.as_ref())?;
         let mut facts =
             super::account::FillFacts::close(coin, req.side(), filled, avg_px, leverage);
-        if !close.fee.is_zero() {
-            let notional = super::account::mul(filled, avg_px, super::account::FILL_NOTIONAL)?;
-            facts.fee = super::account::mul(notional, close.fee, "liquidation fee")?;
-        }
+        facts.fee = close.fee_on(filled, avg_px)?;
         let effect = self.with_account_now(address, feed, |account| {
             super::account::apply_fill(account, &facts, meta.as_ref())
         })?;

@@ -1,0 +1,71 @@
+//! `diorama-market` — the market core every simulated venue shares.
+//!
+//! The mirror simulates perp venues (Hyperliquid today, Lighter next) from
+//! one engine; what differs between them is data and a thin adapter, not
+//! code. This crate holds the part of that engine that is already
+//! venue-agnostic and pure:
+//!
+//! - [`rules`]: a venue's rules as closed data — its margin schedule, the
+//!   floor a transfer must leave, its liquidation ladder, its fees;
+//! - [`margin`]: maintenance tiers, the requirement of a notional, the
+//!   liquidation price of a leg, the zero price of a liquidation close;
+//! - [`money`]: checked arithmetic, every fault named;
+//! - [`side`]: the side an order takes and the direction a position holds;
+//! - [`hold`]: a held price's provenance in the price plane.
+//!
+//! Nothing here does IO, reads a clock or names a venue: time is handed in,
+//! and each venue's adapter (`diorama-venue` for Hyperliquid) supplies its
+//! [`rules::Rules`] instance and its live source, served API and chain
+//! boundary. `docs/market-core.md` names the concepts and the order of the
+//! moves that bring the rest of the engine here.
+pub mod error;
+pub mod hold;
+pub mod margin;
+pub mod money;
+pub mod rules;
+pub mod side;
+
+pub use error::{Error, Result};
+
+#[cfg(test)]
+mod purity {
+    /// The core takes no dependency that does IO: its manifest names pure
+    /// crates only (a runtime, a transport or a store is an adapter's).
+    #[test]
+    fn the_core_depends_on_nothing_that_does_io() {
+        let manifest = include_str!("../Cargo.toml");
+        let section = manifest
+            .split("[dependencies]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("the manifest has a dependencies section");
+        let names: Vec<&str> = section
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim()))
+            .filter(|name| !name.is_empty() && !name.starts_with('#'))
+            .collect();
+        assert_eq!(
+            names,
+            ["alloy-primitives", "rust_decimal", "serde", "thiserror"],
+            "a new dependency of the core must be pure (docs/market-core.md)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod design_assertions {
+    /// Every public type is Send + Sync + Sized + Unpin by construction.
+    fn is_normal<T: Send + Sync + Sized + Unpin>() {}
+
+    #[test]
+    fn public_types_are_normal() {
+        is_normal::<crate::Error>();
+        is_normal::<crate::rules::Rules>();
+        is_normal::<crate::rules::Ladder>();
+        is_normal::<crate::margin::MaintenanceTier>();
+        is_normal::<crate::margin::ZeroPriceLeg>();
+        is_normal::<crate::side::Side>();
+        is_normal::<crate::hold::Hold>();
+        is_normal::<crate::hold::JournalEntry>();
+    }
+}

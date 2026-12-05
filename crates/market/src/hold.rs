@@ -24,6 +24,9 @@
 //! The journal is append-only and bounded ([`JOURNAL_LEN`]); it survives a
 //! hand-back and a `/control/reset` (a reset is itself an entry) and is
 //! cleared only with the simulator's state at a new epoch.
+//!
+//! The core reads no clock: every write carries the time its caller hands
+//! in.
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -91,13 +94,14 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// An owned, asset-wide hold (the percentage verbs and the tests).
+    /// An owned, asset-wide hold written at `since_ms` (the percentage verbs
+    /// and the tests).
     #[must_use]
-    pub fn owned(reason: impl Into<String>) -> Self {
+    pub fn owned(reason: impl Into<String>, since_ms: u64) -> Self {
         Self {
             posture: Posture::Owned,
             scope: Scope::Asset,
-            since_ms: crate::now_ms(),
+            since_ms,
             reason: reason.into(),
             book: false,
         }
@@ -134,9 +138,11 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
-    pub(crate) fn hold(coin: &str, mark: Decimal, hold: &Hold) -> Self {
+    /// A price held (or moved) at `at_ms`.
+    #[must_use]
+    pub fn hold(coin: &str, mark: Decimal, hold: &Hold, at_ms: u64) -> Self {
         Self {
-            at_ms: crate::now_ms(),
+            at_ms,
             coin: coin.to_string(),
             action: Action::Hold,
             posture: Some(hold.posture),
@@ -146,10 +152,13 @@ impl JournalEntry {
         }
     }
 
-    pub(crate) fn release(coin: &str, hold: Option<&Hold>) -> Self {
-        let hold = hold.cloned().unwrap_or_else(|| Hold::owned(""));
+    /// A held price handed back at `at_ms` (a price with no provenance is
+    /// owned and asset-wide).
+    #[must_use]
+    pub fn release(coin: &str, hold: Option<&Hold>, at_ms: u64) -> Self {
+        let hold = hold.cloned().unwrap_or_else(|| Hold::owned("", at_ms));
         Self {
-            at_ms: crate::now_ms(),
+            at_ms,
             coin: coin.to_string(),
             action: Action::Release,
             posture: Some(hold.posture),
@@ -159,9 +168,11 @@ impl JournalEntry {
         }
     }
 
-    pub(crate) fn reset() -> Self {
+    /// Every override dropped at once, at `at_ms`.
+    #[must_use]
+    pub fn reset(at_ms: u64) -> Self {
         Self {
-            at_ms: crate::now_ms(),
+            at_ms,
             coin: "*".to_string(),
             action: Action::Reset,
             posture: None,
@@ -175,3 +186,20 @@ impl JournalEntry {
 /// The journal's bound: the newest entries are kept. A scenario run writes a
 /// handful (one per step and one per release), so this covers days of drills.
 pub const JOURNAL_LEN: usize = 512;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A price released without a recorded hold is journaled as owned and
+    /// asset-wide (the meaning of a state file written before postures), at
+    /// the time the caller hands in.
+    #[test]
+    fn a_release_without_provenance_is_owned_and_asset_wide() {
+        let entry = JournalEntry::release("HYPE", None, 7);
+        assert_eq!(entry.at_ms, 7);
+        assert_eq!(entry.action, Action::Release);
+        assert_eq!(entry.posture, Some(Posture::Owned));
+        assert_eq!(entry.scope, Some(Scope::Asset));
+    }
+}

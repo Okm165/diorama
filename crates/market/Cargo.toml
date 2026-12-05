@@ -1,0 +1,18 @@
+[package]
+name = "diorama-market"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The market core every simulated venue shares: rules as data, the margin and liquidation-price math, checked money, the price plane's hold provenance; no IO"
+
+# Pure dependencies only: no runtime, no transport, no filesystem. A venue's
+# IO (its live source, its served API, its chain boundary) is its adapter's.
+[dependencies]
+alloy-primitives = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

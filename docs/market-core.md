@@ -30,9 +30,10 @@ Read from `crates/venue/src` (55k lines):
 |---|---|---|
 | `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
 | `Share` | `market::rules` | a fraction compared by cross-multiplication, never divided |
-| `MaintenanceTier`, `LiquidationLeg`, the liquidation-price solve | `market::margin` | the requirement of a notional, and the price at which a leg meets it |
+| `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the price at which a leg meets it, the zero price of a liquidation close |
 | checked money arithmetic | `market::money` | `add`/`sub`/`mul`/`div`: overflow and zero division are named faults, never panics |
-| `Hold`, `Posture`, `Scope` | `market::hold` | a held price's provenance in the price plane |
+| `Side`, `Direction` | `market::side` | the side an order takes, the direction a position holds |
+| `Hold`, `Posture`, `Scope`, `JournalEntry` | `market::hold` | a held price's provenance in the price plane (time handed in) |
 | Instrument (designed) | `market` | id, collateral token, size and price scales, margin parameters (HL: its leverage table; Lighter: its three fractions) |
 | PricePlane (designed) | `market` | marks, oracles, books, funding: the followed values under scenario overrides and holds |
 | Book walk (designed move) | `market` | the merged walk of the served book and resting orders, with per-level consumption |
@@ -90,12 +91,15 @@ venue. An adapter is three trait implementations plus a `Rules` instance:
 
 ## The order of moves
 
-1. **Rules as data**: the four schedules above are closed types the
+1. **Rules as data** (done, `0c7d436`): the four schedules above are closed types the
    sim reads from `Sim::rules`; Hyperliquid's values are one instance; a
    Lighter-shaped instance runs through the same code in the tests.
-2. **`crates/market`, the pure part**: the rules, checked arithmetic,
-   the margin and liquidation-price math, and the hold provenance move into a
-   crate with no IO and no HL vocabulary; `crates/venue` depends on it.
+2. **`crates/market`, the pure part** (done): the rules, checked
+   arithmetic, the margin, liquidation-price and zero-price math, the
+   side/direction vocabulary and the hold provenance live in a crate with no
+   IO, no clock and no HL vocabulary (a test holds its manifest to pure
+   dependencies); `crates/venue` depends on it and keeps the old paths as
+   re-exports, its own error taking the core's one to one.
 3. **Instrument**: a neutral instrument registry the account math reads
    (margin parameters, scales, collateral), filled from HL's `meta` by the
    adapter; Lighter's per-market fractions arrive here.

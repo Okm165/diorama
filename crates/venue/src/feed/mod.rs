@@ -19,7 +19,8 @@
 //! read a different mark than the sim used for margin.
 pub(crate) mod budget;
 pub(crate) mod dex;
-pub(crate) mod hold;
+/// A held price's provenance (the market core's).
+pub(crate) use diorama_market::hold;
 #[cfg(test)]
 mod hold_tests;
 pub(crate) mod l2;
@@ -664,7 +665,7 @@ impl MarketFeed {
             .map(|(coin, price)| {
                 let hold = o.holds.get(coin).cloned().unwrap_or(Hold {
                     since_ms: 0,
-                    ..Hold::owned("")
+                    ..Hold::owned("", crate::now_ms())
                 });
                 (coin.clone(), *price, hold)
             })
@@ -1048,14 +1049,14 @@ impl MarketFeed {
     /// control routes write a provenance ([`Self::hold_price`]).
     #[cfg(test)]
     pub(crate) fn own_price(&self, coin: &str, price: PriceOverride) -> Result<()> {
-        self.hold_price(coin, price, Hold::owned("own_price"))
+        self.hold_price(coin, price, Hold::owned("own_price", crate::now_ms()))
     }
 
     /// Hold this coin's mark and oracle with a provenance: the live feed keeps
     /// landing underneath (the cache and its stamps advance) and is never
     /// served for the coin until [`Self::clear_price`], whatever the posture.
     pub(crate) fn hold_price(&self, coin: &str, price: PriceOverride, hold: Hold) -> Result<()> {
-        let entry = JournalEntry::hold(coin, price.mark, &hold);
+        let entry = JournalEntry::hold(coin, price.mark, &hold, crate::now_ms());
         {
             let mut o = self.write_overrides();
             o.prices.insert(coin.to_string(), price);
@@ -1073,7 +1074,7 @@ impl MarketFeed {
         };
         self.persist()?;
         match released {
-            Some(hold) => self.record(JournalEntry::release(coin, hold.as_ref())),
+            Some(hold) => self.record(JournalEntry::release(coin, hold.as_ref(), crate::now_ms())),
             None => Ok(()),
         }
     }
@@ -1216,7 +1217,7 @@ impl MarketFeed {
         self.persist()?;
         // The journal is the record of what was held; a reset is one more
         // entry in it, not its end.
-        self.record(JournalEntry::reset())
+        self.record(JournalEntry::reset(crate::now_ms()))
     }
 
     /// The number of scenario-owned feed values (`crash` prices + `set_funding`

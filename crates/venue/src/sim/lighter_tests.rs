@@ -2,7 +2,8 @@
 //! fractions with a close-out level, the initial-margin transfer floor, a
 //! ladder that cancels the account's orders and closes at the zero price
 //! below maintenance and hands the leg to the LLP below close-out, and no
-//! fees on trades. The figures are Lighter's documented ones (BTC/ETH: 2 %,
+//! fees on trades (the zero price's own law is the market core's,
+//! `diorama_market::margin`). The figures are Lighter's documented ones (BTC/ETH: 2 %,
 //! 1.2 %, 0.8 %; docs.lighter.xyz, Liquidations & LLP); the adapter that
 //! would serve them does not exist yet — these tests pin that the engine
 //! needs no Hyperliquid value to run them.
@@ -236,44 +237,4 @@ fn below_close_out_the_llp_takes_the_leg() {
         "the LLP holds the same side"
     );
     assert_eq!(venue.balance(LLP), dec("30"));
-}
-
-/// The zero price keeps the leg's equity-to-maintenance ratio: closing one
-/// of two positions there leaves the ratio where it was (Lighter's docs).
-#[test]
-fn a_close_at_the_zero_price_keeps_the_ratio() {
-    // Long 10 at 100 and short 5 at 200, 1.2 % each: 12 + 12 of maintenance,
-    // equity 12 (ratio ½).
-    let long = account::ZeroPriceLeg {
-        direction: account::Direction::Long,
-        mark: dec("100"),
-        size: dec("10"),
-        own_maintenance: dec("12"),
-        equity: dec("12"),
-        maintenance: dec("24"),
-    };
-    let px = account::zero_price(&long).unwrap().unwrap();
-    assert_eq!(px, dec("99.4"));
-    let equity = dec("12") + dec("10") * (px - dec("100"));
-    assert_eq!(
-        equity / dec("12"),
-        dec("0.5"),
-        "the short's 12 is all that remains"
-    );
-    let short = account::ZeroPriceLeg {
-        direction: account::Direction::Short,
-        mark: dec("200"),
-        size: dec("5"),
-        ..long
-    };
-    assert_eq!(account::zero_price(&short).unwrap(), Some(dec("201.2")));
-    let flat = account::ZeroPriceLeg {
-        maintenance: Decimal::ZERO,
-        ..long
-    };
-    assert_eq!(
-        account::zero_price(&flat).unwrap(),
-        None,
-        "no ratio to keep"
-    );
 }

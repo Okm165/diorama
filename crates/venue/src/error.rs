@@ -123,6 +123,20 @@ pub enum Error {
     NotFound { what: String },
 }
 
+/// The market core's faults, one to one onto this taxonomy's own variants:
+/// an arithmetic fault or a missing rule reads exactly as it did when the
+/// venue computed it itself.
+impl From<diorama_market::Error> for Error {
+    fn from(fault: diorama_market::Error) -> Self {
+        match fault {
+            diorama_market::Error::Overflow { what } => Self::Overflow { what },
+            diorama_market::Error::DivideByZero { what } => Self::DivideByZero { what },
+            diorama_market::Error::NotConfigured { what } => Self::NotConfigured { what },
+            diorama_market::Error::NotFound { what } => Self::NotFound { what },
+        }
+    }
+}
+
 impl From<reqwest::Error> for Error {
     /// reqwest prints the request URL in its own message, and the error chain
     /// is what a fatal fault logs.

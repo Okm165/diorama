@@ -780,14 +780,14 @@ fn zero_price_of(
         return Ok(None);
     };
     let (equity, maintenance) = figures;
-    account::zero_price(&account::ZeroPriceLeg {
+    Ok(account::zero_price(&account::ZeroPriceLeg {
         direction: p.direction(),
         mark,
         size: p.szi.abs(),
         own_maintenance: facts.maintenance,
         equity,
         maintenance,
-    })
+    })?)
 }
 
 /// One position's backstop transfer: the vault takes it at the mark (the

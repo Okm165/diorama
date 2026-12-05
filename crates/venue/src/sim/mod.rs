@@ -41,7 +41,9 @@ mod lighter_tests;
 mod liquidation_tests;
 pub(crate) mod metrics;
 pub(crate) mod order;
-pub(crate) mod rules;
+/// The venue's rules as data (the market core's; the adapter's instance is
+/// `crate::hyperliquid`).
+pub(crate) use diorama_market::rules;
 pub(crate) mod seed;
 pub(crate) mod tick;
 pub(crate) mod transfer;

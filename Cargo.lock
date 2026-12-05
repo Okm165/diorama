@@ -1649,6 +1649,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "diorama-market"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "rust_decimal",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "diorama-venue"
 version = "0.1.0"
 dependencies = [
@@ -1663,6 +1673,7 @@ dependencies = [
  "diorama-anvil",
  "diorama-config",
  "diorama-devnet",
+ "diorama-market",
  "flate2",
  "futures-util",
  "k256",

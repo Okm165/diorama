@@ -12,6 +12,8 @@ flate2 = { workspace = true }
 diorama-config = { path = "../config" }
 diorama-anvil = { path = "../anvil" }
 diorama-devnet = { path = "../devnet" }
+# The market core: rules as data, margin math, checked money, holds (no IO).
+diorama-market = { path = "../market" }
 alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-rpc-types-eth = { workspace = true }

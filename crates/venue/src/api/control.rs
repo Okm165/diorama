@@ -531,7 +531,7 @@ fn move_price(
     let mark = feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
         coin: req.coin.clone(),
     })?;
-    let hold = Hold::owned(format!("control/{}", dir.verb()));
+    let hold = Hold::owned(format!("control/{}", dir.verb()), crate::now_ms());
     own_price_at(feed, req.coin, mark, dir.apply(mark, pct), hold)
 }
 
@@ -1257,7 +1257,14 @@ mod tests {
         let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
         let live = rust_decimal::Decimal::from(60);
         let target: rust_decimal::Decimal = "52.10370000".parse().unwrap();
-        let out = own_price_at(&feed, "HYPE".to_string(), live, target, Hold::owned("price")).expect("owned");
+        let out = own_price_at(
+            &feed,
+            "HYPE".to_string(),
+            live,
+            target,
+            Hold::owned("price", crate::now_ms()),
+        )
+        .expect("owned");
         assert!(out.owned);
         assert_eq!(out.mark, Some(target));
         assert_eq!(feed.mark("HYPE"), Some(target));
@@ -1377,8 +1384,14 @@ mod tests {
         assert!(serde_json::from_str::<PriceSetRequest>(r#"{"coin":"HYPE","price":"54","scope":"spot"}"#).is_err());
 
         let feed = hype_with_a_book();
-        let out = own_price_at(&feed, "HYPE".into(), Decimal::from(60), Decimal::from(54), Hold::owned("price"))
-            .expect("held");
+        let out = own_price_at(
+            &feed,
+            "HYPE".into(),
+            Decimal::from(60),
+            Decimal::from(54),
+            Hold::owned("price", crate::now_ms()),
+        )
+        .expect("held");
         assert!(out.served_control_owned, "the owned move is served controlOwned, as before");
     }
 }

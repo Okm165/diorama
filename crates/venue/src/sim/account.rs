@@ -24,6 +24,12 @@ use crate::wire::{
     MarginSummary, Position as WirePosition, PositionKind, SpotBalance, UserAbstraction,
 };
 use alloy_primitives::Address;
+use diorama_market::margin::{maintenance_of, tier_at};
+pub(crate) use diorama_market::margin::{
+    solve_liquidation_px, zero_price, LiquidationLeg, MaintenanceTier, ZeroPriceLeg,
+};
+use diorama_market::money;
+pub(crate) use diorama_market::side::Direction;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -499,62 +505,26 @@ impl Position {
     }
 }
 
-/// Which way a position is on (the ADL ranking's opposite-side test, the
-/// vault's same-side take).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Direction {
-    Long,
-    Short,
-}
-
-impl Direction {
-    /// The side the position was entered on (a long bought; the closes flip).
-    pub(crate) fn entry_side(self) -> crate::sim::order::Side {
-        match self {
-            Direction::Long => crate::sim::order::Side::Buy,
-            Direction::Short => crate::sim::order::Side::Sell,
-        }
-    }
-}
-
-/// Checked money arithmetic: rust_decimal panics on overflow (and on
-/// division by zero), and a panic under the state lock poisons the account
-/// plane for the process's life. Every step an input can reach goes through
-/// these.
+/// The market core's checked arithmetic ([`diorama_market::money`]) in the
+/// venue's error taxonomy: one definition, spelled here until the core error
+/// replaces the venue's (docs/market-core.md, move 5).
 pub fn add(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    a.checked_add(b)
-        .ok_or(crate::error::Error::Overflow { what })
+    Ok(money::add(a, b, what)?)
 }
 
 pub fn sub(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    a.checked_sub(b)
-        .ok_or(crate::error::Error::Overflow { what })
+    Ok(money::sub(a, b, what)?)
 }
 
 pub(crate) fn mul(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    a.checked_mul(b)
-        .ok_or(crate::error::Error::Overflow { what })
+    Ok(money::mul(a, b, what)?)
 }
 
-/// Checked division: `Decimal`'s `/` panics on a zero divisor, so the
-/// divisor is named when it refuses.
 pub(crate) fn div(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    a.checked_div(b)
-        .ok_or(crate::error::Error::DivideByZero { what })
+    Ok(money::div(a, b, what)?)
 }
 
-/// `a / b`, or `fallback` when the divisor is zero: the sim's shape for a
-/// ratio whose denominator may legitimately be absent (a position with no
-/// margin, a notional with no fill, a mark not yet polled). The fallback is
-/// the domain's reading of "absent" — the one place a raw `/` is allowed,
-/// because the guard is right here.
-pub(crate) fn ratio_or(a: Decimal, b: Decimal, fallback: Decimal) -> Decimal {
-    if b.is_zero() {
-        fallback
-    } else {
-        a / b
-    }
-}
+pub(crate) use diorama_market::money::ratio_or;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct SpotEntry {
@@ -968,8 +938,7 @@ fn position_row(
             // carry (a seeded position outside the markets) the position's own
             // leverage — a value we know, never a fabricated bound.
             max_leverage: margining
-                .tiers(coin)
-                .map(|tiers| tier_at(&tiers, facts.value).max_leverage)
+                .max_leverage_at(coin, facts.value)
                 .unwrap_or(p.leverage_value),
             position_value: facts.value,
             return_on_equity: roe,
@@ -1108,7 +1077,7 @@ pub(crate) fn transfer_floor(rule: &TransferRule, p: &Position, mark: Decimal) -
         Decimal::from(p.leverage_value.max(1)),
         "initial margin",
     )?;
-    rule.floor(notional, initial)
+    Ok(rule.floor(notional, initial)?)
 }
 
 /// The served `withdrawable`: the cross value above the transfer rule's floor
@@ -1762,24 +1731,6 @@ pub(crate) fn perp_transfer_bound(
     })
 }
 
-/// One maintenance tier of an asset (docs, margin tiers): the rate is half the
-/// initial margin rate at the tier's max leverage, and the deduction keeps the
-/// requirement continuous across tier boundaries:
-/// `maintenance = notional·rate − deduction`, with
-/// `deduction(0) = 0` and `deduction(n) = deduction(n−1) + lower_bound(n)·(rate(n) − rate(n−1))`.
-/// Measured live: an account holding a notional above the first boundary served
-/// exactly the deducted figure, not the flat higher rate.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct MaintenanceTier {
-    pub lower_bound: Decimal,
-    /// The tier's max leverage (the served position's `maxLeverage` at a
-    /// notional in this tier: measured live, a 24M position of a 10x asset
-    /// whose second tier is 5x serves 5).
-    pub max_leverage: u32,
-    pub rate: Decimal,
-    pub deduction: Decimal,
-}
-
 /// An instrument registry read through the venue's margin schedule: how the
 /// account math asks for a coin's requirement. The registry is the live meta
 /// (the coin's leverage table and max leverage); the schedule turns the table
@@ -1821,40 +1772,21 @@ impl Margining<'_> {
         {
             leverages.insert(0, (Decimal::ZERO, asset.max_leverage));
         }
-        self.schedule.tiers(coin, &leverages)
+        Ok(self.schedule.tiers(coin, &leverages)?)
     }
 
     /// The maintenance margin of a notional: `notional·rate − deduction` of
     /// its tier (continuous across tiers).
     pub(crate) fn maintenance(self, coin: &str, notional: Decimal) -> Result<Decimal> {
-        maintenance_of(&self.tiers(coin)?, notional)
+        Ok(maintenance_of(&self.tiers(coin)?, notional)?)
     }
-}
 
-/// The tier a notional sits in (the last whose lower bound it reaches).
-fn tier_at(tiers: &[MaintenanceTier], notional: Decimal) -> MaintenanceTier {
-    tiers
-        .iter()
-        .rev()
-        .find(|tier| tier.lower_bound <= notional)
-        .or_else(|| tiers.first())
-        .copied()
-        .unwrap_or(MaintenanceTier {
-            lower_bound: Decimal::ZERO,
-            max_leverage: 1,
-            rate: Decimal::ZERO,
-            deduction: Decimal::ZERO,
-        })
-}
-
-fn maintenance_of(tiers: &[MaintenanceTier], notional: Decimal) -> Result<Decimal> {
-    let tier = tier_at(tiers, notional);
-    Ok(sub(
-        mul(notional, tier.rate, "maintenance margin")?,
-        tier.deduction,
-        "maintenance margin",
-    )?
-    .max(Decimal::ZERO))
+    /// The max leverage of the tier a notional sits in (`None` when the
+    /// registry does not carry the coin).
+    pub(crate) fn max_leverage_at(self, coin: &str, notional: Decimal) -> Option<u32> {
+        let tiers = self.tiers(coin).ok()?;
+        Some(tier_at(&tiers, notional).max_leverage)
+    }
 }
 
 /// Whether the asset is *strict isolated* (docs): its margin cannot be
@@ -1896,156 +1828,6 @@ pub(crate) fn max_leverage(coin: &str, meta: Option<&crate::wire::Meta>) -> Opti
     meta.and_then(|m| m.asset(coin)).map(|a| a.max_leverage)
 }
 
-/// One margin leg's liquidation inputs for a single position: the leg's
-/// equity and the maintenance of everything *else* on the leg, both at the
-/// current marks. An isolated leg has no "else" (its own margin plus its own
-/// pnl against its own maintenance); a cross leg's others are the dex's other
-/// cross positions.
-pub(crate) struct LiquidationLeg<'a> {
-    pub tiers: &'a [MaintenanceTier],
-    pub equity: Decimal,
-    pub other_maintenance: Decimal,
-    pub direction: Direction,
-    pub size: Decimal,
-    pub mark: Decimal,
-}
-
-/// The liquidation price (docs): the price `p` of the position at which the
-/// leg's equity equals its maintenance requirement,
-/// `equity + side·size·(p − mark) = other + maintenance(size·p)`. With one
-/// flat rate `l` this is the docs' closed form
-/// `p = mark − side·(equity − maintenance)/size/(1 − l·side)`
-/// (the docs' live isolated example, `2866.26936529`, is the regression pin:
-/// the maintenance already owed cannot also absorb a loss). A margin-tiered
-/// asset uses the tier the position value has *at the liquidation price*: the
-/// requirement is piecewise linear and continuous, so the equation is solved
-/// per tier and the root whose own tier contains it is the answer (the
-/// function is strictly monotone, so there is exactly one).
-///
-/// `None` when the root is not a positive price: a long the equity covers all
-/// the way to zero never liquidates (the venue serves `null`).
-pub(crate) fn solve_liquidation_px(leg: &LiquidationLeg<'_>) -> Result<Option<Decimal>> {
-    let mut nearest: Option<(Decimal, Decimal)> = None;
-    for index in 0..leg.tiers.len() {
-        let root = tier_root(leg, index)?;
-        // The tier's range is `[lower, upper)`: a root at the upper bound
-        // belongs to the next tier (they agree there: continuity).
-        if root.miss.is_zero() && root.upper.is_none_or(|u| root.price < u) {
-            return Ok((root.price > Decimal::ZERO).then_some(root.price));
-        }
-        // Rounding at a tier boundary can leave the root a hair outside every
-        // tier: the nearest tier's root, clamped into it, is that boundary.
-        if nearest.is_none_or(|(best, _)| root.miss < best) {
-            nearest = Some((root.miss, root.clamped()));
-        }
-    }
-    Ok(nearest.and_then(|(_, price)| (price > Decimal::ZERO).then_some(price)))
-}
-
-/// One tier's root of the liquidation equation and how far it lies outside the
-/// tier's own price range `[lower, upper)` (zero when it is inside).
-struct TierRoot {
-    price: Decimal,
-    lower: Decimal,
-    upper: Option<Decimal>,
-    miss: Decimal,
-}
-
-impl TierRoot {
-    /// The root pulled into the tier's range.
-    fn clamped(&self) -> Decimal {
-        let price = self.price.max(self.lower);
-        self.upper.map_or(price, |u| price.min(u))
-    }
-}
-
-/// Solve `equity + side·size·(p − mark) = other + size·p·rate − deduction`
-/// for the tier at `index`.
-fn tier_root(leg: &LiquidationLeg<'_>, index: usize) -> Result<TierRoot> {
-    let tier = &leg.tiers[index];
-    let side = match leg.direction {
-        Direction::Long => Decimal::ONE,
-        Direction::Short => -Decimal::ONE,
-    };
-    let denominator = mul(
-        leg.size,
-        sub(side, tier.rate, "liquidation denominator")?,
-        "liquidation denominator",
-    )?;
-    if denominator.is_zero() {
-        return Err(Error::DivideByZero {
-            what: "liquidation denominator",
-        });
-    }
-    let signed_notional = mul(
-        mul(side, leg.size, "liquidation signed size")?,
-        leg.mark,
-        "liquidation signed notional",
-    )?;
-    let numerator = sub(
-        add(
-            sub(
-                leg.other_maintenance,
-                tier.deduction,
-                "liquidation numerator",
-            )?,
-            signed_notional,
-            "liquidation numerator",
-        )?,
-        leg.equity,
-        "liquidation numerator",
-    )?;
-    let price = div(numerator, denominator, "liquidation price")?;
-    let lower = div(tier.lower_bound, leg.size, "liquidation tier bound")?;
-    let upper = match leg.tiers.get(index + 1) {
-        Some(next) => Some(div(next.lower_bound, leg.size, "liquidation tier bound")?),
-        None => None,
-    };
-    let below = (lower - price).max(Decimal::ZERO);
-    let above = upper.map_or(Decimal::ZERO, |u| (price - u).max(Decimal::ZERO));
-    Ok(TierRoot {
-        price,
-        lower,
-        upper,
-        miss: below + above,
-    })
-}
-
-/// One position's zero-price inputs: its direction, mark and size, its own
-/// maintenance requirement, and its leg's equity and maintenance.
-pub(crate) struct ZeroPriceLeg {
-    pub direction: Direction,
-    pub mark: Decimal,
-    pub size: Decimal,
-    pub own_maintenance: Decimal,
-    pub equity: Decimal,
-    pub maintenance: Decimal,
-}
-
-/// The zero price (Lighter's docs, Liquidations & LLP): the price at which
-/// closing the position keeps the leg's equity-to-maintenance ratio,
-/// `mark·(1 ∓ Mᵢ·equity/maintenance)` with `Mᵢ` the position's maintenance
-/// over its notional (− for a long, + for a short) — so a close at least as
-/// good only raises the ratio, and closing every position at its zero price
-/// leaves the leg at zero. Here `mark·Mᵢ = own maintenance / size`. `None`
-/// when the leg carries no maintenance (no ratio to keep) or the price is not
-/// positive.
-pub(crate) fn zero_price(leg: &ZeroPriceLeg) -> Result<Option<Decimal>> {
-    if leg.maintenance.is_zero() || leg.size.is_zero() {
-        return Ok(None);
-    }
-    let shift = div(
-        mul(leg.own_maintenance, leg.equity, "zero price")?,
-        mul(leg.size, leg.maintenance, "zero price")?,
-        "zero price",
-    )?;
-    let price = match leg.direction {
-        Direction::Long => sub(leg.mark, shift, "zero price")?,
-        Direction::Short => add(leg.mark, shift, "zero price")?,
-    };
-    Ok((price > Decimal::ZERO).then_some(price))
-}
-
 /// An isolated position's liquidation price: its own margin plus its own pnl
 /// against its own maintenance (docs: "the only inputs ... are the isolated
 /// margin and the notional value of the isolated position").
@@ -2062,14 +1844,14 @@ fn isolated_liquidation_px(
         p.unrealized_pnl(facts.mark)?,
         "isolated equity",
     )?;
-    solve_liquidation_px(&LiquidationLeg {
+    Ok(solve_liquidation_px(&LiquidationLeg {
         tiers: &margining.tiers(coin)?,
         equity,
         other_maintenance: Decimal::ZERO,
         direction: p.direction(),
         size: p.szi.abs(),
         mark: facts.mark,
-    })
+    })?)
 }
 
 /// Apply one fill to the account (the matching lane's single mutation): the
@@ -3173,7 +2955,10 @@ pub(crate) mod tests {
             mark: Decimal::from(100),
         })
         .unwrap_err();
-        assert!(matches!(err, Error::DivideByZero { .. }), "{err}");
+        assert!(
+            matches!(err, diorama_market::Error::DivideByZero { .. }),
+            "{err}"
+        );
     }
 
     /// A zero-size position is a closed one: the served state drops the row

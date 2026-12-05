@@ -22,7 +22,6 @@ crates/venue/src/sim/account.rs	pool_after_maintenance	lines	95	60	venue
 crates/venue/src/sim/account.rs	settle_spot_fill	lines	72	60	venue
 crates/venue/src/sim/funding.rs	accrue_dex	lines	84	60	venue
 crates/venue/src/sim/order.rs	Sim.cancel_with	depth	6	5	venue
-crates/venue/src/sim/order.rs	Sim.liquidate_position	lines	66	60	venue
 crates/venue/src/sim/order.rs	Sim.place_spot	lines	224	60	venue
 crates/venue/src/sim/order.rs	Sim.place_with_builder	lines	89	60	venue
 crates/venue/src/sim/order.rs	Sim.settle_spot_makers	lines	93	60	venue

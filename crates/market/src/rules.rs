@@ -1,22 +1,23 @@
 //! A venue's rules as data: how it margins, what a transfer must leave
-//! behind, how it liquidates and what it charges. The engine (this `sim`)
-//! reads one [`Rules`] value ([`super::Sim::rules`]) and never names a venue;
-//! the adapter supplies the instance (Hyperliquid's: `crate::hyperliquid`).
+//! behind, how it liquidates and what it charges. The engine reads one
+//! [`Rules`] value and never names a venue; each venue's adapter supplies its
+//! instance (Hyperliquid's: `diorama-venue`'s `hyperliquid` module).
 //!
 //! Every enum here is closed: a venue whose rule has a new shape adds a
 //! variant, and the compiler lists every reader that must handle it. A
 //! fraction a decision compares is a [`Share`], compared by
 //! cross-multiplication and never divided. `docs/market-core.md` names the
 //! concepts and the moves.
-use super::account::{add, div, mul, sub, MaintenanceTier};
-use crate::error::{Error, Result};
+use crate::margin::MaintenanceTier;
+use crate::money::{add, div, mul, sub};
+use crate::{Error, Result};
 use alloy_primitives::Address;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 /// One venue's rules: the four schedules the engine reads.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Rules {
+pub struct Rules {
     pub margin: MarginSchedule,
     pub transfer: TransferRule,
     pub ladder: Ladder,
@@ -26,18 +27,18 @@ pub(crate) struct Rules {
 /// A fraction `num / den` of a requirement. A decision compares it by
 /// cross-multiplication, so a level like ⅔ is never rounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Share {
+pub struct Share {
     pub num: u32,
     pub den: u32,
 }
 
 impl Share {
     /// The whole requirement.
-    pub(crate) const WHOLE: Share = Share { num: 1, den: 1 };
+    pub const WHOLE: Share = Share { num: 1, den: 1 };
 
     /// Whether `value < share · of` (`value · den < of · num`; the whole
     /// share compares the two directly).
-    pub(crate) fn below(self, value: Decimal, of: Decimal) -> Result<bool> {
+    pub fn below(self, value: Decimal, of: Decimal) -> Result<bool> {
         if self.num == self.den {
             return Ok(value < of);
         }
@@ -48,7 +49,7 @@ impl Share {
 
 /// How an instrument's maintenance requirement follows from its notional.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum MarginSchedule {
+pub enum MarginSchedule {
     /// The instrument's leverage table: each tier's initial rate is one over
     /// its max leverage and its maintenance rate `maintenance` of that; the
     /// deduction keeps the requirement continuous across tiers
@@ -71,7 +72,7 @@ pub(crate) enum MarginSchedule {
 /// The three requirements of a [`MarginSchedule::Fractions`] venue, as
 /// fractions of notional.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Fractions {
+pub struct Fractions {
     pub initial: Decimal,
     pub maintenance: Decimal,
     pub close_out: Decimal,
@@ -83,11 +84,7 @@ impl MarginSchedule {
     /// from the instrument registry). A zero max leverage is a named refusal:
     /// a requirement read as zero would let the liquidation check skip a real
     /// shortfall.
-    pub(crate) fn tiers(
-        &self,
-        coin: &str,
-        table: &[(Decimal, u32)],
-    ) -> Result<Vec<MaintenanceTier>> {
+    pub fn tiers(&self, coin: &str, table: &[(Decimal, u32)]) -> Result<Vec<MaintenanceTier>> {
         match self {
             MarginSchedule::Tiered { maintenance } => tiered(coin, table, *maintenance),
             MarginSchedule::Fractions(fractions) => Ok(vec![fractions.tier(coin)?]),
@@ -171,7 +168,7 @@ fn tiered(coin: &str, table: &[(Decimal, u32)], share: Share) -> Result<Vec<Main
 
 /// What a transfer out of a margined wallet must leave behind.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum TransferRule {
+pub enum TransferRule {
     /// The larger of the initial margin and `notional` of the open notional.
     InitialOrNotional { notional: Decimal },
     /// The initial margin.
@@ -188,7 +185,7 @@ pub(crate) enum TransferRule {
 impl TransferRule {
     /// The margin that stays: `notional` is the open notional, `initial` its
     /// initial margin.
-    pub(crate) fn floor(&self, notional: Decimal, initial: Decimal) -> Result<Decimal> {
+    pub fn floor(&self, notional: Decimal, initial: Decimal) -> Result<Decimal> {
         match self {
             TransferRule::InitialOrNotional { notional: share } => {
                 let floor = mul(notional, *share, "transfer floor")?;
@@ -205,14 +202,14 @@ impl TransferRule {
 /// ends the walk. An action that closes nothing either escalates to the next
 /// rung or defers the leg for `retry_after_ms`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Ladder {
+pub struct Ladder {
     pub rungs: Vec<Rung>,
     pub retry_after_ms: u64,
 }
 
 /// One rung: below `below`, run `action`; when it closes nothing, `idle`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Rung {
+pub struct Rung {
     pub below: Level,
     pub action: Action,
     pub idle: Idle,
@@ -220,7 +217,7 @@ pub(crate) struct Rung {
 
 /// The equity a rung is crossed below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Level {
+pub enum Level {
     /// A share of the leg's maintenance requirement.
     Maintenance(Share),
     /// The close-out requirement of a [`MarginSchedule::Fractions`] venue.
@@ -238,7 +235,7 @@ pub(crate) enum Level {
 
 impl Level {
     /// Whether a leg of `equity` against `maintenance` is below this level.
-    pub(crate) fn crossed(
+    pub fn crossed(
         self,
         margin: &MarginSchedule,
         equity: Decimal,
@@ -254,7 +251,7 @@ impl Level {
 
 /// What a rung does to the leg.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Action {
+pub enum Action {
     /// Cancel the account's resting orders on the leg's dex. Closes nothing.
     #[cfg_attr(
         not(test),
@@ -274,7 +271,7 @@ pub(crate) enum Action {
 
 /// A book close: at which price, in what slices, at what fee.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct BookClose {
+pub struct BookClose {
     pub price: ClosePrice,
     /// The slicing of a large close; `None` closes the whole position.
     pub partial: Option<Partial>,
@@ -284,7 +281,7 @@ pub(crate) struct BookClose {
 
 /// The limit a book close is sent at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClosePrice {
+pub enum ClosePrice {
     /// A market order: whatever the book gives.
     Market,
     /// An IOC at the position's zero price: a fill there keeps the leg's
@@ -303,7 +300,7 @@ pub(crate) enum ClosePrice {
 /// position goes per attempt, and after a slice the next attempts are whole
 /// for `cooldown_ms`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Partial {
+pub struct Partial {
     pub above: Decimal,
     pub share: Decimal,
     pub cooldown_ms: u64,
@@ -311,7 +308,7 @@ pub(crate) struct Partial {
 
 /// What a rung whose action closed nothing does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Idle {
+pub enum Idle {
     /// Try the next crossed rung.
     Escalate,
     /// Stop, and leave the leg alone for the ladder's `retry_after_ms`.
@@ -320,7 +317,7 @@ pub(crate) enum Idle {
 
 /// What trading costs.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FeeSchedule {
+pub struct FeeSchedule {
     pub perp: Rates,
     pub spot: Rates,
     /// How a deployer-scaled market's fee follows from its scale.
@@ -332,14 +329,14 @@ pub(crate) struct FeeSchedule {
 
 /// A taker and a maker rate (fractions of the fill's notional).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Rates {
+pub struct Rates {
     pub taker: Decimal,
     pub maker: Decimal,
 }
 
 /// The fee multiplier of a market a deployer scaled.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum DeployerScale {
+pub enum DeployerScale {
     /// Every market pays the base rates.
     #[cfg_attr(
         not(test),
@@ -357,7 +354,7 @@ pub(crate) enum DeployerScale {
 impl DeployerScale {
     /// The multiplier of a market whose deployer set `scale` (`None`: the
     /// venue's own market), in growth mode or not.
-    pub(crate) fn multiplier(&self, scale: Option<Decimal>, growth_mode: bool) -> Decimal {
+    pub fn multiplier(&self, scale: Option<Decimal>, growth_mode: bool) -> Decimal {
         match (self, scale) {
             (DeployerScale::Flat, _) | (DeployerScale::Scaled { .. }, None) => Decimal::ONE,
             (DeployerScale::Scaled { growth }, Some(scale)) => {

@@ -1,7 +1,8 @@
-//! Hyperliquid's rules: the instance of the engine's schedules
-//! (`sim::rules`) this adapter runs. Every figure is the venue's documented
-//! or measured value; the engine reads them from [`rules`] and names none.
-use crate::sim::rules::{
+//! Hyperliquid's rules: the instance of the market core's schedules
+//! (`diorama_market::rules`) this adapter runs. Every figure is the venue's
+//! documented or measured value; the engine reads them from [`rules`] and
+//! names none.
+use diorama_market::rules::{
     Action, BookClose, ClosePrice, DeployerScale, FeeSchedule, Idle, Ladder, Level, MarginSchedule,
     Partial, Rates, Rules, Rung, Share, TransferRule,
 };
