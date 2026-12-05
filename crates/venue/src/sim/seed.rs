@@ -4,10 +4,7 @@
 //! balances), and the patch is remembered as the control fixture so
 //! `/control/state` reads back what was set. The measured divergences fixed
 //! 2026-10-23 live here.
-use super::account::{
-    add, available_after_maintenance, refuse_unmodeled_mode, spot_balances, sub, view, Account,
-    Position, SpotEntry, COST_BASIS,
-};
+use super::account::{add, refuse_unmodeled_mode, sub, view, Account, Position, SpotEntry, COST_BASIS};
 use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
 use crate::feed::MarketFeed;
@@ -349,20 +346,24 @@ pub(crate) fn control_view(
     let mirror = f.margin_summary.clone();
     Ok(AccountSeed {
         user_abstraction: f.user_abstraction.or(Some(account.mode)),
-        margin_summary: f.margin_summary.or(Some(v.margin_summary)),
+        margin_summary: f
+            .margin_summary
+            .or(Some(crate::render::margin_summary(&v.margin_summary))),
         cross_margin_summary: f
             .cross_margin_summary
             .or(mirror)
-            .or(Some(v.cross_margin_summary)),
+            .or(Some(crate::render::margin_summary(&v.cross_margin_summary))),
         cross_maintenance_margin_used: f
             .cross_maintenance_margin_used
             .or(Some(v.cross_maintenance_margin_used)),
         withdrawable: f.withdrawable.or(Some(v.withdrawable)),
-        asset_positions: f.asset_positions.or(Some(v.asset_positions)),
-        spot_balances: f.spot_balances.or_else(|| Some(spot_balances(account))),
+        asset_positions: f.asset_positions.or_else(|| {
+            Some(v.asset_positions.into_iter().map(crate::render::asset_position).collect())
+        }),
+        spot_balances: f.spot_balances.or_else(|| Some(crate::render::spot_balances(account))),
         token_to_available_after_maintenance: f
             .token_to_available_after_maintenance
-            .or(Some(available_after_maintenance(account, feed, rules)?)),
+            .or(Some(crate::render::available_after_maintenance(account, feed, rules)?)),
         spot_token: f.spot_token.or(Some(feed.collateral_token_of(&dex))),
         dex: f.dex,
     })
@@ -455,7 +456,7 @@ fn apply_positions(account: &mut Account, positions: &[AssetPosition], dex: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::account::{clearinghouse, COLLATERAL_TOKEN};
+    use crate::sim::account::COLLATERAL_TOKEN;
     use crate::sim::{feed_with, feed_with_meta};
     use crate::sim::meta_with;
     use crate::sim::meta_with_table;
@@ -483,7 +484,7 @@ mod tests {
                 funding_since_change: Decimal::ZERO,
             },
         );
-        let s = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1_000).unwrap();
+        let s = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1_000).unwrap();
         let p = &s.asset_positions[0].position;
         let signed = if p.szi.is_sign_negative() {
             -p.position_value
@@ -549,7 +550,7 @@ mod tests {
             Decimal::from(100) + Decimal::new(105, 2) * Decimal::from(10)
         );
         let feed = feed_with_meta(&[("BTC", "10.0", "10.0")], meta_with("BTC", 20));
-        let s = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
+        let s = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
         assert_eq!(s.margin_summary.total_raw_usd, Decimal::from(100));
     }
 

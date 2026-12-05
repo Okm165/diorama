@@ -610,8 +610,8 @@ async fn spot_state(state: &ApiState, _body: Bytes, user: Address) -> Result<Res
         user,
         |account| {
             Ok(Json(crate::wire::SpotClearinghouseState {
-                balances: account::served_spot_balances(account, &state.feed)?,
-                token_to_available_after_maintenance: account::available_after_maintenance(
+                balances: crate::render::served_spot_balances(account, &state.feed)?,
+                token_to_available_after_maintenance: crate::render::available_after_maintenance(
                     account,
                     &state.feed,
                     state.sim.rules(),
@@ -1379,14 +1379,14 @@ pub(crate) fn dex_clearinghouse_of(
         .filter_map(|coin| state.feed.last_ctx_at(coin))
         .min()
         .map_or(served_time, |oldest| served_time.min(oldest));
-    let served = account::clearinghouse(
+    let served = crate::render::clearinghouse(
         &account,
         &state.feed,
         state.sim.rules(),
         dex,
         observation_time,
     )?;
-    if !account::identity_holds(&served) {
+    if !crate::render::identity_holds(&served) {
         state
             .sim
             .metrics

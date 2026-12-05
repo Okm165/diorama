@@ -7,7 +7,7 @@
 //! 1.2 %, 0.8 %; docs.lighter.xyz, Liquidations & LLP); the adapter that
 //! would serve them does not exist yet — these tests pin that the engine
 //! needs no Hyperliquid value to run them.
-use super::account::{self, LeverageSetting};
+use super::account::LeverageSetting;
 use super::order::{Order, Tif};
 use super::rules::{
     Action, BookClose, ClosePrice, DeployerScale, FeeSchedule, Fractions, Idle, Ladder, Level,
@@ -175,7 +175,7 @@ fn a_flat_schedule_margins_the_served_view() {
     let venue = Venue::new();
     venue.open_long();
     let account = venue.sim.account(TRADER).unwrap().unwrap();
-    let served = account::clearinghouse(&account, &venue.feed, venue.sim.rules(), "", 1).unwrap();
+    let served = crate::render::clearinghouse(&account, &venue.feed, venue.sim.rules(), "", 1).unwrap();
     assert_eq!(
         served.cross_maintenance_margin_used,
         dec("12.000"),

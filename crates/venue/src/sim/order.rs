@@ -3075,9 +3075,9 @@ mod tests {
         assert_eq!(p.entry_px, "101".parse().unwrap());
         // The identity the consumer gates on stays exact.
         let served =
-            crate::sim::account::clearinghouse(&account, &feed, &crate::sim::hl(), "", 0).unwrap();
+            crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 0).unwrap();
         assert!(
-            crate::sim::account::identity_holds(&served),
+            crate::render::identity_holds(&served),
             "the identity stays exact"
         );
     }
@@ -3802,7 +3802,7 @@ mod tests {
         assert_eq!(view.margin_summary.account_value, Decimal::ZERO);
         assert_eq!(view.margin_summary.total_raw_usd, Decimal::ZERO);
         assert_eq!(
-            super::super::account::available_after_maintenance(&flat, &feed, &crate::sim::hl())
+            crate::render::available_after_maintenance(&flat, &feed, &crate::sim::hl())
                 .unwrap(),
             vec![(0, spot)],
             "a flat unified account may send its whole spot balance"

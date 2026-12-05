@@ -485,52 +485,9 @@ pub(crate) struct Leverage {
     pub raw_usd: Option<Decimal>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
-pub(crate) enum LeverageType {
-    Cross,
-    Isolated,
-}
-
-impl LeverageType {
-    /// The wire's `isCross` flag, converted once at the boundary.
-    pub(crate) fn of(is_cross: bool) -> Self {
-        if is_cross {
-            LeverageType::Cross
-        } else {
-            LeverageType::Isolated
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for LeverageType {
-    /// Reads both spellings: the wire's own lowercase names and the pre-enum
-    /// state files' `isCross` boolean (true = cross). A persisted state
-    /// outlives a code change; the deserializer migrates it.
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Flag(bool),
-            Named(String),
-        }
-        match Wire::deserialize(deserializer)? {
-            Wire::Flag(true) => Ok(LeverageType::Cross),
-            Wire::Flag(false) => Ok(LeverageType::Isolated),
-            Wire::Named(name) => match name.as_str() {
-                "cross" => Ok(LeverageType::Cross),
-                "isolated" => Ok(LeverageType::Isolated),
-                other => Err(serde::de::Error::custom(format!(
-                    "unknown margin mode {other:?}"
-                ))),
-            },
-        }
-    }
-}
+/// A position's margin mode is the market core's (`"cross"` /
+/// `"isolated"` on the wire, the pre-enum `isCross` boolean read).
+pub(crate) use diorama_market::mode::MarginMode as LeverageType;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1039,22 +996,9 @@ pub(crate) struct SpotPair {
 
 /// `userAbstraction`: the account mode enum (the consumer refuses
 /// `portfolioMargin`/`dexAbstraction`; unknown users serve `default`).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub(crate) enum UserAbstraction {
-    #[default]
-    #[serde(rename = "default")]
-    Default,
-    #[serde(rename = "disabled")]
-    Disabled,
-    #[serde(rename = "unifiedAccount")]
-    UnifiedAccount,
-    #[serde(rename = "portfolioMargin")]
-    PortfolioMargin,
-    #[serde(rename = "dexAbstraction")]
-    DexAbstraction,
-}
+/// An account's mode is the market core's (the wire's `userAbstraction`
+/// names).
+pub(crate) use diorama_market::mode::AccountMode as UserAbstraction;
 
 #[cfg(test)]
 mod tests {

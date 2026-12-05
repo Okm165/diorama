@@ -1606,7 +1606,7 @@ mod tests {
         assert_eq!(v.cross_margin_summary.account_value, Decimal::from(50));
         assert_eq!(v.cross_margin_summary.total_raw_usd, Decimal::from(-50));
         let state =
-            crate::sim::account::clearinghouse(&acc, &feed, &crate::sim::hl(), "", 0).unwrap();
-        assert!(crate::sim::account::identity_holds(&state));
+            crate::render::clearinghouse(&acc, &feed, &crate::sim::hl(), "", 0).unwrap();
+        assert!(crate::render::identity_holds(&state));
     }
 }

@@ -175,7 +175,7 @@ impl Rig {
 
     fn served(&self, who: Address, dex: &str) -> ClearinghouseState {
         let account = self.sim.account(who).unwrap().unwrap();
-        account::clearinghouse(&account, &self.feed, &crate::sim::hl(), dex, 1).unwrap()
+        crate::render::clearinghouse(&account, &self.feed, &crate::sim::hl(), dex, 1).unwrap()
     }
 
     /// The served `liquidationPx` of a coin's position.
@@ -818,7 +818,7 @@ fn every_clearinghouse_surface_carries_the_same_liquidation_px() {
     let account = rig.sim.account(a).unwrap().unwrap();
     for dex in ["", "xyz"] {
         let direct =
-            account::clearinghouse(&account, &rig.feed, &crate::sim::hl(), dex, 1).unwrap();
+            crate::render::clearinghouse(&account, &rig.feed, &crate::sim::hl(), dex, 1).unwrap();
         let wire = serde_json::to_value(&direct).unwrap();
         for row in wire["assetPositions"].as_array().unwrap() {
             let position = &row["position"];

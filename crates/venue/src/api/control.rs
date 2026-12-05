@@ -888,7 +888,7 @@ impl StateResponse {
         })?;
         Ok(Self {
             clearinghouse,
-            balances: crate::sim::account::spot_balances(&account),
+            balances: crate::render::spot_balances(&account),
             abstraction: super::info::abstraction_of(&account),
         })
     }

@@ -1194,7 +1194,7 @@ fn a_unified_position_margin_is_served_as_spot_hold() {
     let acct = account(&sim, ME);
     let margin = acct.positions["ETH"].margin_used;
     assert!(margin > Decimal::ZERO);
-    let served = super::account::served_spot_balances(&acct, &feed).unwrap();
+    let served = crate::render::served_spot_balances(&acct, &feed).unwrap();
     let usdc = served.iter().find(|b| b.token == 0).unwrap();
     assert_eq!(
         usdc.hold, margin,
@@ -1202,7 +1202,7 @@ fn a_unified_position_margin_is_served_as_spot_hold() {
     );
     assert_eq!(usdc.total, acct.spot[&0].total);
     assert_eq!(
-        super::account::spot_balances(&acct)
+        crate::render::spot_balances(&acct)
             .iter()
             .find(|b| b.token == 0)
             .unwrap()
@@ -1307,7 +1307,7 @@ fn a_standard_account_serves_no_margin_hold() {
     standard.order(&feed, YOU, &buy("ETH", "1")).unwrap();
     spot(&standard, YOU, USDC, "5");
     let acct = account(&standard, YOU);
-    let served = super::account::served_spot_balances(&acct, &feed).unwrap();
+    let served = crate::render::served_spot_balances(&acct, &feed).unwrap();
     assert_eq!(
         served.iter().find(|b| b.token == 0).unwrap().hold,
         Decimal::ZERO

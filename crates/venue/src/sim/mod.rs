@@ -1345,7 +1345,7 @@ mod tests {
 
     /// The default dex's served state under Hyperliquid's rules.
     fn served_default(account: &Account, feed: &MarketFeed) -> crate::wire::ClearinghouseState {
-        super::account::clearinghouse(account, feed, &hl(), "", 1).unwrap()
+        crate::render::clearinghouse(account, feed, &hl(), "", 1).unwrap()
     }
 
     /// A unified account's **sim-level** class transfer applies: this function is

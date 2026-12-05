@@ -21,10 +21,8 @@ use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
 use crate::feed::Prices;
 use diorama_market::market::Market;
-use crate::wire::{
-    decimal_nano, AssetPosition, ClearinghouseState, CumFunding, Leverage, LeverageType,
-    MarginSummary, Position as WirePosition, PositionKind, SpotBalance, UserAbstraction,
-};
+use crate::wire::{LeverageType, UserAbstraction};
+use diorama_market::view::{FundingTotals, PositionView, Summary};
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
 use diorama_market::scope::Scope;
@@ -770,7 +768,7 @@ pub(crate) fn settle_spot_maker(
 
 /// The computed account figures, one pass over the positions.
 pub(crate) struct AccountView {
-    pub margin_summary: MarginSummary,
+    pub margin_summary: Summary,
     /// The perp wallet's own cash-and-pnl figure, **without** the unified
     /// summary's carried spot hold. The order lane and the waterfall read this
     /// (the figure they have always used); the served `margin_summary` is the
@@ -781,10 +779,10 @@ pub(crate) struct AccountView {
     /// The waterfall's cross equity reads this; the spot side supplies the
     /// held collateral there ([`unified_equity`]).
     pub(crate) perp_cross_value: Decimal,
-    pub cross_margin_summary: MarginSummary,
+    pub cross_margin_summary: Summary,
     pub cross_maintenance_margin_used: Decimal,
     pub withdrawable: Decimal,
-    pub asset_positions: Vec<AssetPosition>,
+    pub asset_positions: Vec<PositionView>,
     /// Per-position facts for the liquidation check (not served): the same
     /// pass that builds the served rows, so the check reuses their marks and
     /// maintenance instead of recomputing them. A missing entry means exactly
@@ -886,7 +884,7 @@ fn position_row(
     p: &Position,
     facts: &PositionFacts,
     margining: Margining<'_>,
-) -> Result<AssetPosition> {
+) -> Result<PositionView> {
     let u_pnl = p.unrealized_pnl(facts.mark)?;
     // A position with no margin reads ROE 0 (the ratio's absent-denominator
     // fallback; `ratio_or` is where a raw `/` is allowed).
@@ -898,51 +896,40 @@ fn position_row(
         LeverageType::Isolated => isolated_liquidation_px(coin, p, facts, margining)?,
         LeverageType::Cross => None,
     };
-    Ok(AssetPosition {
-        kind: PositionKind::OneWay,
-        position: WirePosition {
-            coin: coin.to_string(),
-            entry_px: Some(p.entry_px),
-            leverage: Leverage {
-                kind: p.leverage,
-                value: p.leverage_value,
-                // The isolated carve-out only: the venue omits it on a cross
-                // position.
-                // `marginUsed` less the position's signed value: a short's raw
-                // balance is positive (it holds the proceeds), measured live.
-                raw_usd: (p.leverage == LeverageType::Isolated).then(|| {
-                    let signed = match p.direction() {
-                        Direction::Long => facts.value,
-                        Direction::Short => -facts.value,
-                    };
-                    p.margin_used + u_pnl - signed
-                }),
-            },
-            liquidation_px,
-            margin_used: match p.leverage {
-                LeverageType::Cross => p.margin_used,
-                LeverageType::Isolated => p.margin_used + u_pnl,
-            },
-            // The live bound for a tracked coin; for a coin the meta does not
-            // carry (a seeded position outside the markets) the position's own
-            // leverage — a value we know, never a fabricated bound.
-            max_leverage: margining
-                .max_leverage_at(coin, facts.value)
-                .unwrap_or(p.leverage_value),
-            position_value: facts.value,
-            return_on_equity: roe,
-            szi: p.szi,
-            unrealized_pnl: u_pnl,
-            // The venue's wire field is a **cost** accumulator (positive =
-            // paid); the sim's internal figure is the balance delta (positive
-            // = received). The two must not be conflated: the equity is
-            // correct either way, but a consumer that reads `cumFunding` as a
-            // cost would invert every funding attribution.
-            cum_funding: CumFunding {
-                all_time: -p.funding_all_time,
-                since_open: -p.funding_since_open,
-                since_change: -p.funding_since_change,
-            },
+    Ok(PositionView {
+        coin: coin.to_string(),
+        szi: p.szi,
+        entry_px: p.entry_px,
+        mode: p.leverage,
+        leverage: p.leverage_value,
+        // The isolated carve-out only: none on a cross position. `marginUsed`
+        // less the position's signed value: a short's raw balance is positive
+        // (it holds the proceeds), measured live.
+        raw_usd: (p.leverage == LeverageType::Isolated).then(|| {
+            let signed = match p.direction() {
+                Direction::Long => facts.value,
+                Direction::Short => -facts.value,
+            };
+            p.margin_used + u_pnl - signed
+        }),
+        liquidation_px,
+        margin_used: match p.leverage {
+            LeverageType::Cross => p.margin_used,
+            LeverageType::Isolated => p.margin_used + u_pnl,
+        },
+        // The live bound for a tracked coin; for a coin the meta does not
+        // carry (a seeded position outside the markets) the position's own
+        // leverage — a value we know, never a fabricated bound.
+        max_leverage: margining
+            .max_leverage_at(coin, facts.value)
+            .unwrap_or(p.leverage_value),
+        position_value: facts.value,
+        return_on_equity: roe,
+        unrealized_pnl: u_pnl,
+        funding: FundingTotals {
+            all_time: p.funding_all_time,
+            since_open: p.funding_since_open,
+            since_change: p.funding_since_change,
         },
     })
 }
@@ -956,7 +943,7 @@ fn assemble(
     account: &Account,
     dex: &str,
     totals: &PositionTotals,
-    rows: Vec<AssetPosition>,
+    rows: Vec<PositionView>,
     facts: BTreeMap<String, PositionFacts>,
     held_on_spot: Decimal,
     transfer: &TransferRule,
@@ -1014,7 +1001,7 @@ fn assemble(
     let served_cash = add(cash, carry, "served spot hold")?;
     let total_raw = served_cash - totals.cost_basis;
     let account_value = total_raw + totals.signed_value;
-    let margin_summary = MarginSummary {
+    let margin_summary = Summary {
         account_value,
         total_ntl_pos: totals.notional,
         total_raw_usd: total_raw,
@@ -1033,7 +1020,7 @@ fn assemble(
     // cross leg at its own cash). Served-only, like the total's add:
     // `perp_cross_value` keeps the waterfall and `withdrawable` on the
     // ledger's figure (the spot side already counts the held margin there).
-    let cross_margin_summary = MarginSummary {
+    let cross_margin_summary = Summary {
         account_value: add(cross_account_value, carry, "served cross hold")?,
         total_ntl_pos: totals.cross_notional,
         total_raw_usd: add(cross_raw, carry, "served cross hold")?,
@@ -1142,17 +1129,17 @@ fn fill_cross_liquidation_px(
     if !v
         .asset_positions
         .iter()
-        .any(|row| row.position.leverage.kind == LeverageType::Cross)
+        .any(|row| row.mode == LeverageType::Cross)
     {
         return Ok(());
     }
     let equity = unified_equity(account, feed, dex, v)?;
     let cross_maintenance = v.cross_maintenance_margin_used;
     for row in &mut v.asset_positions {
-        if row.position.leverage.kind != LeverageType::Cross {
+        if row.mode != LeverageType::Cross {
             continue;
         }
-        let coin = row.position.coin.as_str();
+        let coin = row.coin.as_str();
         let (Some(p), Some(facts)) = (account.positions.get(coin), v.facts.get(coin)) else {
             continue;
         };
@@ -1162,7 +1149,7 @@ fn fill_cross_liquidation_px(
             facts.maintenance,
             "other cross maintenance",
         )?;
-        row.position.liquidation_px = solve_liquidation_px(&LiquidationLeg {
+        row.liquidation_px = solve_liquidation_px(&LiquidationLeg {
             tiers: &tiers,
             equity,
             other_maintenance: other,
@@ -1174,69 +1161,7 @@ fn fill_cross_liquidation_px(
     Ok(())
 }
 
-/// The served `clearinghouseState` of one dex (fresh `time` from the caller's
-/// wall clock).
-pub(crate) fn clearinghouse(
-    account: &Account,
-    feed: &dyn Market,
-    rules: &Rules,
-    dex: &str,
-    time_ms: u64,
-) -> Result<ClearinghouseState> {
-    let v = view(account, feed, rules, dex)?;
-    // The account's figures are a simulation when either a mark behind them is
-    // scenario-owned **or** the account's balances were written by the control
-    // plane. The old derivation read only the marks, so a balance patch on a
-    // flat account (5195) and a cash debit on a live one (4a) were served as
-    // ordinary market observations. A mode-only setup patch is not a balance
-    // write and keeps market provenance.
-    let control_owned = account
-        .control
-        .as_ref()
-        .is_some_and(super::seed::AccountSeed::changes_account_state)
-        || account
-            .positions
-            .keys()
-            .any(|coin| scope_of(coin) == dex && feed.market_is_owned(coin, crate::now_ms()));
-    Ok(ClearinghouseState {
-        margin_summary: v.margin_summary,
-        cross_margin_summary: v.cross_margin_summary,
-        cross_maintenance_margin_used: v.cross_maintenance_margin_used,
-        withdrawable: v.withdrawable,
-        asset_positions: v.asset_positions,
-        time: time_ms,
-        control_owned,
-    })
-}
 
-/// The client's own gate, re-checked at the boundary: the served identity
-/// `|accountValue − (totalRawUsd + Σ sign(szi)·positionValue)| ≤ 1e-6`. The
-/// construction makes it hold by definition — the counter exists so a
-/// regression in the construction is *visible* instead of silently failing
-/// The identity gate (the invariant counter).
-pub(crate) fn identity_holds(state: &ClearinghouseState) -> bool {
-    let mut signed = Decimal::ZERO;
-    for asset in &state.asset_positions {
-        let value = if asset.position.szi.is_sign_negative() {
-            -asset.position.position_value
-        } else {
-            asset.position.position_value
-        };
-        match signed.checked_add(value) {
-            Some(sum) => signed = sum,
-            None => return false,
-        }
-    }
-    let Some(expected) = state.margin_summary.total_raw_usd.checked_add(signed) else {
-        return false;
-    };
-    state
-        .margin_summary
-        .account_value
-        .checked_sub(expected)
-        .map(|diff| diff.abs() <= Decimal::new(1, 6))
-        .unwrap_or(false)
-}
 
 /// The spot `hold` the venue serves for `token`: what a resting spot order
 /// holds, plus (unified) the margin the account's positions hold on every dex
@@ -1258,38 +1183,7 @@ pub(crate) fn served_hold(
     )
 }
 
-/// The spot balances as `/info` and the websocket serve them: each row's `hold`
-/// is [`served_hold`]. The control plane and the seed read [`spot_balances`],
-/// the stored state.
-pub(crate) fn served_spot_balances(
-    account: &Account,
-    feed: &dyn Market,
-) -> Result<Vec<SpotBalance>> {
-    let mut rows = spot_balances(account);
-    for row in &mut rows {
-        if let Some(entry) = account.spot.get(&row.token) {
-            row.hold = served_hold(account, feed, entry, row.token)?;
-        }
-    }
-    Ok(rows)
-}
 
-/// The stored spot balances (USDC token 0 sorts first, like the venue's).
-pub(crate) fn spot_balances(account: &Account) -> Vec<SpotBalance> {
-    let mut rows: Vec<SpotBalance> = account
-        .spot
-        .iter()
-        .map(|(token, e)| SpotBalance {
-            coin: e.coin.clone(),
-            token: *token,
-            hold: e.hold,
-            total: e.total,
-            entry_ntl: e.entry_ntl,
-        })
-        .collect();
-    rows.sort_by_key(|b| b.token);
-    rows
-}
 
 /// Refuse the abstraction modes the sim cannot serve. Portfolio margin's
 /// cross-asset portfolio (docs: "single portfolio unifying all eligible
@@ -1316,35 +1210,12 @@ pub(crate) fn refuse_unmodeled_mode(mode: UserAbstraction) -> Result<()> {
 /// default, `collateral_token = 0`).
 pub(crate) const COLLATERAL_TOKEN: u32 = 0;
 
-/// The unified account's `tokenToAvailableAfterMaintenance`: the collateral
-/// token's balance minus the perp maintenance — the identity the consumer
-/// reconciles (`available + maintenance == the token's balance`, its hard
-/// gate, measured live against the venue). Standard accounts serve none: their
-/// spot side is not read for equity.
-///
-/// Every collateral token the account holds in spot is reported (the default
-/// dex's USDC and any builder dex's own token), net of the maintenance of
-/// every dex that margins against that token.
-///
-/// **Each term enters as the wire carries it** ([`decimal_nano::served`]). The
-/// venue's figure closes over its own served numbers to the digit, and a
-/// consumer checks it against exactly those: a figure summed from the exact
-/// terms differs from the sum of the served ones by the digits the wire drops,
-/// which on an account whose balance is dust — or zero, under a perp deficit —
-/// is the whole tolerance.
-pub(crate) fn available_after_maintenance(
-    account: &Account,
-    feed: &dyn Market,
-    rules: &Rules,
-) -> Result<Vec<(u32, Decimal)>> {
-    pool_after_maintenance(account, feed, rules, decimal_nano::served)
-}
 
 /// The pool behind [`available_after_maintenance`], each term passed through
 /// `term`: the wire's rounding for the served figure, the identity for the
 /// bound the venue itself moves money against ([`spot_bridge_bound`]), which
 /// must not gain what a rounding adds.
-fn pool_after_maintenance(
+pub(crate) fn pool_after_maintenance(
     account: &Account,
     feed: &dyn Market,
     rules: &Rules,
@@ -1398,9 +1269,9 @@ fn pool_after_maintenance(
         let isolated = v
             .asset_positions
             .iter()
-            .filter(|row| row.position.leverage.kind == LeverageType::Isolated)
+            .filter(|row| row.mode == LeverageType::Isolated)
             .try_fold(Decimal::ZERO, |acc, row| {
-                add(acc, term(row.position.margin_used), ISOLATED_MARGIN)
+                add(acc, term(row.margin_used), ISOLATED_MARGIN)
             })?;
         let requirement = add(
             term(v.cross_maintenance_margin_used),
@@ -2198,6 +2069,7 @@ pub(crate) type Accounts = BTreeMap<AccountId, Account>;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::wire::decimal_nano;
     use crate::feed::MarketFeed;
     use crate::sim::{feed_with, feed_with_meta, meta_with, meta_with_table};
 
@@ -2321,7 +2193,7 @@ pub(crate) mod tests {
         entry.total = "250".parse().unwrap();
         entry.hold = "86.5944".parse().unwrap();
         assert_eq!(
-            available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
+            crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
             vec![(COLLATERAL_TOKEN, "250".parse().unwrap())],
             "the venue does not deduct a spot order's reserve from available"
         );
@@ -2363,7 +2235,7 @@ pub(crate) mod tests {
         );
         assert_eq!(v.margin_summary.account_value, Decimal::ZERO);
         assert_eq!(
-            available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
+            crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
             vec![(COLLATERAL_TOKEN, "250".parse().unwrap())],
             "the spot collateral is served as the spot available"
         );
@@ -2410,7 +2282,7 @@ pub(crate) mod tests {
                 entry_ntl: Decimal::ZERO,
             },
         );
-        let rows = available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap();
+        let rows = crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap();
         let available = rows.iter().find(|(t, _)| *t == 0).unwrap().1;
         let v = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert!(v.cross_maintenance_margin_used > Decimal::ZERO);
@@ -2421,7 +2293,7 @@ pub(crate) mod tests {
 
         account.mode = UserAbstraction::Default;
         assert!(
-            available_after_maintenance(&account, &feed, &crate::sim::hl())
+            crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl())
                 .unwrap()
                 .is_empty()
         );
@@ -2543,7 +2415,7 @@ pub(crate) mod tests {
             // The shape before: the pool already bounds what may leave, but the
             // spot row a reader sees does not say so.
             assert_eq!(
-                available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
+                crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
                 vec![(COLLATERAL_TOKEN, pool)]
             );
             assert_ne!(account.spot[&COLLATERAL_TOKEN].total, settled);
@@ -2556,7 +2428,7 @@ pub(crate) mod tests {
             assert_eq!(v.margin_summary.account_value, Decimal::ZERO);
             assert_eq!(v.margin_summary.total_raw_usd, Decimal::ZERO);
             assert_eq!(
-                available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
+                crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
                 vec![(COLLATERAL_TOKEN, settled)],
                 "what may leave is the spot total, unchanged by the settlement"
             );
@@ -2570,8 +2442,8 @@ pub(crate) mod tests {
     /// `total` and the `tokenToAvailableAfterMaintenance` entry, as wire text.
     fn served_usdc(account: &Account, feed: &MarketFeed) -> (String, String) {
         let body = serde_json::to_value(crate::wire::SpotClearinghouseState {
-            balances: served_spot_balances(account, feed).unwrap(),
-            token_to_available_after_maintenance: available_after_maintenance(
+            balances: crate::render::served_spot_balances(account, feed).unwrap(),
+            token_to_available_after_maintenance: crate::render::available_after_maintenance(
                 account,
                 feed,
                 &crate::sim::hl(),
@@ -2697,7 +2569,7 @@ pub(crate) mod tests {
         );
         assert_eq!(served_value, "-0.15".parse().unwrap());
         assert_eq!(
-            available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
+            crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl()).unwrap(),
             vec![(COLLATERAL_TOKEN, served_value)]
         );
         assert_eq!(unified_closure(&account, &feed).residual, Decimal::ZERO);
@@ -2926,7 +2798,7 @@ pub(crate) mod tests {
                 funding_since_change: Decimal::ZERO,
             },
         );
-        let s = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
+        let s = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
         assert!(s.asset_positions.is_empty(), "flat row served");
         assert_eq!(s.margin_summary.account_value, Decimal::from(10));
     }
@@ -3042,7 +2914,7 @@ pub(crate) mod tests {
     pub(crate) fn unified_closure(account: &Account, feed: &MarketFeed) -> Closure {
         let entry = account.spot.get(&COLLATERAL_TOKEN).expect("a USDC entry");
         let hold = served_hold(account, feed, entry, COLLATERAL_TOKEN).unwrap();
-        let available = available_after_maintenance(account, feed, &crate::sim::hl())
+        let available = crate::render::available_after_maintenance(account, feed, &crate::sim::hl())
             .unwrap()
             .into_iter()
             .find(|(t, _)| *t == COLLATERAL_TOKEN)
@@ -3053,8 +2925,8 @@ pub(crate) mod tests {
         let wire = decimal_nano::served;
         let mut money = entry.total;
         for dex in account.dexs_with_activity() {
-            let s = clearinghouse(account, feed, &crate::sim::hl(), &dex, 1).unwrap();
-            assert!(identity_holds(&s), "the perp identity on dex `{dex}`");
+            let s = crate::render::clearinghouse(account, feed, &crate::sim::hl(), &dex, 1).unwrap();
+            assert!(crate::render::identity_holds(&s), "the perp identity on dex `{dex}`");
             let isolated: Decimal = s
                 .asset_positions
                 .iter()
@@ -3167,7 +3039,7 @@ pub(crate) mod tests {
             &[("", "-3.608214152")],
             vec![("HYPE", leg("-0.17", "62.711", LeverageType::Isolated, 3))],
         );
-        let s = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
+        let s = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
         let row = &s.asset_positions[0].position;
         assert_eq!(row.margin_used.round_dp(9), "3.647123333".parse().unwrap(), "the measured row");
         let c = unified_closure(&account, &feed);
@@ -3212,7 +3084,7 @@ pub(crate) mod tests {
         assert_closes("cross short", &c);
         assert_eq!(c.hold, Decimal::from(10));
         assert_eq!(c.whole, Decimal::from(105), "spot 100 + uPnL 5");
-        let maintenance = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1)
+        let maintenance = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1)
             .unwrap()
             .cross_maintenance_margin_used;
         assert_eq!(c.available, Decimal::from(105) - maintenance);

@@ -145,9 +145,9 @@ fn a_builder_dex_order_trades_against_that_dexs_balance_only() {
     );
 
     // Each dex serves its own clearinghouse.
-    let flx = super::account::clearinghouse(&account, &feed, &crate::sim::hl(), "flx", 1).unwrap();
+    let flx = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "flx", 1).unwrap();
     assert_eq!(flx.asset_positions.len(), 1);
-    let default = super::account::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
+    let default = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
     assert!(default.asset_positions.is_empty());
     assert_eq!(default.margin_summary.account_value, Decimal::ZERO);
 }

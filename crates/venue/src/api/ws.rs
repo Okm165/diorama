@@ -1337,8 +1337,8 @@ fn web_data3(state: &ApiState, user: Address) -> crate::error::Result<WebData3Da
 fn spot_state_of(state: &ApiState, user: Address) -> crate::error::Result<SpotClearinghouseState> {
     Ok(match state.sim.account(user)? {
         Some(account) => SpotClearinghouseState {
-            balances: crate::sim::account::served_spot_balances(&account, &state.feed)?,
-            token_to_available_after_maintenance: crate::sim::account::available_after_maintenance(
+            balances: crate::render::served_spot_balances(&account, &state.feed)?,
+            token_to_available_after_maintenance: crate::render::available_after_maintenance(
                 &account,
                 &state.feed,
                 state.sim.rules(),

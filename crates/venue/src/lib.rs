@@ -47,6 +47,7 @@ mod instruments;
 mod metrics;
 mod print_sync;
 mod profile;
+mod render;
 mod reset;
 mod selftest;
 mod service;

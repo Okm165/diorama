@@ -19,9 +19,12 @@
 //!   scenario's owned values on top;
 //! - [`market`]: a venue's market as the engine reads it (its plane and its
 //!   listing), implemented by each venue's adapter;
+//! - [`mode`]: how a position and an account are margined;
 //! - [`hold`]: a held price's provenance in the price plane;
 //! - [`id`]: an account's identity, whatever key its venue uses;
-//! - [`scope`]: a collateral scope (one clearinghouse of an account).
+//! - [`scope`]: a collateral scope (one clearinghouse of an account);
+//! - [`view`]: an account's figures, venue-neutral, for each venue's wire
+//!   to render.
 //!
 //! Nothing here does IO, reads a clock or names a venue: time is handed in,
 //! and each venue's adapter (`diorama-venue` for Hyperliquid) supplies its
@@ -35,11 +38,13 @@ pub mod id;
 pub mod instrument;
 pub mod margin;
 pub mod market;
+pub mod mode;
 pub mod money;
 pub mod plane;
 pub mod rules;
 pub mod scope;
 pub mod side;
+pub mod view;
 
 pub use error::{Error, Result};
 
