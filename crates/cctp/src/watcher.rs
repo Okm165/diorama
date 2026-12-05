@@ -18,10 +18,9 @@
 //! decoded, so a burn delivered by both lanes is processed once. Each log is
 //! decoded into a [`MessageRecord`], the attester fields are patched (`nonce =
 //! keccak256(burn-tx ‖ log-index)`, `finalityThresholdExecuted = 2000`,
-//! `feeExecuted = min(maxFee, amount)`, `expirationBlock = configured`, §15.3),
-//! and every record whose emulated PENDING window has elapsed is signed. The
-//! fee is the sender's cap, matching DALOC's `amount - maxFee` pricing; a zero
-//! fee stranded the difference at the destination ProofExecutor.
+//! `feeExecuted` = the lane's fee schedule at that threshold, at most
+//! `maxFee`, `expirationBlock = configured`, §15.3), and every record whose
+//! emulated PENDING window has elapsed is signed.
 //!
 //! **Restart backfill**: the first HTTP scan of every run starts at
 //! `start_block` — a burn awaiting attestation across a restart is re-read
@@ -89,6 +88,10 @@ pub struct Watcher {
     /// value would be meaningless on a real-height chain (the scratch chains
     /// sit at ~49M — measured).
     pub expiration_blocks: u64,
+    /// The lane's fee schedule (`service::Lane::fee_table`; empty: none),
+    /// the one Iris serves: `feeExecuted` is its fee at the executed
+    /// threshold.
+    pub(crate) fees: Vec<crate::iris::FeeEntry>,
     /// The last fork base the below-pin warning named (0 = none yet): the
     /// scan runs every tick, but the clamp is a fact about the config, not
     /// per-pass news.
@@ -461,15 +464,14 @@ impl Watcher {
     fn record_of(&self, sent: MessageSent, parsed: &Message, expiration: U256) -> MessageRecord {
         let burn_tx = sent.burn_tx;
         let nonce = burn_nonce(burn_tx, sent.log_index);
-        // **The mock must charge the sender's cap, not zero.** DALOC's CCTP
-        // circuit prices the delivered amount as `amount - maxFee` (the
-        // worst-case Circle Fast fee). Serving `feeExecuted = 0` left the
-        // difference at the destination ProofExecutor: 5.97229 USDC stranded
-        // across the mirror's cross-chain creations. Charging `maxFee` (bounded
-        // by the amount) makes the delivered amount equal the circuit's
-        // expectation; a real Circle fee at or below the cap would leave at
-        // most the cap's headroom, which is the value the sender authorized.
-        let fee_executed = parsed.body.max_fee.min(parsed.body.amount);
+        // Circle charges its schedule's fee for the threshold it executes, at
+        // most the sender's cap, and the mint leaves the rest to the recipient.
+        let fee_executed = crate::transfer::fee_executed(
+            &self.fees,
+            FINALITY_THRESHOLD_FINALIZED,
+            parsed.body.amount,
+            parsed.body.max_fee,
+        );
         let served = parsed.with_attester_fields(
             nonce,
             FINALITY_THRESHOLD_FINALIZED,
@@ -958,20 +960,14 @@ mod tests {
         );
     }
 
-    /// **The mock charges the sender's cap, not zero.** DALOC prices the
-    /// delivered amount as `amount - maxFee`; a zero `feeExecuted` left the
-    /// difference at the destination ProofExecutor (measured 5.97229 USDC).
-    #[test]
-    fn the_attester_charges_the_senders_max_fee() {
-        let dir = std::env::temp_dir().join(format!("diorama-cctp-fee-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let w = watcher(&dir, Domain(0), Duration::ZERO);
-        // The shared sample carries no cap; this circuit's senders always do
-        // (`validate_max_fee` refuses a zero-cap fast burn). Build the log
-        // from a capped message.
-        let max_fee = U256::from(1_000_000u64);
+    /// The served `feeExecuted` of a burn of `amount` capped at `max_fee`,
+    /// watched on a lane whose fee table is `fees`.
+    fn served_fee(dir: &std::path::Path, fees: Vec<crate::iris::FeeEntry>, (amount, max_fee): (u64, u64)) -> U256 {
+        let mut w = watcher(dir, Domain(0), Duration::ZERO);
+        w.fees = fees;
         let mut message = Message::decode(&sample_raw_message()).unwrap();
-        message.body.max_fee = max_fee;
+        message.body.amount = U256::from(amount);
+        message.body.max_fee = U256::from(max_fee);
         let event = IMessageTransmitterV2::MessageSent {
             message: message.encode(),
         };
@@ -991,8 +987,28 @@ mod tests {
         let sent = decode_message_sent(&log).unwrap();
         let parsed = Message::decode(&sent.raw_message).unwrap();
         let record = w.record_of(sent, &parsed, U256::from(100u64));
-        let served = Message::decode(&record.message).unwrap();
-        assert_eq!(served.body.fee_executed, max_fee);
+        Message::decode(&record.message).unwrap().body.fee_executed
+    }
+
+    /// The attester charges Circle's schedule for the threshold it executes
+    /// (2000, finalized), in basis points of the amount and at most the
+    /// sender's `maxFee`, never the cap itself: on the measured 0→19 lane a
+    /// finalized message is free whatever its cap.
+    #[test]
+    fn the_attester_charges_the_schedules_fee_at_most_the_cap() {
+        let dir = std::env::temp_dir().join(format!("diorama-cctp-fee-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let measured = Vec::from(crate::transfer::measured_fees(0, 19).unwrap());
+        assert_eq!(served_fee(&dir, measured, (1_000_000_000, 1_000_000)), U256::ZERO);
+        let entry = |finality_threshold, minimum_fee| crate::iris::FeeEntry {
+            finality_threshold,
+            minimum_fee,
+        };
+        let three_bps = vec![entry(1000, 9), entry(2000, 3)];
+        assert_eq!(served_fee(&dir, three_bps.clone(), (1_000_000_000, 1_000_000)), U256::from(300_000u64));
+        assert_eq!(served_fee(&dir, three_bps.clone(), (1_000_000_000, 1_000)), U256::from(1_000u64), "the cap");
+        assert_eq!(served_fee(&dir, three_bps, (3_333, 1_000)), U256::ZERO, "rounded down");
+        assert_eq!(served_fee(&dir, Vec::new(), (1_000_000_000, 1_000_000)), U256::ZERO, "no table, no fee");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1024,6 +1040,7 @@ mod tests {
             chunk_blocks: 2000,
             finality_delay,
             expiration_blocks: 0,
+            fees: Vec::new(),
             clamp_warned: std::sync::atomic::AtomicU64::new(0),
             metrics: Arc::new(CctpMetrics::default()),
         }

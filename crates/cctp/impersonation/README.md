@@ -40,10 +40,13 @@ surface:
 | `receiveMessage(message, attestation)` | verifies the attester over `keccak256(message)`, then the `destinationCaller` guard (a named caller is the only consumer, zero = anyone), guards the nonce, pays out `amount - feeExecuted` |
 | `attesterManager()` / `enableAttester` / `setSignatureThreshold` | the setters a relay installs through (by impersonation) |
 
-Two mirror-specific facts are deliberate and documented in the contract: the
-fee taken is the caller's `maxFee` (the conservative bound; delivery credits
-`amount - maxFee`), and delivery pays out tokens the contract already holds
-(the burn deposits of the opposite lane) rather than minting new supply.
+Two mirror-specific facts are deliberate and documented in the contract: a
+burn's message is emitted with `feeExecuted` = the caller's `maxFee`, which
+the attester then replaces with Circle's schedule fee at the executed
+threshold, at most `maxFee` (`crates/cctp/src/watcher.rs`), so delivery
+credits `amount - feeExecuted` as production does; and delivery pays out
+tokens the contract already holds (the burn deposits of the opposite lane)
+rather than minting new supply.
 
 ## Install (fallback only)
 

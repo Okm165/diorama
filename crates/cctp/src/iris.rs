@@ -1,16 +1,16 @@
 //! The Iris-compatible API (8095, §15.4): the local substitution for Circle's
-//! attestation service, serving the **measured live shapes** so
-//! the consumer relay consumes it unchanged.
+//! attestation service, serving Circle's own shapes (its API reference,
+//! `GET /v2/messages`) so a client of the real service reads it unchanged.
 //!
 //! Served paths:
 //!
-//! - `GET /v2/messages/{sourceDomain}?transactionHash=0x…` — the only path
-//!   the consumer reads. Unknown tx → **404**
-//!   `{"error":"Message not found for provided parameters"}` (their client
-//!   treats 404 as "keep polling"); otherwise
-//!   `{"messages":[{"message":"0x…","attestation":"0x…"|null}]}` — `null`
-//!   while the emulated PENDING window is open (§15.4's local-Iris shape;
-//!   the consumer also tolerates `PENDING`/empty).
+//! - `GET /v2/messages/{sourceDomain}?transactionHash=0x…`. Unknown tx →
+//!   **404** `{"error":"Message not found for provided parameters"}` (Circle:
+//!   "Don't treat 404 as a failure"); otherwise one entry per burn,
+//!   `{"message":"0x…","attestation":"0x…","status":"complete"}` once signed
+//!   and `{"message":"0x","attestation":"PENDING","status":"pending_confirmations"}`
+//!   while the emulated PENDING window is open, each with the mirror's
+//!   `burnLogIndex`.
 //! - `GET /v2/publicKeys` — `{"publicKeys":[{"publicKey":"0x04…","cctpVersion":2}]}`
 //!   with the devnet attester's 66-byte uncompressed key.
 //! - `GET /v2/burn/USDC/fees/{source}/{destination}` — the lane's configured
@@ -26,7 +26,6 @@ use crate::attester::Attester;
 use crate::chains::{Domain, FINALITY_THRESHOLD_FINALIZED};
 use crate::error::{Error, Result};
 use crate::store::{MessageRecord, RelayState, Store};
-use crate::transfer::measured_fees;
 use alloy_primitives::{B256, U256};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
@@ -126,11 +125,18 @@ pub(crate) struct MessagesResponse {
     pub messages: Vec<MessageEntry>,
 }
 
+/// The attestation Circle serves for a message it has not signed yet.
+pub(crate) const PENDING: &str = "PENDING";
+
 #[derive(Debug, Serialize)]
 pub(crate) struct MessageEntry {
+    /// The hex message; `0x` while pending (Circle's schema: "`0x` if the
+    /// attestation is not yet available").
     pub message: String,
-    /// `null` while pending; the 65-byte hex once signed.
-    pub attestation: Option<String>,
+    /// The 65-byte hex once signed; [`PENDING`] until then.
+    pub attestation: String,
+    /// `complete` once signed; `pending_confirmations` until then.
+    pub status: &'static str,
     /// The source log's index inside its transaction. Circle's live Iris does
     /// not need it (its nonces are unique); the mirror adds it so a client can
     /// select the right message when one transaction emitted several burns.
@@ -152,8 +158,8 @@ pub(crate) struct IrisError {
 }
 
 impl IrisError {
-    /// The exact live 404 body, byte for byte: the consumer keys on
-    /// it ("keep polling").
+    /// The exact live 404 body, byte for byte: Circle's "not yet observed,
+    /// keep polling".
     pub fn not_found() -> Self {
         Self {
             status: axum::http::StatusCode::NOT_FOUND,
@@ -217,23 +223,10 @@ async fn fees(
     // A lane's own configured table wins; otherwise only a measured pair is
     // served. A configured lane with neither has no honest fee answer — the
     // route 404s rather than inventing a zero table.
-    let entries: Vec<FeeEntry> = if lane.fees.is_empty() {
-        match measured_fees(source, destination) {
-            Some(measured) => measured.into_iter().collect(),
-            None => {
-                return Err(IrisError::not_found_what(format!(
-                    "no fee data for sourceDomain {source}, destinationDomain {destination}"
-                )));
-            }
-        }
-    } else {
-        lane.fees
-            .iter()
-            .map(|fee| FeeEntry {
-                finality_threshold: fee.finality_threshold,
-                minimum_fee: fee.minimum_fee,
-            })
-            .collect()
+    let Some(entries) = lane.fee_table() else {
+        return Err(IrisError::not_found_what(format!(
+            "no fee data for sourceDomain {source}, destinationDomain {destination}"
+        )));
     };
     Ok(Json(entries))
 }
@@ -409,10 +402,20 @@ fn refresh_record(
 }
 
 fn entry(record: &MessageRecord) -> MessageEntry {
-    MessageEntry {
-        message: record.message_hex(),
-        attestation: record.attestation_hex(),
-        burn_log_index: record.burn_log_index,
+    let burn_log_index = record.burn_log_index;
+    match record.attestation_hex() {
+        Some(attestation) => MessageEntry {
+            message: record.message_hex(),
+            attestation,
+            status: "complete",
+            burn_log_index,
+        },
+        None => MessageEntry {
+            message: "0x".into(),
+            attestation: PENDING.into(),
+            status: "pending_confirmations",
+            burn_log_index,
+        },
     }
 }
 
@@ -434,6 +437,7 @@ pub(crate) fn iso8601_ms(ms: u64) -> std::result::Result<String, IrisError> {
 mod tests {
     use super::*;
     use crate::store::{MessageRecord, RelayState};
+    use crate::transfer::measured_fees;
     use crate::transfer::tests_support::sample_raw_message;
     use crate::transfer::Message;
     use alloy_primitives::{Bytes, B256};
@@ -498,10 +502,15 @@ mod tests {
         };
         let parsed: serde_json::Value = serde_json::to_value(&pending).unwrap();
         assert_eq!(
-            parsed["messages"][0]["attestation"],
-            serde_json::Value::Null
+            parsed["messages"][0],
+            serde_json::json!({
+                "message": "0x",
+                "attestation": "PENDING",
+                "status": "pending_confirmations",
+                "burnLogIndex": 0
+            }),
+            "Circle's pending entry"
         );
-        assert_eq!(parsed["messages"][0]["burnLogIndex"], 0);
         let signed = MessagesResponse {
             messages: vec![entry(&record(true))],
         };
@@ -510,6 +519,8 @@ mod tests {
             parsed["messages"][0]["attestation"],
             serde_json::Value::String(format!("0x{}", "07".repeat(65)))
         );
+        assert_eq!(parsed["messages"][0]["status"], "complete");
+        assert_eq!(parsed["messages"][0]["message"], record(true).message_hex());
 
         let allowance = AllowanceResponse {
             allowance: 42.5,
@@ -640,7 +651,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The 404 body the consumer keys on, byte for byte.
+    /// The 404 body Circle serves for an unknown transaction, byte for byte.
     #[test]
     fn not_found_is_the_live_body() {
         let error = IrisError::not_found();
@@ -665,9 +676,9 @@ mod tests {
         (state, store, dir)
     }
 
-    /// The messages handler's three answers: unknown → the exact 404 (the consumer's
-    /// "keep polling"), pending → `attestation: null`, signed → the hex; a
-    /// wrong domain is not the same lookup.
+    /// The messages handler's three answers: unknown → the exact 404 (Circle's
+    /// "keep polling"), pending → `attestation: "PENDING"`, signed → the hex;
+    /// a wrong domain is not the same lookup.
     #[tokio::test]
     async fn messages_handler_serves_404_pending_and_signed() {
         let (state, store, dir) = iris_state("messages");
@@ -691,9 +702,9 @@ mod tests {
         let served = messages(State(state.clone()), Path(Domain(0)), Query(query()))
             .await
             .unwrap();
-        assert!(
-            served.0.messages[0].attestation.is_none(),
-            "pending serves null"
+        assert_eq!(
+            served.0.messages[0].attestation, PENDING,
+            "pending serves PENDING"
         );
 
         store
@@ -707,8 +718,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            served.0.messages[0].attestation.as_deref(),
-            Some(format!("0x{}", "09".repeat(65)).as_str())
+            served.0.messages[0].attestation,
+            format!("0x{}", "09".repeat(65))
         );
 
         let err = messages(State(state), Path(Domain(19)), Query(query()))
@@ -803,8 +814,8 @@ mod tests {
         .await
         .expect("a handed-off burn is served");
         assert_eq!(served.0.messages.len(), 2);
-        assert!(
-            served.0.messages[0].attestation.is_some(),
+        assert_eq!(
+            served.0.messages[0].status, "complete",
             "the handed-off record's attestation is what its destinationCaller delivers"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -831,7 +842,7 @@ mod tests {
         let refreshed = reattest(State(state.clone()), Path(tx.to_string()))
             .await
             .unwrap();
-        let attestation = refreshed.0.messages[0].attestation.clone().unwrap();
+        let attestation = refreshed.0.messages[0].attestation.clone();
         assert_eq!(attestation.len(), 132, "0x + 65 bytes");
         let record = store.with(|s| Ok(s.messages[0].clone())).unwrap();
         assert_eq!(record.state, RelayState::Signed, "re-armed for the relayer");

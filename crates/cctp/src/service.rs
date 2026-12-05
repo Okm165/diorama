@@ -43,6 +43,22 @@ pub(crate) struct Lane {
     pub(crate) fees: Vec<diorama_config::LaneFee>,
 }
 
+impl Lane {
+    /// The lane's fee table, served at `/v2/burn/USDC/fees` and charged on
+    /// its messages: the configured one, else the measured pair's (`None`:
+    /// neither; the fee route answers 404).
+    pub(crate) fn fee_table(&self) -> Option<Vec<crate::iris::FeeEntry>> {
+        if self.fees.is_empty() {
+            return crate::transfer::measured_fees(self.source.0, self.destination.0).map(Vec::from);
+        }
+        let entry = |fee: &diorama_config::LaneFee| crate::iris::FeeEntry {
+            finality_threshold: fee.finality_threshold,
+            minimum_fee: fee.minimum_fee,
+        };
+        Some(self.fees.iter().map(entry).collect())
+    }
+}
+
 /// The bridge's CLI: `run` (the service) and `check`/`--dry-run` (topology
 /// preflight without touching a chain). One process = one bridge; the config
 /// is the instance, never a mirror's file.
@@ -337,6 +353,7 @@ impl Bridge {
                 chunk_blocks: self.section.scan_chunk_blocks,
                 finality_delay: Duration::from_secs(self.section.finality_delay_secs),
                 expiration_blocks: self.section.expiration_blocks,
+                fees: lane.fee_table().unwrap_or_default(),
                 clamp_warned: std::sync::atomic::AtomicU64::new(0),
                 metrics: self.metrics.clone(),
             };

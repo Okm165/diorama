@@ -264,6 +264,25 @@ fn word_at(raw: &[u8], at: usize) -> B256 {
     B256::from_slice(&raw[at..at + 32])
 }
 
+/// The fee Circle's schedule charges a message executed at `threshold`:
+/// the table's `minimumFee` for that threshold, in basis points of the
+/// amount (rounded down, as Circle's own quote example computes it), never
+/// more than the sender's `maxFee`; Circle deducts it at the mint and leaves
+/// the rest of the cap to the recipient. A table with no entry for the
+/// threshold charges nothing (for USDC, "Standard Transfers are free").
+pub(crate) fn fee_executed(
+    table: &[crate::iris::FeeEntry],
+    threshold: u32,
+    amount: U256,
+    max_fee: U256,
+) -> U256 {
+    let bps = table
+        .iter()
+        .find(|entry| entry.finality_threshold == threshold)
+        .map_or(0, |entry| entry.minimum_fee);
+    (amount.saturating_mul(U256::from(bps)) / U256::from(10_000u64)).min(max_fee)
+}
+
 /// The measured Iris fee table: `0→19` fast burns cost 1 unit at
 /// threshold 1000, standard is free; `19→0` is free on both thresholds
 /// (HyperEVM has no fast lane — its standard attestation is already fast).
