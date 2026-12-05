@@ -14,6 +14,7 @@
 //! the depth is the served book's (the live book minus what the devnet
 //! already consumed, so a second order sees the first one's impact).
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
+use super::rules::DeployerScale;
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use crate::error::{Error, Result};
@@ -435,49 +436,44 @@ pub(crate) fn order_requirement(
     Ok(super::account::mul(sz, px, "order notional")? / Decimal::from(leverage.max(1)))
 }
 
-/// The venue's base fee tier (docs, fees page: 4.5 bps taker, 1.5 bps maker).
-/// Volume-based tier discounts are not modeled — the sim serves the base tier,
-/// as a flat account would see.
+/// The base perp taker rate under Hyperliquid's rules (the tests' figure).
+#[cfg(test)]
 pub(crate) fn taker_fee() -> Decimal {
-    Decimal::new(45, 5)
+    crate::hyperliquid::rules().fees.perp.taker
 }
 
+/// The base perp maker rate under Hyperliquid's rules (the tests' figure).
+#[cfg(test)]
 pub(crate) fn maker_fee() -> Decimal {
-    Decimal::new(15, 5)
+    crate::hyperliquid::rules().fees.perp.maker
 }
 
-/// The fee multiplier a builder-deployed (HIP-3) market charges over the base
-/// tier: the deployer's `deployerFeeScale` `s` makes it `1 + s` below 1 and
-/// `2 * s` from 1 up (the docs' HIP-3 fee rule, measured on real fills: scale
-/// 1.0 charges twice the base), and a market in `growthMode` pays 10% of that
-/// (the docs' 90% reduction: real xyz fills cost 0.2 of the base). The default
-/// dex has no scale and charges the base tier.
-pub(crate) fn dex_fee_multiplier(meta: Option<&crate::wire::Meta>, coin: &str) -> Decimal {
-    let Some(asset) = meta.and_then(|m| m.universe.iter().find(|a| a.name == coin)) else {
-        return Decimal::ONE;
-    };
-    let Some(scale) = asset
-        .deployer_fee_scale
-        .as_deref()
-        .and_then(|s| s.parse::<Decimal>().ok())
-    else {
-        return Decimal::ONE;
-    };
-    let factor = if scale < Decimal::ONE {
-        Decimal::ONE + scale
-    } else {
-        scale * Decimal::TWO
-    };
-    if asset.growth_mode.as_deref() == Some("enabled") {
-        factor * Decimal::new(1, 1)
-    } else {
-        factor
-    }
+/// The fee multiplier of `coin`'s market: its deployer's scale and growth
+/// mode as the instrument registry carries them (the meta's
+/// `deployerFeeScale` and `growthMode: "enabled"`), under the venue's rule
+/// ([`DeployerScale`]). A coin the meta does not carry, or one with no scale,
+/// pays the base rates.
+pub(crate) fn dex_fee_multiplier(
+    deployer: &DeployerScale,
+    meta: Option<&crate::wire::Meta>,
+    coin: &str,
+) -> Decimal {
+    let asset = meta.and_then(|m| m.universe.iter().find(|a| a.name == coin));
+    let scale = asset
+        .and_then(|a| a.deployer_fee_scale.as_deref())
+        .and_then(|s| s.parse::<Decimal>().ok());
+    let growth = asset.is_some_and(|a| a.growth_mode.as_deref() == Some("enabled"));
+    deployer.multiplier(scale, growth)
 }
 
-/// The venue's perp builder-fee cap (docs: 0.1%), in the wire's unit of
-/// tenths of a basis point: an order may carry `f <= 100`.
-pub(crate) const MAX_PERP_BUILDER_FEE: u64 = 100;
+/// One liquidation close the ladder sends to the book: the coin, the size,
+/// the limit (`None`: a market order) and the fee rate on its notional.
+pub(crate) struct LiquidationClose<'a> {
+    pub coin: &'a str,
+    pub size: Decimal,
+    pub limit: Option<Decimal>,
+    pub fee: Decimal,
+}
 
 /// Tenths of a basis point per unit: the fee rate is `f / 100_000`.
 const BUILDER_FEE_DENOMINATOR: u64 = 100_000;
@@ -828,19 +824,6 @@ impl Sim {
         })
     }
 
-    /// Spot taker fee: the venue's base tier is 0.070 % (perp taker is 0.045 %;
-    /// spot pays the extra). Charged in the received token.
-    fn spot_taker_fee() -> Decimal {
-        Decimal::new(7, 4)
-    }
-
-    /// Spot maker fee: the venue's base tier (the maker side of the same
-    /// schedule), charged in the received token. Shared with the passive
-    /// (tick) maker path.
-    pub(crate) fn spot_maker_fee() -> Decimal {
-        Decimal::new(4, 4)
-    }
-
     /// `place` for a **spot pair**: the same served book is the executable
     /// depth, but the fill moves tokens in the spot ledger instead of opening
     /// a position. An IOC takes at the taker fee; `Gtc`/`Alo` rest with their
@@ -970,7 +953,7 @@ impl Sim {
                 "Order value is too small: the venue's minimum is 10 USD.",
             ));
         }
-        let fee = super::account::mul(notional, Self::spot_taker_fee(), "spot taker fee")?;
+        let fee = super::account::mul(notional, self.rules.fees.spot.taker, "spot taker fee")?;
         // The wire pair `fee`/`feeToken` is in the received token's units. A
         // resting (unfilled) order has no price and records no fill; keep the
         // quote figure there so the unfilled path never divides by zero.
@@ -1139,7 +1122,7 @@ impl Sim {
                 }
                 Ok(out)
             })?;
-            let fee = super::account::mul(notional, Self::spot_maker_fee(), "spot maker fee")?;
+            let fee = super::account::mul(notional, self.rules.fees.spot.maker, "spot maker fee")?;
             let fee_recorded = super::account::spot_fee_in_received(fee, *px, side)?;
             let builder = builder.map(|b| b.charge(notional)).transpose()?;
             let effect = self.with_account_now(*maker, feed, |account| {
@@ -1368,7 +1351,7 @@ impl Sim {
         let Some(account) = self.account(address)? else {
             return Ok(None);
         };
-        let v = super::account::view(&account, feed, dex)?;
+        let v = super::account::view(&account, feed, &self.rules, dex)?;
         let reserved = self.reserved_margin(address, exclude_oid, feed, dex)?;
         // A unified account's spot collateral is margin even though the served
         // perp summary excludes it; `available_margin` is the one fold.
@@ -1410,17 +1393,18 @@ impl Sim {
         Ok(total)
     }
 
-    /// A liquidation's market close: the same walk as an order, but with no
-    /// fee (docs: "there is no clearance fee on liquidations") and no opening
+    /// A liquidation's book close: the same walk as an order, at the
+    /// ladder's limit (`None`: a market order) and fee (Hyperliquid's: none —
+    /// docs: "there is no clearance fee on liquidations"), with no opening
     /// probe (the venue closes regardless of the resulting margin).
     #[allow(clippy::too_many_lines)] // the walk and its liquidation-ledger record: one close
     pub(crate) fn liquidate_position(
         &self,
         feed: &MarketFeed,
         address: Address,
-        coin: &str,
-        size: Decimal,
+        close: &LiquidationClose<'_>,
     ) -> Result<Fill> {
+        let coin = close.coin;
         let meta = feed.meta_for_lookup(coin);
         let direction = self
             .account(address)?
@@ -1435,8 +1419,8 @@ impl Sim {
         let req = Order {
             coin: coin.to_string(),
             is_buy: direction.entry_side().flip().is_buy(), // close the position
-            size,
-            limit_px: None, // market: whatever the book gives (partial fills ok)
+            size: close.size,
+            limit_px: close.limit, // none: whatever the book gives (partial fills ok)
             tif: Tif::Ioc,
             reduce_only: true,
             cloid: None,
@@ -1456,7 +1440,12 @@ impl Sim {
                 self.signed_position(address, coin)?,
             )?;
         let leverage = self.leverage_for(address, coin, meta.as_ref())?;
-        let facts = super::account::FillFacts::close(coin, req.side(), filled, avg_px, leverage);
+        let mut facts =
+            super::account::FillFacts::close(coin, req.side(), filled, avg_px, leverage);
+        if !close.fee.is_zero() {
+            let notional = super::account::mul(filled, avg_px, super::account::FILL_NOTIONAL)?;
+            facts.fee = super::account::mul(notional, close.fee, "liquidation fee")?;
+        }
         let effect = self.with_account_now(address, feed, |account| {
             super::account::apply_fill(account, &facts, meta.as_ref())
         })?;
@@ -1584,7 +1573,8 @@ impl Sim {
             reduce: req.reduce(),
             fee: super::account::mul(
                 notional,
-                taker_fee() * dex_fee_multiplier(meta.as_ref(), &req.coin),
+                self.rules.fees.perp.taker
+                    * dex_fee_multiplier(&self.rules.fees.deployer, meta.as_ref(), &req.coin),
                 "taker fee",
             )?,
             builder: placer.builder.map(|b| b.charge(notional)).transpose()?,
@@ -1651,7 +1641,8 @@ impl Sim {
                         reduce,
                         fee: super::account::mul(
                             notional,
-                            maker_fee() * dex_fee_multiplier(meta, &req.coin),
+                            self.rules.fees.perp.maker
+                                * dex_fee_multiplier(&self.rules.fees.deployer, meta, &req.coin),
                             "maker fee",
                         )?,
                         builder: builder.map(|b| b.charge(notional)).transpose()?,
@@ -2231,7 +2222,7 @@ impl Sim {
             let mut probe = account.clone();
             super::account::apply_fill(&mut probe, facts, meta)?;
             let dex = dex_of_coin(&coin);
-            let view = super::account::view(&probe, feed, dex)?;
+            let view = super::account::view(&probe, feed, &self.rules, dex)?;
             // The post-fill check reads the same unified fold as placement:
             // the perp summary alone is zero for a unified account whose
             // collateral is entirely spot.
@@ -3124,8 +3115,7 @@ mod tests {
         assert_eq!(p.entry_px, "101".parse().unwrap());
         // The identity the consumer gates on stays exact.
         let served =
-            crate::sim::account::clearinghouse(&account, &feed, "", 0)
-                .unwrap();
+            crate::sim::account::clearinghouse(&account, &feed, &crate::sim::hl(), "", 0).unwrap();
         assert!(
             crate::sim::account::identity_holds(&served),
             "the identity stays exact"
@@ -3808,7 +3798,7 @@ mod tests {
         let fill = sim.order(&feed, a, &ioc(Side::Buy, "0.5")).unwrap();
         assert_eq!(fill.total_sz, "0.5".parse().unwrap());
         let account = sim.account(a).unwrap().unwrap();
-        let view = super::super::account::view(&account, &feed, "").unwrap();
+        let view = super::super::account::view(&account, &feed, &crate::sim::hl(), "").unwrap();
         let hold = super::super::account::unified_hold(&account, &feed, 0).unwrap();
         assert!(
             hold > Decimal::ZERO,
@@ -3848,11 +3838,12 @@ mod tests {
             Decimal::from(1000) - fee + close.closed_pnl - close.fee
         );
         assert_eq!(flat.perp_balance(""), Decimal::ZERO);
-        let view = super::super::account::view(&flat, &feed, "").unwrap();
+        let view = super::super::account::view(&flat, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(view.margin_summary.account_value, Decimal::ZERO);
         assert_eq!(view.margin_summary.total_raw_usd, Decimal::ZERO);
         assert_eq!(
-            super::super::account::available_after_maintenance(&flat, &feed).unwrap(),
+            super::super::account::available_after_maintenance(&flat, &feed, &crate::sim::hl())
+                .unwrap(),
             vec![(0, spot)],
             "a flat unified account may send its whole spot balance"
         );
@@ -4020,7 +4011,16 @@ mod tests {
         // The close: the account's own bid must be expired; the served bid
         // behind it takes the fill.
         let fill = sim
-            .liquidate_position(&feed, a, "ETH", "1".parse().unwrap())
+            .liquidate_position(
+                &feed,
+                a,
+                &LiquidationClose {
+                    coin: "ETH",
+                    size: "1".parse().unwrap(),
+                    limit: None,
+                    fee: Decimal::ZERO,
+                },
+            )
             .unwrap();
         assert_eq!(
             fill.avg_px,
@@ -4647,11 +4647,26 @@ mod tests {
         meta.universe[1].growth_mode = Some("enabled".into());
         meta.universe[2].deployer_fee_scale = Some("0.5".into());
         let m = Some(&meta);
-        assert_eq!(dex_fee_multiplier(m, "a:X"), dec("2"));
-        assert_eq!(dex_fee_multiplier(m, "a:G"), dec("0.2"));
-        assert_eq!(dex_fee_multiplier(m, "a:LOW"), dec("1.5"));
-        assert_eq!(dex_fee_multiplier(m, "BASE"), dec("1"));
-        assert_eq!(dex_fee_multiplier(None, "a:X"), dec("1"));
+        assert_eq!(
+            dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:X"),
+            dec("2")
+        );
+        assert_eq!(
+            dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:G"),
+            dec("0.2")
+        );
+        assert_eq!(
+            dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:LOW"),
+            dec("1.5")
+        );
+        assert_eq!(
+            dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "BASE"),
+            dec("1")
+        );
+        assert_eq!(
+            dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, None, "a:X"),
+            dec("1")
+        );
     }
 
     /// The taker fee on a growth-mode builder coin is the base fee times its

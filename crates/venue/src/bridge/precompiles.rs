@@ -150,6 +150,7 @@ pub(crate) fn answers_of(
     user: Address,
     account: &Account,
     feed: &MarketFeed,
+    rules: &crate::sim::rules::Rules,
     tokens: &[TokenInfo],
 ) -> Vec<Answer> {
     let mut out = vec![Answer::new(
@@ -160,7 +161,7 @@ pub(crate) fn answers_of(
     out.extend(spot_balance_answers(user, account, feed, tokens));
     let mut dex = 0u32;
     while let Some(name) = feed.dex_name_at(dex) {
-        if let Ok(view) = account::view(account, feed, &name) {
+        if let Ok(view) = account::view(account, feed, rules, &name) {
             let summary = &view.margin_summary;
             if let (Some(value), Some(used), Some(ntl), Some(raw)) = (
                 scaled_i64(summary.account_value, PERP_USD_DECIMALS),

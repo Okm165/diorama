@@ -1,20 +1,25 @@
-//! The venue's liquidation waterfall (docs): an account below its
-//! maintenance requirement is first attempted to be entirely closed by
-//! market orders to the book (20 % per attempt above $100k, the full size
-//! during the 30 s cooldown that follows a partial); what the book cannot act
-//! on escalates — below ⅔ of the maintenance requirement the backstop (the
-//! liquidator vault) takes the positions and margin over, and a negative
-//! account value goes to ADL: the opposite side, ranked by
-//! `(mark/entry)·(notional/account_value)` at the previous mark, is closed
-//! against the underwater account. The two scopes (`Leg`) are the docs'
-//! independence rule: isolated liquidations touch only their own position and
-//! margin, cross ones only the cross side. The thin venue's boundary: the
-//! ADL's opposite side is the sim's accounts, not the real venue's whole
-//! book — an empty ranking leaves the position for the next tick (named in
-//! the log).
+//! The liquidation waterfall: a leg below its maintenance requirement walks
+//! the venue's ladder ([`super::rules::Ladder`]). Each crossed rung acts in
+//! order — cancel the leg's orders, close through the book (at the market or
+//! at the zero price, whole or in slices), hand the leg to the backstop
+//! vault, or ADL — and the first rung that closes something ends the walk; an
+//! idle rung escalates or defers the leg. Hyperliquid's ladder
+//! (`crate::hyperliquid`): market orders to the book first (20 % per attempt
+//! above $100k, the full size during the 30 s cooldown that follows a
+//! partial); what the book cannot act on escalates — a negative account value
+//! to ADL (the opposite side, ranked by `(mark/entry)·(notional/account_value)`
+//! at the previous mark, closed against the underwater account), a
+//! non-negative one below ⅔ of the requirement to the vault. The two scopes
+//! (`Leg`) are the docs' independence rule: isolated liquidations touch only
+//! their own position and margin, cross ones only the cross side. The thin
+//! venue's boundary: the ADL's opposite side is the sim's accounts, not the
+//! real venue's whole book — an empty ranking leaves the position for the
+//! next tick (named in the log).
 use super::account::{self, FillFacts, Liquidation};
 use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
-use super::{Account, Sim, BACKSTOP};
+use super::order::{CancelSpeed, LiquidationClose};
+use super::rules::{Action, BookClose, ClosePrice, Idle, Partial};
+use super::{Account, Sim};
 use crate::error::Result;
 use crate::feed::dex::dex_of_coin;
 use crate::feed::MarketFeed;
@@ -189,13 +194,14 @@ impl Sim {
         if retry_after.is_some_and(|until| now_ms < until) {
             return Ok((Vec::new(), Decimal::ZERO));
         }
-        let v = account::view(account, feed, dex)?;
+        let v = account::view(account, feed, &self.rules, dex)?;
         let pass = Pass {
             feed,
             address,
             dex,
             account,
             now_ms,
+            view: &v,
         };
         let mut closed = self.check_cross_leg(&pass, &v)?;
         closed.extend(self.check_isolated_legs(&pass, &v, account)?);
@@ -213,12 +219,7 @@ impl Sim {
         // just allowed.
         let equity = account::unified_equity(pass.account, pass.feed, pass.dex, v)?;
         let maintenance = v.cross_maintenance_margin_used;
-        self.rescue_leg(
-            pass,
-            Leg::Cross,
-            rescue_step(equity, maintenance),
-            (equity, maintenance),
-        )
+        self.rescue_leg(pass, Leg::Cross, (equity, maintenance))
     }
 
     /// The isolated legs: each position alone — its isolated margin plus its
@@ -246,89 +247,127 @@ impl Sim {
             closed.extend(self.rescue_leg(
                 pass,
                 Leg::Isolated(coin),
-                rescue_step(equity, facts.maintenance),
                 (equity, facts.maintenance),
             )?);
         }
         Ok(closed)
     }
 
-    /// One leg's rescue (docs): below the maintenance requirement the
-    /// positions are first attempted to be entirely closed by market orders
-    /// to the book — for every below-maintenance account, a negative value
-    /// included. What the book *cannot act on at all* escalates: a still
-    /// negative value goes to ADL ("the users on the opposite side ... are
-    /// closed at the previous mark price against the now underwater user"),
-    /// and a non-negative value below ⅔ of the maintenance requirement goes
-    /// to the vault ("without successful liquidation through the book, a
-    /// backstop liquidation happens"). A book that *did* act — a partial —
-    /// waits out the cooldown: the next attempt is full-size, exactly the
-    /// docs' partial-liquidation rule.
+    /// One leg's rescue: at or above its maintenance requirement a leg is
+    /// solvent (every venue's first threshold is maintenance, and every rung
+    /// lies at or below it). Below it, the ladder's crossed rungs act in
+    /// order: the first that closes something ends the walk; one that closes
+    /// nothing escalates to the next or defers the leg (see
+    /// [`super::rules::Ladder`]). Hyperliquid's walk is the docs' waterfall:
+    /// the book for every below-maintenance account, a negative value
+    /// included; what the book cannot act on at all escalates — a still
+    /// negative value to ADL ("the users on the opposite side ... are closed
+    /// at the previous mark price against the now underwater user"), a
+    /// non-negative value below ⅔ of the requirement to the vault ("without
+    /// successful liquidation through the book, a backstop liquidation
+    /// happens"). A book that *did* act — a partial — waits out the cooldown:
+    /// the next attempt is full-size.
     ///
-    /// `figures` is the leg's pre-attempt `(equity, maintenance)`; it is only
-    /// read on the escalate path, where the book's attempt changed nothing.
+    /// `figures` is the leg's pre-attempt `(equity, maintenance)`: every rung
+    /// is judged on it, since an action that closed nothing changed nothing.
     fn rescue_leg(
         &self,
         pass: &Pass<'_>,
         leg: Leg<'_>,
-        rescue: Rescue,
         figures: (Decimal, Decimal),
     ) -> Result<Vec<String>> {
-        let Rescue::Book = rescue else {
-            return Ok(Vec::new());
-        };
-        let closed = self.liquidate_via_book(pass, leg)?;
-        if !closed.is_empty() {
-            return Ok(closed);
-        }
         let (equity, maintenance) = figures;
-        if equity < Decimal::ZERO {
-            let closed = self.adl(pass, leg)?;
-            if closed.is_empty() {
-                self.defer_waterfall(pass)?;
-            }
-            return Ok(closed);
+        if equity >= maintenance {
+            return Ok(Vec::new());
         }
-        let backstop = account::mul(equity, Decimal::from(3), "backstop check")?
-            < account::mul(maintenance, Decimal::from(2), "backstop check")?;
-        if backstop {
-            let closed = self.backstop(pass, leg)?;
-            if closed.is_empty() {
-                self.defer_waterfall(pass)?;
+        for rung in &self.rules.ladder.rungs {
+            if !rung
+                .below
+                .crossed(&self.rules.margin, equity, maintenance)?
+            {
+                continue;
             }
-            return Ok(closed);
+            let closed = self.act(pass, leg, &rung.action, figures)?;
+            if !closed.is_empty() {
+                return Ok(closed);
+            }
+            match rung.idle {
+                Idle::Escalate => {}
+                Idle::Defer => {
+                    self.defer_waterfall(pass)?;
+                    return Ok(Vec::new());
+                }
+            }
         }
         Ok(Vec::new())
     }
 
-    /// Back off an account whose rescue found no executable action. The retry
-    /// interval is the docs' partial-liquidation cooldown (30 s); the account
-    /// is still checked by the next pass after it, and a market move that makes
-    /// the rescue executable is not blocked by anything but this short pause.
+    /// One rung's action on the leg: the coins it closed.
+    fn act(
+        &self,
+        pass: &Pass<'_>,
+        leg: Leg<'_>,
+        action: &Action,
+        figures: (Decimal, Decimal),
+    ) -> Result<Vec<String>> {
+        match action {
+            Action::CancelAll => {
+                self.cancel_dex_orders(pass)?;
+                Ok(Vec::new())
+            }
+            Action::BookClose(close) => self.liquidate_via_book(pass, leg, close, figures),
+            Action::Backstop { vault } => self.backstop(pass, leg, *vault),
+            Action::Adl => self.adl(pass, leg),
+        }
+    }
+
+    /// The ladder's `CancelAll`: the account's resting perp orders on the
+    /// pass's dex are canceled (the venue's own cancel, holds released).
+    fn cancel_dex_orders(&self, pass: &Pass<'_>) -> Result<()> {
+        for order in self.resting_orders(Some(pass.address))? {
+            if dex_of_coin(&order.coin) == pass.dex && pass.feed.spot_pair(&order.coin).is_none() {
+                self.cancel(pass.address, &order.coin, order.oid, CancelSpeed::Normal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Back off an account whose rescue found no executable action, for the
+    /// ladder's `retry_after_ms` (Hyperliquid's: one partial cooldown, 30 s);
+    /// the account is still checked by the next pass after it, and a market
+    /// move that makes the rescue executable is not blocked by anything but
+    /// this short pause.
     fn defer_waterfall(&self, pass: &Pass<'_>) -> Result<()> {
-        const RETRY_AFTER_MS: u64 = 30_000;
+        let retry_after_ms = self.rules.ladder.retry_after_ms;
         let key = super::DexKey::new(pass.address, pass.dex);
         self.with_state(|state| {
             state
                 .waterfall_retry_after
-                .insert(key, pass.now_ms.saturating_add(RETRY_AFTER_MS));
+                .insert(key, pass.now_ms.saturating_add(retry_after_ms));
             Ok(())
         })?;
         tracing::warn!(
             account = %pass.address,
             dex = %pass.dex,
-            retry_after_ms = RETRY_AFTER_MS,
+            retry_after_ms,
             "waterfall: no executable action; backing off"
         );
         Ok(())
     }
 
-    /// Step 1: market orders to the book. Above the $100k partial threshold
-    /// only 20 % goes per attempt; after any partial, a 30 s cooldown makes
-    /// every attempt the full size (docs). Partial fills by liquidity are
-    /// expected — the remainder stays with the account.
-    fn liquidate_via_book(&self, pass: &Pass<'_>, leg: Leg<'_>) -> Result<Vec<String>> {
-        const COOLDOWN_MS: u64 = 30_000;
+    /// A book close: orders to the book for each of the leg's positions, at
+    /// the market or at the position's zero price. With a partial rule, above
+    /// its notional only its share goes per attempt, and after any partial
+    /// the cooldown makes every attempt the full size (Hyperliquid's docs:
+    /// 20 % above $100k, 30 s). Partial fills by liquidity are expected — the
+    /// remainder stays with the account.
+    fn liquidate_via_book(
+        &self,
+        pass: &Pass<'_>,
+        leg: Leg<'_>,
+        close: &BookClose,
+        figures: (Decimal, Decimal),
+    ) -> Result<Vec<String>> {
         let key = super::DexKey::new(pass.address, pass.dex);
         let cooldown =
             self.with_state(|state| Ok(state.liq_cooldown_until.get(&key).copied().unwrap_or(0)))?;
@@ -337,20 +376,25 @@ impl Sim {
         } else {
             PartialCooldown::Elapsed
         };
+        let attempt = LegClose {
+            close,
+            cooldown,
+            figures,
+        };
         let mut closed = Vec::new();
         let mut fill = Fill::Whole;
         for (coin, p) in &pass.account.positions {
             if !pass.owns(leg, coin, p) {
                 continue;
             }
-            let outcome = self.liquidate_one(pass, (coin, p), cooldown)?;
+            let outcome = self.liquidate_one(pass, (coin, p), &attempt)?;
             fill = fill.or(outcome.fill());
             if matches!(outcome, CloseOutcome::Landed { .. }) {
                 closed.push(coin.clone());
             }
         }
-        if matches!(fill, Fill::Partial) {
-            let until = pass.now_ms.saturating_add(COOLDOWN_MS);
+        if let (Fill::Partial, Some(partial)) = (fill, close.partial) {
+            let until = pass.now_ms.saturating_add(partial.cooldown_ms);
             self.with_state(|state| {
                 state.liq_cooldown_until.insert(key, until);
                 Ok(())
@@ -363,30 +407,54 @@ impl Sim {
     }
 
     /// One position's attempt inside the waterfall: `(closed, partial)`. The
-    /// close may be refused (no liquidity), and a partial attempt sets the
-    /// cooldown either way — the caller ORs the flag before it looks at the
-    /// outcome.
+    /// close may be refused (no liquidity, or no zero price), and a partial
+    /// attempt sets the cooldown either way — the caller ORs the flag before
+    /// it looks at the outcome.
     fn liquidate_one(
         &self,
         pass: &Pass<'_>,
         position: (&str, &account::Position),
-        cooldown: PartialCooldown,
+        attempt: &LegClose<'_>,
     ) -> Result<CloseOutcome> {
         let (coin, p) = position;
         let Some(mark) = pass.feed.mark(coin) else {
             return Ok(CloseOutcome::Refused { fill: Fill::Whole });
         };
         let notional = account::mul(p.szi.abs(), mark, "liquidation notional")?;
-        let (size, filled) = match attempt_size(p.szi.abs(), notional, cooldown)? {
+        let partial = attempt.close.partial.as_ref();
+        let (size, filled) = match attempt_size(partial, p.szi.abs(), notional, attempt.cooldown)? {
             Attempt::Full(size) => (size, Fill::Whole),
             Attempt::Partial(size) => (size, Fill::Partial),
         };
         if size.is_zero() {
             return Ok(CloseOutcome::Refused { fill: filled });
         }
-        match self.liquidate_position(pass.feed, pass.address, coin, size) {
+        let limit = match attempt.close.price {
+            ClosePrice::Market => None,
+            ClosePrice::ZeroPrice => {
+                let Some(px) = zero_price_of(pass, (coin, p), mark, attempt.figures)? else {
+                    tracing::warn!(account = %pass.address, coin = %coin, "liquidation close refused: the leg carries no zero price");
+                    return Ok(CloseOutcome::Refused { fill: filled });
+                };
+                Some(px)
+            }
+        };
+        let order = LiquidationClose {
+            coin,
+            size,
+            limit,
+            fee: attempt.close.fee,
+        };
+        match self.liquidate_position(pass.feed, pass.address, &order) {
             Ok(fill) => {
-                tracing::warn!(account = %pass.address, coin = %coin, sz = %fill.total_sz, avg_px = %fill.avg_px, filled = ?filled, "liquidation: market close");
+                match attempt.close.price {
+                    ClosePrice::Market => {
+                        tracing::warn!(account = %pass.address, coin = %coin, sz = %fill.total_sz, avg_px = %fill.avg_px, filled = ?filled, "liquidation: market close");
+                    }
+                    ClosePrice::ZeroPrice => {
+                        tracing::warn!(account = %pass.address, coin = %coin, sz = %fill.total_sz, avg_px = %fill.avg_px, filled = ?filled, "liquidation: zero-price close");
+                    }
+                }
                 Ok(CloseOutcome::Landed { fill: filled })
             }
             Err(e) => {
@@ -396,11 +464,11 @@ impl Sim {
         }
     }
 
-    /// Step 2: the backstop (the liquidator vault) takes the positions and
-    /// margin over — the maintenance is not returned, so the trader ends at
-    /// zero equity (docs). The vault's entry is the mark.
-    fn backstop(&self, pass: &Pass<'_>, leg: Leg<'_>) -> Result<Vec<String>> {
-        let closed = self.vault_take(pass, leg)?;
+    /// The backstop: the vault takes the positions and margin over — the
+    /// maintenance is not returned, so the trader ends at zero equity
+    /// (docs). The vault's entry is the mark.
+    fn backstop(&self, pass: &Pass<'_>, leg: Leg<'_>, vault: Address) -> Result<Vec<String>> {
+        let closed = self.vault_take(pass, leg, vault)?;
         self.metrics
             .backstop_liquidations_total
             .fetch_add(1, Ordering::Relaxed);
@@ -415,13 +483,18 @@ impl Sim {
     /// margin — "the user's cross margin and positions are untouched").
     /// Returns the coins taken; a refused transfer stays with the account and
     /// is named.
-    fn vault_take(&self, pass: &Pass<'_>, leg: Leg<'_>) -> Result<Vec<String>> {
+    fn vault_take(
+        &self,
+        pass: &Pass<'_>,
+        leg: Leg<'_>,
+        vault_address: Address,
+    ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         // The ledger's stamp: read before the lock (`clock()` takes it).
         let clock = self.clock(crate::now_ms())?;
         self.with_state(|st| {
             let mut me = st.accounts.remove(&pass.address).unwrap_or_default();
-            let mut vault = st.accounts.remove(&BACKSTOP).unwrap_or_default();
+            let mut vault = st.accounts.remove(&vault_address).unwrap_or_default();
             let mut margin = Decimal::ZERO;
             let mut held = Held::None;
             let coins: Vec<String> = me.positions.keys().cloned().collect();
@@ -461,7 +534,7 @@ impl Sim {
             }
             vault.credit_perp(pass.dex, margin, "backstop balance")?;
             st.accounts.insert(pass.address, me);
-            st.accounts.insert(BACKSTOP, vault);
+            st.accounts.insert(vault_address, vault);
             Ok(closed)
         })
     }
@@ -611,7 +684,7 @@ impl Sim {
                 if op.direction() == direction || op.szi.is_zero() {
                     continue;
                 }
-                let ov = account::view(oa, feed, dex_of_coin(coin))?;
+                let ov = account::view(oa, feed, &self.rules, dex_of_coin(coin))?;
                 if ov.margin_summary.account_value <= Decimal::ZERO {
                     continue;
                 }
@@ -684,19 +757,39 @@ impl CloseOutcome {
     }
 }
 
-/// The waterfall's entry step for one underwater leg.
-#[derive(Clone, Copy)]
-enum Rescue {
-    /// At or above the maintenance requirement: nothing to do.
-    Solvent,
-    /// Below the maintenance requirement: attempt the book, escalating what
-    /// the book cannot act on (see `rescue_leg`).
-    Book,
+/// One rung's book close as the leg's attempt sees it: the close, whether the
+/// partial cooldown is running, and the leg's pre-attempt `(equity,
+/// maintenance)` (the zero price reads them).
+struct LegClose<'a> {
+    close: &'a BookClose,
+    cooldown: PartialCooldown,
+    figures: (Decimal, Decimal),
 }
 
-/// The waterfall's entry decision (docs: "the positions are first attempted
-/// to be entirely closed by sending market orders to the book" — for every
-/// account below its maintenance requirement, a negative value included).
+/// The position's zero price on its leg ([`account::zero_price`]): its own
+/// maintenance from the pass's view, the leg's equity and maintenance.
+/// `None` when the view carries no facts for it or the leg no ratio to keep.
+fn zero_price_of(
+    pass: &Pass<'_>,
+    position: (&str, &account::Position),
+    mark: Decimal,
+    figures: (Decimal, Decimal),
+) -> Result<Option<Decimal>> {
+    let (coin, p) = position;
+    let Some(facts) = pass.view.facts.get(coin) else {
+        return Ok(None);
+    };
+    let (equity, maintenance) = figures;
+    account::zero_price(&account::ZeroPriceLeg {
+        direction: p.direction(),
+        mark,
+        size: p.szi.abs(),
+        own_maintenance: facts.maintenance,
+        equity,
+        maintenance,
+    })
+}
+
 /// One position's backstop transfer: the vault takes it at the mark (the
 /// same side, entered there) and the position's own isolated margin moves
 /// with it. A refused transfer names itself and moves nothing — the
@@ -812,14 +905,6 @@ fn record_loss(
     ledger::record_fill(me, next_tid, time, &my_fill);
 }
 
-fn rescue_step(equity: Decimal, maintenance: Decimal) -> Rescue {
-    if equity >= maintenance {
-        Rescue::Solvent
-    } else {
-        Rescue::Book
-    }
-}
-
 /// The ADL ranking's target: the leg being closed (its coin, the previous
 /// mark, and the direction the underwater position holds).
 #[derive(Debug, Clone, Copy)]
@@ -838,6 +923,8 @@ struct Pass<'a> {
     dex: &'a str,
     account: &'a Account,
     now_ms: u64,
+    /// The dex's view at the check: the positions' marks and maintenance.
+    view: &'a account::AccountView,
 }
 
 impl Pass<'_> {
@@ -870,7 +957,7 @@ impl Leg<'_> {
     }
 }
 
-/// Whether the 30 s cooldown after a partial liquidation has elapsed.
+/// Whether the cooldown after a partial liquidation has elapsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PartialCooldown {
     Active,
@@ -884,19 +971,23 @@ pub(super) enum Attempt {
     Partial(Decimal),
 }
 
-/// The liquidation attempt's size (docs): above the $100k partial threshold
-/// only 20 % goes per attempt; during the 30 s cooldown after a partial, the
-/// full size.
+/// The liquidation attempt's size under the close's partial rule: above its
+/// notional only its share goes per attempt; during the cooldown after a
+/// partial, and with no partial rule, the full size (Hyperliquid's docs: 20 %
+/// above $100k, 30 s).
 pub(super) fn attempt_size(
+    partial: Option<&Partial>,
     full: Decimal,
     notional: Decimal,
     cooldown: PartialCooldown,
 ) -> Result<Attempt> {
-    const PARTIAL_THRESHOLD: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
-    if notional > PARTIAL_THRESHOLD && matches!(cooldown, PartialCooldown::Elapsed) {
+    let Some(partial) = partial else {
+        return Ok(Attempt::Full(full));
+    };
+    if notional > partial.above && matches!(cooldown, PartialCooldown::Elapsed) {
         return Ok(Attempt::Partial(account::mul(
             full,
-            Decimal::new(2, 1),
+            partial.share,
             "partial size",
         )?));
     }
@@ -906,6 +997,18 @@ pub(super) fn attempt_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hyperliquid::BACKSTOP;
+
+    /// Hyperliquid's book close partial rule (the first rung's).
+    fn hl_partial() -> Partial {
+        match crate::sim::hl().ladder.rungs[0].action {
+            Action::BookClose(BookClose {
+                partial: Some(partial),
+                ..
+            }) => partial,
+            other => panic!("Hyperliquid's first rung is a sliced book close, not {other:?}"),
+        }
+    }
     use crate::sim::{feed_with, meta_of, meta_with};
 
     /// The waterfall's attempt sizes (docs): 20 % above the $100k partial
@@ -913,21 +1016,33 @@ mod tests {
     #[test]
     fn liquidation_attempts_follow_the_partial_rules() {
         let full = Decimal::from(10);
-        let Attempt::Partial(sz) =
-            attempt_size(full, Decimal::from(120_000), PartialCooldown::Elapsed).unwrap()
-        else {
+        let Attempt::Partial(sz) = attempt_size(
+            Some(&hl_partial()),
+            full,
+            Decimal::from(120_000),
+            PartialCooldown::Elapsed,
+        )
+        .unwrap() else {
             panic!("above the threshold the attempt is partial");
         };
         assert_eq!(sz, Decimal::from(2));
-        let Attempt::Full(sz) =
-            attempt_size(full, Decimal::from(120_000), PartialCooldown::Active).unwrap()
-        else {
+        let Attempt::Full(sz) = attempt_size(
+            Some(&hl_partial()),
+            full,
+            Decimal::from(120_000),
+            PartialCooldown::Active,
+        )
+        .unwrap() else {
             panic!("the cooldown switches to the full size");
         };
         assert_eq!(sz, full);
-        let Attempt::Full(sz) =
-            attempt_size(full, Decimal::from(50_000), PartialCooldown::Elapsed).unwrap()
-        else {
+        let Attempt::Full(sz) = attempt_size(
+            Some(&hl_partial()),
+            full,
+            Decimal::from(50_000),
+            PartialCooldown::Elapsed,
+        )
+        .unwrap() else {
             panic!("below the threshold the attempt is full");
         };
         assert_eq!(sz, full);
@@ -1475,7 +1590,7 @@ mod tests {
             (Decimal::from(100), Decimal::ONE, 10, Decimal::from(6)),
         );
         let acc = sim.account(a).unwrap().unwrap();
-        let v = crate::sim::account::view(&acc, &feed, "").unwrap();
+        let v = crate::sim::account::view(&acc, &feed, &crate::sim::hl(), "").unwrap();
         // Total: cash 50 + 6, cost basis 200, signed 200 → value 56, raw −144.
         assert_eq!(v.margin_summary.account_value, Decimal::from(56));
         assert_eq!(v.margin_summary.total_raw_usd, Decimal::from(-144));
@@ -1488,7 +1603,7 @@ mod tests {
         assert_eq!(v.cross_margin_summary.account_value, Decimal::from(50));
         assert_eq!(v.cross_margin_summary.total_raw_usd, Decimal::from(-50));
         let state =
-            crate::sim::account::clearinghouse(&acc, &feed, "", 0).unwrap();
+            crate::sim::account::clearinghouse(&acc, &feed, &crate::sim::hl(), "", 0).unwrap();
         assert!(crate::sim::account::identity_holds(&state));
     }
 }

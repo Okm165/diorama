@@ -90,6 +90,7 @@ fn build_planes(
     let sim = Arc::new(crate::sim::Sim::load(
         sim_section.state_dir.join("sim.json"),
         sim_section.terminal_orders,
+        crate::hyperliquid::rules(),
     )?);
     let api_client = crate::feed::rest::RestClient::with_specs(
         cfg.endpoint_specs(chain.api_urls.as_slice()),

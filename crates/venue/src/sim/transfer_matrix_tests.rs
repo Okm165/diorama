@@ -312,7 +312,9 @@ fn each_dex_keeps_its_own_margin_and_never_the_others() {
     deal_perp(&sim, &feed, ME, Some("xyz"), "100");
     deal_perp(&sim, &feed, ME, Some("abc"), "100");
     sim.order(&feed, ME, &buy("xyz:TSLA", "1")).unwrap();
-    let bound = super::account::perp_transfer_bound(&account(&sim, ME), &feed, "xyz").unwrap();
+    let bound =
+        super::account::perp_transfer_bound(&account(&sim, ME), &feed, &crate::sim::hl(), "xyz")
+            .unwrap();
     assert!(bound < dec("95") && bound > dec("85"), "{bound}");
     // Asking for the whole of xyz is refused although abc holds plenty.
     let reason = refusal(send(
@@ -379,9 +381,11 @@ fn a_unified_spot_pool_keeps_the_maintenance_of_every_dex_sharing_the_token() {
         .unwrap();
     spot(&unified, ME, USDC, "100");
     unified.order(&feed, ME, &buy("ETH", "1")).unwrap();
-    let one_dex = super::transfer::spot_free(&account(&unified, ME), &feed, 0).unwrap();
+    let one_dex =
+        super::transfer::spot_free(&account(&unified, ME), &feed, &crate::sim::hl(), 0).unwrap();
     unified.order(&feed, ME, &buy("xyz:TSLA", "1")).unwrap();
-    let two_dexes = super::transfer::spot_free(&account(&unified, ME), &feed, 0).unwrap();
+    let two_dexes =
+        super::transfer::spot_free(&account(&unified, ME), &feed, &crate::sim::hl(), 0).unwrap();
     assert!(
         one_dex < dec("100") && two_dexes < one_dex,
         "{one_dex} {two_dexes}"
@@ -401,7 +405,7 @@ fn a_unified_spot_pool_keeps_the_maintenance_of_every_dex_sharing_the_token() {
     deal_perp(&standard, &feed, ME, None, "50");
     standard.order(&feed, ME, &buy("ETH", "1")).unwrap();
     assert_eq!(
-        super::transfer::spot_free(&account(&standard, ME), &feed, 0).unwrap(),
+        super::transfer::spot_free(&account(&standard, ME), &feed, &crate::sim::hl(), 0).unwrap(),
         dec("100")
     );
 }
@@ -1031,7 +1035,7 @@ fn hype_deposits_come_from_the_hype_system_address_and_unified_bounds_apply() {
     spot(&sim, ME, USDC, "100");
     spot(&sim, ME, HYPE, "1");
     sim.order(&feed, ME, &buy("ETH", "1")).unwrap();
-    let free = super::transfer::spot_free(&account(&sim, ME), &feed, 0).unwrap();
+    let free = super::transfer::spot_free(&account(&sim, ME), &feed, &crate::sim::hl(), 0).unwrap();
     assert!(free < dec("100"), "{free}");
     assert_eq!(core_to_evm(&sim, &feed, USDC, "100"), Applied::Refused);
     assert_eq!(
@@ -1129,7 +1133,7 @@ fn an_open_position_keeps_its_free_margin_across_the_switch() {
 
     let free = |sim: &Sim| {
         let a = account(sim, ME);
-        let v = super::account::view(&a, &feed, "").unwrap();
+        let v = super::account::view(&a, &feed, &crate::sim::hl(), "").unwrap();
         super::account::available_margin(&a, &feed, "", &v).unwrap()
     };
     let before = free(&sim);
@@ -1227,7 +1231,8 @@ fn the_spot_balance_precompile_carries_the_unified_margin_hold() {
         wei_decimals: 8,
         evm: None,
     }];
-    let answers = crate::bridge::precompiles::answers_of(ME, &acct, &feed, &tokens);
+    let answers =
+        crate::bridge::precompiles::answers_of(ME, &acct, &feed, &crate::sim::hl(), &tokens);
     let balance = answers
         .iter()
         .find(|a| a.target == crate::bridge::precompiles::SPOT_BALANCE)
@@ -1266,7 +1271,7 @@ fn the_precompile_answers_follow_the_sims_core_state() {
         wei_decimals: 8,
         evm: None,
     }];
-    let answers = p::answers_of(ME, &account(&sim, ME), &feed, &tokens);
+    let answers = p::answers_of(ME, &account(&sim, ME), &feed, &crate::sim::hl(), &tokens);
     let returned = |target| {
         answers
             .iter()

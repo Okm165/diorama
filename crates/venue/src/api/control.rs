@@ -1067,10 +1067,10 @@ fn control_state(state: &ApiState, address: Address) -> Result<AccountSeed> {
             mode: UserAbstraction::Disabled,
             ..Default::default()
         };
-        return control_view(None, &empty, &state.feed);
+        return control_view(None, &empty, &state.feed, state.sim.rules());
     };
     let fixture = state.sim.control_fixture(address)?;
-    control_view(fixture.as_ref(), &account, &state.feed)
+    control_view(fixture.as_ref(), &account, &state.feed, state.sim.rules())
 }
 
 // ---- reset / epoch_new ---------------------------------------------------

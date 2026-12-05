@@ -367,7 +367,7 @@ impl Sim {
         let base = feed.spot_token(pair.tokens[0]).ok_or(Error::Warming)?;
         let quote = feed.spot_token(pair.tokens[1]).ok_or(Error::Warming)?;
         let notional = account::mul(take, r.px, "spot maker notional")?;
-        let fee = account::mul(notional, Self::spot_maker_fee(), "spot maker fee")?;
+        let fee = account::mul(notional, self.rules.fees.spot.maker, "spot maker fee")?;
         let fee_recorded = account::spot_fee_in_received(fee, r.px, r.side)?;
         let builder = r.builder.map(|b| b.charge(notional)).transpose()?;
         let effect = self.with_account_now(r.account, feed, |account| {
@@ -451,8 +451,12 @@ impl Sim {
             reduce: r.reduce,
             fee: crate::sim::account::mul(
                 notional,
-                crate::sim::order::maker_fee()
-                    * crate::sim::order::dex_fee_multiplier(meta.as_ref(), &r.coin),
+                self.rules.fees.perp.maker
+                    * crate::sim::order::dex_fee_multiplier(
+                        &self.rules.fees.deployer,
+                        meta.as_ref(),
+                        &r.coin,
+                    ),
                 "maker fee",
             )?,
             builder: r.builder.map(|b| b.charge(notional)).transpose()?,

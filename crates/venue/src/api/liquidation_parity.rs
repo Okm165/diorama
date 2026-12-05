@@ -12,14 +12,20 @@
 //! 2e-13 median (largest 2e-8) on 1,704. Unified accounts margin against the
 //! venue's own `tokenToAvailableAfterMaintenance + maintenance`, which
 //! the unified cases below feed as the equity.
-use crate::sim::account::{
-    maintenance_margin, maintenance_tiers, solve_liquidation_px, Direction, LiquidationLeg,
-};
+use crate::sim::account::{solve_liquidation_px, Direction, LiquidationLeg, Margining};
 use crate::wire::{AssetInfo, MarginTable, MarginTier, Meta};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 const REAL: &str = include_str!("fixtures/real_liquidation.json");
+
+/// The captured meta read through Hyperliquid's margin schedule.
+fn margining(meta: &Meta) -> Margining<'_> {
+    Margining {
+        schedule: &crate::hyperliquid::MARGIN,
+        meta: Some(meta),
+    }
+}
 
 fn dec(v: &Value) -> Decimal {
     v.as_str().expect("a decimal string").parse().unwrap()
@@ -88,12 +94,9 @@ fn replay(case: &Value, equity: Decimal, tolerance: &str) -> (usize, usize) {
         .map(|row| &row["position"])
         .collect();
     let maintenance_of = |p: &Value| {
-        maintenance_margin(
-            p["coin"].as_str().unwrap(),
-            dec(&p["positionValue"]),
-            Some(&meta),
-        )
-        .unwrap()
+        margining(&meta)
+            .maintenance(p["coin"].as_str().unwrap(), dec(&p["positionValue"]))
+            .unwrap()
     };
     let served_maintenance = dec(&case["state"]["crossMaintenanceMarginUsed"]);
     let maintenance: Decimal = positions
@@ -114,7 +117,7 @@ fn replay(case: &Value, equity: Decimal, tolerance: &str) -> (usize, usize) {
         let szi = dec(&p["szi"]);
         let size = szi.abs();
         let value = dec(&p["positionValue"]);
-        let tiers = maintenance_tiers(coin, Some(&meta)).unwrap();
+        let tiers = margining(&meta).tiers(coin).unwrap();
         let (equity, other_maintenance) = if p["leverage"]["type"] == "isolated" {
             // The venue's isolated `marginUsed` is the leg's equity: the
             // parked margin plus the unrealized pnl.
@@ -235,7 +238,7 @@ fn the_maintenance_deduction_keeps_the_requirement_continuous() {
             ],
         },
     )];
-    let at = |n: i64| maintenance_margin("X", Decimal::from(n), Some(&meta)).unwrap();
+    let at = |n: i64| margining(&meta).maintenance("X", Decimal::from(n)).unwrap();
     // 1/20 below the bound, 1/10 above it, minus 20M * (1/10 - 1/20) = 1M.
     assert_eq!(at(20_000_000), Decimal::from(1_000_000));
     assert_eq!(at(24_000_000), Decimal::from(1_400_000));

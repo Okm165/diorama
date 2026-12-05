@@ -614,6 +614,7 @@ async fn spot_state(state: &ApiState, _body: Bytes, user: Address) -> Result<Res
                 token_to_available_after_maintenance: account::available_after_maintenance(
                     account,
                     &state.feed,
+                    state.sim.rules(),
                 )?,
             })
             .into_response())
@@ -1378,7 +1379,13 @@ pub(crate) fn dex_clearinghouse_of(
         .filter_map(|coin| state.feed.last_ctx_at(coin))
         .min()
         .map_or(served_time, |oldest| served_time.min(oldest));
-    let served = account::clearinghouse(&account, &state.feed, dex, observation_time)?;
+    let served = account::clearinghouse(
+        &account,
+        &state.feed,
+        state.sim.rules(),
+        dex,
+        observation_time,
+    )?;
     if !account::identity_holds(&served) {
         state
             .sim

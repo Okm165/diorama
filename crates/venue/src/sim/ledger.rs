@@ -638,7 +638,18 @@ mod tests {
         let a = Address::repeat_byte(0xaa);
         deal(&sim, &feed, a, "1000");
         sim.order(&feed, a, &market(true, "2")).unwrap();
-        let fill = sim.liquidate_position(&feed, a, "ETH", dec("2")).unwrap();
+        let fill = sim
+            .liquidate_position(
+                &feed,
+                a,
+                &crate::sim::order::LiquidationClose {
+                    coin: "ETH",
+                    size: dec("2"),
+                    limit: None,
+                    fee: Decimal::ZERO,
+                },
+            )
+            .unwrap();
 
         let fills = sim.user_fills(a).unwrap();
         assert_eq!(fills.len(), 2);

@@ -1,7 +1,9 @@
 //! The account plane: the simulated accounts registry (COW overlay), its
 //! persistence, and the self-advance automaton.
 //!
-//! The modules: `account` (the account math and the position totals), `seed`
+//! The modules: `rules` (the venue's rules as data: margin schedule,
+//! transfer floor, liquidation ladder, fees — the venue's adapter supplies
+//! the instance), `account` (the account math and the position totals), `seed`
 //! (the served-shape patch), `funding` (the hourly interval), `ledger` (the
 //! per-account fill and funding history), `order` (the matching lane),
 //! `validate` (the lane's rules), `waterfall` (the liquidation ladder), `tick`
@@ -34,9 +36,12 @@ pub(crate) mod fees;
 pub(crate) mod funding;
 pub(crate) mod ledger;
 #[cfg(test)]
+mod lighter_tests;
+#[cfg(test)]
 mod liquidation_tests;
 pub(crate) mod metrics;
 pub(crate) mod order;
+pub(crate) mod rules;
 pub(crate) mod seed;
 pub(crate) mod tick;
 pub(crate) mod transfer;
@@ -274,18 +279,13 @@ pub(crate) enum DealClass {
     Spot,
 }
 
-/// The liquidator vault (docs' HLP address): the backstop that takes
-/// positions over below ⅔ of the maintenance requirement.
-pub const BACKSTOP: Address = Address::new([
-    0xdf, 0xc2, 0x4b, 0x07, 0x7b, 0xc1, 0x42, 0x5a, 0xd1, 0xde, 0xa7, 0x5b, 0xcb, 0x6f, 0x81, 0x58,
-    0xe1, 0x0d, 0xf3, 0x03,
-]);
-
 pub struct Sim {
     state: Shared<SimState>,
     path: Option<PathBuf>,
     /// The `orderStatus` terminal-history bound (the deployment's policy).
     terminal_orders: usize,
+    /// The venue's rules: margin, transfer floor, liquidation ladder, fees.
+    rules: rules::Rules,
     dirty: AtomicBool,
     /// The venue chain's head timestamp (ms), observed by the bridge when V is
     /// configured. Their time policy jumps *every* chain's clock forward and
@@ -304,24 +304,38 @@ pub(crate) enum Flushed {
 
 impl Sim {
     /// Load the registry from its state file (absent = first boot, empty).
-    /// `terminal_orders` is the deployment's `orderStatus` history bound.
-    pub fn load(path: PathBuf, terminal_orders: usize) -> Result<Self> {
+    /// `terminal_orders` is the deployment's `orderStatus` history bound,
+    /// `rules` the venue's.
+    pub(crate) fn load(path: PathBuf, terminal_orders: usize, rules: rules::Rules) -> Result<Self> {
         let state = store::load::<SimState>(&path, ARTIFACT)?.unwrap_or_default();
-        Ok(Self::from_state(state, Some(path), terminal_orders))
+        Ok(Self::from_state(state, Some(path), terminal_orders, rules))
     }
 
-    /// An in-memory registry (tests only: no production path builds one).
+    /// An in-memory registry under Hyperliquid's rules (tests only: no
+    /// production path builds one).
     #[cfg(test)]
     pub fn memory() -> Self {
-        Self::from_state(SimState::default(), None, 1024)
+        Self::memory_with(crate::hyperliquid::rules())
     }
 
-    fn from_state(mut state: SimState, path: Option<PathBuf>, terminal_orders: usize) -> Self {
+    /// An in-memory registry under `rules` (tests only).
+    #[cfg(test)]
+    pub(crate) fn memory_with(rules: rules::Rules) -> Self {
+        Self::from_state(SimState::default(), None, 1024, rules)
+    }
+
+    fn from_state(
+        mut state: SimState,
+        path: Option<PathBuf>,
+        terminal_orders: usize,
+        rules: rules::Rules,
+    ) -> Self {
         state.migrate();
         let sim = Self {
             state: Shared::new(ARTIFACT, state),
             path,
             terminal_orders,
+            rules,
             dirty: AtomicBool::new(false),
             chain_time_ms: AtomicU64::new(0),
             metrics: SimMetrics::default(),
@@ -331,6 +345,11 @@ impl Sim {
     }
 
     // ---- reads ------------------------------------------------------------
+
+    /// The venue's rules (the account math and the API read them from here).
+    pub(crate) fn rules(&self) -> &rules::Rules {
+        &self.rules
+    }
 
     /// The coin's internal resting book: every unfilled Gtc/Alo order for the
     /// coin as `(side, px, remaining sz)`. The served book must carry these —
@@ -768,7 +787,7 @@ impl Sim {
                     // never a guess; the caller re-sends. The margin in use
                     // stays on the dex (the docs' transfer floor); a standard
                     // account's wallet also never sends more than its cash.
-                    let Some(bound) = account::perp_transfer_bound(account, feed, DEFAULT_DEX)
+                    let Some(bound) = account::perp_transfer_bound(account, feed, &self.rules, DEFAULT_DEX)
                     else {
                         tracing::warn!(account = %address, amount = %transfer.amount,
                             "usd class transfer refused: the account's marks are not served yet");
@@ -895,11 +914,11 @@ impl Sim {
         builder: Address,
         f: u64,
     ) -> Result<order::BuilderFee> {
-        if f > order::MAX_PERP_BUILDER_FEE {
+        let cap = self.rules.fees.builder_cap;
+        if f > cap {
             return Err(Error::bad_request(format!(
-                "venue-sim: the builder fee {f} exceeds the perp builder fee cap of {} \
-                 tenths of a basis point (0.1%).",
-                order::MAX_PERP_BUILDER_FEE
+                "venue-sim: the builder fee {f} exceeds the perp builder fee cap of {cap} \
+                 tenths of a basis point (0.1%)."
             )));
         }
         match self.max_builder_fee(address, builder)?.unwrap_or(0) {
@@ -1060,7 +1079,7 @@ impl Sim {
             // "transferring" includes isolated margin transfers.
             if delta < Decimal::ZERO {
                 let mark = feed.mark(coin).ok_or(crate::error::Error::Warming)?;
-                let required = account::transfer_floor(p, mark)?;
+                let required = account::transfer_floor(&self.rules.transfer, p, mark)?;
                 if next < required {
                     return Err(crate::error::Error::bad_request(format!(
                         "Isolated margin transfer would leave {next} below the required                          {required} (the initial margin or 10% of the position's notional;                          docs: margining)"
@@ -1177,6 +1196,12 @@ fn stamp_funding_baseline(account: &mut Account, clock: u64) {
     }
 }
 
+/// Hyperliquid's rules: the tests' venue.
+#[cfg(test)]
+pub(crate) fn hl() -> rules::Rules {
+    crate::hyperliquid::rules()
+}
+
 /// The sim tests' feed fixture: one market per triple with a rate-free ctx
 /// (`crate::wire::test_ctx`), stamped at `now_ms = 1`. The account tests
 /// share it through `super::*`.
@@ -1269,6 +1294,11 @@ pub(crate) fn meta_with_table(coin: &str, max_leverage: u32) -> crate::wire::Met
 mod tests {
     use super::*;
     use alloy_primitives::address;
+
+    /// The default dex's served state under Hyperliquid's rules.
+    fn served_default(account: &Account, feed: &MarketFeed) -> crate::wire::ClearinghouseState {
+        super::account::clearinghouse(account, feed, &hl(), "", 1).unwrap()
+    }
 
     /// A unified account's **sim-level** class transfer applies: this function is
     /// the CoreWriter action 7 path — the margin agent contract's own
@@ -1807,13 +1837,13 @@ mod tests {
         )
         .unwrap();
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        let served = served_default(&account, &feed);
         assert!(served.control_owned, "a balance patch is a control write");
         assert_eq!(served.margin_summary.total_raw_usd, "0.5".parse().unwrap());
 
         assert!(sim.clear_control_fixture(a).unwrap());
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        let served = served_default(&account, &feed);
         assert!(
             !served.control_owned,
             "an explicit fixture clear restores market provenance"
@@ -1839,7 +1869,7 @@ mod tests {
         )
         .unwrap();
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        let served = served_default(&account, &feed);
         assert!(
             !served.control_owned,
             "a mode-only patch keeps market provenance"
@@ -1890,13 +1920,13 @@ mod tests {
         };
         feed.hold_price("HYPE", at_88, hold(Posture::Market)).unwrap();
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        let served = served_default(&account, &feed);
         assert!(!served.control_owned, "a market-posture hold is served as a market");
         let position = &served.asset_positions[0].position;
         assert_eq!(position.unrealized_pnl, Decimal::from(12), "the short is priced at the held mark");
 
         feed.hold_price("HYPE", at_88, hold(Posture::Owned)).unwrap();
-        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        let served = served_default(&account, &feed);
         assert!(served.control_owned, "the owned posture marks the account, as before");
     }
 
@@ -2032,7 +2062,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sim.json");
         let a = Address::repeat_byte(0xaa);
-        let sim = Sim::load(path.clone(), 1024).unwrap();
+        let sim = Sim::load(path.clone(), 1024, crate::hyperliquid::rules()).unwrap();
         sim.credit_spot(
             a,
             TokenRef {
@@ -2043,7 +2073,7 @@ mod tests {
         )
         .unwrap();
         sim.save().unwrap();
-        let reloaded = Sim::load(path, 1024).unwrap();
+        let reloaded = Sim::load(path, 1024, crate::hyperliquid::rules()).unwrap();
         let total = reloaded
             .account(a)
             .unwrap()

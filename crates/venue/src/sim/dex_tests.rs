@@ -145,9 +145,9 @@ fn a_builder_dex_order_trades_against_that_dexs_balance_only() {
     );
 
     // Each dex serves its own clearinghouse.
-    let flx = super::account::clearinghouse(&account, &feed, "flx", 1).unwrap();
+    let flx = super::account::clearinghouse(&account, &feed, &crate::sim::hl(), "flx", 1).unwrap();
     assert_eq!(flx.asset_positions.len(), 1);
-    let default = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+    let default = super::account::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
     assert!(default.asset_positions.is_empty());
     assert_eq!(default.margin_summary.account_value, Decimal::ZERO);
 }
@@ -273,7 +273,7 @@ fn a_builder_dex_liquidation_does_not_touch_the_default_dex() {
     assert_eq!(account.perp_balance(""), dec("1000"), "its ledger too");
 
     let vault = sim
-        .account(super::BACKSTOP)
+        .account(crate::hyperliquid::BACKSTOP)
         .unwrap()
         .expect("the vault is touched");
     assert_eq!(vault.positions["flx:TSLA"].szi, Decimal::ONE);
@@ -326,7 +326,7 @@ fn a_unified_account_pools_spot_collateral_across_dexes_sharing_a_token() {
             &account,
             &feed,
             dex,
-            &super::account::view(&account, &feed, dex).unwrap(),
+            &super::account::view(&account, &feed, &crate::sim::hl(), dex).unwrap(),
         )
         .unwrap()
     };
@@ -406,7 +406,8 @@ fn a_seed_with_a_dex_sets_that_dexs_clearinghouse() {
 
     // The read-back is that dex's state.
     let fixture = sim.control_fixture(a).unwrap();
-    let served = super::seed::control_view(fixture.as_ref(), &account, &feed).unwrap();
+    let served =
+        super::seed::control_view(fixture.as_ref(), &account, &feed, &crate::sim::hl()).unwrap();
     assert_eq!(served.dex.as_deref(), Some("flx"));
     assert_eq!(
         served.margin_summary.unwrap().total_raw_usd,

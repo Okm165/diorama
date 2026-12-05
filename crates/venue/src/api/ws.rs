@@ -1341,6 +1341,7 @@ fn spot_state_of(state: &ApiState, user: Address) -> crate::error::Result<SpotCl
             token_to_available_after_maintenance: crate::sim::account::available_after_maintenance(
                 &account,
                 &state.feed,
+                state.sim.rules(),
             )?,
         },
         None => super::info::empty_spot_state(),

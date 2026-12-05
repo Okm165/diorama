@@ -26,6 +26,7 @@
 //! transfer costs the HyperEVM gas.
 use super::account::{self, Account};
 use super::fees::{self, Paid, RowKind, TransferRow, ACTIVATION_FEE, QUOTE_TOKEN};
+use super::rules::Rules;
 use super::{stamp_funding_baseline, Applied, Sim, SimState, TokenRef};
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
@@ -127,29 +128,39 @@ fn check_shape(send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()> {
 /// What the spot wallet may give up of `token` now: the balance less what a
 /// resting order holds, and for a unified account less the maintenance its
 /// positions hold on every dex margining against the token.
-pub(crate) fn spot_free(account: &Account, feed: &MarketFeed, token: u32) -> Result<Decimal> {
+pub(crate) fn spot_free(
+    account: &Account,
+    feed: &MarketFeed,
+    rules: &Rules,
+    token: u32,
+) -> Result<Decimal> {
     let held = match account.spot.get(&token) {
         Some(e) => account::sub(e.total, e.hold.max(Decimal::ZERO), "spot hold")?,
         None => Decimal::ZERO,
     };
-    Ok(match account::spot_bridge_bound(account, feed, token)? {
-        Some(free) => held.min(free),
-        None => held,
-    })
+    Ok(
+        match account::spot_bridge_bound(account, feed, rules, token)? {
+            Some(free) => held.min(free),
+            None => held,
+        },
+    )
 }
 
 /// What the source wallet may give up now (see the module docs).
 fn source_bound(
     account: &Account,
     feed: &MarketFeed,
+    rules: &Rules,
     wallet: &Wallet,
     token: u32,
 ) -> Result<Decimal> {
     match wallet {
-        Wallet::Spot => spot_free(account, feed, token),
-        Wallet::Perp(dex) => account::perp_transfer_bound(account, feed, dex).ok_or_else(|| {
-            refuse("the marks behind the source dex's positions are not served yet")
-        }),
+        Wallet::Spot => spot_free(account, feed, rules, token),
+        Wallet::Perp(dex) => {
+            account::perp_transfer_bound(account, feed, rules, dex).ok_or_else(|| {
+                refuse("the marks behind the source dex's positions are not served yet")
+            })
+        }
     }
 }
 
@@ -176,10 +187,11 @@ fn check_headroom(
 fn check_funds(
     source: &Account,
     feed: &MarketFeed,
+    rules: &Rules,
     send: &AssetSend<'_>,
     due: Decimal,
 ) -> Result<()> {
-    let bound = source_bound(source, feed, &send.source, send.token.index)?;
+    let bound = source_bound(source, feed, rules, &send.source, send.token.index)?;
     let quote = send.token.index == QUOTE_TOKEN.index;
     let need = if quote {
         send.amount + due
@@ -200,7 +212,7 @@ fn check_funds(
         )));
     }
     if !quote && due > Decimal::ZERO {
-        let free = spot_free(source, feed, QUOTE_TOKEN.index)?;
+        let free = spot_free(source, feed, rules, QUOTE_TOKEN.index)?;
         if due > free {
             return Err(refuse(format!(
                 "an account's first outbound transfer also costs the {due} USDC activation \
@@ -255,6 +267,7 @@ fn apply_send(
     state: &mut SimState,
     send: &AssetSend<'_>,
     feed: &MarketFeed,
+    rules: &Rules,
     clock: u64,
 ) -> Result<()> {
     let due = state.activation_due(send.from, send.to);
@@ -263,7 +276,7 @@ fn apply_send(
         .accounts
         .get(&send.from)
         .ok_or_else(|| refuse(format!("account {} is not a venue-sim account", send.from)))?;
-    check_funds(source, feed, send, due)?;
+    check_funds(source, feed, rules, send, due)?;
     check_headroom(
         state.accounts.get(&send.to),
         &send.destination,
@@ -340,12 +353,18 @@ impl Costs {
 /// The HYPE gas of a Core to EVM transfer: nothing for HYPE itself (every real
 /// row shows none), HYPE from the sender's HYPE when it covers it, otherwise
 /// the token's equivalent at the spot prices; not charged when unpriced.
-fn charge_gas(account: &Account, feed: &MarketFeed, token: TokenRef<'_>, costs: &mut Costs) {
+fn charge_gas(
+    account: &Account,
+    feed: &MarketFeed,
+    rules: &Rules,
+    token: TokenRef<'_>,
+    costs: &mut Costs,
+) {
     if token.coin == fees::GAS_TOKEN {
         return;
     }
     let gas = fees::core_to_evm_gas_hype();
-    if hype_gas_is_payable(account, feed, gas) {
+    if hype_gas_is_payable(account, feed, rules, gas) {
         let coin = TokenRef {
             index: feed.token_of(fees::GAS_TOKEN).expect("a payable HYPE gas implies the token resolves"),
             coin: fees::GAS_TOKEN,
@@ -369,9 +388,9 @@ fn charge_gas(account: &Account, feed: &MarketFeed, token: TokenRef<'_>, costs: 
 /// Whether the account can pay the HyperEVM gas in HYPE (it holds at least the
 /// gas in its Core spot wallet). A mirror with no spot HYPE token answers `false`
 /// for every account, and the gas is then priced in the transferred token.
-fn hype_gas_is_payable(account: &Account, feed: &MarketFeed, gas: Decimal) -> bool {
+fn hype_gas_is_payable(account: &Account, feed: &MarketFeed, rules: &Rules, gas: Decimal) -> bool {
     feed.token_of(fees::GAS_TOKEN)
-        .is_some_and(|index| spot_free(account, feed, index).is_ok_and(|free| free >= gas))
+        .is_some_and(|index| spot_free(account, feed, rules, index).is_ok_and(|free| free >= gas))
 }
 
 /// The HyperEVM gas priced in the **transferred** token, when HYPE cannot pay it.
@@ -398,7 +417,13 @@ fn charge_owed_activation(token: TokenRef<'_>, costs: &mut Costs) {
 }
 
 /// Plan a Core to EVM transfer: its gas and the owed activation.
-fn core_to_evm_costs(account: &Account, feed: &MarketFeed, t: &CoreToEvm<'_>, owed: bool) -> Costs {
+fn core_to_evm_costs(
+    account: &Account,
+    feed: &MarketFeed,
+    rules: &Rules,
+    t: &CoreToEvm<'_>,
+    owed: bool,
+) -> Costs {
     let mut costs = Costs {
         debits: Vec::new(),
         paid: Paid::default(),
@@ -406,7 +431,7 @@ fn core_to_evm_costs(account: &Account, feed: &MarketFeed, t: &CoreToEvm<'_>, ow
         usd: t.amount * fees::token_usd(feed, t.token.index).unwrap_or(Decimal::ZERO),
     };
     costs.add(t.token, t.amount);
-    charge_gas(account, feed, t.token, &mut costs);
+    charge_gas(account, feed, rules, t.token, &mut costs);
     if owed {
         charge_owed_activation(t.token, &mut costs);
     }
@@ -415,9 +440,14 @@ fn core_to_evm_costs(account: &Account, feed: &MarketFeed, t: &CoreToEvm<'_>, ow
 
 /// What stops the account paying every debit (summed per token) now, if
 /// anything.
-fn shortfall(account: &Account, feed: &MarketFeed, costs: &Costs) -> Result<Option<String>> {
+fn shortfall(
+    account: &Account,
+    feed: &MarketFeed,
+    rules: &Rules,
+    costs: &Costs,
+) -> Result<Option<String>> {
     for (index, coin, need) in &costs.debits {
-        let free = spot_free(account, feed, *index)?;
+        let free = spot_free(account, feed, rules, *index)?;
         if *need > free {
             return Ok(Some(format!(
                 "{need} {coin} is needed (the amount and the fees) and {free} is free"
@@ -433,7 +463,7 @@ impl Sim {
     pub(crate) fn send_asset(&self, send: &AssetSend<'_>, feed: &MarketFeed) -> Result<()> {
         check_shape(send, feed)?;
         let clock = self.clock(crate::now_ms())?;
-        self.with_state(|state| apply_send(state, send, feed, clock))?;
+        self.with_state(|state| apply_send(state, send, feed, &self.rules, clock))?;
         self.touch();
         Ok(())
     }
@@ -490,13 +520,14 @@ impl Sim {
                 return Ok(amount);
             };
             let gas = fees::core_to_evm_gas_hype();
-            if token.coin == fees::GAS_TOKEN || hype_gas_is_payable(account, feed, gas) {
+            if token.coin == fees::GAS_TOKEN || hype_gas_is_payable(account, feed, &self.rules, gas)
+            {
                 return Ok(amount);
             }
             let Some(fee) = gas_priced_in_token(feed, token) else {
                 return Ok(amount);
             };
-            let available = spot_free(account, feed, token.index)?;
+            let available = spot_free(account, feed, &self.rules, token.index)?;
             Ok(if amount <= available && amount + fee > available {
                 available - fee
             } else {
@@ -523,8 +554,8 @@ impl Sim {
                 return Ok(Applied::Refused);
             };
             let owed = state.activation_owed.contains(&t.from);
-            let costs = core_to_evm_costs(account, feed, t, owed);
-            if let Some(why) = shortfall(account, feed, &costs)? {
+            let costs = core_to_evm_costs(account, feed, &self.rules, t, owed);
+            if let Some(why) = shortfall(account, feed, &self.rules, &costs)? {
                 tracing::warn!(account = %t.from, token = t.token.coin, "Core to EVM refused: {why}");
                 return Ok(Applied::Refused);
             }

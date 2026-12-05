@@ -175,7 +175,7 @@ impl Rig {
 
     fn served(&self, who: Address, dex: &str) -> ClearinghouseState {
         let account = self.sim.account(who).unwrap().unwrap();
-        account::clearinghouse(&account, &self.feed, dex, 1).unwrap()
+        account::clearinghouse(&account, &self.feed, &crate::sim::hl(), dex, 1).unwrap()
     }
 
     /// The served `liquidationPx` of a coin's position.
@@ -787,7 +787,12 @@ fn a_gap_through_the_backstop_threshold_goes_to_the_vault() {
     let tag = mine.liquidation.expect("the trader's close is tagged");
     assert_eq!(tag.method, LiquidationMethod::Backstop);
     assert_eq!(tag.mark_px, gap);
-    let vault = rig.sim.user_fills(super::BACKSTOP).unwrap().pop().unwrap();
+    let vault = rig
+        .sim
+        .user_fills(crate::hyperliquid::BACKSTOP)
+        .unwrap()
+        .pop()
+        .unwrap();
     assert_eq!(vault.dir, "Liquidated Cross Long");
     assert_eq!(vault.side, "B");
     assert!(vault.crossed);
@@ -812,7 +817,8 @@ fn every_clearinghouse_surface_carries_the_same_liquidation_px() {
     rig.open(a, "xyz:TSLA", (false, "8", 20));
     let account = rig.sim.account(a).unwrap().unwrap();
     for dex in ["", "xyz"] {
-        let direct = account::clearinghouse(&account, &rig.feed, dex, 1).unwrap();
+        let direct =
+            account::clearinghouse(&account, &rig.feed, &crate::sim::hl(), dex, 1).unwrap();
         let wire = serde_json::to_value(&direct).unwrap();
         for row in wire["assetPositions"].as_array().unwrap() {
             let position = &row["position"];

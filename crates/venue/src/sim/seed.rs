@@ -338,12 +338,13 @@ pub(crate) fn control_view(
     fixture: Option<&AccountSeed>,
     account: &Account,
     feed: &MarketFeed,
+    rules: &super::rules::Rules,
 ) -> Result<AccountSeed> {
     let f = fixture.cloned().unwrap_or_default();
     // The fixture names the dex it is the state of (the default dex when it
     // does not): the read-back derives that dex's clearinghouse.
     let dex = f.dex.clone().unwrap_or_default();
-    let v = view(account, feed, &dex)?;
+    let v = view(account, feed, rules, &dex)?;
     // hl_mock's `effective`: an unnamed cross view mirrors the margin summary.
     let mirror = f.margin_summary.clone();
     Ok(AccountSeed {
@@ -361,7 +362,7 @@ pub(crate) fn control_view(
         spot_balances: f.spot_balances.or_else(|| Some(spot_balances(account))),
         token_to_available_after_maintenance: f
             .token_to_available_after_maintenance
-            .or(Some(available_after_maintenance(account, feed)?)),
+            .or(Some(available_after_maintenance(account, feed, rules)?)),
         spot_token: f.spot_token.or(Some(feed.collateral_token_of(&dex))),
         dex: f.dex,
     })
@@ -482,7 +483,7 @@ mod tests {
                 funding_since_change: Decimal::ZERO,
             },
         );
-        let s = clearinghouse(&account, &feed, "", 1_000).unwrap();
+        let s = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1_000).unwrap();
         let p = &s.asset_positions[0].position;
         let signed = if p.szi.is_sign_negative() {
             -p.position_value
@@ -548,7 +549,7 @@ mod tests {
             Decimal::from(100) + Decimal::new(105, 2) * Decimal::from(10)
         );
         let feed = feed_with_meta(&[("BTC", "10.0", "10.0")], meta_with("BTC", 20));
-        let s = clearinghouse(&account, &feed, "", 1).unwrap();
+        let s = clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
         assert_eq!(s.margin_summary.total_raw_usd, Decimal::from(100));
     }
 
@@ -582,7 +583,7 @@ mod tests {
             "the spot ledger is separate and preserved"
         );
         let feed = feed_with(&[("HYPE", "87.0", "87.0")]);
-        let live = view(&account, &feed, "").unwrap();
+        let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(live.margin_summary.total_raw_usd, "0.5".parse().unwrap());
         assert_eq!(live.margin_summary.account_value, "0.5".parse().unwrap());
     }
@@ -644,7 +645,7 @@ mod tests {
         let mut account = Account::default();
         seed.apply_to(&mut account, 0).unwrap();
         let feed = feed_with_meta(&[("HYPE", "87.454", "87.454")], meta_with("HYPE", 10));
-        let live = view(&account, &feed, "").unwrap();
+        let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(live.margin_summary.total_raw_usd, "1.25".parse().unwrap());
         assert_eq!(
             live.margin_summary.account_value,
@@ -680,7 +681,7 @@ mod tests {
         let mut account = Account::default();
         seed.apply_to(&mut account, 0).unwrap();
         let feed = feed_with_meta(&[("BTC", "100.0", "100.0")], meta_with_table("BTC", 10));
-        let live = view(&account, &feed, "").unwrap();
+        let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(live.margin_summary.total_raw_usd, "-90.0".parse().unwrap());
         assert_eq!(live.margin_summary.account_value, "10.0".parse().unwrap());
         let served_hold = crate::sim::account::unified_hold(&account, &feed, COLLATERAL_TOKEN).unwrap();
@@ -736,7 +737,7 @@ mod tests {
             "positions do not move cash"
         );
         let feed = feed_with_meta(&[("HYPE", "87.9545", "87.9545")], meta_with("HYPE", 10));
-        let live = view(&account, &feed, "").unwrap();
+        let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(
             live.margin_summary.total_raw_usd,
             "14.856360".parse().unwrap(),
@@ -900,12 +901,12 @@ mod tests {
         );
 
         let feed = feed_with_meta(&[("HYPE", "300", "300")], meta_with("HYPE", 10));
-        let before = control_view(Some(&seed), &account, &feed).unwrap();
+        let before = control_view(Some(&seed), &account, &feed, &crate::sim::hl()).unwrap();
         assert_eq!(
             before.margin_summary.unwrap().account_value,
             Decimal::from(50_000)
         );
-        let live = view(&account, &feed, "").unwrap();
+        let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(
             live.margin_summary.account_value,
             Decimal::from(50_000),
@@ -913,13 +914,13 @@ mod tests {
         );
 
         feed.put_ctx("HYPE".into(), crate::wire::test_ctx("310", "310"), 2);
-        let after = control_view(Some(&seed), &account, &feed).unwrap();
+        let after = control_view(Some(&seed), &account, &feed, &crate::sim::hl()).unwrap();
         assert_eq!(
             after.margin_summary.unwrap().account_value,
             Decimal::from(50_000),
             "the fixture read must not move with the mark"
         );
-        let live = view(&account, &feed, "").unwrap();
+        let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(
             live.margin_summary.account_value,
             Decimal::from(49_000),

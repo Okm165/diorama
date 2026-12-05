@@ -250,7 +250,9 @@ impl Bridge {
             let Some(account) = self.sim.account(user)? else {
                 continue;
             };
-            for answer in precompiles::answers_of(user, &account, &self.feed, &tokens) {
+            for answer in
+                precompiles::answers_of(user, &account, &self.feed, self.sim.rules(), &tokens)
+            {
                 wanted.insert((answer.target, answer.slot()), answer);
             }
         }
@@ -1069,9 +1071,12 @@ impl Bridge {
             tracing::warn!(account = %caller, amount = %amount, "bridge: Core→EVM refused (unknown account)");
             return Ok(false);
         };
-        if let Some(bound) =
-            crate::sim::account::spot_bridge_bound(&account, &self.feed, info.index)?
-        {
+        if let Some(bound) = crate::sim::account::spot_bridge_bound(
+            &account,
+            &self.feed,
+            self.sim.rules(),
+            info.index,
+        )? {
             if amount > bound {
                 self.metrics.inc_refusals();
                 tracing::warn!(
