@@ -15,8 +15,9 @@
 #                                           keep the pool away from the venue's price
 #   make price-status [ASSET=WHYPE]         every plane's price, read-only
 #
-# A consumer refuses a scenario whose planes disagree, so one invocation moves
-# all of them to one number, seconds apart, in this order:
+# The real market keeps a venue, its feeds and its pools together by
+# arbitrage, so one invocation moves all of them to one number, seconds
+# apart, in this order:
 #   1. the venue's markets for the asset   (venue-sim  POST /control/price)
 #   2. its feed on every chain that has one (the engines' POST /admin/feed/override)
 #   3. the pool the asset is sold into      (venue-sim  POST /control/arbitrage/step)
@@ -41,16 +42,15 @@
 # expiry or at `price-reset`.
 #
 # MODE says how the venue's held markets are SERVED, nothing else:
-#   owned   (the default) the served context carries `controlOwned`, and the
-#           consumer refuses the mark as a risk input, on purpose;
+#   owned   (the default) the served context carries `controlOwned`, a field
+#           the real venue does not serve, marking the mark as a scenario's;
 #   market  the controlled-test posture: the same mark, oracle and book with
-#           no ownership bit, so the consumer reads an ordinary market and its
-#           risk path runs on a usable venue read. It is a scenario all the
-#           same: the simulator keeps the hold, its reason and its journal
-#           (GET /control/scenarios), `price-status` and `substrate-attest`
-#           name it, and `price-reset` releases it. A market-mode move enters
-#           the consumer's price history like a real one: it moves measured
-#           volatility until it ages out of the window.
+#           no ownership bit, an ordinary market as the real venue serves a
+#           move. It is a scenario all the same: the simulator keeps the hold,
+#           its reason and its journal (GET /control/scenarios), `price-status`
+#           and `substrate-attest` name it, and `price-reset` releases it. A
+#           market-mode move enters the served price history like a real one:
+#           it moves measured volatility until it ages out of the window.
 # Funding is never held by a price move in either mode: the served rate is the
 # live venue's, and `fundingOwned` stays unset (a funding scenario is
 # `/control/set_funding`, which marks it).
@@ -65,7 +65,7 @@
 # venue market (`HYPE` is the WHYPE row, `ETH` the WETH row).
 #
 # The outage is the feed-only verb: `/admin/feed/pause` stops the feed's
-# writer and nothing restates the round, so it ages past the consumer's bound.
+# writer and nothing restates the round, so it ages past its heartbeat.
 # `price-reset` resumes it.
 #
 # Chain 1's pools are not moved, and the output says so on every run: they are
@@ -148,8 +148,8 @@ resolve() { # resolve <asset>: fills the plane variables
 }
 
 # An asset's feeds, one "<chain> <name>" a line, chain 999 first. A row names
-# several on one chain separated by commas: a consumer's own guard and the
-# lender it borrows from may read the asset off different aggregators.
+# several on one chain separated by commas: one asset may be priced by
+# different aggregators (ETH's `(guard)` feed and the one Aave reads).
 feeds() {
   local chain name list
   for chain in 999 1; do
@@ -162,7 +162,7 @@ feeds() {
 }
 first_feed() { feeds | awk -v c="$1" '$1 == c { sub(/^[0-9]+ /, ""); print; exit }'; }
 
-# A feed the consumer's deploy never seeded (decimals 0, no round) states no
+# A feed nobody has seeded yet (decimals 0, no round) states no
 # price, so it cannot disagree with one, and the engine refuses to script it.
 # It leaves the move before anything is moved: refused halfway, the venue was
 # already at the new price and the verb died. A feed that merely serves no round
@@ -409,9 +409,9 @@ for i in range(1, steps + 1):
 }
 
 market_caveat() {
-  echo "  market mode: the venue is served WITHOUT controlOwned, so the consumer reads this move as a real market."
+  echo "  market mode: the venue is served WITHOUT controlOwned, so the market data does not mark this move."
   echo "  It is journaled as a scenario (GET /control/scenarios, make price-status, make substrate-attest);"
-  echo "  it enters the consumer's price history like a real move and moves measured volatility until it ages out."
+  echo "  it enters the served price history like a real move and moves measured volatility until it ages out."
   echo "  make price-reset ASSET=$1 releases it."
 }
 

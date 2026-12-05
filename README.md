@@ -288,15 +288,9 @@ are real reservations, so lower the two mirror claims to the disk you actually
 plan (400Gi + 400Gi is honest for a copy-only move; 1500Gi is the CL backfill
 peak).
 
-Outside this tree, the protocol deployment's `*-deployed-env` volume is
-**re-seeded, not copied**: its deployment tree's `scripts/post-deploy.sh`
-rebuilds it and rolls its consumers. Its *input* is not the chain: it merges the
-protocol checkout's `contracts/deployments/*.env`, which are host-local and
-gitignored exactly like the specializations — carry those five `.env` files
-(and their `.json`) with the copy set, or re-run the contract deploy (the
-records are its output). The protocol deployment's own postgres volume is that
-platform's state — copy it with the same procedure or re-index; it is not this
-environment's.
+A deployment on top of the mirror (its contracts, its records, its own
+database) is not this environment's state and is not in the copy set: it is
+carried or redeployed by its own procedure (step 9).
 
 ### Ordered steps
 
@@ -394,29 +388,13 @@ environment's.
    `make logs-check` (no new WARN/ERROR classes), `make smoke INSTANCE=…` (the
    venue and the mainnet suites), `make mirror-freshness` (all four planes lag
    in seconds), `make substrate-attest` (read-only invariants: cursors, pins,
-   the chain-999 pools, bridge, host). The contract-level proof is the protocol
-   side's `preflight-all.sh` (both chains' catalog + signer bindings).
-9. **The protocol deployment, in this order** (nothing the other way: its env
-   points *into* these services and no manifest here points at it — the only
-   tie is the endpoint values in its env files):
-   1. the three instances are up **with their pins set** (a re-fork at a live
-      head is a new epoch and clears the shadow registry — never deploy onto an
-      unpinned anvil);
-   2. deploy the contracts onto the pinned chains (the protocol checkout's
-      `just deploy-mirror-evm 1` / `just deploy-mirror-hyperevm`);
-   3. seed the registry: its `k8s/scripts/post-deploy.sh` writes
-      `chain-registry.env` + the per-chain records into its deployed-env PVC
-      and rolls the consumers;
-   4. project it into the env manifest:
-      its `k8s/scripts/sync-deployed-env.sh --write`;
-   5. its `k8s/apply.sh` (or `kubectl apply -f deploy`), then its
-      `preflight-all.sh`.
-
-   If the anvil state was copied, the contracts are already deployed at the
-   pin, so 9.2 is a re-deploy over the existing timelock (or nothing) and 9.3
-   re-seeds the PVC from the carried `contracts/deployments/*.env` records —
-   either way the PVC registry is the fresh host's to rebuild, never a volume
-   to copy.
+   the chain-999 pools, bridge, host).
+9. **A deployment on top of the mirror** comes last, and only onto the
+   instances once they are up **with their pins set**: a re-fork at a live
+   head is a new epoch and clears the shadow registry, so never deploy onto an
+   unpinned anvil. Nothing here points at it; it reaches the mirror through the
+   endpoints a consumer may rely on (`docs/INTEGRATION.md`). If the anvil state
+   was copied, its contracts are already deployed at the pin.
 
 ### The source host's one-time reconciles (not needed on the target)
 
@@ -476,22 +454,6 @@ usable in CI, where the gitignored deployment data does not exist — and it is
 the property to keep: a gate that needs a file the repository deliberately does
 not ship is a gate nobody else can run.
 
-### The two-repo gate pair
-
-Diorama owns the mirrors; the DALOC monorepo owns the product's config. Each
-repository answers the same two questions with its own command, and a host runs
-both before it trusts a deployment:
-
-| Question | Diorama | DALOC monorepo |
-|---|---|---|
-| Is the tracked config self-consistent? | `make config-check`, `make config-lint` | `just config-check-self` |
-| Has *this* host replaced the host facts? | the template fallback warns; `make up` refuses to run on it | `just config-preflight` (the `DALOC_PROFILE_ORIGIN` sentinel) |
-
-Diorama's host facts are in-cluster DNS names its own manifests create, so a
-copied template is already correct on any cluster running those manifests.
-DALOC's host facts are endpoints, ports and keys outside both repositories,
-which is why it carries an explicit sentinel for "edited for this host".
-
 ## Ops (read-only first)
 
 ```sh
@@ -511,7 +473,8 @@ make pool-hold ASSET=WHYPE SECS=600 PCT=-5   # keep the pool away from the venue
 make price-status [ASSET=WHYPE]       # every plane's price, read-only
 ```
 
-A consumer refuses a scenario whose planes disagree, so `make price` moves an
+The real market keeps a venue, its feeds and its pools together by arbitrage,
+so `make price` moves an
 asset's venue markets (`venue-sim` `POST /control/price`), its feed on every
 chain that has one, and the chain-999 pool it is sold into to one number,
 seconds apart. `config/scenario.toml` names the planes per asset. The simulator
@@ -521,11 +484,10 @@ moved (they are forked mainnet pools the engine mirrors every block, so they
 already carry the real market's arbitrage) and the output says so on each run.
 
 **Market mode and the basis move (the controlled-test posture).** By default a
-held venue price is served with the mirror's `controlOwned` bit, and the
-consumer refuses it as a risk input on purpose — so on the default posture a
-unified book's venue leg reads as unusable and a stress shows the refusal path,
-never the product's behaviour on a usable read. Two verbs exist for the
-stresses that need the other path:
+held venue price is served with the mirror's `controlOwned` bit, a field the
+real venue does not serve (`docs/INTEGRATION.md`, divergences) that marks the
+price as a scenario's. A real move carries no such mark, so two verbs serve a
+held price as the venue serves a move:
 
 ```sh
 make price ASSET=WHYPE PCT=-12 STEPS=3 STEP_SECS=60 MODE=market   # ASSET=HYPE names the same row
@@ -536,8 +498,8 @@ make price-reset ASSET=WHYPE      # releases it (or everything, without ASSET)
 
 - `MODE=market` moves every plane exactly as the default does (venue mark,
   oracle and book; the chain feeds; the pool, through the arbitrageur), and
-  serves the venue context **without** `controlOwned`: the consumer reads an
-  ordinary market. `MODE=owned` is the default and is unchanged.
+  serves the venue context **without** `controlOwned`: an ordinary market, as
+  the real venue serves it. `MODE=owned` is the default and is unchanged.
 - `make basis` moves the venue's **perp** alone — mark, oracle and the perp's
   book, by `BP` basis points of where the perp is — and leaves the venue's spot
   pair, the chain feeds and the pool on their sources: the arbitrageur keeps the
@@ -560,9 +522,9 @@ make price-reset ASSET=WHYPE      # releases it (or everything, without ASSET)
   market-mode window of the last 24 h, released ones included.
 
 **The evidence caveat.** A market-mode move is indistinguishable from a real
-one in the market data. It enters the consumer's price history like a real
-move, so it moves the volatility the consumer measures from that history (and
-anything derived from it) until it ages out of the window. Evidence gathered
+one in the market data. It enters the served price history like a real move,
+so it moves any volatility measured from that history (and anything derived
+from it) until it ages out of the window. Evidence gathered
 during or after one must name it: take the window from the attestation or the
 journal, and treat anything measured over it as a scenario's, not organic.
 
@@ -574,8 +536,8 @@ journal, and treat anything measured over it as a scenario's, not organic.
 **The chain-999 pools have an arbitrageur.** A v3 pool on V is the fork pin's
 state plus the devnet's own swaps — the follow cannot mirror a pool's storage —
 while the venue's price follows the live venue. With nobody trading the
-difference a pool walks out of its own fee band and the consumer, rightly,
-stops quoting the asset (measured 2026-11-25: WHYPE/USDC 1.27 % from the
+difference a pool walks out of its own fee band, which a real pool's
+arbitrageurs never let it do (measured 2026-11-25: WHYPE/USDC 1.27 % from the
 venue's oracle within an hour of a manual reset). The venue simulator runs the
 trader a real chain has, declared per pool in `config/scenario.toml`
 (`arbitrage = true`, the venue market it is held to, the account and the stock
@@ -591,12 +553,12 @@ verb's pool step is a call to it:
   the rest of a real pool's flow carries the price inward. Here it is the
   pool's only standing flow, it runs every `interval_ms` while the venue ticks
   in between, and the upper edge (`venue / (1 − fee)`) is already outside the
-  symmetric band the consumer tests. Stopping at the venue's price leaves the
-  whole fee tier as margin on both sides;
+  symmetric band `|pool / venue − 1| ≤ fee`. Stopping at the venue's price
+  leaves the whole fee tier as margin on both sides;
 - **the reference:** WHYPE/USDC 0.30 % is held to the venue's `HYPE` oracle;
   USDT0/USDC 0.01 % to the venue's USDT0/USDC pair (`@166`) — not to parity:
-  the consumer compares that pool with two live USDT/USD and USDC/USD marks
-  (0.99879 and 0.99988 on 2026-11-25), not with 1.0;
+  the real pool trades at the market's USDT/USDC rate, which follows the live
+  USDT/USD and USDC/USD marks (0.99879 and 0.99988 on 2026-11-25), not 1.0;
 - **scenarios:** what moves the *venue* is followed (`make price`, the
   simulator's `/control/crash|rally|price`, `make price-reset`); what moves
   only a *feed* leaves the pool with the venue (`make feed-outage`, a feed-only

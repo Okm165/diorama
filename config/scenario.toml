@@ -9,18 +9,18 @@
 # same pool is declared. `make config-check` validates the file; an unknown key
 # is an error.
 #
-# A price scenario moves all of an asset's planes to one number, because a
-# consumer refuses a scenario in which they disagree: the venue's mark and
-# oracle, the on-chain feed on every chain that has one, and the AMM pool a
-# sale goes through.
+# A price scenario moves all of an asset's planes to one number, because the
+# real market keeps them together by arbitrage: the venue's mark and oracle,
+# the on-chain feed on every chain that has one, and the AMM pool a sale goes
+# through.
 #
 #   venue      the simulator's markets for the asset, space-separated (a perp,
 #              a spot pair). The first one is the reference: a percentage move
 #              is taken from it, and the asset's pool is held to it (a perp's
 #              oracle price, a spot pair's mid).
 #   feed_1     the feed's name on the mainnet engine's GET /admin/feed; several
-#              are separated by commas (a consumer's guard and the lender it
-#              borrows from read ETH and BTC off different aggregators)
+#              are separated by commas (ETH and BTC are each priced by two
+#              aggregators: the `(guard)` feed and the one Aave reads)
 #   feed_999   the feed's name on the venue engine's GET /admin/feed
 #   pool_999   a v3 pool on chain 999 that prices the asset against USDC, with
 #              token_999 the asset's own token in it
@@ -44,10 +44,10 @@
 # A chain-999 pool is the fork pin's state plus the devnet's own swaps: the
 # follow cannot mirror a pool's storage, so nothing of the real market's flow
 # reaches it. The venue's price keeps moving (the simulator follows the live
-# venue), and without a trader the pool walks out of its own fee band - the
-# consumer then prices a sale against a pool the oracle disagrees with
-# (measured 2026-11-25: WHYPE/USDC 1.27 % from the venue's oracle within an
-# hour of a manual reset). The arbitrageur is that trader.
+# venue), and without a trader the pool walks out of its own fee band, which a
+# real pool's arbitrageurs never let it do (measured 2026-11-25: WHYPE/USDC
+# 1.27 % from the venue's oracle within an hour of a manual reset). The
+# arbitrageur is that trader.
 #
 # The rule, per kept pool and pass:
 #
@@ -62,8 +62,9 @@
 #     the pool's only flow, it runs once per interval while the venue's oracle
 #     ticks in between, and a pool left on the edge is outside the band again
 #     on the next tick against it (the upper edge, reference / (1 - fee), is
-#     already outside the consumer's symmetric band). Stopping at the
-#     reference leaves the whole fee tier as margin on both sides;
+#     already outside the symmetric band |pool / reference - 1| <= fee).
+#     Stopping at the reference leaves the whole fee tier as margin on both
+#     sides;
 #   * no threshold but the pool's own fee tier, read from the pool.
 #
 # How scenarios and the arbitrageur meet:
@@ -98,11 +99,11 @@
 # with a sqrtPriceLimitX96: the swap stops at the target price and takes only
 # the input it needed).
 swap_router = "0x6D99e7f6747AF2cDbB5164b6DD50e40D4fDe1e77"
-# The same deployment's QuoterV2 (the quoter the consumer's swap-rate feeds
-# read). It sizes a move before anything is sent: quoteExactOutputSingle with
-# the target as the price limit answers the exact input the swap will consume,
-# ticks crossed included (measured 2026-11-25: 14,146.271607 USDC to close a
-# 1.18 % gap across three initialized ticks; the router took exactly that).
+# The same deployment's QuoterV2. It sizes a move before anything is sent:
+# quoteExactOutputSingle with the target as the price limit answers the exact
+# input the swap will consume, ticks crossed included (measured 2026-11-25:
+# 14,146.271607 USDC to close a 1.18 % gap across three initialized ticks; the
+# router took exactly that).
 swap_quoter = "0x03A918028f22D9E1473B7959C927AD7425A45C7C"
 
 [chain.999.arbitrageur]
@@ -181,9 +182,9 @@ feed_1 = "USDC/USD (guard)"
 feed_999 = "USDC/USD"
 
 [asset.USDT]
-# The venue's USDT0/USDC spot pair. It is the reference, not parity: the
-# consumer prices a USDT0 sale as rate x USDC mark / USDT mark, and both marks
-# are live feeds that follow the market (measured 2026-11-25: USDT/USD
+# The venue's USDT0/USDC spot pair. It is the reference, not parity: the real
+# pool trades at the market's USDT/USDC rate, and the USDT and USDC marks are
+# live feeds that follow the market (measured 2026-11-25: USDT/USD
 # 0.99879, USDC/USD 0.99988, ratio 0.99891; the venue's pair 0.998975; the
 # pool at the fork pin 0.998867). A pool held at 1.0 would sit eleven of its
 # own fee widths above the marks it is compared with, and would not follow a
@@ -191,8 +192,7 @@ feed_999 = "USDC/USD"
 venue = "@166"
 feed_1 = "USDT/USD (guard)"
 feed_999 = "USDT/USD"
-# USDT0/USDC 0.01 % (the pool the consumer's USDT sale and its 100-tier
-# swap-rate feed go through).
+# USDT0/USDC 0.01 % (HyperEVM's USDT0/USDC pool at the 100 fee tier).
 pool_999 = "0x55443b2A8Ee28dc35172d9e7D8982b4282415356"
 token_999 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb"
 arbitrage = true

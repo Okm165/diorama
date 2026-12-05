@@ -14,8 +14,7 @@ Deployment mounts that Secret at `/etc/mirror`, not a ConfigMap generation.
 
 1. Generate a fresh secp256k1 key and record its address.
 2. Update the gitignored `config/instances/diorama-cctp/specialization.toml`
-   (`relay_key`). Update the DALOC side's `CCTP_RELAY_PRIVATE_KEY` in
-   `daloc/daloc-secret-cctp` to the same value: the two relays are one identity.
+   (`relay_key`).
 3. Fund the **new** address with mirror gas on both chains (the mirrors' anvil
    default account is unlocked; 1 ETH each is ample). The relay refuses to start
    below its balance threshold.
@@ -26,13 +25,12 @@ Deployment mounts that Secret at `/etc/mirror`, not a ConfigMap generation.
      --from-file=specialization.toml=config/instances/diorama-cctp/specialization.toml \
      --dry-run=client -o yaml | kubectl apply -f -
    ```
-5. The Deployment mounts the Secret by name; a rollout picks up the new bytes.
-   Roll both sides: `kubectl -n diorama-cctp rollout restart deploy/cctp-bridge`
-   and `kubectl -n daloc rollout restart deploy/cctp-relay`.
+5. The Deployment mounts the Secret by name; a rollout picks up the new bytes:
+   `kubectl -n diorama-cctp rollout restart deploy/cctp-bridge`.
 6. **Delete every stale `cctp-instance-*` ConfigMap**, in every namespace. A
    rotation that leaves the old generation behind has not removed the exposure.
-7. Verify: the bridge `/health` is `ok`, the DALOC relay log names the new
-   signer, the new address has gas on both chains, and
+7. Verify: the bridge `/health` is `ok`, its log names the new signer, the
+   new address has gas on both chains, and
    `kubectl get configmap -A` contains no `relay_key`.
 
 ## Why not keep the old key
