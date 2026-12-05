@@ -19,6 +19,14 @@ pub struct SpotPair {
     pub tokens: [u32; 2],
 }
 
+/// A spot token as a balance row keys it: its index and its name, the two
+/// that always travel together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenRef<'a> {
+    pub index: u32,
+    pub coin: &'a str,
+}
+
 /// One spot token: its name, its index, and its size and amount decimals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotToken {
@@ -34,6 +42,10 @@ pub struct SpotToken {
 pub trait Market: Send + Sync {
     /// The venue's price plane.
     fn plane(&self) -> &PricePlane;
+
+    /// The time the venue's values are read at (ms since the epoch): the
+    /// adapter's clock, handed to the engine with its market.
+    fn now_ms(&self) -> u64;
 
     /// One scope's registry (`""` = the default scope); `None` until it has
     /// landed.
@@ -150,6 +162,10 @@ pub trait Market: Send + Sync {
 impl<M: Market + ?Sized> Market for std::sync::Arc<M> {
     fn plane(&self) -> &PricePlane {
         (**self).plane()
+    }
+
+    fn now_ms(&self) -> u64 {
+        (**self).now_ms()
     }
 
     fn registry_of(&self, scope: &str) -> Option<Registry> {

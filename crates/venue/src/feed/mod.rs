@@ -1653,6 +1653,10 @@ impl Market for MarketFeed {
         &self.plane
     }
 
+    fn now_ms(&self) -> u64 {
+        crate::now_ms()
+    }
+
     fn registry_of(&self, scope: &str) -> Option<Registry> {
         MarketFeed::registry_of(self, scope)
     }

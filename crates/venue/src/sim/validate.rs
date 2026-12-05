@@ -6,7 +6,7 @@
 use diorama_market::instrument::Registry;
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
 use diorama_market::{Error, Result};
-use crate::feed::BookAge;
+use diorama_market::book::BookAge;
 use diorama_market::market::Market;
 use rust_decimal::Decimal;
 
@@ -62,7 +62,7 @@ pub(crate) fn validate_order(
     // than the shared window is not tradable — the fill would price off a
     // snapshot the venue has already left. A scripted book is the scenario's
     // present and never stale.
-    if let BookAge::Stale(age) = feed.book_age(&req.coin, crate::now_ms(), diorama_market::plane::PricePlane::MAX_STALE_MS)
+    if let BookAge::Stale(age) = feed.book_age(&req.coin, feed.now_ms(), diorama_market::plane::PricePlane::MAX_STALE_MS)
     {
         tracing::warn!(coin = %req.coin, age_ms = age, "order refused: stale book");
         return Err(Error::bad_request(format!(

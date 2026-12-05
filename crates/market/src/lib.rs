@@ -23,6 +23,7 @@
 //! - [`hold`]: a held price's provenance in the price plane;
 //! - [`id`]: an account's identity, whatever key its venue uses;
 //! - [`scope`]: a collateral scope (one clearinghouse of an account);
+//! - [`text`]: decimal text as the engine persists and serves it;
 //! - [`view`]: an account's figures, venue-neutral, for each venue's wire
 //!   to render.
 //!
@@ -44,6 +45,7 @@ pub mod plane;
 pub mod rules;
 pub mod scope;
 pub mod side;
+pub mod text;
 pub mod view;
 
 pub use error::{Error, Result};

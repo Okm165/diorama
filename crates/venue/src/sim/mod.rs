@@ -52,6 +52,7 @@ mod transfer_matrix_tests;
 pub(crate) mod validate;
 pub(crate) mod waterfall;
 
+use diorama_market::mode::{AccountMode, MarginMode};
 use diorama_market::id::AccountId;
 use diorama_market::scope::Scope;
 use diorama_market::{Error, Result};
@@ -264,14 +265,8 @@ pub(crate) struct Deal {
     pub amount: Decimal,
 }
 
-/// A spot token's identity as the sim's ledger keys it: the index the spot
-/// state maps by and the venue's name (served on the rows) — one argument
-/// instead of two that always travel together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TokenRef<'a> {
-    pub index: u32,
-    pub coin: &'a str,
-}
+/// A spot token as a balance row keys it (the market core's).
+pub(crate) use diorama_market::market::TokenRef;
 
 /// Which side of the venue `deal` mints into.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -285,11 +280,15 @@ pub(crate) enum DealClass {
 
 pub struct Sim {
     state: Locked,
-    path: Option<PathBuf>,
+    /// Where the state is kept between runs: the adapter's store (`None`
+    /// keeps it in memory only).
+    store: Option<Saver>,
     /// The `orderStatus` terminal-history bound (the deployment's policy).
     terminal_orders: usize,
     /// The venue's rules: margin, transfer floor, liquidation ladder, fees.
     rules: rules::Rules,
+    /// The wall clock the adapter hands the engine (ms since the epoch).
+    clock: fn() -> u64,
     dirty: AtomicBool,
     /// The venue chain's head timestamp (ms), observed by the bridge when V is
     /// configured. Their time policy jumps *every* chain's clock forward and
@@ -311,6 +310,10 @@ impl Locked {
     }
 }
 
+/// The adapter's store for the engine's state: called with a snapshot on
+/// every durable write (the engine does no IO itself).
+pub(crate) type Saver = Box<dyn Fn(&SimState) -> Result<()> + Send + Sync>;
+
 /// Whether the flush wrote (the state was dirty) or found it already clean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flushed {
@@ -328,7 +331,14 @@ impl Sim {
         rules: rules::Rules,
     ) -> crate::error::Result<Self> {
         let state = store::load::<SimState>(&path, ARTIFACT)?.unwrap_or_default();
-        Ok(Self::from_state(state, Some(path), terminal_orders, rules))
+        let saver: Saver = Box::new(move |snapshot: &SimState| {
+            // The engine speaks the market core's faults; a store write fault
+            // keeps its text (and its HTTP class) as the core's venue fault.
+            store::save(&path, snapshot, ARTIFACT).map_err(|e| Error::Venue {
+                reason: crate::error::Error::from(e).to_string(),
+            })
+        });
+        Ok(Self::from_state(state, Some(saver), terminal_orders, rules))
     }
 
     /// An in-memory registry under Hyperliquid's rules (tests only: no
@@ -346,16 +356,17 @@ impl Sim {
 
     fn from_state(
         mut state: SimState,
-        path: Option<PathBuf>,
+        store: Option<Saver>,
         terminal_orders: usize,
         rules: rules::Rules,
     ) -> Self {
         state.migrate();
         let sim = Self {
             state: Locked(std::sync::Mutex::new(state)),
-            path,
+            store,
             terminal_orders,
             rules,
+            clock: crate::now_ms,
             dirty: AtomicBool::new(false),
             chain_time_ms: AtomicU64::new(0),
             metrics: SimMetrics::default(),
@@ -365,6 +376,11 @@ impl Sim {
     }
 
     // ---- reads ------------------------------------------------------------
+
+    /// The wall clock now (the adapter's, handed in).
+    pub(crate) fn now(&self) -> u64 {
+        (self.clock)()
+    }
 
     /// The venue's rules (the account math and the API read them from here).
     pub(crate) fn rules(&self) -> &rules::Rules {
@@ -575,7 +591,7 @@ impl Sim {
         f: impl FnOnce(&mut Account) -> Result<T>,
     ) -> Result<T> {
         let address: AccountId = address.into();
-        let clock = self.clock(crate::now_ms())?;
+        let clock = self.clock(self.now())?;
         self.with_account(address, |account| {
             funding::accrue_funding(account, feed, clock)?;
             let out = f(account);
@@ -609,7 +625,7 @@ impl Sim {
     }
 
     pub(crate) fn deal(&self, feed: &dyn Market, deal: &Deal) -> Result<Decimal> {
-        let now = crate::now_ms();
+        let now = self.now();
         let clock = self.clock(now)?;
         let dex = deal.dex.as_deref().unwrap_or("");
         if !dex.is_empty() && feed.registry_of(dex).is_none() {
@@ -665,7 +681,7 @@ impl Sim {
         if seed.is_empty() {
             return Err(Error::bad_request("the patch is empty (no field named)"));
         }
-        let now = crate::now_ms();
+        let now = self.now();
         let clock = self.clock(now)?;
         self.with_account(address, |account| {
             let before_perp = account.perps.clone();
@@ -759,7 +775,7 @@ impl Sim {
         let address: AccountId = address.into();
         // Read the clock *before* taking the state lock: `clock()` locks the
         // same mutex, and a std Mutex is not reentrant.
-        let clock = self.clock(crate::now_ms())?;
+        let clock = self.clock(self.now())?;
         self.mutate_account(address, |account| {
             stamp_funding_baseline(account, clock);
             account::credit_entry(account, token, amount, "spot credit")?;
@@ -791,7 +807,7 @@ impl Sim {
         feed: &dyn Market,
     ) -> Result<Applied> {
         let address: AccountId = address.into();
-        let clock = self.clock(crate::now_ms())?;
+        let clock = self.clock(self.now())?;
         let applied = self.with_account(address, |account| {
             // The **API layer** refuses a user-signed class transfer for a unified
             // account (`user_actions::refuse_on_unified`) — a unified account's funds
@@ -978,7 +994,7 @@ impl Sim {
     pub(crate) fn set_mode(
         &self,
         address: impl Into<AccountId>,
-        mode: crate::wire::UserAbstraction,
+        mode: AccountMode,
         feed: &dyn Market,
     ) -> Result<()> {
         let address: AccountId = address.into();
@@ -986,8 +1002,8 @@ impl Sim {
         self.mutate_account(address, |account| {
             // The switch to unified is a one-way merge of the perp ledgers into
             // spot (the venue's behavior); switching back splits nothing.
-            if mode == crate::wire::UserAbstraction::UnifiedAccount
-                && account.mode != crate::wire::UserAbstraction::UnifiedAccount
+            if mode == AccountMode::UnifiedAccount
+                && account.mode != AccountMode::UnifiedAccount
             {
                 account.fold_ledgers_into_spot(feed)?;
             }
@@ -1055,7 +1071,7 @@ impl Sim {
             state.clock_offset_ms = state.clock_offset_ms.saturating_add(jump_ms as i64);
             Ok(())
         })?;
-        let now = crate::now_ms();
+        let now = self.now();
         let mut liquidations = Vec::new();
         for _ in 0..blocks {
             self.accrue_all(feed, now)?;
@@ -1128,7 +1144,7 @@ impl Sim {
             }
             account::credit_ledger(&mut account.perps, dex, -delta, "isolated margin move")?;
             p.isolated_margin = next;
-            p.leverage = crate::wire::LeverageType::Isolated;
+            p.leverage = MarginMode::Isolated;
             if !next.is_zero() {
                 p.margin_used = next;
             }
@@ -1184,16 +1200,12 @@ impl Sim {
     }
 
     pub fn save(&self) -> Result<()> {
-        let Some(path) = &self.path else {
+        let Some(store) = &self.store else {
             self.dirty.store(false, Ordering::Relaxed);
             return Ok(());
         };
         let snapshot = self.with_state(|state| Ok(state.clone()))?;
-        // The engine speaks the market core's faults; a store write fault
-        // keeps its text (and its HTTP class) as the core's venue fault.
-        store::save(path, &snapshot, ARTIFACT).map_err(|e| Error::Venue {
-            reason: crate::error::Error::from(e).to_string(),
-        })?;
+        store(&snapshot)?;
         self.dirty.store(false, Ordering::Relaxed);
         self.publish_gauges();
         Ok(())

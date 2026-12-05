@@ -6,7 +6,7 @@ use super::account::{add, credit_ledger, mul, Account};
 use super::ledger::{record_funding, UserFunding};
 use diorama_market::Result;
 use diorama_market::scope::scope_of;
-use crate::feed::Prices;
+use diorama_market::plane::Prices;
 use diorama_market::market::Market;
 #[cfg(test)]
 use rust_decimal::Decimal;
@@ -54,7 +54,7 @@ fn dex_is_priced(account: &Account, feed: &dyn Market, dex: &str) -> bool {
         .positions
         .keys()
         .filter(|coin| scope_of(coin) == dex)
-        .all(|coin| feed.required_prices(coin).is_some() && feed.funding(coin, crate::now_ms()).is_some())
+        .all(|coin| feed.required_prices(coin).is_some() && feed.funding(coin, feed.now_ms()).is_some())
 }
 
 /// One dex's accrual (see [`accrue_funding`]): the number of payments moved.
@@ -92,7 +92,7 @@ fn accrue_dex(account: &mut Account, feed: &dyn Market, dex: &str, to_ms: u64) -
         let Some(Prices { oracle, .. }) = feed.required_prices(coin) else {
             continue;
         };
-        let Some(current) = feed.funding(coin, crate::now_ms()) else {
+        let Some(current) = feed.funding(coin, feed.now_ms()) else {
             continue;
         };
         for boundary in first..=last {
@@ -149,14 +149,14 @@ mod tests {
     use super::*;
     use crate::sim::account::Position;
     use crate::sim::feed_with_funding;
-    use crate::wire::LeverageType;
+    use diorama_market::mode::MarginMode;
 
     /// A long 1.0 BTC at 100, 10× cross: the funding tests' position.
     fn long_btc() -> Position {
         Position {
             szi: Decimal::ONE,
             entry_px: Decimal::from(100),
-            leverage: LeverageType::Cross,
+            leverage: MarginMode::Cross,
             leverage_value: 10,
             margin_used: Decimal::from(10),
             isolated_margin: Decimal::ZERO,

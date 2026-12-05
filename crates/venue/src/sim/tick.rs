@@ -5,13 +5,14 @@
 //! state persists when something moved. The passes are exercised through the
 //! lanes they act on (their tests live with the lanes: order.rs, waterfall.rs,
 //! account.rs).
+use diorama_market::mode::MarginMode;
 use diorama_market::instrument::Registry;
 use super::account::{self, Liquidation};
 use super::funding;
 use super::ledger::{FillRecord, Liquidity};
 use super::Sim;
 use diorama_market::{Error, Result};
-use crate::feed::Prices;
+use diorama_market::plane::Prices;
 use diorama_market::market::Market;
 use diorama_market::id::AccountId;
 use rust_decimal::Decimal;
@@ -136,7 +137,7 @@ impl Sim {
         if feed.registry_of("").is_none() {
             return Ok(Vec::new());
         }
-        let now = crate::now_ms();
+        let now = self.now();
         self.accrue_all(feed, now)?;
         self.settle_delisted(feed)?;
         self.run_resting(feed, now)?;
@@ -381,8 +382,8 @@ impl Sim {
                 notional,
                 take,
                 fee,
-                crate::sim::TokenRef { index: base.index, coin: &base.name },
-                crate::sim::TokenRef { index: quote.index, coin: &quote.name },
+                diorama_market::market::TokenRef { index: base.index, coin: &base.name },
+                diorama_market::market::TokenRef { index: quote.index, coin: &quote.name },
             )
         })?;
         let facts = account::FillFacts {
@@ -391,7 +392,7 @@ impl Sim {
             size: take,
             px: r.px,
             leverage: 1,
-            mode: crate::wire::LeverageType::Cross,
+            mode: MarginMode::Cross,
             reduce: r.reduce,
             fee: fee_recorded,
             builder,

@@ -17,6 +17,7 @@
 //! Time is the **sim clock**, like funding's boundaries: a scripted `advance`
 //! moves fills and funding payments together, so a reader orders them on one
 //! axis.
+use diorama_market::mode::MarginMode;
 use diorama_market::id::AccountId;
 use super::account::{Account, FillFacts};
 use super::order::Side;
@@ -124,11 +125,11 @@ impl FillLiquidation {
 /// backstop takeover's fill record adopts it with the liquidation-ledger step.
 #[allow(dead_code)]
 pub(crate) fn liquidated_dir(
-    leverage: crate::wire::LeverageType,
+    leverage: MarginMode,
     direction: super::account::Direction,
 ) -> &'static str {
     use super::account::Direction::{Long, Short};
-    use crate::wire::LeverageType::{Cross, Isolated};
+    use MarginMode::{Cross, Isolated};
     match (leverage, direction) {
         (Cross, Long) => "Liquidated Cross Long",
         (Cross, Short) => "Liquidated Cross Short",
@@ -389,7 +390,7 @@ impl Sim {
         fill: &FillRecord<'_>,
     ) -> diorama_market::Result<()> {
         let address: AccountId = address.into();
-        let time = self.clock(crate::now_ms())?;
+        let time = self.clock(self.now())?;
         self.with_state(|st| {
             if let Some(account) = st.accounts.get_mut(&address) {
                 record_fill(account, &mut st.next_tid, time, fill);

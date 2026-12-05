@@ -19,9 +19,9 @@ use super::rules::{MarginSchedule, Rules, TransferRule};
 use super::seed::AccountSeed;
 use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
-use crate::feed::Prices;
+use diorama_market::plane::Prices;
 use diorama_market::market::Market;
-use crate::wire::{LeverageType, UserAbstraction};
+use diorama_market::mode::{AccountMode, MarginMode};
 use diorama_market::view::{FundingTotals, PositionView, Summary};
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
@@ -89,7 +89,7 @@ pub(crate) struct Account {
     #[serde(default)]
     pub spot: BTreeMap<u32, SpotEntry>,
     #[serde(default = "default_mode")]
-    pub mode: UserAbstraction,
+    pub mode: AccountMode,
     /// The fills this account made, oldest first, bounded (`userFills`).
     /// History only: no account figure reads it.
     #[serde(
@@ -139,8 +139,8 @@ pub(crate) struct Account {
     pub control: Option<AccountSeed>,
 }
 
-fn default_mode() -> UserAbstraction {
-    UserAbstraction::Default
+fn default_mode() -> AccountMode {
+    AccountMode::Default
 }
 
 /// Credit (negative: debit) one dex's ledger in the ledger map itself, so a
@@ -298,7 +298,7 @@ impl Account {
             }
             credit_entry(
                 self,
-                crate::sim::TokenRef {
+                diorama_market::market::TokenRef {
                     index: token,
                     coin: &coin,
                 },
@@ -371,7 +371,7 @@ impl Account {
     /// ([`Self::settle_unified`]), any other at whole micro-dollars per dex
     /// ([`Self::perp_balances_to_micro`]). Returns whether anything changed.
     pub(crate) fn settle(&mut self, feed: &dyn Market) -> Result<bool> {
-        if self.mode == UserAbstraction::UnifiedAccount {
+        if self.mode == AccountMode::UnifiedAccount {
             return self.settle_unified(feed);
         }
         Ok(self.perp_balances_to_micro())
@@ -408,7 +408,7 @@ impl Account {
     /// account's ledgers are its balances and stay where they are. Returns
     /// whether anything moved.
     pub(crate) fn settle_unified(&mut self, feed: &dyn Market) -> Result<bool> {
-        if self.mode != UserAbstraction::UnifiedAccount {
+        if self.mode != AccountMode::UnifiedAccount {
             return Ok(false);
         }
         self.fold_ledgers_into_spot(feed)
@@ -446,9 +446,9 @@ impl Account {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LeverageSetting {
     /// The margin mode (the wire's `isCross`, named; the aliases and the
-    /// tolerant `LeverageType` deserializer migrate pre-enum state files).
+    /// tolerant `MarginMode` deserializer migrate pre-enum state files).
     #[serde(alias = "isCross", alias = "is_cross")]
-    pub mode: crate::wire::LeverageType,
+    pub mode: MarginMode,
     pub leverage: u32,
 }
 
@@ -458,7 +458,7 @@ pub(crate) struct Position {
     pub szi: Decimal,
     /// Size-weighted entry price.
     pub entry_px: Decimal,
-    pub leverage: LeverageType,
+    pub leverage: MarginMode,
     pub leverage_value: u32,
     /// The initial margin held (seeded; the matching lane maintains it).
     pub margin_used: Decimal,
@@ -528,7 +528,7 @@ pub(crate) struct SpotEntry {
 /// the USD class transfer's two directions all go through it).
 pub(crate) fn spot_entry<'a>(
     account: &'a mut Account,
-    token: crate::sim::TokenRef<'_>,
+    token: diorama_market::market::TokenRef<'_>,
 ) -> &'a mut SpotEntry {
     account
         .spot
@@ -545,7 +545,7 @@ pub(crate) fn spot_entry<'a>(
 /// total is returned (the deal serves it). The spot lane's one credit.
 pub(crate) fn credit_entry(
     account: &mut Account,
-    token: crate::sim::TokenRef<'_>,
+    token: diorama_market::market::TokenRef<'_>,
     amount: Decimal,
     what: &'static str,
 ) -> Result<Decimal> {
@@ -589,8 +589,8 @@ pub(crate) fn spot_fee_in_received(fee_quote: Decimal, px: Decimal, side: super:
 )]
 pub(crate) fn settle_spot_fill(
     account: &mut Account,
-    base: crate::sim::TokenRef<'_>,
-    quote: crate::sim::TokenRef<'_>,
+    base: diorama_market::market::TokenRef<'_>,
+    quote: diorama_market::market::TokenRef<'_>,
     side: crate::sim::order::Side,
     quantity: Decimal,
     px: Decimal,
@@ -673,7 +673,7 @@ pub(crate) fn settle_spot_fill(
 /// reservation on the total, not a second balance.
 pub(crate) fn spot_reserve(
     account: &mut Account,
-    token: crate::sim::TokenRef<'_>,
+    token: diorama_market::market::TokenRef<'_>,
     amount: Decimal,
 ) -> Result<()> {
     if amount <= Decimal::ZERO {
@@ -710,8 +710,8 @@ pub(crate) fn settle_spot_maker(
     notional: Decimal,
     quantity: Decimal,
     fee: Decimal,
-    base: crate::sim::TokenRef<'_>,
-    quote: crate::sim::TokenRef<'_>,
+    base: diorama_market::market::TokenRef<'_>,
+    quote: diorama_market::market::TokenRef<'_>,
 ) -> Result<FillEffect> {
     // The refs carry the tokens' served names: a side's credit creates the
     // entry when the account never held the token, and an empty name would
@@ -851,8 +851,8 @@ impl PositionTotals {
         // An isolated position's `marginUsed` is its equity (margin plus
         // unrealized pnl), measured live: `rawUsd + positionValue` of the row.
         let served_margin = match p.leverage {
-            LeverageType::Cross => p.margin_used,
-            LeverageType::Isolated => add(
+            MarginMode::Cross => p.margin_used,
+            MarginMode::Isolated => add(
                 p.margin_used,
                 p.unrealized_pnl(facts.mark)?,
                 "isolated equity",
@@ -861,7 +861,7 @@ impl PositionTotals {
         self.margin = add(self.margin, served_margin, "total margin")?;
         self.signed_value = add(self.signed_value, signed, "signed value")?;
         self.cost_basis = add(self.cost_basis, p.cost_basis()?, COST_BASIS)?;
-        if p.leverage == LeverageType::Cross {
+        if p.leverage == MarginMode::Cross {
             self.cross_notional = add(self.cross_notional, facts.value, "cross notional")?;
             self.cross_margin = add(self.cross_margin, p.margin_used, "cross margin")?;
             self.cross_maintenance = add(
@@ -893,8 +893,8 @@ fn position_row(
     // position's maintenance, which only the whole walk knows: `view` fills it
     // once the totals are in (`fill_cross_liquidation_px`).
     let liquidation_px = match p.leverage {
-        LeverageType::Isolated => isolated_liquidation_px(coin, p, facts, margining)?,
-        LeverageType::Cross => None,
+        MarginMode::Isolated => isolated_liquidation_px(coin, p, facts, margining)?,
+        MarginMode::Cross => None,
     };
     Ok(PositionView {
         coin: coin.to_string(),
@@ -905,7 +905,7 @@ fn position_row(
         // The isolated carve-out only: none on a cross position. `marginUsed`
         // less the position's signed value: a short's raw balance is positive
         // (it holds the proceeds), measured live.
-        raw_usd: (p.leverage == LeverageType::Isolated).then(|| {
+        raw_usd: (p.leverage == MarginMode::Isolated).then(|| {
             let signed = match p.direction() {
                 Direction::Long => facts.value,
                 Direction::Short => -facts.value,
@@ -914,8 +914,8 @@ fn position_row(
         }),
         liquidation_px,
         margin_used: match p.leverage {
-            LeverageType::Cross => p.margin_used,
-            LeverageType::Isolated => p.margin_used + u_pnl,
+            MarginMode::Cross => p.margin_used,
+            MarginMode::Isolated => p.margin_used + u_pnl,
         },
         // The live bound for a tracked coin; for a coin the meta does not
         // carry (a seeded position outside the markets) the position's own
@@ -995,7 +995,7 @@ fn assemble(
     // spot side. The add is **served-only**: `perp_account_value` above keeps
     // the order lane and the waterfall exactly where they were.
     let carry = match account.mode {
-        UserAbstraction::UnifiedAccount => held_on_spot,
+        AccountMode::UnifiedAccount => held_on_spot,
         _ => Decimal::ZERO,
     };
     let served_cash = add(cash, carry, "served spot hold")?;
@@ -1129,14 +1129,14 @@ fn fill_cross_liquidation_px(
     if !v
         .asset_positions
         .iter()
-        .any(|row| row.mode == LeverageType::Cross)
+        .any(|row| row.mode == MarginMode::Cross)
     {
         return Ok(());
     }
     let equity = unified_equity(account, feed, dex, v)?;
     let cross_maintenance = v.cross_maintenance_margin_used;
     for row in &mut v.asset_positions {
-        if row.mode != LeverageType::Cross {
+        if row.mode != MarginMode::Cross {
             continue;
         }
         let coin = row.coin.as_str();
@@ -1197,8 +1197,8 @@ pub(crate) fn served_hold(
 /// standard split, and the discontinued `dexAbstraction` is the standard
 /// fold by its own definition ("USDC balances default to perps balance, all
 /// other collateral defaults to spot balance").
-pub(crate) fn refuse_unmodeled_mode(mode: UserAbstraction) -> Result<()> {
-    if mode == UserAbstraction::PortfolioMargin {
+pub(crate) fn refuse_unmodeled_mode(mode: AccountMode) -> Result<()> {
+    if mode == AccountMode::PortfolioMargin {
         return Err(Error::bad_request(
             "portfolio margin is not modeled (its cross-asset portfolio is the venue's own accounting); use unifiedAccount",
         ));
@@ -1221,7 +1221,7 @@ pub(crate) fn pool_after_maintenance(
     rules: &Rules,
     term: fn(Decimal) -> Decimal,
 ) -> Result<Vec<(u32, Decimal)>> {
-    if account.mode != UserAbstraction::UnifiedAccount {
+    if account.mode != AccountMode::UnifiedAccount {
         return Ok(Vec::new());
     }
     // The unified pool is **one**: what a dex's ledger still carries — an
@@ -1269,7 +1269,7 @@ pub(crate) fn pool_after_maintenance(
         let isolated = v
             .asset_positions
             .iter()
-            .filter(|row| row.mode == LeverageType::Isolated)
+            .filter(|row| row.mode == MarginMode::Isolated)
             .try_fold(Decimal::ZERO, |acc, row| {
                 add(acc, term(row.margin_used), ISOLATED_MARGIN)
             })?;
@@ -1371,7 +1371,7 @@ fn unified_spot_available(account: &Account, feed: &dyn Market, dex: &str) -> Re
 /// the order lane does not (it nets margin itself, see
 /// [`available_margin`]).
 pub(crate) fn unified_hold(account: &Account, feed: &dyn Market, token: u32) -> Result<Decimal> {
-    if account.mode != UserAbstraction::UnifiedAccount {
+    if account.mode != AccountMode::UnifiedAccount {
         return Ok(Decimal::ZERO);
     }
     let mut total = Decimal::ZERO;
@@ -1408,7 +1408,7 @@ pub(crate) fn spot_funded_margin(
     token: u32,
     dex: &str,
 ) -> Result<Decimal> {
-    if account.mode != UserAbstraction::UnifiedAccount {
+    if account.mode != AccountMode::UnifiedAccount {
         return Ok(Decimal::ZERO);
     }
     let bounds = account.spot.get(&token);
@@ -1499,7 +1499,7 @@ pub(crate) fn available_margin(
     view: &AccountView,
 ) -> Result<Decimal> {
     let mut value = view.perp_account_value;
-    if account.mode == UserAbstraction::UnifiedAccount {
+    if account.mode == AccountMode::UnifiedAccount {
         value = add(
             value,
             unified_spot_available(account, feed, dex)?,
@@ -1524,7 +1524,7 @@ pub(crate) fn unified_equity(
     view: &AccountView,
 ) -> Result<Decimal> {
     let mut equity = view.perp_cross_value;
-    if account.mode == UserAbstraction::UnifiedAccount {
+    if account.mode == AccountMode::UnifiedAccount {
         equity = add(
             equity,
             unified_spot_available(account, feed, dex)?,
@@ -1552,7 +1552,7 @@ pub(crate) fn spot_bridge_bound(
     rules: &Rules,
     token: u32,
 ) -> Result<Option<Decimal>> {
-    if account.mode != UserAbstraction::UnifiedAccount {
+    if account.mode != AccountMode::UnifiedAccount {
         return Ok(None);
     }
     // The served figure counts what resting spot orders reserve (the venue's
@@ -1584,7 +1584,7 @@ pub(crate) fn perp_transfer_bound(
     dex: &str,
 ) -> Option<Decimal> {
     let withdrawable = view(account, feed, rules, dex).ok()?.withdrawable;
-    Some(if account.mode == UserAbstraction::UnifiedAccount {
+    Some(if account.mode == AccountMode::UnifiedAccount {
         withdrawable
     } else {
         withdrawable.min(account.perp_balance(dex).max(Decimal::ZERO))
@@ -1729,7 +1729,7 @@ pub(crate) struct FillFacts {
     pub leverage: u32,
     /// The margin mode a new position opens in (the account's setting for the
     /// coin, else the market's default); an existing position keeps its own.
-    pub mode: LeverageType,
+    pub mode: MarginMode,
     pub reduce: crate::sim::order::Reduce,
     /// The trading fee (venue base tier; charged on top of the fill — the
     /// plan's `closedPnl = fee + side·(mark−entry)·size`).
@@ -1756,7 +1756,7 @@ impl FillFacts {
             size: sz,
             px,
             leverage,
-            mode: LeverageType::Cross,
+            mode: MarginMode::Cross,
             reduce: crate::sim::order::Reduce::Only,
             fee: Decimal::ZERO,
             builder: None,
@@ -1853,7 +1853,7 @@ fn release_isolated_margin(
     let Some(position) = account.positions.get_mut(coin) else {
         return Ok(());
     };
-    if position.leverage != LeverageType::Isolated || position.isolated_margin.is_zero() {
+    if position.leverage != MarginMode::Isolated || position.isolated_margin.is_zero() {
         return Ok(());
     }
     let released = if position.szi.is_zero() {
@@ -1918,7 +1918,7 @@ fn fresh_position(fill: &FillFacts) -> Position {
 fn settle_margin(position: &mut Position) -> Result<()> {
     position.funding_since_change = Decimal::ZERO;
     position.margin_used =
-        if position.leverage == LeverageType::Isolated && !position.isolated_margin.is_zero() {
+        if position.leverage == MarginMode::Isolated && !position.isolated_margin.is_zero() {
             position.isolated_margin
         } else {
             div(
@@ -1946,7 +1946,7 @@ fn apply_increase(position: &mut Position, old: Decimal, fill: &FillFacts) -> Re
     position.szi = new_szi;
     // An isolated position funds its own margin: the increase's initial margin
     // leaves the cross balance for the position (the venue's isolated open).
-    if position.leverage == LeverageType::Isolated {
+    if position.leverage == MarginMode::Isolated {
         return div(
             fill_notional,
             Decimal::from(position.leverage_value),
@@ -2038,7 +2038,7 @@ pub(crate) fn liquidate_if_needed(
 pub(crate) fn isolated_maintenance(account: &Account, v: &AccountView) -> Result<Decimal> {
     let mut total = Decimal::ZERO;
     for (coin, p) in &account.positions {
-        if p.leverage != LeverageType::Isolated {
+        if p.leverage != MarginMode::Isolated {
             continue;
         }
         if let Some(facts) = v.facts.get(coin) {
@@ -2058,7 +2058,7 @@ pub struct Liquidation {
 
 /// The account's mode for `userAbstraction` (unknown users are the caller's
 /// business — the sim only answers for accounts it owns).
-pub(crate) fn mode_of(account: &Account) -> UserAbstraction {
+pub(crate) fn mode_of(account: &Account) -> AccountMode {
     account.mode
 }
 
@@ -2094,7 +2094,7 @@ pub(crate) mod tests {
             // *withdrawable* (the residue) must not bound the spot→EVM
             // bridge; the unified pool (spot + the perp class) does.
             perps: default_perps("0.000000455".parse::<Decimal>().unwrap(), 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         spot_entry(
@@ -2121,7 +2121,7 @@ pub(crate) mod tests {
             "the perp withdrawable must not bound the spot bridge"
         );
         // A standard account has no unified spot bound: the balance alone applies.
-        account.mode = UserAbstraction::Default;
+        account.mode = AccountMode::Default;
         assert_eq!(
             spot_bridge_bound(&account, &feed, &crate::sim::hl(), COLLATERAL_TOKEN).unwrap(),
             None
@@ -2139,7 +2139,7 @@ pub(crate) mod tests {
         let feed = feed_with_meta(&[], meta_with_table("BTC", 10));
         let mut account = Account {
             perps: default_perps("-28.408862".parse::<Decimal>().unwrap(), 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         spot_entry(
@@ -2180,7 +2180,7 @@ pub(crate) mod tests {
         let feed = feed_with_meta(&[("BTC", "100.0", "100.0")], meta_with_table("BTC", 10));
         let mut account = Account {
             perps: default_perps(Decimal::ZERO, 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         let entry = spot_entry(
@@ -2216,7 +2216,7 @@ pub(crate) mod tests {
         let feed = feed_with_meta(&[("BTC", "100.0", "100.0")], meta_with_table("BTC", 10));
         let mut account = Account {
             perps: default_perps(Decimal::ZERO, 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         spot_entry(
@@ -2240,7 +2240,7 @@ pub(crate) mod tests {
             "the spot collateral is served as the spot available"
         );
         // The same account in standard mode: the spot side is not read.
-        account.mode = UserAbstraction::Default;
+        account.mode = AccountMode::Default;
         let v = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(v.margin_summary.account_value, Decimal::ZERO);
     }
@@ -2256,7 +2256,7 @@ pub(crate) mod tests {
         let feed = feed_with_meta(&[("BTC", "100.0", "100.0")], meta_with_table("BTC", 10));
         let mut account = Account {
             perps: default_perps(Decimal::ZERO, 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         account.positions.insert(
@@ -2264,7 +2264,7 @@ pub(crate) mod tests {
             Position {
                 szi: Decimal::ONE,
                 entry_px: Decimal::from(100),
-                leverage: LeverageType::Cross,
+                leverage: MarginMode::Cross,
                 leverage_value: 10,
                 margin_used: Decimal::ZERO,
                 isolated_margin: Decimal::ZERO,
@@ -2291,7 +2291,7 @@ pub(crate) mod tests {
             Decimal::from(50)
         );
 
-        account.mode = UserAbstraction::Default;
+        account.mode = AccountMode::Default;
         assert!(
             crate::render::available_after_maintenance(&account, &feed, &crate::sim::hl())
                 .unwrap()
@@ -2311,7 +2311,7 @@ pub(crate) mod tests {
     fn the_unified_perp_summary_carries_the_spot_hold_as_cash() {
         let feed = feed_with_meta(&[("BTC", "110.0", "110.0")], meta_with_table("BTC", 10));
         let mut account = Account {
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         // The live lane debits an isolated open's margin: 50 spot, and the
@@ -2324,7 +2324,7 @@ pub(crate) mod tests {
             Position {
                 szi: Decimal::ONE,
                 entry_px: Decimal::from(100),
-                leverage: LeverageType::Isolated,
+                leverage: MarginMode::Isolated,
                 leverage_value: 10,
                 margin_used: Decimal::from(10),
                 isolated_margin: Decimal::from(10),
@@ -2361,7 +2361,7 @@ pub(crate) mod tests {
     fn unified_account(spot: &str, ledger: &str) -> Account {
         let mut account = Account {
             perps: default_perps(ledger.parse().unwrap(), 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         account.spot.insert(
@@ -2381,7 +2381,7 @@ pub(crate) mod tests {
         Position {
             szi: Decimal::ONE,
             entry_px: Decimal::from(100),
-            leverage: LeverageType::Isolated,
+            leverage: MarginMode::Isolated,
             leverage_value: 10,
             margin_used: Decimal::from(margin),
             isolated_margin: Decimal::from(margin),
@@ -2467,7 +2467,7 @@ pub(crate) mod tests {
     fn a_standard_perp_balance_is_whole_micro_dollars_and_all_of_it_may_leave() {
         let feed = MarketFeed::memory(Vec::new());
         let mut account = Account {
-            mode: UserAbstraction::Disabled,
+            mode: AccountMode::Disabled,
             ..Account::default()
         };
         for (held, whole) in [
@@ -2602,7 +2602,7 @@ pub(crate) mod tests {
         // No spot row at all: nothing to pay from, and none is created.
         let mut no_spot = Account {
             perps: default_perps(Decimal::from(-1), 0),
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         no_spot.settle_unified(&feed).unwrap();
@@ -2634,7 +2634,7 @@ pub(crate) mod tests {
     #[test]
     fn a_standard_accounts_ledgers_are_not_settled_into_spot() {
         let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
-        for mode in [UserAbstraction::Default, UserAbstraction::Disabled] {
+        for mode in [AccountMode::Default, AccountMode::Disabled] {
             for ledger in ["-0.11024468", "3"] {
                 let mut account = unified_account("0.161370578", ledger);
                 account.mode = mode;
@@ -2659,7 +2659,7 @@ pub(crate) mod tests {
     fn the_unified_perp_summary_carries_a_cross_margin_too() {
         let feed = feed_with_meta(&[("BTC", "105.0", "105.0")], meta_with_table("BTC", 10));
         let mut account = Account {
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         // The switch folded the perp cash into spot: the ledger is empty and
@@ -2669,7 +2669,7 @@ pub(crate) mod tests {
             Position {
                 szi: Decimal::ONE,
                 entry_px: Decimal::from(100),
-                leverage: LeverageType::Cross,
+                leverage: MarginMode::Cross,
                 leverage_value: 10,
                 margin_used: Decimal::from(10),
                 isolated_margin: Decimal::ZERO,
@@ -2789,7 +2789,7 @@ pub(crate) mod tests {
             Position {
                 szi: Decimal::ZERO,
                 entry_px: Decimal::from(100),
-                leverage: LeverageType::Cross,
+                leverage: MarginMode::Cross,
                 leverage_value: 10,
                 margin_used: Decimal::ZERO,
                 isolated_margin: Decimal::ZERO,
@@ -2833,7 +2833,7 @@ pub(crate) mod tests {
             Position {
                 szi: Decimal::ONE,
                 entry_px: Decimal::from(100), // deep loss: uPnL = −50
-                leverage: LeverageType::Cross,
+                leverage: MarginMode::Cross,
                 leverage_value: 10,
                 margin_used: Decimal::from(10),
                 isolated_margin: Decimal::ZERO,
@@ -2930,7 +2930,7 @@ pub(crate) mod tests {
             let isolated: Decimal = s
                 .asset_positions
                 .iter()
-                .filter(|r| r.position.leverage.kind == LeverageType::Isolated)
+                .filter(|r| r.position.leverage.kind == MarginMode::Isolated)
                 .map(|r| r.position.margin_used)
                 .sum();
             values += s.margin_summary.account_value;
@@ -2938,7 +2938,7 @@ pub(crate) mod tests {
             served_requirement += wire(s.cross_maintenance_margin_used)
                 + s.asset_positions
                     .iter()
-                    .filter(|r| r.position.leverage.kind == LeverageType::Isolated)
+                    .filter(|r| r.position.leverage.kind == MarginMode::Isolated)
                     .map(|r| wire(r.position.margin_used))
                     .sum::<Decimal>();
             split_gap = split_gap.max(
@@ -2977,7 +2977,7 @@ pub(crate) mod tests {
 
     /// A position as the order lane leaves it: margin `|szi|·entry/leverage`,
     /// parked on the leg (`isolated_margin`) when isolated.
-    fn leg(szi: &str, entry: &str, leverage: LeverageType, value: u32) -> Position {
+    fn leg(szi: &str, entry: &str, leverage: MarginMode, value: u32) -> Position {
         let (szi, entry_px): (Decimal, Decimal) = (szi.parse().unwrap(), entry.parse().unwrap());
         let margin = szi.abs() * entry_px / Decimal::from(value);
         Position {
@@ -2986,7 +2986,7 @@ pub(crate) mod tests {
             leverage,
             leverage_value: value,
             margin_used: margin,
-            isolated_margin: if leverage == LeverageType::Isolated { margin } else { Decimal::ZERO },
+            isolated_margin: if leverage == MarginMode::Isolated { margin } else { Decimal::ZERO },
             funding_all_time: Decimal::ZERO,
             funding_since_open: Decimal::ZERO,
             funding_since_change: Decimal::ZERO,
@@ -2995,7 +2995,7 @@ pub(crate) mod tests {
 
     fn unified(spot: &str, ledgers: &[(&str, &str)], legs: Vec<(&str, Position)>) -> Account {
         let mut account = Account {
-            mode: UserAbstraction::UnifiedAccount,
+            mode: AccountMode::UnifiedAccount,
             ..Account::default()
         };
         for (dex, balance) in ledgers {
@@ -3037,7 +3037,7 @@ pub(crate) mod tests {
         let account = unified(
             "32.28201204",
             &[("", "-3.608214152")],
-            vec![("HYPE", leg("-0.17", "62.711", LeverageType::Isolated, 3))],
+            vec![("HYPE", leg("-0.17", "62.711", MarginMode::Isolated, 3))],
         );
         let s = crate::render::clearinghouse(&account, &feed, &crate::sim::hl(), "", 1).unwrap();
         let row = &s.asset_positions[0].position;
@@ -3079,7 +3079,7 @@ pub(crate) mod tests {
     #[test]
     fn a_unified_cross_short_holds_its_margin_and_closes_the_pool_identity() {
         let feed = pool_feed(&[("BTC", "95")]);
-        let account = unified("100", &[], vec![("BTC", leg("-1", "100", LeverageType::Cross, 10))]);
+        let account = unified("100", &[], vec![("BTC", leg("-1", "100", MarginMode::Cross, 10))]);
         let c = unified_closure(&account, &feed);
         assert_closes("cross short", &c);
         assert_eq!(c.hold, Decimal::from(10));
@@ -3114,19 +3114,19 @@ pub(crate) mod tests {
         vec![
             (
                 "cross long, positive cash",
-                unified("100", &[("", "4")], vec![("BTC", leg("1", "100", LeverageType::Cross, 10))]),
+                unified("100", &[("", "4")], vec![("BTC", leg("1", "100", MarginMode::Cross, 10))]),
                 pool_feed(&[("BTC", "90")]),
                 Decimal::from(6),
             ),
             (
                 "isolated long",
-                unified("50", &[("", "-10")], vec![("BTC", leg("1", "100", LeverageType::Isolated, 10))]),
+                unified("50", &[("", "-10")], vec![("BTC", leg("1", "100", MarginMode::Isolated, 10))]),
                 pool_feed(&[("BTC", "110")]),
                 Decimal::from(10),
             ),
             (
                 "isolated short, cash covers",
-                unified("50", &[("", "30")], vec![("HYPE", leg("-2", "50", LeverageType::Isolated, 5))]),
+                unified("50", &[("", "30")], vec![("HYPE", leg("-2", "50", MarginMode::Isolated, 5))]),
                 pool_feed(&[("HYPE", "55")]),
                 Decimal::ZERO,
             ),
@@ -3136,9 +3136,9 @@ pub(crate) mod tests {
                     "500",
                     &[("", "-15"), ("xyz", "3")],
                     vec![
-                        ("BTC", leg("1", "100", LeverageType::Cross, 10)),
-                        ("HYPE", leg("-2", "50", LeverageType::Isolated, 5)),
-                        ("xyz:TSLA", leg("-1", "200", LeverageType::Cross, 10)),
+                        ("BTC", leg("1", "100", MarginMode::Cross, 10)),
+                        ("HYPE", leg("-2", "50", MarginMode::Isolated, 5)),
+                        ("xyz:TSLA", leg("-1", "200", MarginMode::Cross, 10)),
                     ],
                 ),
                 pool_feed(&[("BTC", "105"), ("HYPE", "48"), ("xyz:TSLA", "210")]),
@@ -3159,13 +3159,13 @@ pub(crate) mod tests {
             ),
             (
                 "negative ledger under a long",
-                unified("80", &[("", "-30")], vec![("BTC", leg("2", "100", LeverageType::Cross, 10))]),
+                unified("80", &[("", "-30")], vec![("BTC", leg("2", "100", MarginMode::Cross, 10))]),
                 pool_feed(&[("BTC", "97")]),
                 Decimal::from(20),
             ),
             (
                 "hold bounded by the spot balance",
-                unified("2", &[], vec![("BTC", leg("-1", "100", LeverageType::Cross, 10))]),
+                unified("2", &[], vec![("BTC", leg("-1", "100", MarginMode::Cross, 10))]),
                 pool_feed(&[("BTC", "100")]),
                 Decimal::from(2),
             ),

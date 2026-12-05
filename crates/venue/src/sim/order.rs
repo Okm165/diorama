@@ -13,6 +13,7 @@
 //! verified (the devnet has no keys — the anvil-impersonation analogue), and
 //! the depth is the served book's (the live book minus what the devnet
 //! already consumed, so a second order sees the first one's impact).
+use diorama_market::mode::MarginMode;
 use diorama_market::id::AccountId;
 use diorama_market::instrument::Registry;
 use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
@@ -21,7 +22,7 @@ use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
 use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
-use crate::feed::Consumption;
+use diorama_market::book::Consumption;
 use diorama_market::market::Market;
 use diorama_market::book::Book;
 use alloy_primitives::Address;
@@ -238,7 +239,7 @@ fn terminalize(
     terminal: &mut std::collections::BTreeMap<u64, TerminalOrder>,
     order: RestingOrder,
     status: TerminalStatus,
-    limit: usize,
+    (limit, now_ms): (usize, u64),
 ) {
     // The order carries what filled; the terminal row copies it (one source,
     // never a caller-passed figure that can disagree with the order).
@@ -252,7 +253,7 @@ fn terminalize(
             status,
             filled_sz,
             avg_px: avg,
-            status_ms: crate::now_ms(),
+            status_ms: now_ms,
         },
     );
     while terminal.len() > limit {
@@ -275,10 +276,10 @@ fn terminalize(
 fn switch_position_mode(
     balance: &mut Decimal,
     p: &mut super::account::Position,
-    mode: crate::wire::LeverageType,
+    mode: MarginMode,
     leverage: u32,
 ) -> Result<()> {
-    let was_isolated = p.leverage == crate::wire::LeverageType::Isolated;
+    let was_isolated = p.leverage == MarginMode::Isolated;
     let initial = super::account::div(
         super::account::mul(p.szi.abs(), p.entry_px, "margin notional")?,
         Decimal::from(leverage),
@@ -287,7 +288,7 @@ fn switch_position_mode(
     p.leverage = mode;
     p.leverage_value = leverage;
     p.margin_used = initial;
-    if matches!(mode, crate::wire::LeverageType::Cross) {
+    if matches!(mode, MarginMode::Cross) {
         *balance = super::account::add(
             *balance,
             std::mem::take(&mut p.isolated_margin),
@@ -313,9 +314,9 @@ pub(crate) fn default_leverage(
     let max = super::account::max_leverage(coin, Some(meta)).unwrap_or(1);
     super::account::LeverageSetting {
         mode: if super::account::isolated_only(coin, Some(meta)) {
-            crate::wire::LeverageType::Isolated
+            MarginMode::Isolated
         } else {
-            crate::wire::LeverageType::Cross
+            MarginMode::Cross
         },
         leverage: max.clamp(1, DEFAULT_LEVERAGE_CAP),
     }
@@ -323,7 +324,7 @@ pub(crate) fn default_leverage(
 
 fn validate_leverage(
     coin: &str,
-    mode: crate::wire::LeverageType,
+    mode: MarginMode,
     leverage: u32,
     meta: Option<&Registry>,
 ) -> Result<()> {
@@ -337,7 +338,7 @@ fn validate_leverage(
             )));
         }
     }
-    if matches!(mode, crate::wire::LeverageType::Cross) && super::account::isolated_only(coin, meta)
+    if matches!(mode, MarginMode::Cross) && super::account::isolated_only(coin, meta)
     {
         return Err(Error::bad_request(format!(
             "{coin} does not allow cross margin (docs: margin modes)"
@@ -764,7 +765,7 @@ impl Sim {
             tif: req.tif,
             cloid: req.cloid,
             trigger: req.trigger,
-            placed_ms: crate::now_ms(),
+            placed_ms: self.now(),
             filled_sz: fill.total_sz,
             filled_ntl,
             builder: placer.builder,
@@ -772,7 +773,7 @@ impl Sim {
         };
         let limit = self.terminal_orders;
         self.mutate_state(|st| {
-            terminalize(&mut st.terminal, order, status, limit);
+            terminalize(&mut st.terminal, order, status, (limit, self.now()));
             Ok(())
         })
     }
@@ -867,7 +868,7 @@ impl Sim {
                 resting: Some(oid),
             });
         }
-        let book = feed.book(&req.coin, crate::now_ms()).ok_or(Error::Warming)?;
+        let book = feed.book(&req.coin, self.now()).ok_or(Error::Warming)?;
         // The venue's self-trade rule first (it releases holds via cancel):
         // the taker's own crossing resting orders are expired, not matched.
         self.expire_self_crossing(placer.address, feed, req)?;
@@ -916,11 +917,11 @@ impl Sim {
             super::account::spot_fee_in_received(fee, avg_px, req.side())?
         };
         let builder = placer.builder.map(|b| b.charge(notional)).transpose()?;
-        let base_ref = crate::sim::TokenRef {
+        let base_ref = diorama_market::market::TokenRef {
             index: base.index,
             coin: &base.name,
         };
-        let quote_ref = crate::sim::TokenRef {
+        let quote_ref = diorama_market::market::TokenRef {
             index: quote.index,
             coin: &quote.name,
         };
@@ -953,7 +954,7 @@ impl Sim {
             size: filled,
             px: avg_px,
             leverage: 1,
-            mode: crate::wire::LeverageType::Cross,
+            mode: MarginMode::Cross,
             reduce: Reduce::Any,
             fee: fee_recorded,
             builder,
@@ -1070,7 +1071,7 @@ impl Sim {
                         &mut st.terminal,
                         done,
                         TerminalStatus::Filled,
-                        self.terminal_orders,
+                        (self.terminal_orders, self.now()),
                     );
                 }
                 Ok(out)
@@ -1087,8 +1088,8 @@ impl Sim {
                     notional,
                     *sz,
                     fee,
-                    crate::sim::TokenRef { index: base.index, coin: &base.name },
-                    crate::sim::TokenRef { index: quote.index, coin: &quote.name },
+                    diorama_market::market::TokenRef { index: base.index, coin: &base.name },
+                    diorama_market::market::TokenRef { index: quote.index, coin: &quote.name },
                 )
             })?;
             let facts = super::account::FillFacts {
@@ -1097,7 +1098,7 @@ impl Sim {
                 size: *sz,
                 px: *px,
                 leverage: 1,
-                mode: crate::wire::LeverageType::Cross,
+                mode: MarginMode::Cross,
                 reduce,
                 fee: fee_recorded,
                 builder,
@@ -1148,8 +1149,8 @@ impl Sim {
             Side::Sell => remainder,
         };
         let token = match req.side() {
-            Side::Buy => crate::sim::TokenRef { index: tokens.1.index, coin: &tokens.1.name },
-            Side::Sell => crate::sim::TokenRef { index: tokens.0.index, coin: &tokens.0.name },
+            Side::Buy => diorama_market::market::TokenRef { index: tokens.1.index, coin: &tokens.1.name },
+            Side::Sell => diorama_market::market::TokenRef { index: tokens.0.index, coin: &tokens.0.name },
         };
         self.with_account(placer.address, |account| {
             super::account::spot_reserve(account, token, reserved)
@@ -1655,7 +1656,7 @@ impl Sim {
                 &mut st.terminal,
                 done,
                 TerminalStatus::Filled,
-                self.terminal_orders,
+                (self.terminal_orders, self.now()),
             );
             Ok(())
         })
@@ -1896,7 +1897,7 @@ impl Sim {
             tif: req.tif,
             cloid: req.cloid,
             trigger: req.trigger,
-            placed_ms: crate::now_ms(),
+            placed_ms: self.now(),
             filled_sz,
             filled_ntl,
             builder: placer.builder,
@@ -1995,7 +1996,7 @@ impl Sim {
                     &mut st.terminal,
                     done,
                     status,
-                    self.terminal_orders,
+                    (self.terminal_orders, self.now()),
                 );
                 Ok(())
             }
@@ -2120,7 +2121,7 @@ impl Sim {
     /// order of the account is canceled (the tick enforces it).
     pub(crate) fn schedule_cancel(&self, account: impl Into<AccountId>, when: ScheduleCancel) -> Result<u64> {
         let account: AccountId = account.into();
-        let now = crate::now_ms();
+        let now = self.now();
         let t = self.mutate_state(|st| match when {
             ScheduleCancel::Clear => {
                 st.scheduled_cancels.remove(&account);
@@ -2285,7 +2286,7 @@ pub(crate) enum Candidate {
 /// The best opposite price the served book shows (the `bbo` in the venue's
 /// post-only refusal): the cheapest ask for a buy, the richest bid for a sell.
 pub(crate) fn bbo(feed: &dyn Market, coin: &str, side: Side) -> Option<Decimal> {
-    let book = feed.book(coin, crate::now_ms())?;
+    let book = feed.book(coin, feed.now_ms())?;
     book.levels[side.book_index()].first().map(|l| l.px)
 }
 
@@ -2295,7 +2296,7 @@ pub(crate) fn crosses(feed: &dyn Market, req: &Order, resting: &[RestingOrder]) 
     let Some(limit) = req.limit_px else {
         return true; // a market order always crosses
     };
-    if let Some(book) = feed.book(&req.coin, crate::now_ms()) {
+    if let Some(book) = feed.book(&req.coin, feed.now_ms()) {
         let side = req.side().book_index();
         if let Some(level) = book.levels[side].first() {
             let crosses = match req.side() {
@@ -2357,7 +2358,7 @@ fn walk_served_book(
     let capped = cap_reduce_only(req, position_szi);
     let req = capped.as_ref().unwrap_or(req);
     validate_order(feed, meta, req, position_szi)?;
-    let now = crate::now_ms();
+    let now = feed.now_ms();
     let book = feed.book(&req.coin, now).ok_or(Error::Warming)?;
     let (legs, filled, avg_px) = walk(&book, req, resting)?;
     if filled <= Decimal::ZERO {
@@ -5018,23 +5019,23 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one scenario
     fn a_new_position_opens_in_the_default_or_set_margin_mode() {
-        use crate::wire::{LeverageType, MarginMode};
+        use crate::wire::MarginMode as AssetMarginMode;
         let mut meta = meta_of(&[("BIG", 40), ("SMALL", 5), ("ISO", 10)]);
-        meta.universe[2].margin_mode = Some(MarginMode::NoCross);
+        meta.universe[2].margin_mode = Some(AssetMarginMode::NoCross);
         meta.universe[2].only_isolated = Some(true);
         let registry = crate::instruments::registry(&meta);
         let d = |c: &str| default_leverage(c, &registry);
         assert_eq!(
             (d("BIG").mode, d("BIG").leverage),
-            (LeverageType::Cross, 20)
+            (MarginMode::Cross, 20)
         );
         assert_eq!(
             (d("SMALL").mode, d("SMALL").leverage),
-            (LeverageType::Cross, 5)
+            (MarginMode::Cross, 5)
         );
         assert_eq!(
             (d("ISO").mode, d("ISO").leverage),
-            (LeverageType::Isolated, 10)
+            (MarginMode::Isolated, 10)
         );
 
         // An order after `updateLeverage` isolated opens an isolated position
@@ -5048,7 +5049,7 @@ mod tests {
             a,
             "ETH",
             crate::sim::account::LeverageSetting {
-                mode: LeverageType::Isolated,
+                mode: MarginMode::Isolated,
                 leverage: 5,
             },
             feed.registry_of("").as_ref(),
@@ -5057,7 +5058,7 @@ mod tests {
         sim.place(&feed, a, &ioc(Side::Buy, "2")).unwrap();
         let account = sim.account(a).unwrap().unwrap();
         let p = account.positions.get("ETH").unwrap();
-        assert_eq!(p.leverage, LeverageType::Isolated);
+        assert_eq!(p.leverage, MarginMode::Isolated);
         assert_eq!(p.leverage_value, 5);
         // 2 at 101 = 202 notional at 5x = 40.4 isolated margin.
         assert_eq!(p.isolated_margin, dec("40.4"));

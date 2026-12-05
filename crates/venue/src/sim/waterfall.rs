@@ -15,6 +15,7 @@
 //! venue's boundary: the ADL's opposite side is the sim's accounts, not the
 //! real venue's whole book — an empty ranking leaves the position for the
 //! next tick (named in the log).
+use diorama_market::mode::MarginMode;
 use diorama_market::id::AccountId;
 use diorama_market::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
@@ -234,7 +235,7 @@ impl Sim {
     ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         for (coin, p) in &account.positions {
-            if p.leverage != crate::wire::LeverageType::Isolated || scope_of(coin) != pass.dex {
+            if p.leverage != MarginMode::Isolated || scope_of(coin) != pass.dex {
                 continue;
             }
             let Some(facts) = v.facts.get(coin) else {
@@ -492,7 +493,7 @@ impl Sim {
     ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         // The ledger's stamp: read before the lock (`clock()` takes it).
-        let clock = self.clock(crate::now_ms())?;
+        let clock = self.clock(self.now())?;
         self.with_state(|st| {
             let mut me = st.accounts.remove(&pass.address).unwrap_or_default();
             let mut vault = st.accounts.remove(&vault_address).unwrap_or_default();
@@ -831,7 +832,7 @@ fn vault_take_coin(
         size,
         px: feed.mark_or(coin, entry_px),
         leverage,
-        mode: crate::wire::LeverageType::Cross,
+        mode: MarginMode::Cross,
         reduce: crate::sim::order::Reduce::Any,
         fee: Decimal::ZERO,
         builder: None,
@@ -952,8 +953,8 @@ impl Leg<'_> {
     /// Whether this leg owns the position.
     fn holds(&self, coin: &str, p: &account::Position) -> bool {
         match self {
-            Leg::Cross => p.leverage == crate::wire::LeverageType::Cross,
-            Leg::Isolated(c) => p.leverage == crate::wire::LeverageType::Isolated && *c == coin,
+            Leg::Cross => p.leverage == MarginMode::Cross,
+            Leg::Isolated(c) => p.leverage == MarginMode::Isolated && *c == coin,
         }
     }
 }
