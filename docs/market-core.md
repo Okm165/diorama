@@ -1,135 +1,313 @@
 # One market core, a thin adapter per venue
 
-The mirror simulates one perp venue today, Hyperliquid's HyperCore
-(`crates/venue`). The owner wants Lighter beside it on the same mirror, from
-the same code. This note names the concepts that code is made of, gives each
-one owner, draws the seam between the venue-agnostic core and a venue's
-adapter, and orders the moves that get there without changing what the
-mirror serves.
+The mirror simulates two perp venues from one engine: Hyperliquid's
+HyperCore (`crates/venue`) and Lighter (`crates/lighter`), in one process
+(the venue simulator). What differs between them is data and a thin adapter.
+This note names the concepts the code is made of, gives each one owner,
+draws the seam between the venue-agnostic core (`crates/market`) and a
+venue's adapter, records the moves that got there, and says exactly what of
+Lighter is simulated, what is not, and where Lighter's documentation is
+silent.
 
-## What is venue-agnostic and what is Hyperliquid's
+## Where things live
 
-Read from `crates/venue/src` (55k lines):
-
-| Today | What it is | Belongs to |
+| Crate | Holds | Does IO |
 |---|---|---|
-| `sim/account.rs` | accounts, positions, the per-dex ledgers, the margin math, the liquidation price | core (its served shapes are HL's wire) |
-| `sim/order.rs`, `sim/validate.rs` | the matching lane: the walk of the served book plus resting orders, resting, triggers, cancels; order refusals | core (the refusal strings and limits are HL's) |
-| `sim/funding.rs` | one payment per boundary crossed, oracle-priced, all-or-nothing per dex | core |
-| `sim/waterfall.rs` | the liquidation ladder walked per (account, dex) and per isolated leg | core |
-| `sim/fees.rs`, `sim/transfer.rs` | activation fee, Core→EVM gas, the ledger rows; moves between wallets | HL (gateway economics) over a core ledger |
-| `sim/tick.rs`, `sim/ledger.rs`, `sim/seed.rs` | the 1 Hz automaton; fills and funding history; the control patch | core; `seed` is HL's clearinghouse shape |
-| `feed/mod.rs` (overrides, consumptions), `feed/hold.rs` | the price plane: live cache plus scenario-owned prices, books and funding | core |
-| `feed/{rest, ws, relay, l2, dex, budget}.rs` | following live Hyperliquid market data | HL adapter (Follow) |
-| `api/`, `wire.rs` | HL's `/info`, `/exchange`, websocket shapes | HL adapter (Wire) |
-| `bridge/` | HyperEVM ↔ HyperCore: CoreWriter, precompiles, system addresses | HL adapter (Gateway) |
+| `crates/market` (`diorama-market`) | the engine and every concept below | no: time is handed in, persistence is the adapter's `Saver`; a test holds its manifest to pure dependencies |
+| `crates/venue` (`diorama-venue`) | Hyperliquid: its rules (`hyperliquid.rs`), its listing (`instruments.rs`), its live source (`feed/`), its API (`api/`, `wire.rs`, `render.rs`), its chain boundary (`bridge/`), its verbs over the engine (`sim/`); and the simulator's process (`service.rs`) | yes |
+| `crates/lighter` (`diorama-lighter`) | Lighter: its rules, listing, market, live source, API and Ethereum gateway | yes |
 
 ## The concepts, one owner each
 
 | Concept | Owner | Is |
 |---|---|---|
 | `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
-| `Share` | `market::rules` | a fraction compared by cross-multiplication, never divided |
-| `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the price at which a leg meets it, the zero price of a liquidation close |
-| checked money arithmetic | `market::money` | `add`/`sub`/`mul`/`div`: overflow and zero division are named faults, never panics |
-| `Side`, `Direction` | `market::side` | the side an order takes, the direction a position holds |
-| `Hold`, `Posture`, `Scope`, `JournalEntry` | `market::hold` | a held price's provenance in the price plane (time handed in) |
-| Instrument (designed) | `market` | id, collateral token, size and price scales, margin parameters (HL: its leverage table; Lighter: its three fractions) |
-| PricePlane (designed) | `market` | marks, oracles, books, funding: the followed values under scenario overrides and holds |
-| Book walk (designed move) | `market` | the merged walk of the served book and resting orders, with per-level consumption |
-| Ledger, Engine (designed move) | `market` | accounts by id, collateral scopes, positions; `place`/`cancel`/`tick`/`credit`/`debit` → events |
-| `Follow`, `Wire`, `Gateway` (designed) | traits in `market`, one implementation per venue crate | the live source, the served API, the chain boundary |
+| `Share`, `LegFigures` | `market::rules` | a fraction compared by cross-multiplication; a leg's equity, maintenance and close-out requirement |
+| `Instrument`, `Registry`, `Fractions`, `Isolation` | `market::instrument` | one market as the engine margins and trades it (scales, leverage table or fractions, fee rates, price decimals); one collateral scope's listing |
+| `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the liquidation price of a leg, the zero price of a close |
+| `PricePlane`, `Overrides`, `Quote` | `market::plane` | one venue's followed values with the scenario's owned values on top |
+| `Hold`, `Posture`, `Scope`, `JournalEntry` | `market::hold` | a held price's provenance |
+| `PriceAuthority`, `PriceHolder` | `market::authority` | one price per asset, handed to every venue that lists it |
+| `PremiumRule`, `PremiumWindow`, `impact_price` | `market::premium` | a funding rate from the book's premium over the index (Lighter's) |
+| `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
+| `AccountId`, `Scope` (collateral) | `market::id`, `market::scope` | an account whatever key its venue uses (`Evm`, `Index`); one clearinghouse of an account |
+| `Sim`, `SimState`, `Account`, `Order`, … | `market::engine` | accounts, the matching lane, funding, the ladder, the tick |
+| `Error` | `market::error` | the core's faults; each adapter maps them one to one |
+| checked money, `Side`/`Direction`, decimal text, the neutral account view | `market::{money, side, text, view, mode}` | |
 
 ### Rules as data
 
 `MarginSchedule::Tiered { maintenance }` is Hyperliquid's: an instrument's
 leverage table, each tier's maintenance rate `maintenance / max leverage`
 (½ for HL), the deduction keeping the requirement continuous.
-`MarginSchedule::Fractions { initial, maintenance, close_out }` is Lighter's:
-three fractions of notional, one flat tier; the close-out fraction defines
-the ladder's `CloseOut` level. (Lighter's fractions are per market; until the
-Instrument move carries them, `Fractions` holds one set for the venue.)
+`MarginSchedule::Fractions` is Lighter's: each instrument's own `Fractions`
+(default and least initial, maintenance, close-out) as one flat tier. The
+close-out requirement of a leg is the sum of its positions'
+(`Σ S_i × mark_i × C_i`), carried in `LegFigures`; a tiered schedule has none
+and a ladder that names one is refused by name. A market that lists its own
+`price_decimals` is held to them (Hyperliquid's: five significant figures
+and `6 − szDecimals` decimals), and a zero-price limit rounds to the tick on
+the side that only improves the close. A market that lists its own fee
+rates is charged them (`engine::order::perp_rates`).
 
-`TransferRule::InitialOrNotional { notional }` is HL's (what stays behind is
-`max(initial, 10 % of notional)`); `TransferRule::Initial` is the plain
-initial-margin floor.
+`TransferRule::InitialOrNotional { notional }` is HL's (`max(initial, 10 % of
+notional)` stays behind); `TransferRule::Initial` is the plain floor.
 
-The `Ladder` is walked only below maintenance (both venues' first threshold;
-Lighter's pre-liquidation band between initial and maintenance is the order
-lane's margin check, which both already share, not a rung). Each rung names a
-level (`Maintenance(share)`, `CloseOut`, `Zero`), an action (`CancelAll`,
-`BookClose { price: Market | ZeroPrice, partial, fee }`, `Backstop { vault }`,
-`Adl`) and what an idle action does: `Escalate` to the next rung or `Defer`
-the leg for `retry_after_ms`. The first crossed rung whose action closes
-something ends the walk.
+The `Ladder` is walked only below maintenance. Each rung names a level
+(`Maintenance(share)`, `CloseOut`, `Zero`), an action and what an idle
+action does (`Escalate` or `Defer` for `retry_after_ms`); the first crossed
+rung whose action closes something ends the walk. The actions:
 
-| | Hyperliquid (`crates/venue/src/hyperliquid.rs`) | Lighter (shape, test-only) |
+- `CancelAll`: the account's resting orders on the leg's scope.
+- `BookClose { price: Market | ZeroPrice, partial, sequence: Together |
+  OneByOne, fee: Notional(rate) | Improvement { cap, to } }`. `OneByOne`
+  closes one position per pass, the largest maintenance requirement first;
+  `Improvement` takes up to `cap` of the notional out of what the fill
+  improved on the limit and pays it to `to`.
+- `Backstop { vault, guard: TakesAll | InitialMargin }`. `InitialMargin`
+  (`engine/takeover.rs`) takes positions in ascending unrealized pnl, each
+  only while the vault's account value stays at or above its margin used;
+  each changes hands at the mark, and the leg's equity follows once all are
+  taken.
+- `Adl(PreviousMark | ZeroPrice)`: the opposite side, ranked by
+  `(mark/entry)·(notional/account value)`, closed against the underwater
+  account at the previous mark or at the underwater position's zero price.
+
+| | Hyperliquid (`crates/venue/src/hyperliquid.rs`) | Lighter (`crates/lighter/src/rules.rs`) |
 |---|---|---|
-| margin | `Tiered { maintenance: 1/2 }` | `Fractions { 2 %, 1.2 %, 0.8 % }` |
+| margin | `Tiered { maintenance: 1/2 }` | `Fractions` (per market, from `orderBookDetails`) |
 | transfer | `InitialOrNotional { 0.1 }` | `Initial` |
-| ladder | below maintenance: `BookClose { Market, partial 20 % above $100k with 30 s cooldown, fee 0 }`, escalate; below zero: `Adl`, defer; below ⅔ maintenance: `Backstop { HLP }`, defer; retry after 30 s | below close-out: `Backstop { LLP }`, escalate; below zero: `Adl`, defer; below maintenance: `CancelAll`, escalate, then `BookClose { ZeroPrice, whole, fee }`, defer |
-| fees | perp 4.5/1.5 bp, spot 7/4 bp, HIP-3 deployer scale (`1+s` below 1, `2s` above, growth mode ×0.1), builder cap 10 bp | flat, no deployer scale, no builder fee |
-
-The zero price is Lighter's own: `mark·(1 ∓ Mᵢ·AV/MMR)`, `Mᵢ` the position's
-maintenance over its notional (docs.lighter.xyz, Liquidations & LLP).
+| ladder | below maintenance: `BookClose { Market, 20 % above $100k with a 30 s cooldown, Together, Notional(0) }`, escalate; below zero: `Adl(PreviousMark)`, defer; below ⅔ maintenance: `Backstop { HLP, TakesAll }`, defer; retry after 30 s | below close-out: `Backstop { LLP, InitialMargin }`, escalate, then `Adl(ZeroPrice)`, defer; below maintenance: `CancelAll`, escalate, then `BookClose { ZeroPrice, whole, OneByOne, Improvement { 1 %, LLP } }`, defer; retry after 30 s |
+| fees | perp 4.5/1.5 bp, spot 7/4 bp, HIP-3 deployer scale, builder cap 10 bp | each market's own rates (`taker_fee`/`maker_fee`: 0 on all 254 perps, 2026-12-05); no spot, no deployer scale, no builder fee |
+| funding | the venue's published rate | derived: `market::premium` from the followed book and index |
 
 ## The seam
 
 The core never does IO, never reads a clock it is not handed, never names a
-venue. An adapter is three trait implementations plus a `Rules` instance:
+venue. A venue's adapter supplies a `Rules` instance and implements two core
+traits: `Market` (its plane and listing, read by the engine) and
+`PriceHolder` (how it names and holds an asset, read by the authority).
+Around them it keeps its own live source, served API and chain boundary:
 
-- `Follow`: the live source. Writes followed values into the PricePlane
-  (HL: `feed/{rest, ws, relay, l2, dex}`; Lighter: its REST/WS order books
-  and `orderBookDetails` for instruments).
-- `Wire`: the served API. Renders core state in the venue's shapes and
-  decodes the venue's actions into core calls (HL: `api/`, `wire.rs`; the
-  served-only rules such as the unified hold carry and the nine-digit text
-  live here).
-- `Gateway`: the chain boundary over anvil. Credits and debits collateral
-  from chain events and answers the chain's reads (HL: `bridge/`, CoreWriter,
-  precompiles; Lighter: its L1 contracts on the Ethereum fork).
+| | Hyperliquid | Lighter |
+|---|---|---|
+| `Market`, `PriceHolder` | `feed::MarketFeed` | `market::LighterMarket` |
+| live source | `feed/{rest, ws, relay, l2, dex}`: WS pushes with a REST backfill under a rate budget | `follow.rs`: REST polls of `orderBookDetails` and `orderBookOrders` |
+| served API | `/info`, `/exchange`, `/ws` | Lighter's REST paths (below) |
+| chain boundary | `bridge/`: HyperEVM (V) system addresses, CoreWriter, precompiles | `gateway.rs`: `ZkLighter` on the Ethereum fork (T) |
 
-## The order of moves
+The plan named `Follow`, `Wire` and `Gateway` as traits. They were not
+extracted: the two sources share nothing but the plane they write, the
+routes are each venue's own, and the two chain boundaries have no common
+operation. Each trait would have two implementations and no caller that
+holds either generically.
 
-1. **Rules as data** (done, `0c7d436`): the four schedules above are closed types the
-   sim reads from `Sim::rules`; Hyperliquid's values are one instance; a
-   Lighter-shaped instance runs through the same code in the tests.
-2. **`crates/market`, the pure part** (done): the rules, checked
-   arithmetic, the margin, liquidation-price and zero-price math, the
-   side/direction vocabulary and the hold provenance live in a crate with no
-   IO, no clock and no HL vocabulary (a test holds its manifest to pure
-   dependencies); `crates/venue` depends on it and keeps the old paths as
-   re-exports, its own error taking the core's one to one.
-3. **Instrument**: a neutral instrument registry the account math reads
-   (margin parameters, scales, collateral), filled from HL's `meta` by the
-   adapter; Lighter's per-market fractions arrive here.
-4. **PricePlane**: split `MarketFeed` into the core's plane (overrides,
-   consumptions, holds, the funding history; a read trait the account math
-   takes) and HL's `Follow` (REST client, relay leases, the watch channel).
-5. **A core error and a neutral account view**: `sim` stops producing
-   `wire::ClearinghouseState`; the HL rendering (and its served-only carries)
-   moves to `Wire`. Persistence (`diorama_devnet::store`, `Shared`) stays in
-   the adapter.
-6. **The engine**: `account`, `order`, `validate`, `funding`, `waterfall`,
-   `tick`, `ledger` move into `market` keyed by an account id, emitting
-   events; `crates/venue` keeps `Sim` as the HL adapter's shell.
-7. **The rest of HL's values as data**: order rules ($10 minimum, 80 % oracle
-   band, the max order value by leverage, 5 significant figures, 6/8 price
-   decimals, 1,000 open orders, default leverage 20×), the funding interval,
-   the activation fee and Core→EVM gas.
-8. **`venue-lighter`**: `Follow`, `Wire`, `Gateway` and its `Rules`.
+One price control moves an asset everywhere: the control API writes through
+`PriceAuthority`, whose primary is the HL feed. An asset-wide hold reaches
+every venue that lists the asset (Lighter: a followed market whose symbol is
+the asset), moving each venue's mark, oracle or index, and book. A perp-only
+hold, or a request naming `venue`, reaches one venue. The chain feeds follow
+the primary's asset-wide hold, as before.
+
+## The moves
+
+| # | Move | Commits |
+|---|---|---|
+| 1 | Rules as data | `0c7d436` |
+| 2 | `crates/market`, the pure part | `e7cbd8e` |
+| 3 | Instrument, `AccountId`, collateral `Scope` | `d44b46e`, `76cfbde` |
+| 4 | The price plane and the `Market` trait | `18be915`, `f09a4fc` |
+| 5 | A core error and a neutral account view | `cbff5f3`, `72eb494` |
+| 6 | The engine moved into the core | `14ca799`, `6fe0a5f`, `159f415` |
+| 7 | The rest of HL's values as data (the $10 minimum, the 80 % oracle band, the max order value by leverage, 1,000 open orders, the funding interval, the activation fee, Core→EVM gas) | not done |
+| 8 | Lighter | `e55769c` (fractions, close-out), `e0086fa` (its ladder), `098caaa` (fees, premium funding), `0ce0da9` (price authority), `8af84e0` (the venue), `1d0ae93` (the LLP) |
+
+## Lighter
+
+Sources: the docs (<https://docs.lighter.xyz>; `llms.txt` indexes them), the
+OpenAPI document embedded in each API page, lighter-go's `txtypes`
+(<https://github.com/elliottech/lighter-go/tree/main/types/txtypes>), the
+contracts (<https://github.com/elliottech/lighter-contracts>), and live reads
+of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
+
+### What is simulated
+
+- **Markets**: the followed perps (`markets` in the section), each margined
+  by its own fractions (`orderBookDetails`, in 1/10 000: ETH 500 / 200 / 120
+  / 80 = 5 % default, 2 % least initial, 1.2 % maintenance, 0.8 %
+  close-out), traded at its size and price decimals, at its own fee rates.
+  The marks and index prices are the source's; the books are its best
+  resting orders aggregated into levels.
+- **Margin figures**, Lighter's own and checked against a live account:
+  `total_asset_value = collateral + Σ unrealized pnl`, initial and
+  maintenance requirements `Σ position_value × fraction` at the mark (the
+  initial fraction the position's `1 / leverage`), `available_balance =
+  cross_asset_value − initial requirement`, floored at zero.
+- **Liquidations**, the whole waterfall of Liquidations & LLP: below
+  maintenance the account's orders are canceled, then its positions closed
+  one by one by IOCs at their zero prices, the LLP taking up to 1 % out of
+  the improvement; below close-out the LLP takes positions over in
+  ascending unrealized pnl while it keeps its initial margin, and what it
+  refuses is deleveraged at the zero price against the opposite side.
+- **Funding**: once a minute the premium
+  `(max(0, impact_bid − index) − max(0, index − impact_ask)) / index`; at the
+  hour the average, scaled by the market's multiplier, pulled to the
+  interest rate by the small clamp, bounded by the big clamp, divided by 8;
+  paid as `−position × index × rate` at the boundary. The docs' example
+  (0.1 % → 0.00625 %) is a test.
+- **Transactions** through `sendTx`: `CreateOrder` (14) as limit or market
+  (`Type` 0/1), IOC, GTT or post-only (`TimeInForce` 0/1/2), reduce-only,
+  with a `ClientOrderIndex`; `CancelAllOrders` (16) immediate, for every
+  market or one (`L2TxAttributes` 5); `Withdraw` (13), secure, USDC on the
+  perps route. Each is admitted as Lighter admits it: the account exists
+  (`21100`), `ExpiredAt` has not passed (`20011`), the nonce is the API
+  key's next (`21104`, per account and key, from 0). An admitted
+  transaction executes at once: `tx` serves status 2 (executed) — a safe
+  fact for the reader — and the nonce is spent. An order the engine refuses
+  is the order's own `canceled-…` status, not a refused transaction.
+- **Accounts** keyed by index with their L1 owner, created by a deposit.
+- **Deposits and secure withdrawals** on the Ethereum fork, against
+  Lighter's real `ZkLighter` proxy (below).
+- **Scenarios**: crash, rally and price holds move Lighter's followed
+  market with Hyperliquid's (the authority); the stall drill stops the
+  Lighter source when its plane is stalled.
+
+### What is not
+
+- Signatures: not verified, and the `authorization` header of the private
+  reads is not checked (the mirror holds no API key registry).
+  `ChangePubKey` and every other transaction type are `21505 unsupported tx
+  type`.
+- Order types other than limit and market (stop-loss, take-profit, TWAP),
+  scheduled cancel-all (`21501`), modify, cancel one order, grouped orders,
+  leverage and margin-mode updates, isolated margin set by transaction,
+  sub-accounts, transfers, fast withdrawals, spot markets, public pools,
+  staking, RFQ, integrators, binary options. A GTT order rests until it is
+  canceled or filled: its `OrderExpiry` is recorded, not enforced.
+- Pre-liquidation (an account between its initial and maintenance
+  requirements may only reduce): the engine's order lane admits an order on
+  its own margin check, which reads the initial margin at entry
+  (`size · entry / leverage`) where Lighter reads it at the mark.
+- Open-interest limits, the order quote limit, `force_reduce_only`, trading
+  hours, and Lighter's volume quotas and speed bumps (an order executes at
+  once).
+- Lighter's WebSocket API.
+- The LLP's own pool economics (shares, APY): it is an account with
+  collateral, seeded once.
+- Assets other than USDC: a deposit of another asset or to the spot route is
+  logged and not credited; a withdrawal of one is `21137`.
+
+### Where Lighter's docs are silent, and what the venue does
+
+| Silent on | The venue |
+|---|---|
+| the order in which a partial liquidation closes positions ("a heuristic") | the largest maintenance requirement first, one landed close per pass; the next pass re-judges the leg |
+| the price an LLP takeover happens at | the mark; the leg's equity moves to the LLP once every position is taken, and stays with the account while one is refused |
+| how the LLP's initial margin is measured for its guard | its account value against its margin used, after the takeover |
+| the ADL ranking ("by leverage and unrealized PnL") and whose zero price binds | Hyperliquid's ranking `(mark/entry)·(notional/account value)` at the current mark; both sides close at the underwater position's zero price; the counterparty's own zero price is not checked |
+| the liquidation fee beyond "up to 1 %" | `min(1 % × notional, improvement over the zero price)`, venue-wide: 253 of 254 perps list `liquidation_fee` 1 %, MKR lists 0 % and is charged 1 % |
+| the impact notional of the funding premium | the deployment's `impact_notional_usd` |
+| when in the minute the premium is sampled ("at a random time") | the minute's first pass; before the first sample, a zero premium's rate (the interest over 8) |
+| the transaction hash | 40 bytes as 80 hex digits without `0x`, Lighter's served form: `keccak256(tx_type ‖ tx_info)` and the sequence index (Lighter's own is its circuit's) |
+| the units of `queued_at`, `executed_at`, `committed_at`, `verified_at` | milliseconds; `verified_at` is 0 until the batch interval has passed; `transaction_time` is microseconds (documented) |
+| the units of an order's `created_at`, `updated_at` | seconds, as its `timestamp` (documented) |
+| the status of an IOC that filled in part | `canceled-not-enough-liquidity`, with its filled amounts |
+| `realized_pnl`, `total_funding_paid_out` of a position | the market's realized pnl over the account's fills; the funding since the position opened, positive when paid |
+| `liquidation_price` of a position that has none | `"0"` |
+| `event_info` of a transaction | the venue's own JSON of what it did (the order's index, client index, status and filled amounts; the canceled count; the withdrawal) |
+| the L1 batch interval | the deployment's `batch_interval_secs` (minutes on the mirror) |
+| which account the LLP is | mainnet's 281474976710654 ("Lighter Liquidity Provider (LLP)"; a market's `insurance_fund_account_index` is it or nil); account 1 is the insurance fund's operator |
+
+### The served API
+
+Lighter's paths on the section's `api` port, query parameters as Lighter's.
+A missing or malformed parameter is `20001`; every refusal is HTTP 400 with
+`{"code", "message"}` (`ResultCode`), the code and message from Lighter's
+list. Decimals are text; USDC figures have six places, sizes and prices the
+market's decimals.
+
+| Endpoint | Answers |
+|---|---|
+| `GET /api/v1/orderBookDetails?market_id=` | `{code, order_book_details: [source document], spot_order_book_details: []}`: the source's own perp documents, a followed market's `mark_price`/`index_price` the plane's (a held price included) |
+| `GET /api/v1/orderBookOrders?market_id=&limit=` | `{code, total_asks, asks, total_bids, bids}`, each `SimpleOrder {order_index, order_id, owner_account_index, initial_base_amount, remaining_base_amount, price, order_expiry, transaction_time}`, one per level of the served book |
+| `GET /api/v1/account?by=index\|l1_address&value=` | `DetailedAccounts {code, total, accounts: [DetailedAccount]}`: `code, account_type (0), account_trading_mode (0), index, l1_address (checksummed), cancel_all_time, total_order_count, total_isolated_order_count, pending_order_count, status (1), account_index, name, description, can_invite, referral_points_percentage, created_at, transaction_time, available_balance, collateral, total_asset_value, cross_asset_value, cross_initial_margin_requirement, cross_maintenance_margin_requirement, positions, assets, shares, pending_unlocks, approved_integrators, can_rfq, can_rfq_market_ids, metadata {color}, agent_enabled, bo_positions`. `positions: [{market_id, symbol, initial_margin_fraction (percent), open_order_count, pending_order_count, position_tied_order_count, sign (±1), position (unsigned), avg_entry_price, position_value, unrealized_pnl, realized_pnl, liquidation_price, total_funding_paid_out, margin_mode (0 cross), allocated_margin, margin_set_flag}]`; `assets`: the classic account's USDC row, all zero, `margin_mode: "disabled"` (as live classic accounts serve) |
+| `GET /api/v1/accountsByL1Address?l1_address=` | `SubAccounts {code, l1_address, sub_accounts: [Account]}`, `Account` the identity fields above with `available_balance` and `collateral` |
+| `GET /api/v1/accountActiveOrders?account_index=&market_id=` | `Orders {code, orders: [Order]}`, the resting orders |
+| `GET /api/v1/accountOrders?account_index=&client_order_indexes=a,b` | `Orders`, the orders with those client order indexes (at most 20), resting or ended |
+| `GET /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=s-e&limit=` | `OrderFills {code, market_id, fills: [{market_id, timestamp (ms), is_ask, base_amount, quote_amount, type: order\|deleverage, order_id, trade_id}]}`, newest first; ADL closes and LLP takeovers are `deleverage` |
+| `GET /api/v1/tx?by=hash\|sequence_index&value=` | `EnrichedTx {code, hash, type, info (tx_info as sent), event_info, status (2), transaction_index, l1_address, account_index, nonce, expire_at, block_height, queued_at, executed_at, sequence_index, parent_hash, api_key_index, transaction_time, committed_at, verified_at}`; unknown: `21500` |
+| `GET /api/v1/nextNonce?account_index=&api_key_index=` | `{code, nonce}` |
+| `POST /api/v1/sendTx` (form `tx_type`, `tx_info`) | `{code, tx_hash, predicted_execution_time_ms}` |
+| `GET /api/v1/withdrawalDelay` | `{seconds}`: the batch interval |
+
+`Order` is `{order_index, client_order_index, order_id, client_order_id,
+market_index, owner_account_index, initial_base_amount, price, nonce,
+remaining_base_amount, is_ask, base_size, base_price, filled_base_amount,
+filled_quote_amount, side (buy|sell), type (limit|market), time_in_force,
+reduce_only, trigger_price, order_expiry, status, trigger_status (na),
+trigger_time, parent_order_index, parent_order_id, to_trigger_order_id_0,
+to_trigger_order_id_1, to_cancel_order_id_0, block_height, timestamp,
+created_at, updated_at, transaction_time, integrator_fee_collector_index,
+integrator_maker_fee, integrator_taker_fee, order_flags, order_version,
+market_symbol, market_kind (perps)}`. `order_index` starts above every
+client order index (`2^48`); `status` is `open`, `filled`, `canceled`,
+`canceled-reduce-only`, `canceled-margin-not-allowed`, `canceled-post-only`
+or `canceled-not-enough-liquidity`.
+
+`tx_info` is lighter-go's JSON: `CreateOrder {AccountIndex, ApiKeyIndex,
+MarketIndex, ClientOrderIndex, BaseAmount, Price, IsAsk, Type, TimeInForce,
+ReduceOnly, TriggerPrice, OrderExpiry, ExpiredAt, Nonce, Sig}` (`BaseAmount`
+and `Price` integers at the market's decimals); `CancelAllOrders
+{AccountIndex, ApiKeyIndex, TimeInForce, Time, ExpiredAt, Nonce, Sig,
+L2TxAttributes}`; `Withdraw {FromAccountIndex, ApiKeyIndex, AssetIndex (3),
+RouteType (0), Amount (USDC units of 10⁻⁶; at least 1 USDC, `21116`; at most
+the available balance and the collateral, `21117`), ExpiredAt, Nonce, Sig}`.
+`Sig` and unknown fields are ignored.
+
+### The Ethereum gateway
+
+On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
+`0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7`:
+
+- `deposit(_to, 3, 0, amount)` (after approving USDC) runs the real
+  contract, which gives a new address its account index and emits
+  `Deposit(toAccountIndex, toAddress, assetIndex, routeType, baseAmount)`.
+  The gateway credits that account `baseAmount × tickSize` (USDC: tick 1,
+  6 decimals) once per log. It starts at the head it first sees: a deposit
+  made before the venue first ran is not credited.
+- A secure withdrawal is debited on the exchange at once and, once
+  `batch_interval_secs` have passed, added to
+  `pendingAssetBalances[3][account]` (storage slot 498 of the proxy; the
+  layout checked on mainnet against `assetConfigs` at 496 and
+  `coreMessaging` at 500), read back through `getPendingBalance`. The owner
+  then calls `withdrawPendingBalance(owner, 3, amount)`, which pays from the
+  proxy's real USDC.
+- The fork applies mainnet's storage changes for a watch-list and replays
+  no transactions, so the logs it holds are the mirror's own. The proxy must
+  not be on T's watch-list unless the keys a deposit writes stay
+  devnet-owned (the copy-on-write rule): mainnet assigns the same new
+  account indexes to its own users.
+
+### Running it
+
+`[services.venue_sim.lighter]` (commented in
+`config/instances/diorama-venue/specialization.example.toml`): `source_url`,
+`markets`, `poll_interval_ms`, `book_depth`, `impact_notional_usd`, `api
+{addr, port}`, `ethereum_url`, `zklighter`, `batch_interval_secs`,
+`gateway_poll_interval_ms`, `llp_account_index`, `llp_collateral_usd`. The
+venue's files live in the simulator's `state_dir`: `lighter.json` (accounts,
+nonces, transactions, orders, withdrawals, the gateway's cursor),
+`lighter-sim.json` (the engine) and `lighter-feed.json` (the owned prices
+and the journal). The k8s manifests do not yet expose the Lighter port.
 
 ## What resisted
 
-- The ADL ranking is HL's (`(mark/entry)·(notional/account value)` at the
-  previous mark); Lighter ranks by leverage and pnl and matches at zero
-  prices. It is engine code, not yet a rule.
-- Lighter's full liquidation takes over positions in ascending pnl only while
-  the LLP stays above its initial margin; HL's vault takes everything. The
-  backstop's own health is not modelled.
-- Lighter's liquidation fee is charged only on the improvement over the zero
-  price (up to 1 %); `BookClose::fee` is a flat rate of the close's notional.
-- `dex_of_coin` (`"dex:COIN"`) is HL's naming of a clearinghouse; the core's
-  collateral scope is still spelled as an HL dex.
-- The account math returns HL wire types and margins a unified account the
-  way HL does; both wait for move 5.
+- The engine's order lane reads the initial margin at entry, Lighter's at
+  the mark; the served figures and the withdrawal bound are Lighter's, the
+  order admission the engine's.
+- The ADL ranking is Hyperliquid's formula for both venues.
+- `dex:COIN` is still Hyperliquid's spelling of a collateral scope; Lighter
+  has one scope, the default.
+- Move 7: Hyperliquid's order rules are still code in the engine (Lighter's
+  orders pass through them: the $10 minimum, the oracle band, the
+  significant-figure rule where a market lists no price decimals).
