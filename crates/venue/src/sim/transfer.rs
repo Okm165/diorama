@@ -522,7 +522,7 @@ pub(crate) trait Transfers {
 
     /// [`Self::credit_evm_deposit`] into `wallet`: the spot wallet for a plain
     /// transfer to the system address, the perp clearinghouse when the
-    /// CoreDepositWallet call named a `destinationDex`.
+    /// CoreDepositWallet forwarded the deposit to the `destinationDex` it named.
     fn credit_evm_deposit_to(
         &self,
         arg3: (AccountId, &Wallet),

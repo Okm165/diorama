@@ -6,9 +6,10 @@
 //!
 //! - **EVM→Core**: an ERC20 transfer to a token's system address credits the
 //!   sender's Core spot balance (from the `Transfer` log — the docs' exact
-//!   rule); a CoreDepositWallet `deposit` / `depositFor` (read from the call
-//!   trace) credits the wallet its `destinationDex` names instead (`u32::MAX`
-//!   spot, `0` the default perp dex);
+//!   rule); a CoreDepositWallet `deposit` / `depositFor` that the wallet
+//!   forwards (a dex its owner enabled, forwarding on) credits the dex its
+//!   `destinationDex` names (read from the call trace), and any other lands in
+//!   spot, as the wallet's own code decides on the fork (`deposit_destination`);
 //! - **CoreWriter actions**: every call to `0x3333…3333` (top-level *and*
 //!   contract-internal, via the callTracer — a contract's action is
 //!   attributed to the contract) decodes to a typed action; the sim applies
@@ -537,7 +538,7 @@ impl Bridge {
             }
             return Ok(());
         };
-        let (recipient, wallet) = self.deposit_destination(&credit, transfer.value, site);
+        let (recipient, wallet) = deposit_destination(&self.feed, &credit, transfer, site);
         self.sim.credit_evm_deposit_to(
             (recipient.into(), &wallet),
             TokenRef {
@@ -557,58 +558,6 @@ impl Bridge {
             "bridge: EVM→Core credit"
         );
         Ok(())
-    }
-
-    /// The Core account and wallet a deposit lands in. A plain transfer to
-    /// the system address, and any deposit whose wallet call cannot be read,
-    /// credits the sender's spot wallet. A CoreDepositWallet `deposit` /
-    /// `depositFor` names its own: `destinationDex` `u32::MAX` is the spot
-    /// wallet, any other index the `perpDexs` position (`0` the default perp
-    /// dex), and `depositFor` credits its recipient. A dex the registry does
-    /// not list, or one that does not collateralise in the token, falls back
-    /// to spot (the funds stay visible rather than vanishing).
-    fn deposit_destination(
-        &self,
-        credit: &system::EvmCredit<'_>,
-        value: U256,
-        site: CreditSite<'_>,
-    ) -> (Address, Wallet) {
-        let spot = (credit.sender, Wallet::Spot);
-        let Some(evm) = credit.token.evm else {
-            return spot;
-        };
-        let Some(tx_index) = site.tx_index else {
-            return spot;
-        };
-        let Some(frame) = site
-            .traces
-            .and_then(|traces| traces.get(tx_index))
-            .and_then(|trace| trace.success())
-            .and_then(|trace| match trace {
-                GethTrace::CallTracer(frame) => Some(frame),
-                _ => None,
-            })
-        else {
-            return spot;
-        };
-        let Some(route) = deposit_route_in(frame, evm.address, credit.sender, value) else {
-            return spot;
-        };
-        if route.dex == corewriter::SPOT_DEX {
-            return (route.recipient, Wallet::Spot);
-        }
-        let collateral = |dex: &str| self.feed.collateral_token_of(dex) == credit.token.index;
-        match wallet_of(&self.feed, route.dex) {
-            Some(Wallet::Perp(dex)) if collateral(&dex) => (route.recipient, Wallet::Perp(dex)),
-            _ => {
-                tracing::warn!(
-                    dex = route.dex,
-                    token = %credit.token.name,
-                    "bridge: deposit names a dex the registry does not list or that does not take the token; credited to spot"
-                );
-                (route.recipient, Wallet::Spot)
-            }
-        }
     }
 
     /// The EVM→Core HYPE credit (the system contract's `Received` event).
@@ -1177,6 +1126,75 @@ fn wallet_of(feed: &MarketFeed, dex: u32) -> Option<Wallet> {
     feed.dex_name_at(dex).map(Wallet::Perp)
 }
 
+/// The Core account and wallet a deposit lands in. HyperCore credits the
+/// linked contract's `Transfer` to its `from`, in spot: a plain transfer to the
+/// system address, and any deposit whose wallet call cannot be read, credits
+/// the sender's spot wallet.
+///
+/// Circle's CoreDepositWallet (`_depositAndForwardIfDexEnabled`) sends a
+/// deposit on to a perp dex only when `!isDexForwardingDisabled &&
+/// enabledDestinationDexes[destinationDex]`: it then moves its **own** balance
+/// in (`Transfer(wallet, system)`) and sends it to the recipient's dex with a
+/// CoreWriter `sendAsset`. Otherwise it emits `Transfer(recipient, system)`
+/// and the deposit stays in the recipient's spot, whatever dex the call named
+/// (`u32::MAX`, a dex its owner never enabled, or any dex once forwarding is
+/// disabled). The wallet is the real contract on the fork, so it reads its own
+/// state at the deposit's transaction, and the log it emits is that decision:
+/// the bridge reads it there rather than repeating the read with an `eth_call`
+/// (which would see the block's end and fails once V has pruned the block's
+/// state). A forwarded deposit lands on the dex its `deposit` / `depositFor`
+/// names (`depositFor` credits its recipient); the wallet's own `sendAsset` is
+/// refused by the pre-existence rule, so the two never double-credit. A dex the
+/// registry does not list, or one that does not collateralise in the token,
+/// falls back to spot (the funds stay visible rather than vanishing).
+fn deposit_destination(
+    feed: &MarketFeed,
+    credit: &system::EvmCredit<'_>,
+    transfer: &Transfer,
+    site: CreditSite<'_>,
+) -> (Address, Wallet) {
+    let spot = (credit.sender, Wallet::Spot);
+    let Some(evm) = credit.token.evm else {
+        return spot;
+    };
+    let forwarded = site.emitter == evm.address && transfer.from == evm.address;
+    if !forwarded {
+        return spot;
+    }
+    let Some(tx_index) = site.tx_index else {
+        return spot;
+    };
+    let Some(frame) = site
+        .traces
+        .and_then(|traces| traces.get(tx_index))
+        .and_then(|trace| trace.success())
+        .and_then(|trace| match trace {
+            GethTrace::CallTracer(frame) => Some(frame),
+            _ => None,
+        })
+    else {
+        return spot;
+    };
+    let Some(route) = deposit_route_in(frame, evm.address, credit.sender, transfer.value) else {
+        return spot;
+    };
+    if route.dex == corewriter::SPOT_DEX {
+        return (route.recipient, Wallet::Spot);
+    }
+    let collateral = |dex: &str| feed.collateral_token_of(dex) == credit.token.index;
+    match wallet_of(feed, route.dex) {
+        Some(Wallet::Perp(dex)) if collateral(&dex) => (route.recipient, Wallet::Perp(dex)),
+        _ => {
+            tracing::warn!(
+                dex = route.dex,
+                token = %credit.token.name,
+                "bridge: deposit names a dex the registry does not list or that does not take the token; credited to spot"
+            );
+            (route.recipient, Wallet::Spot)
+        }
+    }
+}
+
 /// Whether `destination` is the token's Core↔EVM system address.
 fn is_system_destination(destination: Address, info: &TokenInfo) -> bool {
     destination == system::system_address(u64::from(info.index))
@@ -1444,6 +1462,105 @@ mod tests {
         let mut reverted = tree(0);
         reverted.calls[0].calls[0].error = Some("execution reverted".into());
         assert!(deposit_route_in(&reverted, wallet, agent, value).is_none());
+    }
+
+    const WALLET: Address = Address::repeat_byte(0x6b);
+    const AGENT: Address = Address::repeat_byte(0xa1);
+    const RECIPIENT: Address = Address::repeat_byte(0xa2);
+
+    /// Where a CoreDepositWallet call made by `AGENT` lands when the wallet's
+    /// own log names `from` as the account moving the deposit in to Core: the
+    /// credit read from the log as the bridge reads it (after the wallet pulled
+    /// the caller's tokens in), then its destination. `xyz` is dex 1.
+    fn landing(call: Vec<u8>, from: Address) -> (Address, Wallet) {
+        use alloy_sol_types::SolEvent;
+        let feed = MarketFeed::memory(Vec::new());
+        let meta = crate::sim::meta_of(&[("xyz:TSLA", 10)]);
+        feed.put_dex_meta("xyz".to_string(), meta, crate::now_ms());
+        let usdc = Some(system::EvmToken {
+            address: WALLET,
+            extra_decimals: -2,
+        });
+        let tokens = [TokenInfo {
+            index: 0,
+            name: "USDC".into(),
+            wei_decimals: 8,
+            evm: usdc,
+        }];
+        let value = U256::from(10_000_000u64);
+        let pulled = Transfer {
+            from: AGENT,
+            to: WALLET,
+            value,
+        }
+        .encode_log_data();
+        let prior = [(Address::repeat_byte(0xb8), &pulled)];
+        let trace = [TraceResult::Success {
+            result: GethTrace::CallTracer(frame(AGENT, WALLET, call, vec![])),
+            tx_hash: None,
+        }];
+        let transfer = Transfer {
+            from,
+            to: system::system_address(0),
+            value,
+        };
+        let site = CreditSite {
+            emitter: WALLET,
+            prior: &prior,
+            tx_index: Some(0),
+            traces: Some(&trace),
+        };
+        let credit = system::credit_of(&transfer, &tokens, WALLET)
+            .or_else(|| system::hop_credit_of(&transfer, site.prior, &tokens, WALLET))
+            .expect("the wallet's log credits someone");
+        deposit_destination(&feed, &credit, &transfer, site)
+    }
+
+    /// Circle's CoreDepositWallet forwards a deposit to a perp dex only when
+    /// its owner enabled the dex and forwarding is on: it then moves its own
+    /// balance in (`Transfer(wallet, system)`) and sends it on. Otherwise it
+    /// emits `Transfer(recipient, system)` and the deposit stays in spot. The
+    /// wallet's code runs on the fork and decides from its own state, so a
+    /// deposit naming a dex the wallet does not forward (a HIP-3 dex never
+    /// enabled, or dex 0 with forwarding off) lands in the depositor's spot, or
+    /// `depositFor`'s recipient's, and one it forwards lands on the dex.
+    #[test]
+    fn a_deposit_lands_on_a_dex_only_when_the_wallet_forwards_it() {
+        use alloy_sol_types::SolCall;
+        let amount = U256::from(10_000_000u64);
+        let deposit = |dex| {
+            system::depositCall {
+                amount,
+                destinationDex: dex,
+            }
+            .abi_encode()
+        };
+        let deposit_for = |dex| {
+            system::depositForCall {
+                recipient: RECIPIENT,
+                amount,
+                destinationDex: dex,
+            }
+            .abi_encode()
+        };
+        let xyz = Wallet::Perp("xyz".into());
+        // `xyz` is dex 1, which the wallet does not forward: spot, for the caller or the named recipient.
+        assert_eq!(landing(deposit(1), AGENT), (AGENT, Wallet::Spot));
+        assert_eq!(
+            landing(deposit_for(1), RECIPIENT),
+            (RECIPIENT, Wallet::Spot)
+        );
+        // Once its owner enables the dex, the wallet sends its own balance in and on to the dex.
+        assert_eq!(landing(deposit(1), WALLET), (AGENT, xyz.clone()));
+        assert_eq!(landing(deposit_for(1), WALLET), (RECIPIENT, xyz));
+        // Dex 0 is only enabled by default: with forwarding off it is spot too.
+        assert_eq!(landing(deposit(0), AGENT), (AGENT, Wallet::Spot));
+        assert_eq!(
+            landing(deposit(0), WALLET),
+            (AGENT, Wallet::Perp(String::new()))
+        );
+        // Spot is never forwarded.
+        assert_eq!(landing(deposit(u32::MAX), AGENT), (AGENT, Wallet::Spot));
     }
 
     /// The CoreWriter order's units are the docs' own: 10^8 × human for both

@@ -35,9 +35,11 @@ sol! {
     /// sent to `0x2222…2` is the EVM→Core HYPE transfer.
     event Received(address indexed user, uint256 amount);
     /// The CoreDepositWallet's entry points (the linked USDC's bridge on
-    /// HyperEVM): the deposit names the Core wallet it lands in,
+    /// HyperEVM): the deposit names the Core wallet it asks for,
     /// `destinationDex` (`u32::MAX` the spot wallet, otherwise the
-    /// `perpDexs` position: `0` the default perp dex).
+    /// `perpDexs` position: `0` the default perp dex). The wallet forwards to
+    /// a dex only when its owner enabled it; otherwise the deposit lands in
+    /// spot (`bridge::deposit_destination`).
     function deposit(uint256 amount, uint32 destinationDex);
     function depositFor(address recipient, uint256 amount, uint32 destinationDex);
 }
@@ -399,12 +401,22 @@ mod tests {
     /// HYPE system contract's own traffic and an ordinary transfer are not.
     #[test]
     fn only_a_transfer_to_a_system_address_is_bound_for_core() {
-        let t = |from, to| Transfer { from, to, value: U256::from(1u8) };
+        let t = |from, to| Transfer {
+            from,
+            to,
+            value: U256::from(1u8),
+        };
         let (agent, helper) = (Address::repeat_byte(0xdd), Address::repeat_byte(0x6b));
         assert!(bound_for_core(&t(agent, system_address(0))));
         assert!(bound_for_core(&t(helper, system_address(0))));
-        assert!(!bound_for_core(&t(system_address(0), agent)), "a completion");
-        assert!(!bound_for_core(&t(agent, HYPE_SYSTEM)), "HYPE's boundary is its Received event");
+        assert!(
+            !bound_for_core(&t(system_address(0), agent)),
+            "a completion"
+        );
+        assert!(
+            !bound_for_core(&t(agent, HYPE_SYSTEM)),
+            "HYPE's boundary is its Received event"
+        );
         assert!(!bound_for_core(&t(agent, helper)), "an ordinary transfer");
     }
 
@@ -598,7 +610,10 @@ mod tests {
         let credit = credit_of(&deposit, &tokens, linked).expect("our deposit is credited");
         assert_eq!((credit.sender, credit.amount), (ours, Decimal::from(1_000)));
         let mint = transfer_of(&transfer_log(Address::ZERO, ours, value)).unwrap();
-        assert!(!bound_for_core(&mint), "a mint to our account is not bound for Core");
+        assert!(
+            !bound_for_core(&mint),
+            "a mint to our account is not bound for Core"
+        );
     }
 
     /// The measured 2026-11-07 simple `depositToCore`: the linked USDC emits

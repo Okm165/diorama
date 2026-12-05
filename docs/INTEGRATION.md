@@ -28,7 +28,6 @@ bridge does, never by a consumer's rules.
 | Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |
 | asset contexts | no `controlOwned`, `fundingOwned` | served while a scenario holds a price or funding |
 | a perp dex's `sendAsset` to a system address | unconfirmed | refused |
-| a CCTP deposit to a HIP-3 dex | credited to the sender's spot balance (Circle: the deposit wallet takes dex 0 or spot) | credited to the named dex |
 | chain clocks | slot time | T trails the parent by about two blocks; `/admin/time` offsets |
 | `safe`, `finalized` | the chain's | anvil's: 32 and 64 blocks back (on V, about 32 s where HyperEVM is one block) |
 | chain-999 pools | real flow | the fork's state plus one arbitrageur |
