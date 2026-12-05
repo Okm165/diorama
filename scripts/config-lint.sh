@@ -425,5 +425,13 @@ sys.exit(1 if drift else 0)
 PYEOF
 done
 
+# The image's dependency layer copies each workspace member's manifest by name (Dockerfile): a member it does
+# not name fails the image build only when an image is built (measured 2026-12-05: crates/lighter and
+# crates/market). Every member is named in both its COPY and its stub loop.
+for member in crates/* bins/*; do
+  grep -qxF "COPY $member/Cargo.toml $member/" Dockerfile || bad "Dockerfile does not copy $member/Cargo.toml"
+  grep -E '^RUN for d in|^    && for d in' Dockerfile | grep -qw "$member" || bad "Dockerfile does not stub $member"
+done
+
 [ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, the specialization build fails loudly when absent, mirrors symmetric, no machine literals, the live audit gates the merged shape"
 exit "$fail"

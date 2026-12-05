@@ -25,14 +25,16 @@ COPY crates/anvil/Cargo.toml crates/anvil/
 COPY crates/cctp/Cargo.toml crates/cctp/
 COPY crates/config/Cargo.toml crates/config/
 COPY crates/devnet/Cargo.toml crates/devnet/
+COPY crates/lighter/Cargo.toml crates/lighter/
 COPY crates/mainnet/Cargo.toml crates/mainnet/
+COPY crates/market/Cargo.toml crates/market/
 COPY crates/venue/Cargo.toml crates/venue/
 COPY bins/diorama-ast-scope/Cargo.toml bins/diorama-ast-scope/
 COPY bins/diorama-cctp-bridge/Cargo.toml bins/diorama-cctp-bridge/
 COPY bins/diorama-mainnet-engine/Cargo.toml bins/diorama-mainnet-engine/
 COPY bins/diorama-venue-engine/Cargo.toml bins/diorama-venue-engine/
 COPY bins/diorama-venue-sim/Cargo.toml bins/diorama-venue-sim/
-RUN for d in crates/anvil crates/cctp crates/config crates/devnet crates/mainnet crates/venue; do \
+RUN for d in crates/anvil crates/cctp crates/config crates/devnet crates/lighter crates/mainnet crates/market crates/venue; do \
       mkdir -p "$d/src" && : > "$d/src/lib.rs"; \
     done \
     && for d in bins/diorama-ast-scope bins/diorama-cctp-bridge bins/diorama-mainnet-engine bins/diorama-venue-engine bins/diorama-venue-sim; do \
