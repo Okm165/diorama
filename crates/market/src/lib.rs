@@ -5,6 +5,8 @@
 //! code. This crate holds the part of that engine that is already
 //! venue-agnostic and pure:
 //!
+//! - [`authority`]: one price per asset, handed to every venue that lists
+//!   it;
 //! - [`engine`]: one venue's simulated accounts — the matching lane,
 //!   funding, the liquidation ladder, the tick — over its market and rules;
 //! - [`rules`]: a venue's rules as closed data — its margin schedule, the
@@ -36,6 +38,7 @@
 //! [`rules::Rules`] instance and its live source, served API and chain
 //! boundary. `docs/market-core.md` names the concepts and the order of the
 //! moves that bring the rest of the engine here.
+pub mod authority;
 pub mod book;
 pub mod engine;
 pub mod error;

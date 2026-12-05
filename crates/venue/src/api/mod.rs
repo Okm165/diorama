@@ -55,6 +55,9 @@ pub struct ApiState {
     /// The arbitrageur of the scenario table's chain-999 pools, when the
     /// deployment mounts the table: the control API's pool routes are its.
     pub(crate) arbitrage: Option<Arc<crate::arbitrage::Arbitrageur>>,
+    /// One price per asset across this process's venues (the feed first):
+    /// the price control routes write through it.
+    pub(crate) prices: diorama_market::authority::PriceAuthority,
     /// The last `/readyz` verdict (`None` before the first probe), so a flip
     /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
     /// 503s and not one line saying which gate refused.
@@ -77,6 +80,7 @@ impl ApiState {
         push_interval: std::time::Duration,
     ) -> Result<Self> {
         Ok(Self {
+            prices: diorama_market::authority::PriceAuthority::new(feed.clone()),
             feed,
             sim,
             api,

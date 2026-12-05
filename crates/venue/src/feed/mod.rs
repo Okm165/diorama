@@ -17,6 +17,7 @@
 //! friends): a crash owns both mark and oracle, and `metaAndAssetCtxs` serves
 //! the same owned numbers the account plane computes with — the consumer must never
 //! read a different mark than the sim used for margin.
+pub(crate) mod authority;
 pub(crate) mod budget;
 pub(crate) mod dex;
 /// A held price's provenance (the market core's).
