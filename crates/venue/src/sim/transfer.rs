@@ -29,7 +29,7 @@ use super::account::{self, Account};
 use super::fees::{self, Paid, RowKind, TransferRow, ACTIVATION_FEE, QUOTE_TOKEN};
 use super::rules::Rules;
 use super::{stamp_funding_baseline, Applied, Sim, SimState, TokenRef};
-use crate::error::{Error, Result};
+use diorama_market::{Error, Result};
 use crate::feed::MarketFeed;
 use alloy_primitives::Address;
 use rust_decimal::Decimal;

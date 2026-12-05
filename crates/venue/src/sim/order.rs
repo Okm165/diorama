@@ -19,7 +19,7 @@ use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::rules::DeployerScale;
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
-use crate::error::{Error, Result};
+use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
 use crate::feed::Consumption;
 use diorama_market::market::Market;
@@ -2241,14 +2241,14 @@ impl Sim {
             });
         }
         drop(state);
-        let meta = meta.ok_or(crate::error::Error::Warming)?;
+        let meta = meta.ok_or(Error::Warming)?;
         let asset = meta
             .instrument(coin)
-            .ok_or_else(|| crate::error::Error::NotFound {
+            .ok_or_else(|| Error::NotFound {
                 what: format!("asset `{coin}` in the live meta (leverage)"),
             })?;
         if asset.max_leverage == 0 {
-            return Err(crate::error::Error::NotFound {
+            return Err(Error::NotFound {
                 what: format!("a positive max leverage for `{coin}` in the live meta"),
             });
         }

@@ -5,7 +5,7 @@
 //! tests (order.rs).
 use diorama_market::instrument::Registry;
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
-use crate::error::{Error, Result};
+use diorama_market::{Error, Result};
 use crate::feed::BookAge;
 use diorama_market::market::Market;
 use rust_decimal::Decimal;

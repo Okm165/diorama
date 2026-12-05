@@ -1043,12 +1043,12 @@ impl Bridge {
                 tracing::info!(account = %caller, to = %destination, token = %info.name, amount = %amount, "bridge: sendAsset between wallets");
                 Ok(())
             }
-            Err(Error::BadRequest { reason }) => {
+            Err(diorama_market::Error::BadRequest { reason }) => {
                 self.metrics.inc_refusals();
                 tracing::warn!(account = %caller, amount = %amount, %reason, "bridge: sendAsset between wallets refused");
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 

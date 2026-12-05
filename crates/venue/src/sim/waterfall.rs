@@ -22,7 +22,7 @@ use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMe
 use super::order::{CancelSpeed, LiquidationClose};
 use super::rules::{Action, BookClose, ClosePrice, Idle, Partial};
 use super::{Account, Sim};
-use crate::error::Result;
+use diorama_market::Result;
 use diorama_market::scope::scope_of;
 use diorama_market::market::Market;
 use rust_decimal::Decimal;
@@ -781,14 +781,14 @@ fn zero_price_of(
         return Ok(None);
     };
     let (equity, maintenance) = figures;
-    Ok(account::zero_price(&account::ZeroPriceLeg {
+    account::zero_price(&account::ZeroPriceLeg {
         direction: p.direction(),
         mark,
         size: p.szi.abs(),
         own_maintenance: facts.maintenance,
         equity,
         maintenance,
-    })?)
+    })
 }
 
 /// One position's backstop transfer: the vault takes it at the mark (the

@@ -9,7 +9,7 @@ use super::fees::{RowKind, ACTIVATION_FEE};
 use super::order::{Order, Tif};
 use super::transfer::{AssetSend, CoreToEvm, Wallet};
 use super::{meta_of, meta_with, Applied, Deal, DealClass, Sim, SimState, TokenRef};
-use crate::error::Error;
+use diorama_market::Error;
 use crate::feed::MarketFeed;
 use crate::wire::{L2Book, Level, SpotMeta, SpotPair, SpotToken, UserAbstraction};
 use alloy_primitives::Address;

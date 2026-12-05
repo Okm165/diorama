@@ -17,7 +17,7 @@ use diorama_market::instrument::Registry;
 use super::ledger::{shared, FillEffect, UserFill, UserFunding};
 use super::rules::{MarginSchedule, Rules, TransferRule};
 use super::seed::AccountSeed;
-use crate::error::{Error, Result};
+use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
 use crate::feed::Prices;
 use diorama_market::market::Market;
@@ -32,7 +32,6 @@ use diorama_market::margin::{maintenance_of, tier_at};
 pub(crate) use diorama_market::margin::{
     solve_liquidation_px, zero_price, LiquidationLeg, MaintenanceTier, ZeroPriceLeg,
 };
-use diorama_market::money;
 pub(crate) use diorama_market::side::Direction;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
@@ -510,25 +509,10 @@ impl Position {
     }
 }
 
-/// The market core's checked arithmetic ([`diorama_market::money`]) in the
-/// venue's error taxonomy: one definition, spelled here until the core error
-/// replaces the venue's (docs/market-core.md, move 5).
-pub fn add(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    Ok(money::add(a, b, what)?)
-}
-
-pub fn sub(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    Ok(money::sub(a, b, what)?)
-}
-
-pub(crate) fn mul(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    Ok(money::mul(a, b, what)?)
-}
-
-pub(crate) fn div(a: Decimal, b: Decimal, what: &'static str) -> Result<Decimal> {
-    Ok(money::div(a, b, what)?)
-}
-
+/// The market core's checked arithmetic, under the names the account math
+/// and its callers use.
+pub use diorama_market::money::{add, sub};
+pub(crate) use diorama_market::money::{div, mul};
 pub(crate) use diorama_market::money::ratio_or;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -616,7 +600,7 @@ pub(crate) fn settle_spot_fill(
 ) -> Result<FillEffect> {
     use crate::sim::order::Side;
     if quantity <= Decimal::ZERO {
-        return Err(crate::error::Error::bad_request("Order size must be positive."));
+        return Err(Error::bad_request("Order size must be positive."));
     }
     let free = |account: &Account, index: u32| -> Decimal {
         account
@@ -629,14 +613,14 @@ pub(crate) fn settle_spot_fill(
     match side {
         Side::Buy => {
             if free(account, quote.index) < notional {
-                return Err(crate::error::Error::bad_request(format!(
+                return Err(Error::bad_request(format!(
                     "Insufficient {} balance to buy {}.",
                     quote.coin, base.coin
                 )));
             }
             let received = sub(quantity, div(fee_usd, px, "spot fee in base")?, "spot fee in base")?;
             if received <= Decimal::ZERO {
-                return Err(crate::error::Error::bad_request(
+                return Err(Error::bad_request(
                     "The fee consumes the whole spot fill.",
                 ));
             }
@@ -648,14 +632,14 @@ pub(crate) fn settle_spot_fill(
         }
         Side::Sell => {
             if free(account, base.index) < quantity {
-                return Err(crate::error::Error::bad_request(format!(
+                return Err(Error::bad_request(format!(
                     "Insufficient {} balance to sell.",
                     base.coin
                 )));
             }
             let proceeds = sub(notional, fee_usd, "spot fee in quote")?;
             if proceeds < Decimal::ZERO {
-                return Err(crate::error::Error::bad_request(
+                return Err(Error::bad_request(
                     "The fee exceeds the spot fill's proceeds.",
                 ));
             }
@@ -703,7 +687,7 @@ pub(crate) fn spot_reserve(
     let entry = spot_entry(account, token);
     let free = sub(entry.total, entry.hold, "spot free")?;
     if free < amount {
-        return Err(crate::error::Error::bad_request(
+        return Err(Error::bad_request(
             "Insufficient spot balance to rest the order.",
         ));
     }
@@ -823,7 +807,7 @@ impl PositionFacts {
     fn of(coin: &str, p: &Position, feed: &dyn Market, margining: Margining<'_>) -> Result<Self> {
         let Prices { mark, .. } =
             feed.required_prices(coin)
-                .ok_or_else(|| crate::error::Error::NoMarket {
+                .ok_or_else(|| Error::NoMarket {
                     coin: coin.to_string(),
                 })?;
         let value = p.position_value(mark)?;
@@ -1082,7 +1066,7 @@ pub(crate) fn transfer_floor(rule: &TransferRule, p: &Position, mark: Decimal) -
         Decimal::from(p.leverage_value.max(1)),
         "initial margin",
     )?;
-    Ok(rule.floor(notional, initial)?)
+    rule.floor(notional, initial)
 }
 
 /// The served `withdrawable`: the cross value above the transfer rule's floor
@@ -1753,10 +1737,10 @@ impl Margining<'_> {
     /// zero would understate maintenance and let the liquidation check skip a
     /// real shortfall.
     pub(crate) fn tiers(self, coin: &str) -> Result<Vec<MaintenanceTier>> {
-        let meta = self.meta.ok_or(crate::error::Error::Warming)?;
+        let meta = self.meta.ok_or(Error::Warming)?;
         let asset = meta
             .instrument(coin)
-            .ok_or_else(|| crate::error::Error::NotFound {
+            .ok_or_else(|| Error::NotFound {
                 what: format!("asset `{coin}` in the live meta (maintenance rate)"),
             })?;
         let mut leverages: Vec<(Decimal, u32)> =
@@ -1770,13 +1754,13 @@ impl Margining<'_> {
         {
             leverages.insert(0, (Decimal::ZERO, asset.max_leverage));
         }
-        Ok(self.schedule.tiers(coin, &leverages)?)
+        self.schedule.tiers(coin, &leverages)
     }
 
     /// The maintenance margin of a notional: `notional·rate − deduction` of
     /// its tier (continuous across tiers).
     pub(crate) fn maintenance(self, coin: &str, notional: Decimal) -> Result<Decimal> {
-        Ok(maintenance_of(&self.tiers(coin)?, notional)?)
+        maintenance_of(&self.tiers(coin)?, notional)
     }
 
     /// The max leverage of the tier a notional sits in (`None` when the
@@ -1828,14 +1812,14 @@ fn isolated_liquidation_px(
         p.unrealized_pnl(facts.mark)?,
         "isolated equity",
     )?;
-    Ok(solve_liquidation_px(&LiquidationLeg {
+    solve_liquidation_px(&LiquidationLeg {
         tiers: &margining.tiers(coin)?,
         equity,
         other_maintenance: Decimal::ZERO,
         direction: p.direction(),
         size: p.szi.abs(),
         mark: facts.mark,
-    })?)
+    })
 }
 
 /// Apply one fill to the account (the matching lane's single mutation): the
@@ -2862,7 +2846,7 @@ pub(crate) mod tests {
         }
         .tiers("BTC")
         .unwrap_err();
-        assert!(matches!(err, crate::error::Error::Warming), "{err}");
+        assert!(matches!(err, Error::Warming), "{err}");
         let meta = meta_with("ETH", 10);
         let err = Margining {
             schedule: &crate::hyperliquid::MARGIN,
@@ -2870,7 +2854,7 @@ pub(crate) mod tests {
         }
         .tiers("BTC")
         .unwrap_err();
-        assert!(matches!(err, crate::error::Error::NotFound { .. }), "{err}");
+        assert!(matches!(err, Error::NotFound { .. }), "{err}");
         let zero = meta_with("BTC", 0);
         let err = Margining {
             schedule: &crate::hyperliquid::MARGIN,
@@ -2878,7 +2862,7 @@ pub(crate) mod tests {
         }
         .tiers("BTC")
         .unwrap_err();
-        assert!(matches!(err, crate::error::Error::NotFound { .. }), "{err}");
+        assert!(matches!(err, Error::NotFound { .. }), "{err}");
         let meta = meta_with("BTC", 10);
         assert_eq!(
             Margining {

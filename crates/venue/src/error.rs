@@ -139,6 +139,12 @@ impl From<diorama_market::Error> for Error {
             diorama_market::Error::NotConfigured { what } => Self::NotConfigured { what },
             diorama_market::Error::NotFound { what } => Self::NotFound { what },
             diorama_market::Error::Venue { reason } => Self::MarketFault { reason },
+            diorama_market::Error::BadRequest { reason } => Self::BadRequest { reason },
+            diorama_market::Error::NoMarket { coin } => Self::NoMarket { coin },
+            diorama_market::Error::Warming => Self::Warming,
+            diorama_market::Error::Poisoned { what } => {
+                Self::Devnet(diorama_devnet::Error::Poisoned { what })
+            }
         }
     }
 }

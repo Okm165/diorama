@@ -387,7 +387,7 @@ impl Sim {
         &self,
         address: impl Into<AccountId>,
         fill: &FillRecord<'_>,
-    ) -> crate::error::Result<()> {
+    ) -> diorama_market::Result<()> {
         let address: AccountId = address.into();
         let time = self.clock(crate::now_ms())?;
         self.with_state(|st| {

@@ -8,7 +8,7 @@ use super::account::{
     add, available_after_maintenance, refuse_unmodeled_mode, spot_balances, sub, view, Account,
     Position, SpotEntry, COST_BASIS,
 };
-use crate::error::Result;
+use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
 use crate::feed::MarketFeed;
 use crate::wire::{AssetPosition, LeverageType, MarginSummary, SpotBalance, UserAbstraction};
@@ -234,12 +234,12 @@ impl AccountSeed {
                 .iter()
                 .any(|(coin, position)| scope_of(coin) == dex && !position.szi.is_zero());
             if self.asset_positions.is_none() && has_open_positions {
-                return Err(crate::error::Error::bad_request(
+                return Err(Error::bad_request(
                     "a marginSummary patch on an account with open positions must also name assetPositions: the summary's accountValue cannot be checked against an unnamed book",
                 ));
             }
             if self.asset_positions.is_none() && summary.account_value != summary.total_raw_usd {
-                return Err(crate::error::Error::bad_request(format!(
+                return Err(Error::bad_request(format!(
                     "inconsistent flat-book account patch: accountValue {} != totalRawUsd {} with no positions named",
                     summary.account_value, summary.total_raw_usd
                 )));
@@ -254,7 +254,7 @@ impl AccountSeed {
             let signed = signed_seed_value(positions)?;
             let expected = add(summary.total_raw_usd, signed, "seed account value")?;
             if summary.account_value != expected {
-                return Err(crate::error::Error::bad_request(format!(
+                return Err(Error::bad_request(format!(
                     "inconsistent account patch: accountValue {} != totalRawUsd {} + signed positionValue {} = {}",
                     summary.account_value, summary.total_raw_usd, signed, expected
                 )));
@@ -408,7 +408,7 @@ fn apply_positions(account: &mut Account, positions: &[AssetPosition], dex: &str
         .iter()
         .find(|row| scope_of(&row.position.coin) != dex)
     {
-        return Err(crate::error::Error::bad_request(format!(
+        return Err(Error::bad_request(format!(
             "position {} belongs to dex `{}`, not the patch's dex `{dex}` (name the dex in the patch)",
             stray.position.coin,
             scope_of(&stray.position.coin)
@@ -421,7 +421,7 @@ fn apply_positions(account: &mut Account, positions: &[AssetPosition], dex: &str
             Some(px) => px,
             None if p.szi.is_zero() => Decimal::ZERO,
             None => {
-                return Err(crate::error::Error::bad_request(format!(
+                return Err(Error::bad_request(format!(
                     "position {} has size {} but no entryPx (the raw base needs it)",
                     p.coin, p.szi
                 )));

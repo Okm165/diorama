@@ -10,7 +10,7 @@ use super::account::{self, Liquidation};
 use super::funding;
 use super::ledger::{FillRecord, Liquidity};
 use super::Sim;
-use crate::error::{Error, Result};
+use diorama_market::{Error, Result};
 use crate::feed::Prices;
 use diorama_market::market::Market;
 use diorama_market::id::AccountId;

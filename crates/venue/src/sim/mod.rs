@@ -54,12 +54,11 @@ pub(crate) mod waterfall;
 
 use diorama_market::id::AccountId;
 use diorama_market::scope::Scope;
-use crate::error::{Error, Result};
+use diorama_market::{Error, Result};
 use diorama_market::market::Market;
 use account::{Account, Accounts, Liquidation};
 use alloy_primitives::Address;
 use diorama_devnet::store;
-use diorama_devnet::Shared;
 use metrics::SimMetrics;
 use rust_decimal::Decimal;
 use seed::AccountSeed;
@@ -285,7 +284,7 @@ pub(crate) enum DealClass {
 }
 
 pub struct Sim {
-    state: Shared<SimState>,
+    state: Locked,
     path: Option<PathBuf>,
     /// The `orderStatus` terminal-history bound (the deployment's policy).
     terminal_orders: usize,
@@ -300,6 +299,18 @@ pub struct Sim {
     pub(crate) metrics: SimMetrics,
 }
 
+/// The engine's state under its lock: poisoning (a panic mid-update) is a
+/// typed fault, never a recovered value and never a per-call panic.
+struct Locked(std::sync::Mutex<SimState>);
+
+impl Locked {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, SimState>> {
+        self.0
+            .lock()
+            .map_err(|_| Error::Poisoned { what: ARTIFACT })
+    }
+}
+
 /// Whether the flush wrote (the state was dirty) or found it already clean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flushed {
@@ -311,7 +322,11 @@ impl Sim {
     /// Load the registry from its state file (absent = first boot, empty).
     /// `terminal_orders` is the deployment's `orderStatus` history bound,
     /// `rules` the venue's.
-    pub(crate) fn load(path: PathBuf, terminal_orders: usize, rules: rules::Rules) -> Result<Self> {
+    pub(crate) fn load(
+        path: PathBuf,
+        terminal_orders: usize,
+        rules: rules::Rules,
+    ) -> crate::error::Result<Self> {
         let state = store::load::<SimState>(&path, ARTIFACT)?.unwrap_or_default();
         Ok(Self::from_state(state, Some(path), terminal_orders, rules))
     }
@@ -337,7 +352,7 @@ impl Sim {
     ) -> Self {
         state.migrate();
         let sim = Self {
-            state: Shared::new(ARTIFACT, state),
+            state: Locked(std::sync::Mutex::new(state)),
             path,
             terminal_orders,
             rules,
@@ -399,7 +414,7 @@ impl Sim {
                 .map(|(owner, _)| *owner);
             match (owners.next(), owners.next()) {
                 (Some(owner), None) => Ok(Some(owner)),
-                (Some(_), Some(_)) => Err(crate::error::Error::bad_request(format!(
+                (Some(_), Some(_)) => Err(Error::bad_request(format!(
                     "venue-sim: API wallet {signer} is registered by more than one account"
                 ))),
                 (None, _) => {
@@ -1080,19 +1095,19 @@ impl Sim {
         let dex = diorama_market::scope::scope_of(coin);
         let delta = Decimal::from(ntli) / Decimal::from(1_000_000);
         if delta < Decimal::ZERO && account::strict_isolated(coin, meta.as_ref()) {
-            return Err(crate::error::Error::bad_request(
+            return Err(Error::bad_request(
                 "Strict isolated margin cannot be removed.",
             ));
         }
         self.with_account(address, |account| {
             let Some(p) = account.positions.get_mut(coin) else {
-                return Err(crate::error::Error::bad_request(format!(
+                return Err(Error::bad_request(format!(
                     "no {coin} position to margin (the docs' `updateIsolatedMargin` targets a position)"
                 )));
             };
             let next = account::add(p.isolated_margin, delta, account::ISOLATED_MARGIN)?;
             if next < Decimal::ZERO {
-                return Err(crate::error::Error::bad_request(
+                return Err(Error::bad_request(
                     "isolated margin cannot go below zero",
                 ));
             }
@@ -1103,10 +1118,10 @@ impl Sim {
             // max(initial_margin_required, 0.1 * total_position_value)" — and
             // "transferring" includes isolated margin transfers.
             if delta < Decimal::ZERO {
-                let mark = feed.mark(coin).ok_or(crate::error::Error::Warming)?;
+                let mark = feed.mark(coin).ok_or(Error::Warming)?;
                 let required = account::transfer_floor(&self.rules.transfer, p, mark)?;
                 if next < required {
-                    return Err(crate::error::Error::bad_request(format!(
+                    return Err(Error::bad_request(format!(
                         "Isolated margin transfer would leave {next} below the required                          {required} (the initial margin or 10% of the position's notional;                          docs: margining)"
                     )));
                 }
@@ -1132,7 +1147,7 @@ impl Sim {
         self.mutate_state(|st| {
             let set = st.nonces.entry(signer).or_default();
             if set.contains(&nonce) {
-                return Err(crate::error::Error::bad_request("Nonce already used."));
+                return Err(Error::bad_request("Nonce already used."));
             }
             // The venue keeps the 100 highest nonces per signer and a nonce
             // must be *larger* than the smallest retained (docs) — otherwise
@@ -1140,7 +1155,7 @@ impl Sim {
             // own string is not published; named here.
             if let Some(floor) = set.first().copied() {
                 if nonce <= floor {
-                    return Err(crate::error::Error::bad_request(
+                    return Err(Error::bad_request(
                         "Nonce is too low (the venue keeps the 100 highest per signer).",
                     ));
                 }
@@ -1148,7 +1163,7 @@ impl Sim {
             if nonce.saturating_add(TWO_DAYS_MS) < now_ms
                 || nonce > now_ms.saturating_add(ONE_DAY_MS)
             {
-                return Err(crate::error::Error::bad_request(
+                return Err(Error::bad_request(
                     "Nonce is outside the accepted window.",
                 ));
             }
@@ -1174,7 +1189,11 @@ impl Sim {
             return Ok(());
         };
         let snapshot = self.with_state(|state| Ok(state.clone()))?;
-        store::save(path, &snapshot, ARTIFACT)?;
+        // The engine speaks the market core's faults; a store write fault
+        // keeps its text (and its HTTP class) as the core's venue fault.
+        store::save(path, &snapshot, ARTIFACT).map_err(|e| Error::Venue {
+            reason: crate::error::Error::from(e).to_string(),
+        })?;
         self.dirty.store(false, Ordering::Relaxed);
         self.publish_gauges();
         Ok(())

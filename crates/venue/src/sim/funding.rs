@@ -4,7 +4,7 @@
 //! every account (tick.rs).
 use super::account::{add, credit_ledger, mul, Account};
 use super::ledger::{record_funding, UserFunding};
-use crate::error::Result;
+use diorama_market::Result;
 use diorama_market::scope::scope_of;
 use crate::feed::Prices;
 use diorama_market::market::Market;

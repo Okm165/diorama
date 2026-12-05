@@ -247,6 +247,7 @@ fn dispatch(state: &Arc<ApiState>, owner: Address, body: &Bytes, req: &ExchangeB
                 state
                     .sim
                     .update_isolated_margin(owner, coin, *ntli, &state.feed)
+                    .map_err(Into::into)
             })
         }
         ExchangeAction::UpdateLeverage {
@@ -528,12 +529,15 @@ fn leverage_action(
 ) -> Response {
     asset_action(state, asset, |coin| {
         let meta = state.feed.registry_for_lookup(coin);
-        state.sim.set_leverage(
-            owner,
-            coin,
-            crate::sim::account::LeverageSetting { mode, leverage },
-            meta.as_ref(),
-        )
+        state
+            .sim
+            .set_leverage(
+                owner,
+                coin,
+                crate::sim::account::LeverageSetting { mode, leverage },
+                meta.as_ref(),
+            )
+            .map_err(Into::into)
     })
 }
 
@@ -835,7 +839,12 @@ fn fill_status(
     }
     match action
         .to_order(|a| state.feed.coin_of_asset(a))
-        .and_then(|o| state.sim.place_with_builder(&state.feed, user.into(), &o, builder))
+        .and_then(|o| {
+            state
+                .sim
+                .place_with_builder(&state.feed, user.into(), &o, builder)
+                .map_err(Into::into)
+        })
     {
         Ok(placed) => match (placed.fill, placed.resting) {
             (Some(fill), _) => OrderStatus::Filled(FilledInfo {

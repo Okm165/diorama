@@ -5,6 +5,24 @@
 /// A fault of the core's arithmetic or of its inputs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    /// A request the engine refuses (the venue's own wording where it has
+    /// one): nothing moved.
+    #[error("{reason}")]
+    BadRequest { reason: String },
+
+    /// No live market context for the coin (no mark, no oracle).
+    #[error("no live market context for `{coin}`")]
+    NoMarket { coin: String },
+
+    /// The market plane has not landed yet: retry, nothing is wrong.
+    #[error("the market plane is warming up (no venue data yet)")]
+    Warming,
+
+    /// A panic happened while the engine's state was locked: the value may
+    /// be mid-update, so it is refused loudly, never recovered silently.
+    #[error("shared state `{what}` is poisoned (a panic occurred mid-update)")]
+    Poisoned { what: &'static str },
+
     #[error("amount overflow: {what}")]
     Overflow { what: &'static str },
 
@@ -26,3 +44,12 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// A refusal with its reason.
+    pub fn bad_request(reason: impl Into<String>) -> Self {
+        Self::BadRequest {
+            reason: reason.into(),
+        }
+    }
+}

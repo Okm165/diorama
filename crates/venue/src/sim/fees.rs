@@ -270,7 +270,7 @@ impl super::Sim {
         &self,
         destination: impl Into<AccountId>,
         source: impl Into<AccountId>,
-    ) -> crate::error::Result<PreTransfer> {
+    ) -> diorama_market::Result<PreTransfer> {
         let destination: AccountId = destination.into();
         let source: AccountId = source.into();
         self.with_state(|state| {
