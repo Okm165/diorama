@@ -273,6 +273,14 @@ pool_step() { # pool_step <pool> [price] -> what the step did, one line
     | jq -r 'if .swapped then "swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)" else "already at \(.price_after)" end'
 }
 
+# One pass of the arbitrageur on every chain, now: every pool outside its fee
+# band of the price authority (this asset's on both forks, and every pool
+# quoted in it, WBTC/WETH after an ETH move) is traded back, one line a swap.
+pool_pass() {
+  sim_control arbitrage/pass '{}' \
+    | jq -r --arg t "$(now)" '.[] | "  \($t)  pool   \(.pool) \(.asset)  swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)"'
+}
+
 # ---- the verbs ------------------------------------------------------------------
 
 # How a venue market is held, in words: nothing (its source), an owned
@@ -370,9 +378,7 @@ apply_price() { # apply_price <asset> <price> <mode> <reason>: every plane to on
   if [ -n "$POOL_999" ]; then
     printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999" "$price")"
   fi
-  if [ -n "$FEED_1" ]; then
-    echo "  chain 1: no pool is moved (forked mainnet pools, mirrored from the source at every block). The feed and the venue are at $price; a sale on chain 1 still executes at the market price."
-  fi
+  pool_pass
 }
 
 move() { # move <asset> <price> <pct> <steps> <step_secs> <mode>

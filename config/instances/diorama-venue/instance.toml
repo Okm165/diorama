@@ -55,8 +55,19 @@ chunk_size = 500
 engine_admin_url = "@engine_admin"
 anvil_url = "@anvil"
 # The scenario table (config/scenario.toml), mounted by the venue overlay's
-# `venue-scenario` ConfigMap: the chain-999 pools, the venue market each is
-# held to, and the arbitrageur's account and stock. With it the simulator
-# keeps those pools inside their own fee band around the venue's price and
-# serves the pool routes (/control/arbitrage*) the scenario verb calls.
-scenario_file = "/etc/scenario/scenario.toml"
+# `venue-scenario` ConfigMap: every chain's pools, the venue market each is
+# held to, and the arbitrageur's account and stock per chain. With it the
+# simulator keeps those pools inside their own fee band around the price
+# authority's price and serves the pool routes (/control/arbitrage*) the
+# scenario verb calls.
+[services.venue_sim.scenario]
+file = "/etc/scenario/scenario.toml"
+
+# Chain 1, where the scenario table keeps pools too (config/scenario.toml,
+# `pool_1`): the Ethereum mirror's anvil, for the arbitrageur's reads and
+# swaps, and its engine's admin, whose `/admin/deal` funds the arbitrageur's
+# declared stock there. Both live in the diorama-mainnet namespace. Chain 999
+# is this section's `anvil_url` and `engine_admin_url`.
+[services.venue_sim.scenario.chains.1]
+rpc_url = "http://anvil-t.diorama-mainnet.svc.cluster.local:8545"
+engine_admin_url = "http://engine.diorama-mainnet.svc.cluster.local:8080"

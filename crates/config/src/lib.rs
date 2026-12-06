@@ -41,7 +41,7 @@ pub use instance::{
 };
 pub use scenario::{
     ScenarioArbitrageur, ScenarioAsset, ScenarioChain, ScenarioPool, ScenarioStock, ScenarioTable,
-    SCENARIO_POOL_CHAIN,
+    SCENARIO_POOL_CHAINS, PoolList,
 };
 pub use sections::{
     BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
@@ -49,7 +49,7 @@ pub use sections::{
     JournalSection,
     OracleWord,
     LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
-    BookSeedSection, LighterSection, Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
+    BookSeedSection, ChainWiring, LighterSection, ScenarioWiring, Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
 };
 
 use std::path::Path;

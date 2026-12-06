@@ -3,7 +3,7 @@
 //! serves — the pools, where each stands against its reference, the holds on
 //! them and the account's inventory. `make substrate-attest` and
 //! `make price-status` read it.
-use super::{math, reference, Arbitrageur, Hold, Pool, Resolved, Token};
+use super::{math, Arbitrageur, Hold, Pool, Resolved, Token};
 use alloy_primitives::{Address, U256};
 use diorama_config::ScenarioPool;
 use rust_decimal::Decimal;
@@ -111,19 +111,37 @@ impl HoldStatus {
 /// `GET /control/arbitrage`.
 #[derive(Debug, Serialize)]
 pub(crate) struct Status {
+    /// The chain (`1`, `999`).
+    pub chain: String,
     pub account: Address,
     pub interval_ms: u64,
     /// Why the table could not be read against the chain, when it could not
     /// (then `pools` carries the rows without the chain's side).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
+    /// The chain's pools (moved into [`Statuses::pools`] when served).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pools: Vec<PoolStatus>,
     pub inventory: Vec<InventoryStatus>,
+}
+
+/// Every chain's arbitrageur, as `GET /control/arbitrage` serves it: every
+/// declared pool (each naming its chain and its chain's pass interval), the
+/// longest interval (what a reader waiting out two passes waits for), and
+/// each chain's account, fault and inventory.
+#[derive(Debug, Serialize)]
+pub(crate) struct Statuses {
+    pub interval_ms: u64,
+    pub pools: Vec<PoolStatus>,
+    pub chains: Vec<Status>,
 }
 
 /// One declared pool.
 #[derive(Debug, Serialize)]
 pub(crate) struct PoolStatus {
+    pub chain: String,
+    /// The pass interval of the pool's chain.
+    pub interval_ms: u64,
     pub asset: String,
     pub pool: Address,
     /// The venue market the pool is held to.
@@ -185,6 +203,7 @@ impl Arbitrageur {
             pools.push(self.pool_status(row, pool, now_ms).await);
         }
         Status {
+            chain: self.chain_id.clone(),
             account: self.account,
             interval_ms: u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX),
             fault,
@@ -216,6 +235,8 @@ impl Arbitrageur {
         let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         let moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
         PoolStatus {
+            chain: row.chain.clone(),
+            interval_ms: u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX),
             asset: row.asset.clone(),
             pool: row.pool,
             reference_market: row.reference.clone(),
@@ -232,7 +253,7 @@ impl Arbitrageur {
     }
 
     async fn standing(&self, pool: &Pool, now_ms: u64) -> Standing {
-        let reference = reference(&self.feed, &pool.row.reference, now_ms);
+        let reference = self.target(pool, now_ms);
         let price = match self.chain.sqrt_price(pool.row.pool).await {
             Ok(sqrt) => math::price_at(sqrt, pool.orientation),
             Err(_) => None,

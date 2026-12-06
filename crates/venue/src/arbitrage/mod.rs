@@ -57,7 +57,7 @@ mod report;
 mod tests;
 
 pub(crate) use chain::AnvilChain;
-pub(crate) use report::{HoldStatus, Move, Status};
+pub(crate) use report::{HoldStatus, Move, Statuses};
 
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
@@ -123,9 +123,10 @@ pub enum Fault {
     #[error(
         "insufficient inventory: moving {asset}'s pool to {target} needs {needed} of token {token}; \
          the arbitrageur holds {held} and the token's declared stock is {stock} \
-         (config/scenario.toml [[chain.999.arbitrageur.stock]]) — nothing was sent"
+         (config/scenario.toml [[chain.{chain}.arbitrageur.stock]]) — nothing was sent"
     )]
     Inventory {
+        chain: String,
         asset: String,
         target: Decimal,
         token: Address,
@@ -135,13 +136,14 @@ pub enum Fault {
     },
     /// A token the pool trades has no stock row at all.
     #[error(
-        "{asset}'s pool trades token {token}, which has no [[chain.999.arbitrageur.stock]] row in \
+        "{asset}'s pool trades token {token}, which has no [[chain.{chain}.arbitrageur.stock]] row in \
          config/scenario.toml: the arbitrageur has nothing declared to spend"
     )]
-    NoStock { asset: String, token: Address },
-    /// The row's `token_999` is not one of the pool's tokens.
-    #[error("[asset.{asset}] token_999 {base} is neither token of pool {pool}")]
+    NoStock { chain: String, asset: String, token: Address },
+    /// The row's `token_<chain>` is not one of the pool's tokens.
+    #[error("[asset.{asset}] token_{chain} {base} is neither token of pool {pool}")]
     NotInPool {
+        chain: String,
         asset: String,
         base: Address,
         pool: Address,
@@ -197,6 +199,11 @@ struct Token {
 #[derive(Debug, Clone)]
 struct Pool {
     row: ScenarioPool,
+    /// The market the pool's other token is held to, when that token is a
+    /// row's own on this chain (WETH in WBTC/WETH): the pool is then held to
+    /// the ratio of the two references. `None`: the other token is the
+    /// reference's unit (USDC).
+    quote_reference: Option<String>,
     fee_pips: u32,
     orientation: Orientation,
     token0: Token,
@@ -211,6 +218,7 @@ impl Pool {
             false
         } else {
             return Err(Fault::NotInPool {
+                chain: row.chain,
                 asset: row.asset,
                 base: row.base,
                 pool: row.pool,
@@ -219,6 +227,7 @@ impl Pool {
         };
         Ok(Self {
             row,
+            quote_reference: None,
             fee_pips: facts.fee_pips,
             orientation: Orientation {
                 base_is_token0,
@@ -305,7 +314,7 @@ fn names(row: &ScenarioPool, selector: &str) -> bool {
 
 fn unknown_pool(selector: &str) -> Error {
     Error::bad_request(format!(
-        "`{selector}` is not an asset or a pool of config/scenario.toml's chain-999 rows"
+        "`{selector}` is not an asset or a pool of config/scenario.toml's pool rows"
     ))
 }
 
@@ -328,13 +337,18 @@ enum Kept {
     Traded(Move),
 }
 
-/// The actor. One per simulator, shared by its loop and the control API.
+/// The actor on one chain: shared by its loop and the control API
+/// ([`Arbitrageurs`] holds one per chain the table declares pools on).
 pub(crate) struct Arbitrageur {
+    /// The chain id (`1`, `999`).
+    chain_id: String,
     chain: Arc<dyn Chain>,
     feed: Arc<MarketFeed>,
     account: Address,
     interval: Duration,
     rows: Vec<ScenarioPool>,
+    /// Each row's token on this chain with the market it is held to.
+    quotes: HashMap<Address, String>,
     stock_rows: Vec<ScenarioStock>,
     resolved: tokio::sync::OnceCell<Resolved>,
     /// One pool move at a time: one account, one nonce sequence, and a quote
@@ -349,19 +363,21 @@ pub(crate) struct Arbitrageur {
 }
 
 impl Arbitrageur {
-    /// The arbitrageur of the table's chain-999 rows, or `None` for a table
-    /// that declares no pool there.
+    /// The arbitrageur of the table's rows on `chain_id`, or `None` for a
+    /// table that declares no pool there.
     pub(crate) fn from_table(
         table: &ScenarioTable,
-        chain: Arc<dyn Chain>,
+        (chain_id, chain): (&str, Arc<dyn Chain>),
         feed: Arc<MarketFeed>,
     ) -> Option<Self> {
-        let rows = table.pools();
-        let declared = table.pool_chain()?;
+        let rows = table.pools_on(chain_id);
+        let declared = table.chain.get(chain_id)?;
         if rows.is_empty() {
             return None;
         }
         Some(Self {
+            chain_id: chain_id.to_string(),
+            quotes: table.references_on(chain_id).into_iter().collect(),
             chain,
             feed,
             account: declared.arbitrageur.account,
@@ -431,7 +447,7 @@ impl Arbitrageur {
         if self.held(&pool.row, now_ms).is_some() {
             return Ok(Kept::Held);
         }
-        let Some(reference) = reference(&self.feed, &pool.row.reference, now_ms) else {
+        let Some(reference) = self.target(pool, now_ms) else {
             return Ok(Kept::Silent);
         };
         let price = pool.price_at(self.chain.sqrt_price(pool.row.pool).await?)?;
@@ -455,14 +471,10 @@ impl Arbitrageur {
         let pool = self.resolved().await?.find(selector)?;
         let target = match price {
             Some(price) => price,
-            None => {
-                reference(&self.feed, &pool.row.reference, now_ms).ok_or_else(|| {
-                    Fault::NoReference {
-                        asset: pool.row.asset.clone(),
-                        market: pool.row.reference.clone(),
-                    }
-                })?
-            }
+            None => self.target(pool, now_ms).ok_or_else(|| Fault::NoReference {
+                asset: pool.row.asset.clone(),
+                market: pool.row.reference.clone(),
+            })?,
         };
         match self.settle(pool, target).await {
             Ok(moved) => {
@@ -474,6 +486,18 @@ impl Arbitrageur {
                 self.say(pool.row.pool, tracing::Level::ERROR, &e.to_string());
                 Err(e)
             }
+        }
+    }
+
+    /// The price the pool is held to: its asset's reference, divided by its
+    /// quote token's when that token is a row's own (one price authority per
+    /// asset: a move of ETH moves every WETH-quoted pool's target with it).
+    /// `None` when either reference is silent.
+    fn target(&self, pool: &Pool, now_ms: u64) -> Option<Decimal> {
+        let base = reference(&self.feed, &pool.row.reference, now_ms)?;
+        match &pool.quote_reference {
+            None => Some(base),
+            Some(quote) => base.checked_div(reference(&self.feed, quote, now_ms)?),
         }
     }
 
@@ -535,6 +559,7 @@ impl Arbitrageur {
         let stock = self.stock_of(pool, token.address).await?;
         if stock < needed {
             return Err(Fault::Inventory {
+                chain: self.chain_id.clone(),
                 asset: pool.row.asset.clone(),
                 target,
                 token: token.address,
@@ -564,6 +589,7 @@ impl Arbitrageur {
             .copied()
             .ok_or_else(|| {
                 Fault::NoStock {
+                    chain: self.chain_id.clone(),
                     asset: pool.row.asset.clone(),
                     token,
                 }
@@ -597,16 +623,19 @@ impl Arbitrageur {
         }
         let mut pools = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
-            let pool = Pool::new(row.clone(), self.chain.pool_facts(row.pool).await?)?;
+            let mut pool = Pool::new(row.clone(), self.chain.pool_facts(row.pool).await?)?;
             for token in [pool.token0.address, pool.token1.address] {
                 if !stock.contains_key(&token) {
                     return Err(Fault::NoStock {
+                        chain: self.chain_id.clone(),
                         asset: row.asset.clone(),
                         token,
                     }
                     .into());
                 }
             }
+            let quote = if pool.orientation.base_is_token0 { pool.token1.address } else { pool.token0.address };
+            pool.quote_reference = self.quotes.get(&quote).cloned();
             pools.push(pool);
         }
         Ok(Resolved {
@@ -706,6 +735,16 @@ impl Arbitrageur {
             .remove(&pool);
     }
 
+    /// Each pool's last move, as now.
+    fn moves_now(&self) -> Vec<Move> {
+        self.moves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// The one line a swap gets, and its place in the status.
     fn record(&self, moved: Move, cause: Cause) {
         if moved.swapped {
@@ -715,6 +754,71 @@ impl Arbitrageur {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(moved.pool, moved);
+    }
+}
+
+/// Every chain's arbitrageur (one per chain the table declares pools on):
+/// the passes run per chain at its own interval, and a control route finds
+/// a pool on whichever chain declares it.
+pub(crate) struct Arbitrageurs(Vec<Arc<Arbitrageur>>);
+
+impl Arbitrageurs {
+    /// The chains' arbitrageurs (`None`: no chain declares a pool).
+    pub(crate) fn new(lanes: Vec<Arc<Arbitrageur>>) -> Option<Self> {
+        (!lanes.is_empty()).then_some(Self(lanes))
+    }
+
+    /// Every kept pool as `chain:asset@market`, for the boot line.
+    pub(crate) fn kept(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .flat_map(|lane| lane.kept().into_iter().map(move |pool| format!("{}:{pool}", lane.chain_id)))
+            .collect()
+    }
+
+    /// Every chain's loop.
+    pub(crate) fn spawn(&self) {
+        for lane in &self.0 {
+            tokio::spawn(lane.clone().run());
+        }
+    }
+
+    /// One pass on every chain, now: what a price step runs so every pool of
+    /// the moved asset (and every pool quoted in it) is back inside its fee
+    /// band in the same step. Answers the swaps it made.
+    pub(crate) async fn pass(&self, now_ms: u64) -> Vec<Move> {
+        let mut moved = Vec::new();
+        for lane in &self.0 {
+            let before = lane.moves_now();
+            lane.pass(now_ms).await;
+            moved.extend(lane.moves_now().into_iter().filter(|m| !before.contains(m)));
+        }
+        moved
+    }
+
+    /// The arbitrageur whose table names `selector` (an asset names its first
+    /// chain's first pool; a pool address names one pool).
+    pub(crate) fn lane(&self, selector: &str) -> Result<&Arc<Arbitrageur>> {
+        self.0
+            .iter()
+            .find(|lane| lane.row(selector).is_ok())
+            .ok_or_else(|| unknown_pool(selector))
+    }
+
+    /// Every chain's status, the pools gathered.
+    pub(crate) async fn status(&self, now_ms: u64) -> Statuses {
+        let mut chains = Vec::with_capacity(self.0.len());
+        let mut pools = Vec::new();
+        for lane in &self.0 {
+            let mut status = lane.status(now_ms).await;
+            pools.append(&mut status.pools);
+            chains.push(status);
+        }
+        Statuses {
+            interval_ms: chains.iter().map(|c| c.interval_ms).max().unwrap_or_default(),
+            pools,
+            chains,
+        }
     }
 }
 

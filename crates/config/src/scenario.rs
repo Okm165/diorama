@@ -1,26 +1,29 @@
 //! `config/scenario.toml` — the scenario table: where one asset's price lives
-//! on each plane of the harness, and who writes the chain-999 pools.
+//! on each plane of the harness, and who writes each chain's pools.
 //!
 //! Two readers, one file: `scripts/price.sh` (the scenario verb) reads the
-//! asset rows, and the venue simulator reads the chain-999 rows — the swap
-//! router and quoter, the arbitrageur's account and stock, and the pool each
-//! asset row names — so the pool's standing writer is declared where the
-//! scenario verb that moves the same pool is declared.
+//! asset rows, and the venue simulator reads the pool rows of every chain the
+//! table declares (Ethereum's `1`, HyperEVM's `999`) — the swap router and
+//! quoter, the arbitrageur's account and stock, and the pools each asset row
+//! names — so a pool's standing writer is declared where the scenario verb
+//! that moves the same asset is declared.
 //!
 //! The typed loader is the gate: an unknown key is an error at every level,
-//! and a pool row must say whether the arbitrageur keeps it (`arbitrage`),
-//! which venue market it is held to (`venue`), and which of the pool's tokens
-//! is the asset (`token_999`). A pool nobody declared a writer for cannot be
-//! expressed.
+//! and a row naming a pool must say whether the arbitrageur keeps it
+//! (`arbitrage`), which venue market it is held to (`venue`), and which of the
+//! pool's tokens is the asset (`token_<chain>`). A pool nobody declared a
+//! writer for cannot be expressed. A pool whose other token is another row's
+//! `token_<chain>` (WBTC/WETH) is held to the ratio of the two rows'
+//! references; any other quote token is the reference's unit (USDC).
 use crate::ConfigError;
 use alloy_primitives::{Address, U256};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// The chain the table declares pools on (HyperEVM): the only chain whose
-/// pools the harness writes. Chain 1's pools are the source's, mirrored.
-pub const SCENARIO_POOL_CHAIN: &str = "999";
+/// The chains a row may name pools on, each with its own `pool_<id>` and
+/// `token_<id>` columns: Ethereum (T) and HyperEVM (V).
+pub const SCENARIO_POOL_CHAINS: [&str; 2] = ["1", "999"];
 
 /// The whole table.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -87,21 +90,47 @@ pub struct ScenarioAsset {
     pub feed_1: Option<String>,
     #[serde(default)]
     pub feed_999: Option<String>,
-    /// A v3 pool on chain 999 that prices the asset.
+    /// The v3 pools on chain 1 that price the asset (one, or a list).
     #[serde(default)]
-    pub pool_999: Option<Address>,
-    /// The asset's own token in that pool.
+    pub pool_1: Option<PoolList>,
+    /// The asset's own token on chain 1.
+    #[serde(default)]
+    pub token_1: Option<Address>,
+    /// The v3 pools on chain 999 that price the asset (one, or a list).
+    #[serde(default)]
+    pub pool_999: Option<PoolList>,
+    /// The asset's own token on chain 999.
     #[serde(default)]
     pub token_999: Option<Address>,
-    /// Whether the arbitrageur keeps the pool at the reference between
-    /// scenarios. Required beside `pool_999`: a pool's writer is stated.
+    /// Whether the arbitrageur keeps the row's pools at the reference between
+    /// scenarios. Required beside a pool: a pool's writer is stated.
     #[serde(default)]
     pub arbitrage: Option<bool>,
 }
 
-/// One declared chain-999 pool, resolved from its asset row.
+/// One pool address or several.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PoolList {
+    One(Address),
+    Many(Vec<Address>),
+}
+
+impl PoolList {
+    #[must_use]
+    pub fn addresses(&self) -> Vec<Address> {
+        match self {
+            PoolList::One(pool) => vec![*pool],
+            PoolList::Many(pools) => pools.clone(),
+        }
+    }
+}
+
+/// One declared pool, resolved from its asset row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScenarioPool {
+    /// The chain it is on (`1`, `999`).
+    pub chain: String,
     /// The asset row's name (`WHYPE`).
     pub asset: String,
     pub pool: Address,
@@ -137,48 +166,75 @@ impl ScenarioTable {
         }
     }
 
-    /// The chain-999 rows (router, quoter, arbitrageur), when declared.
+    /// The chains that carry at least one declared pool, with their rows.
     #[must_use]
-    pub fn pool_chain(&self) -> Option<&ScenarioChain> {
-        self.chain.get(SCENARIO_POOL_CHAIN)
+    pub fn pool_chains(&self) -> Vec<(&str, &ScenarioChain)> {
+        SCENARIO_POOL_CHAINS
+            .iter()
+            .filter(|id| !self.pools_on(id).is_empty())
+            .filter_map(|id| Some((*id, self.chain.get(*id)?)))
+            .collect()
     }
 
-    /// Every declared chain-999 pool, in the table's (name) order. Rows the
+    /// Every declared pool on every chain, by chain then row name. Rows the
     /// validation refused never reach a caller, so each field is present.
     #[must_use]
     pub fn pools(&self) -> Vec<ScenarioPool> {
+        SCENARIO_POOL_CHAINS.iter().flat_map(|id| self.pools_on(id)).collect()
+    }
+
+    /// The pools declared on `chain`.
+    #[must_use]
+    pub fn pools_on(&self, chain: &str) -> Vec<ScenarioPool> {
+        let mut pools = Vec::new();
+        for (name, row) in &self.asset {
+            let (Some(list), Some(base), Some(reference), Some(arbitrage)) =
+                (row.pools(chain), row.token(chain), row.reference(), row.arbitrage)
+            else {
+                continue;
+            };
+            pools.extend(list.addresses().into_iter().map(|pool| ScenarioPool {
+                chain: chain.to_string(),
+                asset: name.clone(),
+                pool,
+                base,
+                reference: reference.to_string(),
+                arbitrage,
+            }));
+        }
+        pools
+    }
+
+    /// Each row's token on `chain` with the market it is held to: the
+    /// reference of a pool's quote token when that token is a row's own.
+    #[must_use]
+    pub fn references_on(&self, chain: &str) -> BTreeMap<Address, String> {
         self.asset
-            .iter()
-            .filter_map(|(name, row)| {
-                Some(ScenarioPool {
-                    asset: name.clone(),
-                    pool: row.pool_999?,
-                    base: row.token_999?,
-                    reference: row.reference()?.to_string(),
-                    arbitrage: row.arbitrage?,
-                })
-            })
+            .values()
+            .filter_map(|row| Some((row.token(chain)?, row.reference()?.to_string())))
             .collect()
     }
 
     /// Everything wrong with the table, one line each.
     fn issues(&self) -> Vec<String> {
         let mut issues = Vec::new();
-        let mut seen = BTreeSet::new();
-        for (name, row) in &self.asset {
-            row.issues(name, &mut issues);
-            if let Some(pool) = row.pool_999 {
-                if !seen.insert(pool) {
-                    issues.push(format!(
-                        "[asset.{name}] pool_999 {pool} is named by another row too (one pool, one row)"
-                    ));
+        for chain in SCENARIO_POOL_CHAINS {
+            let mut seen = BTreeSet::new();
+            for (name, row) in &self.asset {
+                row.issues(name, chain, &mut issues);
+                for pool in row.pools(chain).map(PoolList::addresses).unwrap_or_default() {
+                    if !seen.insert(pool) {
+                        issues.push(format!(
+                            "[asset.{name}] pool_{chain} {pool} is named twice (one pool, one row)"
+                        ));
+                    }
                 }
             }
-        }
-        if !seen.is_empty() && self.pool_chain().is_none() {
-            issues.push(format!(
-                "a row names a pool_999 but there is no [chain.{SCENARIO_POOL_CHAIN}] (the router, the quoter and the arbitrageur a pool move needs)"
-            ));
+            if !seen.is_empty() && !self.chain.contains_key(chain) {
+                issues.push(format!(
+                    "a row names a pool_{chain} but there is no [chain.{chain}] (the router, the quoter and the arbitrageur a pool move needs)"
+                ));
+            }
         }
         for (id, chain) in &self.chain {
             chain.arbitrageur.issues(id, &mut issues);
@@ -193,28 +249,45 @@ impl ScenarioAsset {
         self.venue.as_deref()?.split_whitespace().next()
     }
 
-    fn issues(&self, name: &str, issues: &mut Vec<String>) {
-        if self.pool_999.is_none() {
-            if self.token_999.is_some() || self.arbitrage.is_some() {
-                issues.push(format!(
-                    "[asset.{name}] carries token_999/arbitrage without a pool_999"
-                ));
+    /// The row's pools on `chain`.
+    fn pools(&self, chain: &str) -> Option<&PoolList> {
+        match chain {
+            "1" => self.pool_1.as_ref(),
+            "999" => self.pool_999.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The row's token on `chain`.
+    fn token(&self, chain: &str) -> Option<Address> {
+        match chain {
+            "1" => self.token_1,
+            "999" => self.token_999,
+            _ => None,
+        }
+    }
+
+    fn issues(&self, name: &str, chain: &str, issues: &mut Vec<String>) {
+        let any_pool = SCENARIO_POOL_CHAINS.iter().any(|id| self.pools(id).is_some());
+        if self.pools(chain).is_none() {
+            if self.arbitrage.is_some() && !any_pool && chain == "999" {
+                issues.push(format!("[asset.{name}] carries arbitrage without a pool"));
             }
             return;
         }
-        if self.token_999.is_none() {
+        if self.token(chain).is_none() {
             issues.push(format!(
-                "[asset.{name}] names a pool_999 without token_999 (which of the pool's tokens is the asset)"
+                "[asset.{name}] names a pool_{chain} without token_{chain} (which of the pool's tokens is the asset)"
             ));
         }
         if self.reference().is_none() {
             issues.push(format!(
-                "[asset.{name}] names a pool_999 without a venue market (the price the pool is held to)"
+                "[asset.{name}] names a pool_{chain} without a venue market (the price the pool is held to)"
             ));
         }
         if self.arbitrage.is_none() {
             issues.push(format!(
-                "[asset.{name}] names a pool_999 without `arbitrage = true|false` (a pool's writer is stated, never implied)"
+                "[asset.{name}] names a pool_{chain} without `arbitrage = true|false` (a pool's writer is stated, never implied)"
             ));
         }
     }
@@ -277,25 +350,37 @@ amount = 1000000
     }
 
     /// The tracked table is the one the simulator mounts: it must load, and
-    /// both pools the consumer sells through on chain 999 must be kept.
+    /// every pool the consumer sells through must be kept, on both chains:
+    /// chain 1's USDC/WETH and WBTC/WETH (the measured 1,709-against-1,396
+    /// defect) and chain 999's USDT0/USDC and WHYPE/USDC. Each chain stocks
+    /// every token its pools trade.
     #[test]
-    fn the_tracked_table_loads_and_keeps_both_chain_999_pools() {
+    fn the_tracked_table_keeps_every_pool_on_both_chains() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
         let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");
         let pools = table.pools();
-        let kept: Vec<(&str, &str, bool)> = pools
+        let kept: Vec<(&str, &str, &str, bool)> = pools
             .iter()
-            .map(|p| (p.asset.as_str(), p.reference.as_str(), p.arbitrage))
+            .map(|p| (p.chain.as_str(), p.asset.as_str(), p.reference.as_str(), p.arbitrage))
             .collect();
-        assert_eq!(kept, vec![("USDT", "@166", true), ("WHYPE", "HYPE", true)]);
-        let chain = table.pool_chain().expect("[chain.999]");
-        // Every token a kept pool can spend has a declared stock: the two
-        // assets and the USDC both pools are quoted in.
-        let stocked: BTreeSet<Address> = chain.arbitrageur.stock.iter().map(|s| s.token).collect();
-        for pool in &pools {
-            assert!(stocked.contains(&pool.base), "{} has no stock row", pool.asset);
+        assert_eq!(
+            kept,
+            vec![
+                ("1", "WBTC", "BTC", true),
+                ("1", "WETH", "ETH", true),
+                ("999", "USDT", "@166", true),
+                ("999", "WHYPE", "HYPE", true)
+            ]
+        );
+        for (id, stock) in [("1", 3), ("999", 3)] {
+            let stocked: BTreeSet<Address> = table.chain[id].arbitrageur.stock.iter().map(|s| s.token).collect();
+            for pool in table.pools_on(id) {
+                assert!(stocked.contains(&pool.base), "{} has no stock row on chain {id}", pool.asset);
+            }
+            assert_eq!(stocked.len(), stock, "chain {id}: each asset and its quote token");
         }
-        assert_eq!(stocked.len(), 3, "WHYPE, USDT0 and USDC");
+        let references = table.references_on("1");
+        assert_eq!(references.values().collect::<Vec<_>>(), vec!["BTC", "ETH"], "WETH quotes WBTC/WETH at ETH");
     }
 
     /// A pool's writer is stated: a row that names a pool and says nothing
@@ -336,7 +421,7 @@ arbitrage = true
             row("B")
         );
         let issues = issues_of(&twice);
-        assert!(issues.contains("named by another row too"), "{issues}");
+        assert!(issues.contains("is named twice"), "{issues}");
         assert!(issues.contains("twice"), "{issues}");
     }
 
@@ -353,7 +438,7 @@ arbitrage = true
             Err(ConfigError::Parse { .. })
         ));
         let stray = format!("{CHAIN}\n[asset.USDC]\nfeed_999 = \"USDC/USD\"\narbitrage = true\n");
-        assert!(issues_of(&stray).contains("without a pool_999"));
+        assert!(issues_of(&stray).contains("arbitrage without a pool"));
     }
 
     /// The reference is the row's first venue market (the same rule the

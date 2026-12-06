@@ -81,8 +81,9 @@ fn run() -> Result<(), diorama_config::ConfigError> {
             println!("{}: ok", table.display());
             for pool in scenario.pools() {
                 println!(
-                    "  pool {} ({}): held to the venue's {}, arbitrage {}",
+                    "  pool {} on chain {} ({}): held to the venue's {}, arbitrage {}",
                     pool.pool,
+                    pool.chain,
                     pool.asset,
                     pool.reference,
                     if pool.arbitrage { "on" } else { "off" }

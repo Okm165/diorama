@@ -1634,4 +1634,8 @@ fn check_venue_sim(sim: &VenueSimSection, issues: &mut Vec<String>) {
     if let Some(url) = &sim.anvil_url {
         check_http_url("services.venue_sim.anvil_url", url, issues);
     }
+    for (id, chain) in sim.scenario.iter().flat_map(|s| &s.chains) {
+        check_http_url(&format!("services.venue_sim.scenario.chains.{id}.rpc_url"), &chain.rpc_url, issues);
+        check_http_url(&format!("services.venue_sim.scenario.chains.{id}.engine_admin_url"), &chain.engine_admin_url, issues);
+    }
 }

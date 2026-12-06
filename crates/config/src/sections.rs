@@ -7,6 +7,7 @@
 use crate::endpoints::Endpoints;
 use alloy_primitives::{Address, Bytes, U256};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// `[services]`: one section per service; each service reads its own.
@@ -270,12 +271,11 @@ pub struct VenueSimSection {
     /// the sim walks — the measured 2026-11-21 drift).
     #[serde(default)]
     pub print_sync: Option<PrintSyncSection>,
-    /// The scenario table (`config/scenario.toml`, mounted): the chain-999
-    /// pools, the venue market each is held to, and the arbitrageur that
-    /// keeps them there. Absent = no arbitrageur and no pool route on the
-    /// control API (a simulator run without a devnet chain's pools).
+    /// The scenario table and the chains its pools are on. Absent = no
+    /// arbitrageur and no pool route on the control API (a simulator run
+    /// without a devnet chain's pools).
     #[serde(default)]
-    pub scenario_file: Option<PathBuf>,
+    pub scenario: Option<ScenarioWiring>,
     /// Whether `/exchange` acts only for the account an action's signature
     /// names, as Hyperliquid does: the keyless envelope (`user`) is not an
     /// authority and a `vaultAddress` must be the signer's. On unless a
@@ -354,6 +354,34 @@ fn on() -> bool {
 /// Lighter mainnet's chain id.
 fn lighter_mainnet() -> u32 {
     304
+}
+
+/// `[services.venue_sim.scenario]`: the scenario table (`config/scenario.toml`,
+/// mounted) — every chain's pools, the venue market each is held to, the
+/// arbitrageur that keeps them there — and how the simulator reaches each
+/// chain those pools are on.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioWiring {
+    /// The mounted table.
+    pub file: PathBuf,
+    /// The chains other than V the table declares pools on, by chain id
+    /// (`1`: the Ethereum mirror). Chain 999 is the section's `anvil_url` and
+    /// `engine_admin_url`.
+    #[serde(default)]
+    pub chains: BTreeMap<String, ChainWiring>,
+}
+
+/// `[services.venue_sim.scenario.chains.<id>]`: how the simulator reaches a
+/// chain the scenario table declares pools on.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChainWiring {
+    /// The chain's anvil (reads, the arbitrageur's swaps, its gas).
+    pub rpc_url: String,
+    /// The chain's engine admin, whose `/admin/deal` sets the arbitrageur's
+    /// token balance to its declared stock.
+    pub engine_admin_url: String,
 }
 
 /// `[services.venue_sim.lighter.book_seed]`: the two-sided book the venue

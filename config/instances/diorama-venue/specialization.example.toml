@@ -336,7 +336,7 @@ feeds = [
 # fork pin's state plus the devnet's own swaps, so they have a writer of their
 # own: `config/scenario.toml` names each pool, the venue market it is held to
 # and the arbitrageur that trades it back whenever it leaves its own fee band
-# (the venue simulator, `services.venue_sim.scenario_file`). Before it,
+# (the venue simulator, `services.venue_sim.scenario.file`). Before it,
 # nothing moved a pool between scenarios (measured 2026-11-25 19:39Z:
 # WHYPE/USDC 0.3 % at 57.07 where a price-reset left it at 14:48Z, the
 # source's pool at 61.55, the venue at 61.35).

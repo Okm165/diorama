@@ -168,27 +168,42 @@ fn build_planes(
 fn build_arbitrageur(
     sim_section: &diorama_config::VenueSimSection,
     feed: &Arc<crate::feed::MarketFeed>,
-) -> crate::Result<Option<Arc<crate::arbitrage::Arbitrageur>>> {
-    let Some(path) = &sim_section.scenario_file else {
+) -> crate::Result<Option<Arc<crate::arbitrage::Arbitrageurs>>> {
+    let Some(scenario) = &sim_section.scenario else {
         return Ok(None);
     };
-    let table = diorama_config::ScenarioTable::load(path)?;
-    let Some(declared) = table.pool_chain() else {
-        return Ok(None);
-    };
-    let (Some(anvil_url), Some(engine_admin)) =
-        (&sim_section.anvil_url, &sim_section.engine_admin_url)
-    else {
-        return Err(crate::Error::NotConfigured {
-            what: "services.venue_sim.anvil_url and engine_admin_url (the scenario table declares chain-999 pools)",
-        });
-    };
-    let rpc = diorama_anvil::Rpc::new(anvil_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
+    let table = diorama_config::ScenarioTable::load(&scenario.file)?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(sim_section.admin_timeout_secs))
         .build()?;
-    let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http, engine_admin, declared));
-    Ok(crate::arbitrage::Arbitrageur::from_table(&table, chain, feed.clone()).map(Arc::new))
+    let mut lanes = Vec::new();
+    for (id, declared) in table.pool_chains() {
+        let (rpc_url, engine_admin) = chain_wiring(sim_section, scenario, id)?;
+        let rpc = diorama_anvil::Rpc::new(rpc_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
+        let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http.clone(), engine_admin, declared));
+        if let Some(lane) = crate::arbitrage::Arbitrageur::from_table(&table, (id, chain), feed.clone()) {
+            lanes.push(Arc::new(lane));
+        }
+    }
+    Ok(crate::arbitrage::Arbitrageurs::new(lanes).map(Arc::new))
+}
+
+/// How the simulator reaches chain `id`'s anvil and engine admin: V's are
+/// `anvil_url` and `engine_admin_url`, any other chain's its
+/// `services.venue_sim.scenario.chains.<id>` row.
+fn chain_wiring<'a>(
+    sim_section: &'a diorama_config::VenueSimSection,
+    scenario: &'a diorama_config::ScenarioWiring,
+    id: &str,
+) -> crate::Result<(&'a str, &'a str)> {
+    let wired = if id == "999" {
+        sim_section.anvil_url.as_deref().zip(sim_section.engine_admin_url.as_deref())
+    } else {
+        scenario.chains.get(id).map(|c| (c.rpc_url.as_str(), c.engine_admin_url.as_str()))
+    };
+    wired.ok_or(crate::Error::NotConfigured {
+        what: "the wiring of a chain the scenario table declares pools on (chain 999: services.venue_sim.anvil_url and engine_admin_url; any other: services.venue_sim.scenario.chains.<id>)",
+    })
 }
 
 /// The arbitrageur's passes, when the deployment has one.
@@ -198,9 +213,9 @@ fn spawn_arbitrageur(state: &Arc<crate::api::ApiState>) {
     };
     tracing::info!(
         kept = %arbitrageur.kept().join(" "),
-        "arbitrageur: keeping the scenario table's chain-999 pools at the venue's price (inside each pool's own fee band)"
+        "arbitrageur: keeping the scenario table's pools on every chain at the price authority's (inside each pool's own fee band)"
     );
-    tokio::spawn(arbitrageur.clone().run());
+    arbitrageur.spawn();
 }
 
 /// Load the instance and require this pod's wiring to be resolved: one

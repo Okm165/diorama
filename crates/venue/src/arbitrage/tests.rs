@@ -18,6 +18,13 @@ const USDT_LIQUIDITY: u128 = 41_855_673_686_288;
 
 const NOW: u64 = 1_795_640_000_000;
 
+/// Chain 1's tokens and pools (Ethereum mainnet's).
+const MAINNET_USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+const WBTC: Address = address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+const WETH_POOL: Address = address!("88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640");
+const WBTC_POOL: Address = address!("CBCdF9626bC03E24f779434178A73a0B4bad62eD");
+
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).expect("a decimal")
 }
@@ -144,7 +151,12 @@ impl Chain for FakeChain {
     }
 
     fn decimals(&self, token: Address) -> BoxFuture<'_, Result<u8>> {
-        Box::pin(async move { Ok(if token == WHYPE { 18 } else { 6 }) })
+        let places = match token {
+            WHYPE | WETH => 18,
+            WBTC => 8,
+            _ => 6,
+        };
+        Box::pin(async move { Ok(places) })
     }
 
     fn sqrt_price(&self, pool: Address) -> BoxFuture<'_, Result<U256>> {
@@ -287,7 +299,7 @@ impl World {
         chain.give(WHYPE, 16_000, 18);
         chain.give(USDT0, 1_000_000, 6);
         let feed = venue(hype_oracle, "0.998975");
-        let arbitrageur = Arbitrageur::from_table(table, chain.clone(), feed.clone())
+        let arbitrageur = Arbitrageur::from_table(table, ("999", chain.clone()), feed.clone())
             .expect("the table declares pools");
         Self {
             chain,
@@ -740,4 +752,142 @@ async fn a_simulator_without_the_table_refuses_the_pool_routes() {
     );
     let refused = crate::api::arbitrage::status(axum::extract::State(state)).await;
     assert!(matches!(refused, Err(Error::NotConfigured { .. })));
+}
+
+// ---- one price across both forks -------------------------------------------
+
+/// Both chains' tables: chain 1's USDC/WETH and WBTC/WETH, chain 999's WHYPE
+/// and USDT pools.
+fn two_chain_table() -> ScenarioTable {
+    let src = format!(
+        r#"
+[chain.1]
+swap_router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+swap_quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+[chain.1.arbitrageur]
+account = "0x00000000000000000000000000000000005ce0a1"
+interval_ms = 12000
+gas_stipend_wei = "1000000000000000000"
+[[chain.1.arbitrageur.stock]]
+token = "{MAINNET_USDC}"
+amount = 2000000000
+[[chain.1.arbitrageur.stock]]
+token = "{WETH}"
+amount = 1000000
+[[chain.1.arbitrageur.stock]]
+token = "{WBTC}"
+amount = 50000
+
+[asset.WETH]
+venue = "ETH"
+pool_1 = "{WETH_POOL}"
+token_1 = "{WETH}"
+arbitrage = true
+
+[asset.WBTC]
+venue = "BTC"
+pool_1 = "{WBTC_POOL}"
+token_1 = "{WBTC}"
+arbitrage = true
+"#
+    );
+    let mut table = ScenarioTable::parse(&src, "test").expect("chain 1's rows load");
+    let v = table_src_999();
+    let chain_999 = ScenarioTable::parse(&v, "test").expect("chain 999's rows load");
+    table.chain.extend(chain_999.chain);
+    table.asset.extend(chain_999.asset);
+    table
+}
+
+/// Chain 999's rows, as [`table`] writes them with the full stock.
+fn table_src_999() -> String {
+    let stock: String = FULL_STOCK
+        .iter()
+        .map(|(token, amount)| format!("[[chain.999.arbitrageur.stock]]\ntoken = \"{token}\"\namount = {amount}\n"))
+        .collect();
+    format!(
+        r#"
+[chain.999]
+swap_router = "0x6D99e7f6747AF2cDbB5164b6DD50e40D4fDe1e77"
+swap_quoter = "0x03A918028f22D9E1473B7959C927AD7425A45C7C"
+[chain.999.arbitrageur]
+account = "0x00000000000000000000000000000000005ce0a1"
+interval_ms = 2000
+gas_stipend_wei = "1000000000000000000"
+{stock}
+[asset.WHYPE]
+venue = "HYPE @107"
+pool_999 = "{WHYPE_POOL}"
+token_999 = "{WHYPE}"
+arbitrage = true
+"#
+    )
+}
+
+const WETH_ORIENTATION: Orientation = Orientation { base_is_token0: false, decimals0: 6, decimals1: 18 };
+const WBTC_ORIENTATION: Orientation = Orientation { base_is_token0: true, decimals0: 8, decimals1: 18 };
+
+/// Chain 1 as the fork left it on 2026-12-06: USDC/WETH at 1,709.15 and
+/// WBTC/WETH at its own ratio, a funded account.
+fn mainnet_chain() -> Arc<FakeChain> {
+    let weth_facts = PoolFacts { token0: MAINNET_USDC, token1: WETH, decimals0: 6, decimals1: 18, fee_pips: 500 };
+    let wbtc_facts = PoolFacts { token0: WBTC, token1: WETH, decimals0: 8, decimals1: 18, fee_pips: 3000 };
+    let at = |price: &str, orientation| math::sqrt_price_for(d(price), orientation).expect("a limit");
+    let chain = Arc::new(
+        FakeChain::default()
+            .with_pool(WETH_POOL, weth_facts, 2_000_000_000_000_000_000, at("1709.15", WETH_ORIENTATION))
+            .with_pool(WBTC_POOL, wbtc_facts, 30_000_000_000_000, at("52.0", WBTC_ORIENTATION)),
+    );
+    chain.give(MAINNET_USDC, 2_000_000_000, 6);
+    chain.give(WETH, 1_000_000, 18);
+    chain.give(WBTC, 50_000, 8);
+    chain
+}
+
+/// The price authority's markets: ETH, BTC and HYPE oracles heard at `at_ms`.
+fn authority(feed: &MarketFeed, (eth, btc, hype): (&str, &str, &str), at_ms: u64) {
+    for (coin, price) in [("ETH", eth), ("BTC", btc), ("HYPE", hype)] {
+        feed.put_ctx(coin.into(), crate::wire::test_ctx(price, price), at_ms);
+    }
+}
+
+/// Every declared pool on every chain, and whether each is inside its own fee
+/// band of the authority.
+async fn bands(arbitrageurs: &Arbitrageurs, now_ms: u64) -> Vec<(String, String, &'static str)> {
+    let status = arbitrageurs.status(now_ms).await;
+    status.pools.into_iter().map(|p| (p.chain, p.asset, p.state)).collect()
+}
+
+/// One price per asset reaches every pool of it on both forks: with ETH at
+/// 1,396 and USDC/WETH at 1,709 (the measured defect), one step brings every
+/// pool on chain 1 and chain 999 inside its own fee band of the authority,
+/// WBTC/WETH to BTC / ETH; after ETH moves to 1,200, one more step brings
+/// both of chain 1's pools back again (WBTC/WETH moves with ETH, not BTC).
+#[tokio::test]
+async fn one_step_after_a_move_keeps_every_pool_on_both_forks_inside_its_band() {
+    let table = two_chain_table();
+    let world = World::new("59.70", "62.20");
+    let mainnet = mainnet_chain();
+    authority(&world.feed, ("1396", "85000", "62.20"), NOW);
+    let lanes = vec![
+        Arc::new(Arbitrageur::from_table(&table, ("1", mainnet.clone() as Arc<dyn Chain>), world.feed.clone()).expect("chain 1")),
+        Arc::new(Arbitrageur::from_table(&table, ("999", world.chain.clone() as Arc<dyn Chain>), world.feed.clone()).expect("chain 999")),
+    ];
+    let arbitrageurs = Arbitrageurs::new(lanes).expect("two chains");
+    let before = bands(&arbitrageurs, NOW).await;
+    assert!(before.contains(&("1".into(), "WETH".into(), "outside")), "{before:?}");
+    let moved = arbitrageurs.pass(NOW).await;
+    assert!(moved.iter().any(|m| m.pool == WETH_POOL), "the WETH pool was traded: {moved:?}");
+    for (chain, asset, state) in bands(&arbitrageurs, NOW).await {
+        assert_eq!(state, "inside", "{asset} on chain {chain} after one step");
+    }
+    let later = NOW + 1_000;
+    authority(&world.feed, ("1200", "85000", "62.20"), later);
+    assert!(bands(&arbitrageurs, later).await.iter().filter(|b| b.0 == "1").all(|b| b.2 == "outside"), "ETH moved both");
+    arbitrageurs.pass(later).await;
+    for (chain, asset, state) in bands(&arbitrageurs, later).await {
+        assert_eq!(state, "inside", "{asset} on chain {chain} after the move's step");
+    }
+    let wbtc = math::price_at(mainnet.sqrt_price(WBTC_POOL).await.expect("slot0"), WBTC_ORIENTATION).expect("a price");
+    assert!(math::gap(wbtc, d("85000") / d("1200")).is_some_and(|gap| gap.abs() < d("0.003")), "BTC / ETH: {wbtc}");
 }

@@ -478,12 +478,14 @@ make price-status [ASSET=WHYPE]       # every plane's price, read-only
 The real market keeps a venue, its feeds and its pools together by arbitrage,
 so `make price` moves an
 asset's venue markets (`venue-sim` `POST /control/price`), its feed on every
-chain that has one, and the chain-999 pool it is sold into to one number,
-seconds apart. `config/scenario.toml` names the planes per asset. The simulator
-owns the market, and each engine holds the feed and restates the scripted
-answer every 300 s (`scripted_feed_heartbeat_secs`). Chain 1's pools are not
-moved (they are forked mainnet pools the engine mirrors every block, so they
-already carry the real market's arbitrage) and the output says so on each run.
+chain that has one, and every pool `config/scenario.toml` names on either
+chain to one number, seconds apart: the chain-999 pool by its step, then one
+arbitrageur pass on every chain (`POST /control/arbitrage/pass`), which also
+moves every pool quoted in the asset (WBTC/WETH after an ETH move). The
+simulator owns the market, and each engine holds the feed and restates the
+scripted answer every 300 s (`scripted_feed_heartbeat_secs`). Chain 1's pools
+are kept like chain 999's: the follow does not mirror them (measured
+2026-12-06: USDC/WETH at 1,709 while every other price of ETH read 1,396).
 
 **Market mode and the basis move (the controlled-test posture).** By default a
 held venue price is served with the mirror's `controlOwned` bit, a field the
@@ -535,8 +537,10 @@ journal, and treat anything measured over it as a scenario's, not organic.
 | `POST /control/price` | `{"coin": "HYPE", "price": "54.5", "mode": "market", "scope": "perp", "reason": "…"}` | hold the coin's mark, oracle and book at `price`; `mode` `owned` (default) or `market`, `scope` `asset` (default) or `perp`; no `price` hands the coin back |
 | `GET /control/scenarios` | | every held price (posture, scope, since, reason, the live price under it, whether it is served `controlOwned`), scripted books, held funding, the stall, the journal |
 
-**The chain-999 pools have an arbitrageur.** A v3 pool on V is the fork pin's
-state plus the devnet's own swaps — the follow cannot mirror a pool's storage —
+**Every chain's pools have an arbitrageur** (one per chain the table declares
+pools on: `[chain.1]`, `[chain.999]`; chain 1 reached through
+`services.venue_sim.chains.1`). A v3 pool on V or T is the fork pin's
+state plus the devnet's own swaps — the follow does not mirror a pool's storage —
 while the venue's price follows the live venue. With nobody trading the
 difference a pool walks out of its own fee band, which a real pool's
 arbitrageurs never let it do (measured 2026-11-25: WHYPE/USDC 1.27 % from the

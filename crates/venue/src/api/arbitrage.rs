@@ -7,12 +7,13 @@
 //! | `POST /control/arbitrage/step` | `{"pool": "WHYPE", "price": "52"}` | swap the pool to `price`; without `price`, to the venue's price now |
 //! | `POST /control/arbitrage/hold` | `{"pool": "WHYPE", "seconds": 600, "reason": "…"}` | the arbitrageur leaves the pool alone until the expiry |
 //! | `POST /control/arbitrage/release` | `{"pool": "WHYPE"}` | end the hold now |
+//! | `POST /control/arbitrage/pass` | `{}` | one pass on every chain now: every pool outside its fee band is traded back |
 //!
-//! `pool` is the asset's name in `config/scenario.toml` or the pool's
-//! address. The step is how `scripts/price.sh` moves a pool: there is no
-//! second sender.
+//! `pool` is the asset's name in `config/scenario.toml` (its first pool) or a
+//! pool's address, on whichever chain declares it. The step and the pass are
+//! how `scripts/price.sh` moves pools: there is no second sender.
 use super::ApiState;
-use crate::arbitrage::{Arbitrageur, HoldStatus, Move, Status};
+use crate::arbitrage::{Arbitrageurs, HoldStatus, Move, Statuses};
 use crate::error::{Error, Result};
 use axum::extract::State;
 use axum::Json;
@@ -22,15 +23,21 @@ use std::sync::Arc;
 
 /// The arbitrageur, or the refusal naming what a deployment without one
 /// lacks.
-fn arbitrageur(state: &ApiState) -> Result<&Arc<Arbitrageur>> {
+fn arbitrageurs(state: &ApiState) -> Result<&Arc<Arbitrageurs>> {
     state.arbitrage.as_ref().ok_or(Error::NotConfigured {
-        what: "the arbitrageur (services.venue_sim.scenario_file: the scenario table's chain-999 pools)",
+        what: "the arbitrageur (services.venue_sim.scenario: the scenario table's pools)",
     })
 }
 
 /// `GET /control/arbitrage`.
-pub(crate) async fn status(State(state): State<Arc<ApiState>>) -> Result<Json<Status>> {
-    Ok(Json(arbitrageur(&state)?.status(crate::now_ms()).await))
+pub(crate) async fn status(State(state): State<Arc<ApiState>>) -> Result<Json<Statuses>> {
+    Ok(Json(arbitrageurs(&state)?.status(crate::now_ms()).await))
+}
+
+/// `POST /control/arbitrage/pass`: one pass on every chain, now; answers
+/// the swaps it made.
+pub(crate) async fn pass(State(state): State<Arc<ApiState>>) -> Result<Json<Vec<Move>>> {
+    Ok(Json(arbitrageurs(&state)?.pass(crate::now_ms()).await))
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,7 +57,8 @@ pub(crate) async fn step(
     if req.price.is_some_and(|price| price <= Decimal::ZERO) {
         return Err(Error::bad_request("price must be positive"));
     }
-    let moved = arbitrageur(&state)?
+    let moved = arbitrageurs(&state)?
+        .lane(&req.pool)?
         .step(&req.pool, req.price, crate::now_ms())
         .await?;
     Ok(Json(moved))
@@ -71,7 +79,8 @@ pub(crate) async fn hold(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<HoldRequest>,
 ) -> Result<Json<HoldStatus>> {
-    arbitrageur(&state)?
+    arbitrageurs(&state)?
+        .lane(&req.pool)?
         .hold(&req.pool, req.seconds, &req.reason, crate::now_ms())
         .map(Json)
 }
@@ -94,7 +103,7 @@ pub(crate) async fn release(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<ReleaseRequest>,
 ) -> Result<Json<ReleaseResponse>> {
-    let released = arbitrageur(&state)?.release(&req.pool)?;
+    let released = arbitrageurs(&state)?.lane(&req.pool)?.release(&req.pool)?;
     Ok(Json(ReleaseResponse {
         pool: req.pool,
         released,

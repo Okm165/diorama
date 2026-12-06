@@ -54,7 +54,7 @@ pub struct ApiState {
     pub candles: Arc<candles::CandleHub>,
     /// The arbitrageur of the scenario table's chain-999 pools, when the
     /// deployment mounts the table: the control API's pool routes are its.
-    pub(crate) arbitrage: Option<Arc<crate::arbitrage::Arbitrageur>>,
+    pub(crate) arbitrage: Option<Arc<crate::arbitrage::Arbitrageurs>>,
     /// One price per asset across this process's venues (the feed first):
     /// the price control routes write through it.
     pub(crate) prices: diorama_market::authority::PriceAuthority,
@@ -119,7 +119,7 @@ impl ApiState {
     #[must_use]
     pub(crate) fn with_arbitrageur(
         mut self,
-        arbitrageur: Option<Arc<crate::arbitrage::Arbitrageur>>,
+        arbitrageur: Option<Arc<crate::arbitrage::Arbitrageurs>>,
     ) -> Self {
         self.arbitrage = arbitrageur;
         self
@@ -336,6 +336,7 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
         .route("/control/scenarios", get(control::scenarios))
         .route("/control/arbitrage", get(arbitrage::status))
         .route("/control/arbitrage/step", post(arbitrage::step))
+        .route("/control/arbitrage/pass", post(arbitrage::pass))
         .route("/control/arbitrage/hold", post(arbitrage::hold))
         .route("/control/arbitrage/release", post(arbitrage::release))
         .route("/control/reset", post(control::reset))
