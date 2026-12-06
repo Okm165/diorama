@@ -264,19 +264,18 @@ mod tests {
     /// the last binding per name.
     #[test]
     fn the_load_folds_superseded_agent_rows_to_the_last_binding() {
+        use diorama_market::signer::{Delegate, SignerKey, Slot};
         let account = Address::new([7u8; 20]);
         let agent_a = Address::new([1u8; 20]);
         let dead = address!("000000000000000000000000000000000000dEAD");
         let mut state = SimState::default();
         let entry = state.accounts.entry(account.into()).or_default();
-        entry.agents = vec![
-            account::AgentWallet { wallet: agent_a, name: "trading".to_string() },
-            account::AgentWallet { wallet: dead, name: "trading".to_string() },
-        ];
+        let wallet = |key| Delegate { slot: Slot::Named("trading".to_string()), key: SignerKey::Address(key) };
+        entry.delegates = vec![wallet(agent_a), wallet(dead)].into();
         state.migrate();
         assert_eq!(
-            state.accounts[&diorama_market::id::AccountId::from(account)].agents,
-            vec![account::AgentWallet { wallet: dead, name: "trading".to_string() }],
+            state.accounts[&diorama_market::id::AccountId::from(account)].delegates,
+            vec![wallet(dead)].into(),
             "the last row per name is the newest binding"
         );
     }

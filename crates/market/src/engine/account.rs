@@ -45,13 +45,6 @@ pub const FILL_NOTIONAL: &str = "fill notional";
 /// precompile count in, and what a dex ledger holds whole.
 const PERP_USD_DIGITS: u32 = 6;
 
-/// One recorded API wallet (the agent identity the account's owner registers).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AgentWallet {
-    pub wallet: Address,
-    pub name: String,
-}
-
 /// One dex's clearinghouse ledger of an account: the raw collateral balance
 /// (before cost basis; USDC on the default dex, the dex's own collateral
 /// token on a builder dex) and the sim clock (ms) its funding was last
@@ -107,9 +100,10 @@ pub struct Account {
         deserialize_with = "shared::deserialize"
     )]
     pub fundings: std::sync::Arc<std::collections::VecDeque<UserFunding>>,
-    /// API wallets the CoreWriter registered for this account.
-    #[serde(default)]
-    pub agents: Vec<AgentWallet>,
+    /// The keys this account authorised to sign for it (Hyperliquid's API
+    /// wallets, Lighter's API keys); `agents` in a file written before.
+    #[serde(default, alias = "agents")]
+    pub delegates: crate::signer::Delegates,
     /// The builder fees this account approved (CoreWriter action 12 /
     /// `approveBuilderFee`): builder address to the approved maximum fee rate,
     /// in tenths of a basis point. A later approval for the same builder
@@ -195,25 +189,14 @@ impl Account {
         );
     }
 
-    /// Fold the agent list a wallet-dedup era wrote into the name-binding
-    /// shape: **the last row per name wins** (the rows were appended in
+    /// Fold the agent list a wallet-dedup era wrote into the slot-binding
+    /// shape: **the last row per slot wins** (the rows were appended in
     /// approval order, so the last is the newest binding — a revocation's
     /// `DEAD_ADDRESS` row supersedes the agent it retired). The superseded
     /// rows kept a revoked key authenticating after the full liquidation
     /// waterfall (measured 2026-11-23).
     pub fn normalize_agent_bindings(&mut self) {
-        if self.agents.len() < 2 {
-            return;
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut kept: Vec<AgentWallet> = Vec::with_capacity(self.agents.len());
-        for wallet in self.agents.drain(..).rev() {
-            if seen.insert(wallet.name.clone()) {
-                kept.push(wallet);
-            }
-        }
-        kept.reverse();
-        self.agents = kept;
+        self.delegates.fold_slots();
     }
 
     /// The dex's raw collateral balance (zero for a dex the account never

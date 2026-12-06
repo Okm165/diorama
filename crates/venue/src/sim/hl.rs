@@ -10,7 +10,7 @@ use super::seed::{self, AccountSeed};
 use super::{order, stamp_funding_baseline, Sim, TokenRef};
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
-use diorama_market::signer::NonceRefusal;
+use diorama_market::signer::{Delegate, NonceRefusal, SignerKey, Slot};
 use diorama_market::market::Market;
 use diorama_market::{Error, Result};
 use rust_decimal::Decimal;
@@ -51,6 +51,14 @@ fn nonce_refusal(refusal: NonceRefusal) -> Error {
         NonceRefusal::OutsideWindow => "Nonce is outside the accepted window.".to_string(),
         NonceRefusal::NotNext { expected } => format!("Nonce is not the next ({expected})."),
     })
+}
+
+/// A delegate as Hyperliquid's API wallet: its address and its name.
+fn api_wallet(delegate: &Delegate) -> Option<(Address, String)> {
+    match (&delegate.key, &delegate.slot) {
+        (SignerKey::Address(wallet), Slot::Named(name)) => Some((*wallet, name.clone())),
+        _ => None,
+    }
 }
 
 /// The default perp dex's name (the venue's `""`).
@@ -235,7 +243,7 @@ impl HyperliquidSim for Sim {
             let mut owners = state
                 .accounts
                 .iter()
-                .filter(|(_, account)| account.agents.iter().any(|a| a.wallet == signer))
+                .filter(|(_, account)| account.delegates.signs_as(signer))
                 .map(|(owner, _)| *owner);
             match (owners.next(), owners.next()) {
                 (Some(owner), None) => Ok(Some(owner)),
@@ -461,13 +469,7 @@ impl HyperliquidSim for Sim {
     fn note_agent(&self, address: impl Into<AccountId>, wallet: Address, name: &str) -> Result<()> {
         let address: AccountId = address.into();
         self.mutate_account(address, |account| {
-            match account.agents.iter_mut().find(|a| a.name == name) {
-                Some(binding) => binding.wallet = wallet,
-                None => account.agents.push(account::AgentWallet {
-                    wallet,
-                    name: name.to_string(),
-                }),
-            }
+            account.delegates.install(Slot::Named(name.to_string()), SignerKey::Address(wallet));
             Ok(())
         })
     }
@@ -478,7 +480,7 @@ impl HyperliquidSim for Sim {
             Ok(state
                 .accounts
                 .get(&address)
-                .map(|account| account.agents.iter().map(|w| (w.wallet, w.name.clone())).collect())
+                .map(|account| account.delegates.iter().filter_map(api_wallet).collect())
                 .unwrap_or_default())
         })
         .unwrap_or_default()

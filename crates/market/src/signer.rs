@@ -14,8 +14,109 @@
 //!
 //! A refusal is a [`NonceRefusal`], which each venue answers in its own words
 //! (Hyperliquid's "Nonce already used.", Lighter's `21104`).
+//!
+//! A [`Delegate`] is a key an account authorised to sign for it, in the slot
+//! its venue names it by: Hyperliquid's API wallets by name (an address,
+//! which a signature recovers to), Lighter's API keys by index (a public key
+//! the signature is verified against). The account holds its delegates; a
+//! new key in a slot replaces the old one.
+use alloy_primitives::Address;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
+
+/// A key an account authorised to sign for it (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Delegate {
+    pub slot: Slot,
+    pub key: SignerKey,
+}
+
+/// Where a venue keeps a delegate. Closed: the two ways the venues name one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slot {
+    /// By name (Hyperliquid's `agentName`; `""` is the unnamed wallet).
+    Named(String),
+    /// By index (Lighter's `api_key_index`).
+    Index(u8),
+}
+
+/// A delegate's key. Closed: a signature recovers to an address, or is
+/// verified against a public key (its scheme by its length, the venue's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignerKey {
+    Address(Address),
+    PublicKey(Vec<u8>),
+}
+
+impl<'de> Deserialize<'de> for Delegate {
+    /// A delegate as written, or an API wallet as the engine kept it before
+    /// delegates (`{wallet, name}`).
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Delegate { slot: Slot, key: SignerKey },
+            Wallet { wallet: Address, name: String },
+        }
+        Ok(match Written::deserialize(deserializer)? {
+            Written::Delegate { slot, key } => Self { slot, key },
+            Written::Wallet { wallet, name } => Self {
+                slot: Slot::Named(name),
+                key: SignerKey::Address(wallet),
+            },
+        })
+    }
+}
+
+/// An account's delegates, in order of installation, one per slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Delegates(Vec<Delegate>);
+
+impl Delegates {
+    /// Install `key` in `slot`, replacing the key there.
+    pub fn install(&mut self, slot: Slot, key: SignerKey) {
+        match self.0.iter_mut().find(|d| d.slot == slot) {
+            Some(existing) => existing.key = key,
+            None => self.0.push(Delegate { slot, key }),
+        }
+    }
+
+    /// The key in `slot`.
+    #[must_use]
+    pub fn key_in(&self, slot: &Slot) -> Option<&SignerKey> {
+        self.0.iter().find(|d| d.slot == *slot).map(|d| &d.key)
+    }
+
+    /// Whether `address` is one of the keys.
+    #[must_use]
+    pub fn signs_as(&self, address: Address) -> bool {
+        self.0.iter().any(|d| d.key == SignerKey::Address(address))
+    }
+
+    /// Every delegate, in order of installation.
+    pub fn iter(&self) -> impl Iterator<Item = &Delegate> {
+        self.0.iter()
+    }
+
+    /// Keep the last key per slot: a list an older file wrote with a row per
+    /// installation (a revocation's row after the key it retired) folds to
+    /// the newest binding.
+    pub fn fold_slots(&mut self) {
+        let mut seen = BTreeSet::new();
+        let mut kept: Vec<Delegate> = self.0.drain(..).rev().filter(|d| seen.insert(d.slot.clone())).collect();
+        kept.reverse();
+        self.0 = kept;
+    }
+}
+
+impl From<Vec<Delegate>> for Delegates {
+    fn from(list: Vec<Delegate>) -> Self {
+        Self(list)
+    }
+}
 
 /// A venue's replay rule. Closed: a venue whose rule has another shape adds
 /// a variant.
@@ -162,5 +263,34 @@ mod tests {
         assert_eq!(rule.next(&old), Some(42));
         let written: NonceBook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
         assert_eq!(written, book);
+    }
+}
+
+#[cfg(test)]
+mod delegate_tests {
+    use super::*;
+
+    /// A slot holds one key, the last installed; an API wallet written as
+    /// the engine kept it before delegates (`{wallet, name}`) reads as a
+    /// named slot; a list with a row per installation folds to the last.
+    #[test]
+    fn a_slot_holds_the_last_key_and_old_wallets_read() {
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let mut delegates = Delegates::default();
+        delegates.install(Slot::Named("bot".into()), SignerKey::Address(a));
+        delegates.install(Slot::Index(3), SignerKey::PublicKey(vec![2; 33]));
+        delegates.install(Slot::Named("bot".into()), SignerKey::Address(b));
+        assert_eq!(delegates.key_in(&Slot::Named("bot".into())), Some(&SignerKey::Address(b)));
+        assert!(delegates.signs_as(b) && !delegates.signs_as(a));
+        let old: Delegates = serde_json::from_str(&format!(
+            r#"[{{"wallet":"{a:#x}","name":"bot"}},{{"wallet":"{b:#x}","name":"bot"}}]"#
+        ))
+        .unwrap();
+        let mut folded = old.clone();
+        folded.fold_slots();
+        assert_eq!(folded.iter().count(), 1);
+        assert_eq!(folded.key_in(&Slot::Named("bot".into())), Some(&SignerKey::Address(b)));
+        let written: Delegates = serde_json::from_str(&serde_json::to_string(&delegates).unwrap()).unwrap();
+        assert_eq!(written, delegates);
     }
 }

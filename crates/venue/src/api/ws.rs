@@ -1296,7 +1296,10 @@ fn web_data3(state: &ApiState, user: Address) -> crate::error::Result<WebData3Da
     let account = state.sim.account(user)?;
     let (agent, abstraction) = match &account {
         Some(a) => (
-            a.agents.first().map(|w| w.wallet),
+            a.delegates.iter().find_map(|d| match d.key {
+                diorama_market::signer::SignerKey::Address(wallet) => Some(wallet),
+                diorama_market::signer::SignerKey::PublicKey(_) => None,
+            }),
             crate::sim::account::mode_of(a),
         ),
         None => (None, UserAbstraction::Default),
