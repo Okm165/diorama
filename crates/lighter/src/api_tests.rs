@@ -18,10 +18,35 @@ fn owner() -> Address {
     Address::repeat_byte(0xa1)
 }
 
-/// The venue with 1000 USDC deposited to `ACCOUNT`.
-fn funded() -> Arc<Venue> {
+/// The venue with 1000 USDC deposited to `ACCOUNT`, and no API key registered.
+fn deposited() -> Arc<Venue> {
     let venue = Arc::new(venue());
     venue.deposit("log:0", (ACCOUNT, owner()), 1_000_000_000).unwrap();
+    venue
+}
+
+/// The 33-byte compressed key every test registers (its bytes are its index:
+/// the stand-in checks the length, not the curve).
+fn public() -> Vec<u8> {
+    (0u8..33).map(|i| i + 2).collect()
+}
+
+/// A `ChangeECDSAPubKey` as lighter-go encodes it: the key installed at the
+/// account's index, signed by the key and by the owner (neither checked).
+fn register(nonce: i64, public: &[u8]) -> Value {
+    json!({
+        "AccountIndex": ACCOUNT, "ApiKeyIndex": KEY, "PubKey": public, "ExpiredAt": expiry(),
+        "Nonce": nonce, "Sig": "", "L1Sig": "", "L2TxAttributes": {}
+    })
+}
+
+/// The venue with 1000 USDC deposited and the test key registered at its
+/// first nonce: every test's transactions on that key start at nonce 1.
+fn funded() -> Arc<Venue> {
+    let venue = deposited();
+    venue
+        .send_tx(54, &register(0, &public()).to_string())
+        .expect("the key registers");
     venue
 }
 
@@ -75,8 +100,8 @@ fn withdraw(nonce: i64, amount: u64) -> Value {
 async fn an_order_executes_and_reads_back_in_lighters_shapes() {
     let venue = funded();
     let (_, nonce) = get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await;
-    assert_eq!(nonce, json!({"code": 200, "nonce": 0}));
-    let (status, sent) = send(&venue, 14, &create_order(0, (42, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(nonce, json!({"code": 200, "nonce": 1}), "the registration spent the first");
+    let (status, sent) = send(&venue, 14, &create_order(1, (42, 10_000, 10_100), (1, 0, 0))).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let hash = sent["tx_hash"].as_str().unwrap();
     assert_eq!(hash.len(), 80, "Lighter's 40-byte hash, no 0x");
@@ -109,13 +134,13 @@ async fn an_order_executes_and_reads_back_in_lighters_shapes() {
 #[tokio::test]
 async fn a_transaction_is_admitted_on_its_account_nonce_and_expiry() {
     let venue = funded();
-    assert_eq!(send(&venue, 14, &create_order(0, (1, 10_000, 10_100), (1, 0, 0))).await.0, StatusCode::OK);
-    let (status, refused) = send(&venue, 14, &create_order(0, (2, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(send(&venue, 14, &create_order(1, (1, 10_000, 10_100), (1, 0, 0))).await.0, StatusCode::OK);
+    let (status, refused) = send(&venue, 14, &create_order(1, (2, 10_000, 10_100), (1, 0, 0))).await;
     assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(21_104)));
-    let mut stranger = create_order(1, (3, 10_000, 10_100), (1, 0, 0));
+    let mut stranger = create_order(2, (3, 10_000, 10_100), (1, 0, 0));
     stranger["AccountIndex"] = json!(701);
     assert_eq!(send(&venue, 14, &stranger).await.1["code"], 21_100);
-    let mut stale = create_order(1, (4, 10_000, 10_100), (1, 0, 0));
+    let mut stale = create_order(2, (4, 10_000, 10_100), (1, 0, 0));
     stale["ExpiredAt"] = json!(1);
     assert_eq!(send(&venue, 14, &stale).await.1["code"], 20_011);
     assert_eq!(get(&venue, "/api/v1/account?by=index&value=701").await.1["code"], 21_100);
@@ -127,11 +152,11 @@ async fn a_transaction_is_admitted_on_its_account_nonce_and_expiry() {
 #[tokio::test]
 async fn a_refused_order_is_a_canceled_order_in_an_executed_transaction() {
     let venue = funded();
-    let (status, _) = send(&venue, 14, &create_order(0, (9, 10_000, 9_900), (0, 0, 1))).await;
+    let (status, _) = send(&venue, 14, &create_order(1, (9, 10_000, 9_900), (0, 0, 1))).await;
     assert_eq!(status, StatusCode::OK);
     let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=9").await;
     assert!(orders["orders"][0]["status"].as_str().unwrap().starts_with("canceled"), "{orders}");
-    assert_eq!(get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await.1["nonce"], 1);
+    assert_eq!(get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await.1["nonce"], 2);
 }
 
 /// The next nonce of the test's API key.
@@ -146,15 +171,15 @@ async fn next_nonce(venue: &Arc<Venue>) -> Value {
 #[tokio::test]
 async fn a_resting_order_is_held_to_the_markets_minimums_and_a_taker_is_not() {
     let venue = funded();
-    let refused = |base| create_order(0, (1, base, 9_900), (0, 1, 0));
+    let refused = |base| create_order(1, (1, base, 9_900), (0, 1, 0));
     assert_eq!(send(&venue, 14, &refused(10)).await.1["code"], 21_706, "0.0010 ETH < 0.0020");
     assert_eq!(send(&venue, 14, &refused(500)).await.1["code"], 21_706, "0.05 × 99 = 4.95 USDC < 10");
-    assert_eq!(next_nonce(&venue).await, 0);
-    let (status, sent) = send(&venue, 14, &create_order(0, (2, 500, 10_100), (0, 0, 0))).await;
+    assert_eq!(next_nonce(&venue).await, 1);
+    let (status, sent) = send(&venue, 14, &create_order(1, (2, 500, 10_100), (0, 0, 0))).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=2").await;
     assert_eq!(orders["orders"][0]["status"], "filled", "{orders}");
-    assert_eq!(send(&venue, 14, &create_order(1, (3, 1_100, 9_900), (0, 1, 0))).await.0, StatusCode::OK, "10.89 USDC rests");
+    assert_eq!(send(&venue, 14, &create_order(2, (3, 1_100, 9_900), (0, 1, 0))).await.0, StatusCode::OK, "10.89 USDC rests");
 }
 
 /// The fat-finger band around ETH at 100 (99.9 / 100.1): a limit bid above
@@ -169,15 +194,46 @@ async fn a_limit_order_outside_the_fat_finger_band_is_refused() {
         order["IsAsk"] = json!(1);
         order
     };
-    assert_eq!(send(&venue, 14, &create_order(0, (1, 10_000, 10_501), (0, 0, 0))).await.1["code"], 21_733);
-    assert_eq!(send(&venue, 14, &ask(0, 2, 9_499)).await.1["code"], 21_733);
-    assert_eq!(next_nonce(&venue).await, 0);
-    assert_eq!(send(&venue, 14, &create_order(0, (3, 10_000, 10_500), (0, 0, 0))).await.0, StatusCode::OK);
-    assert_eq!(send(&venue, 14, &ask(1, 4, 9_500)).await.0, StatusCode::OK);
-    assert_eq!(send(&venue, 14, &create_order(2, (5, 10_000, 11_000), (1, 0, 0))).await.0, StatusCode::OK);
+    assert_eq!(send(&venue, 14, &create_order(1, (1, 10_000, 10_501), (0, 0, 0))).await.1["code"], 21_733);
+    assert_eq!(send(&venue, 14, &ask(1, 2, 9_499)).await.1["code"], 21_733);
+    assert_eq!(next_nonce(&venue).await, 1);
+    assert_eq!(send(&venue, 14, &create_order(1, (3, 10_000, 10_500), (0, 0, 0))).await.0, StatusCode::OK);
+    assert_eq!(send(&venue, 14, &ask(2, 4, 9_500)).await.0, StatusCode::OK);
+    assert_eq!(send(&venue, 14, &create_order(3, (5, 10_000, 11_000), (1, 0, 0))).await.0, StatusCode::OK);
     let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=3,4,5").await;
     let statuses: Vec<&str> = orders["orders"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
     assert_eq!(statuses, ["filled"; 3], "{orders}");
+}
+
+/// Decision 255: a key the venue does not show cannot sign (`21108`), and
+/// `ChangeECDSAPubKey` installs it — the transaction spends the key's first
+/// nonce, `apikeys` then shows the public key, and an order at the next nonce
+/// signs with it.
+#[tokio::test]
+async fn a_key_is_registered_before_it_can_sign() {
+    let venue = deposited();
+    let (status, refused) = send(&venue, 14, &create_order(0, (1, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(
+        (status, refused["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!(21_108)),
+        "a key never registered"
+    );
+    let (_, keys) = get(&venue, "/api/v1/apikeys?account_index=700&api_key_index=255").await;
+    assert_eq!(keys["api_keys"], json!([]));
+    let (status, sent) = send(&venue, 54, &register(0, &public())).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (_, keys) = get(&venue, "/api/v1/apikeys?account_index=700&api_key_index=255").await;
+    assert_eq!(
+        (
+            keys["api_keys"][0]["api_key_index"].clone(),
+            keys["api_keys"][0]["public_key"].clone(),
+            keys["api_keys"][0]["key_type"].clone(),
+        ),
+        (json!(3), json!(alloy_primitives::hex::encode(public())), json!(1))
+    );
+    assert_eq!(next_nonce(&venue).await, 1);
+    let (status, sent) = send(&venue, 14, &create_order(1, (2, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
 }
 
 /// A good-till-time bid below the book rests (open, its remainder whole),
@@ -185,12 +241,12 @@ async fn a_limit_order_outside_the_fat_finger_band_is_refused() {
 #[tokio::test]
 async fn a_resting_order_is_open_until_cancel_all() {
     let venue = funded();
-    assert_eq!(send(&venue, 14, &create_order(0, (5, 10_000, 9_900), (0, 1, 0))).await.0, StatusCode::OK);
+    assert_eq!(send(&venue, 14, &create_order(1, (5, 10_000, 9_900), (0, 1, 0))).await.0, StatusCode::OK);
     let (_, active) = get(&venue, "/api/v1/accountActiveOrders?account_index=700&market_id=0").await;
     let order = &active["orders"][0];
     assert_eq!((order["status"].clone(), order["remaining_base_amount"].clone()), (json!("open"), json!("1.0000")));
     assert_eq!((order["base_price"].clone(), order["base_size"].clone()), (json!(9_900), json!(10_000)));
-    let cancel = json!({"AccountIndex": ACCOUNT, "ApiKeyIndex": KEY, "TimeInForce": 0, "Time": 0, "ExpiredAt": expiry(), "Nonce": 1, "Sig": ""});
+    let cancel = json!({"AccountIndex": ACCOUNT, "ApiKeyIndex": KEY, "TimeInForce": 0, "Time": 0, "ExpiredAt": expiry(), "Nonce": 2, "Sig": ""});
     assert_eq!(send(&venue, 16, &cancel).await.0, StatusCode::OK);
     let (_, active) = get(&venue, "/api/v1/accountActiveOrders?account_index=700").await;
     assert_eq!(active["orders"], json!([]));
@@ -203,9 +259,9 @@ async fn a_resting_order_is_open_until_cancel_all() {
 #[tokio::test]
 async fn a_secure_withdrawal_waits_for_the_batch() {
     let venue = funded();
-    assert_eq!(send(&venue, 13, &withdraw(0, 500_000)).await.1["code"], 21_116);
-    assert_eq!(send(&venue, 13, &withdraw(0, 1_000_000_001)).await.1["code"], 21_117);
-    let (status, sent) = send(&venue, 13, &withdraw(0, 100_000_000)).await;
+    assert_eq!(send(&venue, 13, &withdraw(1, 500_000)).await.1["code"], 21_116);
+    assert_eq!(send(&venue, 13, &withdraw(1, 1_000_000_001)).await.1["code"], 21_117);
+    let (status, sent) = send(&venue, 13, &withdraw(1, 100_000_000)).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let (_, account) = get(&venue, &format!("/api/v1/account?by=l1_address&value={}", owner())).await;
     assert_eq!(account["accounts"][0]["collateral"], "900.000000");

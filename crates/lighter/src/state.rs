@@ -25,6 +25,11 @@ pub struct LighterState {
     /// The next nonce per account per API key.
     #[serde(default)]
     pub nonces: BTreeMap<u64, BTreeMap<u8, i64>>,
+    /// The public key (33 bytes, compressed ECDSA) registered at each account
+    /// and API key index: a transaction signed by an index with none is
+    /// refused (Lighter's `21108`).
+    #[serde(default)]
+    pub api_keys: BTreeMap<u64, BTreeMap<u8, Vec<u8>>>,
     #[serde(default)]
     pub txs: BTreeMap<String, TxRecord>,
     /// The hashes in execution order (the history's bound).
@@ -138,6 +143,17 @@ impl LighterState {
             .and_then(|keys| keys.get(&api_key))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// The key registered at the account's index, if one is.
+    #[must_use]
+    pub fn api_key(&self, account: u64, api_key: u8) -> Option<Vec<u8>> {
+        self.api_keys.get(&account).and_then(|keys| keys.get(&api_key)).cloned()
+    }
+
+    /// Register `public` at the account's key index, replacing one there.
+    pub fn set_api_key(&mut self, account: u64, api_key: u8, public: Vec<u8>) {
+        self.api_keys.entry(account).or_default().insert(api_key, public);
     }
 
     /// Spend `nonce` for the key: the next becomes `nonce + 1`.

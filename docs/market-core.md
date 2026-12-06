@@ -167,9 +167,14 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   (`Type` 0/1), IOC, GTT or post-only (`TimeInForce` 0/1/2), reduce-only,
   with a `ClientOrderIndex`; `CancelAllOrders` (16) immediate, for every
   market or one (`L2TxAttributes` 5); `Withdraw` (13), secure, USDC on the
-  perps route. Each is admitted as Lighter admits it: the account exists
-  (`21100`), `ExpiredAt` has not passed (`20011`), the nonce is the API
-  key's next (`21104`, per account and key, from 0). A `CreateOrder` is
+  perps route; `ChangeECDSAPubKey` (54), a 33-byte compressed ECDSA key
+  installed at an index (its two signatures are accepted, not verified, as
+  no signature is). Each is admitted as Lighter admits it: the account
+  exists (`21100`), `ExpiredAt` has not passed (`20011`), the nonce is the
+  API key's next (`21104`, per account and key, from 0). Every type but the
+  registration needs its key already registered at that index (`21108`),
+  and `apikeys` serves the keys an account has (each with `key_type` 1 and
+  its hex public key). A `CreateOrder` is
   also held to Lighter's price checks at the API: an order that may rest
   (good-till-time, post-only) is at least the market's `min_base_amount`
   and `min_quote_amount` (`21706`), and a limit order's price is inside the
@@ -191,9 +196,9 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 ### What is not
 
 - Signatures: not verified, and the `authorization` header of the private
-  reads is not checked (the mirror holds no API key registry).
-  `ChangePubKey` and every other transaction type are `21505 unsupported tx
-  type`.
+  reads is not checked. The key registry is; a key the account has not
+  registered cannot sign (`21108`). The legacy Schnorr `ChangePubKey` (8)
+  and every other transaction type are `21505 unsupported tx type`.
 - Order types other than limit and market (stop-loss, take-profit, TWAP),
   scheduled cancel-all (`21501`), modify, cancel one order, grouped orders,
   leverage and margin-mode updates, isolated margin set by transaction,

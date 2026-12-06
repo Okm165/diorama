@@ -14,6 +14,7 @@
 //! - `GET  /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=&limit=`
 //! - `GET  /api/v1/tx?by=hash|sequence_index&value=`
 //! - `GET  /api/v1/nextNonce?account_index=&api_key_index=`
+//! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
 //! - `POST /api/v1/sendTx` (form: `tx_type`, `tx_info`, `price_protection`)
 //! - `GET  /api/v1/withdrawalDelay`
 use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_PARAM, TX_NOT_FOUND};
@@ -22,8 +23,8 @@ use crate::render::{self, Live};
 use crate::state::{AccountRow, OrderRecord};
 use crate::venue::Venue;
 use crate::wire::{
-    Account, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, RespSendTx, RespWithdrawalDelay,
-    SimpleOrder, SubAccounts,
+    Account, ApiKeyRow, ApiKeys, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, RespSendTx,
+    RespWithdrawalDelay, SimpleOrder, SubAccounts,
 };
 use alloy_primitives::Address;
 use axum::extract::{Form, Query, State};
@@ -52,6 +53,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/accountOrderFills", get(account_order_fills))
         .route("/api/v1/tx", get(tx))
         .route("/api/v1/nextNonce", get(next_nonce))
+        .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/sendTx", post(send_tx))
         .route("/api/v1/withdrawalDelay", get(withdrawal_delay))
         .with_state(venue)
@@ -360,6 +362,32 @@ async fn next_nonce(State(venue): State<Arc<Venue>>, Query(params): Params) -> R
     Ok(Json(NextNonce {
         code: 200,
         nonce: venue.read_state(|s| s.next_nonce(index, key)),
+    }))
+}
+
+async fn api_keys(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<ApiKeys>> {
+    let index = account_index(&venue, &params)?;
+    let wanted: u8 = parsed(&params, "api_key_index")?;
+    let keys = venue.read_state(|s| {
+        s.api_keys
+            .get(&index)
+            .map(|keys| {
+                keys.iter()
+                    .filter(|(key, _)| wanted == 255 || **key == wanted)
+                    .map(|(key, public)| ApiKeyRow {
+                        account_index: index,
+                        api_key_index: *key,
+                        nonce: s.next_nonce(index, *key),
+                        key_type: 1,
+                        public_key: alloy_primitives::hex::encode(public),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    Ok(Json(ApiKeys {
+        code: 200,
+        api_keys: keys,
     }))
 }
 

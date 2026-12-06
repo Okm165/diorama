@@ -265,6 +265,24 @@ pub struct NextNonce {
     pub nonce: i64,
 }
 
+/// `RespApiKeys`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiKeys {
+    pub code: i32,
+    pub api_keys: Vec<ApiKeyRow>,
+}
+
+/// One API key registered at an account, as `apikeys` serves it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiKeyRow {
+    pub account_index: u64,
+    pub api_key_index: u8,
+    pub nonce: i64,
+    pub key_type: u8,
+    /// The 33-byte compressed key, hex without `0x`.
+    pub public_key: String,
+}
+
 /// `RespSendTx`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RespSendTx {

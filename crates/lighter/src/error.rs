@@ -30,6 +30,8 @@ pub const INVALID_EXPIRE_TIME: Code = Code::new(20_011, "invalid expired time");
 pub const ACCOUNT_NOT_FOUND: Code = Code::new(21_100, "account not found");
 /// `AppErrInvalidAccountIndex`.
 pub const INVALID_ACCOUNT_INDEX: Code = Code::new(21_102, "invalid account index");
+/// `AppErrInvalidPubKey`: the key at the index is revoked or was never registered.
+pub const INVALID_PUB_KEY: Code = Code::new(21_108, "invalid PublicKey, please run changePubKey");
 /// `AppErrInvalidNonce`.
 pub const INVALID_NONCE: Code = Code::new(21_104, "invalid nonce");
 /// `AppErrWithdrawalAmountTooLow`.

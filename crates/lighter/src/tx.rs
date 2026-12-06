@@ -4,11 +4,13 @@
 //! declared, `OrderInfo`'s promoted into `CreateOrder`;
 //! <https://github.com/elliottech/lighter-go/tree/main/types/txtypes>).
 //!
-//! Three types execute: `CreateOrder` (14), `CancelAllOrders` (16) and
-//! `Withdraw` (13, the secure withdrawal). Every one is checked as Lighter
+//! Four types execute: `CreateOrder` (14), `CancelAllOrders` (16),
+//! `Withdraw` (13, the secure withdrawal) and `ChangeECDSAPubKey` (54, an
+//! ECDSA API key registered at an account). Every one is checked as Lighter
 //! checks it before it queues — the account exists, the nonce is the API
 //! key's next, `ExpiredAt` has not passed — and refused in Lighter's codes
-//! otherwise. A `CreateOrder` is also held to Lighter's order checks at the
+//! otherwise; every type but the registration also needs the key already
+//! registered at its index (`21108`). A `CreateOrder` is also held to Lighter's order checks at the
 //! API: the market's minimums for an order that may rest, and the fat-finger
 //! band for a limit order (`crate::rules`). Signatures are **not** verified
 //! (the mirror holds no API key registry). An admitted transaction executes
@@ -17,7 +19,8 @@
 //! status, not a refused transaction.
 use crate::error::{
     Error, Result, FAT_FINGER_PRICE, INACTIVE_ORDER_BOOK, INVALID_EXPIRE_TIME, INVALID_NONCE, INVALID_ORDER_AMOUNT,
-    INVALID_TX_INFO, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH, WITHDRAWAL_TOO_LOW,
+    INVALID_PUB_KEY, INVALID_TX_INFO, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH,
+    WITHDRAWAL_TOO_LOW,
 };
 use crate::listing::{MarketDetail, USDC};
 use crate::rules::FAT_FINGER;
@@ -39,6 +42,8 @@ pub const WITHDRAW: u8 = 13;
 pub const CREATE_ORDER: u8 = 14;
 /// `TxTypeL2CancelAllOrders`.
 pub const CANCEL_ALL_ORDERS: u8 = 16;
+/// `TxTypeChangeECDSAPubKey`: an ECDSA API key registered at an account.
+pub const CHANGE_ECDSA_PUB_KEY: u8 = 54;
 
 /// Order types (`LimitOrder`, `MarketOrder`); the trigger and TWAP types are
 /// not simulated.
@@ -112,6 +117,19 @@ pub struct Withdraw {
     pub nonce: i64,
 }
 
+/// `ChangeECDSAPubKeyTxInfo`: the key installed at the account's index, at
+/// its L2 signature (`Sig`) and the owner's L1 one (`L1Sig`). Neither is
+/// verified here, as no signature is (module docs).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ChangeEcdsaPubKey {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub pub_key: Vec<u8>,
+    pub expired_at: i64,
+    pub nonce: i64,
+}
+
 /// The fields every transaction is admitted on.
 #[derive(Debug, Clone, Copy)]
 struct Signer {
@@ -141,6 +159,7 @@ impl Venue {
                 let tx: CreateOrder = parse(tx_info)?;
                 let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
                 let row = self.admit(signer)?;
+                self.require_key(signer)?;
                 let executed = self.create_order(&tx, signer.account)?;
                 self.commit((tx_type, tx_info), signer, row, &executed)
             }
@@ -148,6 +167,7 @@ impl Venue {
                 let tx: CancelAllOrders = parse(tx_info)?;
                 let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
                 let row = self.admit(signer)?;
+                self.require_key(signer)?;
                 let executed = self.cancel_all(&tx, signer.account)?;
                 self.commit((tx_type, tx_info), signer, row, &executed)
             }
@@ -155,7 +175,18 @@ impl Venue {
                 let tx: Withdraw = parse(tx_info)?;
                 let signer = signer(tx.from_account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
                 let row = self.admit(signer)?;
+                self.require_key(signer)?;
                 self.withdraw(&tx, signer, row, (tx_type, tx_info))
+            }
+            CHANGE_ECDSA_PUB_KEY => {
+                let tx: ChangeEcdsaPubKey = parse(tx_info)?;
+                if tx.pub_key.len() != 33 {
+                    return Err(Error::rejected(INVALID_PUB_KEY));
+                }
+                let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
+                let row = self.admit(signer)?;
+                let executed = self.register(&tx, signer.account)?;
+                self.commit((tx_type, tx_info), signer, row, &executed)
             }
             _ => Err(Error::rejected(UNSUPPORTED_TX_TYPE)),
         }
@@ -174,6 +205,29 @@ impl Venue {
             return Err(Error::rejected_with(INVALID_NONCE, &format!("expected {next}, got {}", signer.nonce)));
         }
         Ok(row)
+    }
+
+    /// Whether the signer's key index is registered at the account: a key
+    /// the venue does not show cannot sign (Lighter's `21108`).
+    fn require_key(&self, signer: Signer) -> Result<()> {
+        if self.read_state(|s| s.api_key(signer.account, signer.api_key)).is_none() {
+            return Err(Error::rejected(INVALID_PUB_KEY));
+        }
+        Ok(())
+    }
+
+    /// Install an ECDSA public key (33 bytes, compressed) at its index.
+    fn register(&self, tx: &ChangeEcdsaPubKey, account: u64) -> Result<Executed> {
+        self.with_state(|s| {
+            s.set_api_key(account, tx.api_key_index, tx.pub_key.clone());
+            Ok(())
+        })?;
+        Ok(Executed {
+            event: json!({
+                "type": "ChangeEcdsaPubKey", "account_index": account,
+                "api_key_index": tx.api_key_index
+            }),
+        })
     }
 
     /// Spend the nonce and record the executed transaction.
