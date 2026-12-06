@@ -94,6 +94,8 @@ pub fn rules(llp: AccountId) -> Rules {
             resting_minimums: true,
             fat_finger: Some(FAT_FINGER),
         },
+        // Per (account, API key), from 0, each exactly the next (`21104`).
+        nonces: diorama_market::signer::NonceRule::Sequential,
     }
 }
 

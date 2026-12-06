@@ -39,11 +39,7 @@ pub(super) fn rules() -> Rules {
         taker: Decimal::ZERO,
         maker: Decimal::ZERO,
     };
-    let rung = |below, action, idle| Rung {
-        below,
-        action,
-        idle,
-    };
+    let rung = |below, action, idle| Rung { below, action, idle };
     let close = BookClose {
         price: ClosePrice::ZeroPrice,
         partial: None,
@@ -84,6 +80,7 @@ pub(super) fn rules() -> Rules {
         pre_liquidation: false,
         funding: FundingRule::hourly(FundingSource::Published),
         admission: admission(),
+        nonces: crate::signer::NonceRule::Sequential,
     }
 }
 

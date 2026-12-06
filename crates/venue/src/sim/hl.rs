@@ -10,6 +10,7 @@ use super::seed::{self, AccountSeed};
 use super::{order, stamp_funding_baseline, Sim, TokenRef};
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
+use diorama_market::signer::NonceRefusal;
 use diorama_market::market::Market;
 use diorama_market::{Error, Result};
 use rust_decimal::Decimal;
@@ -38,6 +39,19 @@ pub(crate) enum Applied {
 /// so are a contract's CoreWriter `spotSend` (action 6) and `sendAsset`
 /// (action 13), which is how the margin agents recall.
 pub(crate) const UNIFIED_ACTION_REFUSAL: &str = "Action disabled when unified account is active";
+
+/// The venue's answer to a refused nonce. "Nonce already used." is the
+/// venue's; the window's other refusals are not published and are named
+/// here (a nonce at or below the smallest of the 100 kept could replay an
+/// action pushed out of the set).
+fn nonce_refusal(refusal: NonceRefusal) -> Error {
+    Error::bad_request(match refusal {
+        NonceRefusal::Used => "Nonce already used.".to_string(),
+        NonceRefusal::TooLow => "Nonce is too low (the venue keeps the 100 highest per signer).".to_string(),
+        NonceRefusal::OutsideWindow => "Nonce is outside the accepted window.".to_string(),
+        NonceRefusal::NotNext { expected } => format!("Nonce is not the next ({expected})."),
+    })
+}
 
 /// The default perp dex's name (the venue's `""`).
 pub(crate) const DEFAULT_DEX: &str = "";
@@ -527,35 +541,11 @@ impl HyperliquidSim for Sim {
 
     fn use_nonce(&self, signer: impl Into<AccountId>, nonce: u64, now_ms: u64) -> Result<()> {
         let signer: AccountId = signer.into();
-        const TWO_DAYS_MS: u64 = 2 * 24 * 60 * 60 * 1_000;
-        const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+        let rule = self.rules().nonces;
         self.mutate_state(|st| {
-            let set = st.nonces.entry(signer).or_default();
-            if set.contains(&nonce) {
-                return Err(Error::bad_request("Nonce already used."));
-            }
-            // The venue keeps the 100 highest nonces per signer and a nonce
-            // must be *larger* than the smallest retained (docs) — otherwise
-            // an action pushed out of the set could be replayed. The venue's
-            // own string is not published; named here.
-            if let Some(floor) = set.first().copied() {
-                if nonce <= floor {
-                    return Err(Error::bad_request(
-                        "Nonce is too low (the venue keeps the 100 highest per signer).",
-                    ));
-                }
-            }
-            if nonce.saturating_add(TWO_DAYS_MS) < now_ms
-                || nonce > now_ms.saturating_add(ONE_DAY_MS)
-            {
-                return Err(Error::bad_request(
-                    "Nonce is outside the accepted window.",
-                ));
-            }
-            set.insert(nonce);
-            while set.len() > 100 {
-                set.pop_first();
-            }
+            let book = st.nonces.entry(signer).or_default();
+            rule.check(book, nonce, now_ms).map_err(nonce_refusal)?;
+            rule.spend(book, nonce);
             Ok(())
         })
     }

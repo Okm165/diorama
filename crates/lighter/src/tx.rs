@@ -32,6 +32,7 @@ use alloy_primitives::{keccak256, B128};
 use diorama_market::engine::admission::Priced;
 use diorama_market::engine::order::{CancelSpeed, Order, Tif};
 use diorama_market::id::AccountId;
+use diorama_market::signer::NonceRefusal;
 use diorama_market::Refusal;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -225,11 +226,16 @@ impl Venue {
         if signer.expired_at != 0 && signer.expired_at < now {
             return Err(Error::rejected(INVALID_EXPIRE_TIME));
         }
-        let next = self.read_state(|s| s.next_nonce(signer.account, signer.api_key));
-        if signer.nonce != next {
-            return Err(Error::rejected_with(INVALID_NONCE, &format!("expected {next}, got {}", signer.nonce)));
+        let book = self.read_state(|s| s.nonce_book(signer.account, signer.api_key));
+        let refused = |expected: String| {
+            Error::rejected_with(INVALID_NONCE, &format!("expected {expected}, got {}", signer.nonce))
+        };
+        let nonce = u64::try_from(signer.nonce).map_err(|_| refused("a nonce of at least 0".into()))?;
+        match self.sim.rules().nonces.check(&book, nonce, crate::now_ms()) {
+            Ok(()) => Ok(row),
+            Err(NonceRefusal::NotNext { expected }) => Err(refused(expected.to_string())),
+            Err(other) => Err(refused(format!("{other:?}"))),
         }
-        Ok(row)
     }
 
     /// The key registered at the signer's index: one the venue does not
@@ -287,7 +293,8 @@ impl Venue {
     fn commit(&self, (tx_type, info): (u8, &str), signer: Signer, row: AccountRow, executed: &Executed) -> Result<Sent> {
         let at_ms = crate::now_ms();
         self.with_state(|s| {
-            s.spend_nonce(signer.account, signer.api_key, signer.nonce);
+            let nonce = u64::try_from(signer.nonce).unwrap_or_default();
+            s.spend_nonce((signer.account, signer.api_key), self.sim.rules().nonces, nonce);
             let sequence_index = s.next_sequence();
             let hash = tx_hash(tx_type, info, sequence_index);
             s.record_tx(TxRecord {

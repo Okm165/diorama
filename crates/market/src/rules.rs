@@ -33,6 +33,8 @@ pub struct Rules {
     pub funding: FundingRule,
     /// What the venue judges at its API before an order's transaction queues.
     pub admission: Admission,
+    /// The replay rule a signer's nonces are held to.
+    pub nonces: crate::signer::NonceRule,
 }
 
 /// What a venue judges of a new order at its API, before its transaction

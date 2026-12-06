@@ -237,6 +237,7 @@ mod tests {
             pre_liquidation: false,
             funding: FundingRule::hourly(FundingSource::Published),
             admission: Admission::NONE,
+            nonces: diorama_market::signer::NonceRule::Sequential,
         }
     }
 

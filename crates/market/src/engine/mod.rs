@@ -93,7 +93,7 @@ pub struct SimState {
     pub terminal: std::collections::BTreeMap<u64, crate::engine::order::TerminalOrder>,
     /// The nonce sets (the venue's rule: the 100 highest per signer).
     #[serde(default)]
-    pub nonces: std::collections::BTreeMap<AccountId, std::collections::BTreeSet<u64>>,
+    pub nonces: std::collections::BTreeMap<AccountId, crate::signer::NonceBook>,
     /// `scheduleCancel` deadlines per account (the dead-man's switch).
     #[serde(default)]
     pub scheduled_cancels: std::collections::BTreeMap<AccountId, u64>,

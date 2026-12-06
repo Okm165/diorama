@@ -17,6 +17,7 @@
 //!   liquidation price of a leg, the zero price of a liquidation close;
 //! - [`money`]: checked arithmetic, every fault named;
 //! - [`side`]: the side an order takes and the direction a position holds;
+//! - [`signer`]: the replay rule a signer's nonces are held to;
 //! - [`book`]: an order book as the engine reads it, and the levels the
 //!   engine's own orders took;
 //! - [`plane`]: one venue's price plane — the followed values with the
@@ -54,6 +55,7 @@ pub mod premium;
 pub mod rules;
 pub mod scope;
 pub mod side;
+pub mod signer;
 pub mod text;
 pub mod view;
 

@@ -21,7 +21,7 @@ silent.
 
 | Concept | Owner | Is |
 |---|---|---|
-| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules`, `FundingRule`, `Admission`, `pre_liquidation` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
+| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules`, `FundingRule`, `Admission`, `NonceRule`, `pre_liquidation` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
 | `Share`, `LegFigures` | `market::rules` | a fraction compared by cross-multiplication; a leg's equity, maintenance and close-out requirement |
 | `Instrument`, `Registry`, `Fractions`, `Minimums`, `Isolation` | `market::instrument` | one market as the engine margins and trades it (scales, leverage table or fractions, fee rates, price decimals, the minimums of an order that may rest); one collateral scope's listing |
 | `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the liquidation price of a leg, the zero price of a close |
@@ -30,6 +30,7 @@ silent.
 | `PriceAuthority`, `PriceHolder` | `market::authority` | one price per asset, handed to every venue that lists it |
 | `PremiumRule`, `PremiumWindow`, `impact_price` | `market::premium` | a funding rate from the book's premium over the index (Lighter's) |
 | `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
+| `NonceRule`, `NonceBook`, `NonceRefusal` | `market::signer` | the replay rule a signer's nonces are held to (Hyperliquid's window of the 100 highest within two days back and one ahead; Lighter's sequence per API key from 0), one book per signer, refused in each venue's words |
 | `AccountId`, `Scope` (collateral) | `market::id`, `market::scope` | an account whatever key its venue uses (`Evm`, `Index`); one clearinghouse of an account |
 | `Sim`, `SimState`, `Account`, `Order`, … | `market::engine` | accounts, the matching lane, funding, the ladder, the tick |
 | `Error`, `Refusal` | `market::error` | the core's faults, and a refusal's closed kind (reduce-only, margin, post-only, no liquidity, oracle band); each adapter maps them one to one, never by the reason's text |

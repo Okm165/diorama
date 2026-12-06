@@ -6,6 +6,7 @@
 //! accounts (balances, positions, fills) and the gateway's cursor persist in
 //! the engine's (`diorama_devnet::venue_store`).
 use alloy_primitives::Address;
+use diorama_market::signer::{NonceBook, NonceRule};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -23,9 +24,10 @@ pub const ORDER_HISTORY: usize = 10_000;
 pub struct LighterState {
     #[serde(default)]
     pub accounts: BTreeMap<u64, AccountRow>,
-    /// The next nonce per account per API key.
+    /// The nonces each (account, API key) signer spent, under the venue's
+    /// `NonceRule` (an older file's bare next nonce reads as its book).
     #[serde(default)]
-    pub nonces: BTreeMap<u64, BTreeMap<u8, i64>>,
+    pub nonces: BTreeMap<u64, BTreeMap<u8, NonceBook>>,
     /// The public key (33 bytes, compressed ECDSA) registered at each account
     /// and API key index: a transaction signed by an index with none is
     /// refused (Lighter's `21108`).
@@ -141,15 +143,22 @@ impl LighterState {
             .map(|(index, _)| *index)
     }
 
-    /// The next nonce of the account's API key (0 for a key never used:
-    /// Lighter's `MinNonce`).
+    /// The nonces the account's API key spent (none for a key never used).
     #[must_use]
-    pub fn next_nonce(&self, account: u64, api_key: u8) -> i64 {
+    pub fn nonce_book(&self, account: u64, api_key: u8) -> NonceBook {
         self.nonces
             .get(&account)
             .and_then(|keys| keys.get(&api_key))
-            .copied()
-            .unwrap_or(0)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The next nonce of the account's API key under the venue's sequence
+    /// (0 for a key never used: Lighter's `MinNonce`).
+    #[must_use]
+    pub fn next_nonce(&self, account: u64, api_key: u8) -> i64 {
+        let next = NonceRule::Sequential.next(&self.nonce_book(account, api_key)).unwrap_or_default();
+        i64::try_from(next).unwrap_or(i64::MAX)
     }
 
     /// The key registered at the account's index, if one is.
@@ -163,12 +172,9 @@ impl LighterState {
         self.api_keys.entry(account).or_default().insert(api_key, public);
     }
 
-    /// Spend `nonce` for the key: the next becomes `nonce + 1`.
-    pub fn spend_nonce(&mut self, account: u64, api_key: u8, nonce: i64) {
-        self.nonces
-            .entry(account)
-            .or_default()
-            .insert(api_key, nonce.saturating_add(1));
+    /// Spend `nonce` for the key under `rule` (checked first).
+    pub fn spend_nonce(&mut self, (account, api_key): (u64, u8), rule: NonceRule, nonce: u64) {
+        rule.spend(self.nonces.entry(account).or_default().entry(api_key).or_default(), nonce);
     }
 
     /// The next sequence index.
@@ -231,8 +237,8 @@ mod tests {
     fn nonces_run_per_key_and_the_state_round_trips() {
         let mut state = LighterState::default();
         assert_eq!(state.next_nonce(7, 3), 0);
-        state.spend_nonce(7, 3, 0);
-        state.spend_nonce(7, 4, 41);
+        state.spend_nonce((7, 3), NonceRule::Sequential, 0);
+        state.spend_nonce((7, 4), NonceRule::Sequential, 41);
         assert_eq!((state.next_nonce(7, 3), state.next_nonce(7, 4)), (1, 42));
         state.accounts.insert(
             7,

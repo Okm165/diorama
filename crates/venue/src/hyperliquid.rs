@@ -46,6 +46,9 @@ pub(crate) fn rules() -> Rules {
         funding: FundingRule::hourly(FundingSource::Published),
         // Every order check is the lane's, as the venue matches.
         admission: Admission::NONE,
+        // The 100 highest nonces per signer, two days back, one day ahead
+        // (docs, Nonces and API wallets).
+        nonces: diorama_market::signer::NonceRule::HYPERLIQUID,
     }
 }
 
