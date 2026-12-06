@@ -51,6 +51,10 @@ pub struct Instrument {
     /// (Lighter's per-market `taker_fee`/`maker_fee`); `None`: the venue's
     /// schedule decides ([`crate::engine::order::perp_rates`]).
     pub fee_rates: Option<Rates>,
+    /// The market's own liquidation fee, as the cap of the improvement a
+    /// close may pay (Lighter's per-market `liquidation_fee`, in percent;
+    /// MKR lists 0). `None`: the ladder's fee applies.
+    pub liquidation_fee: Option<Decimal>,
 }
 
 /// One market's margin requirements as fractions of its notional (Lighter's

@@ -441,7 +441,7 @@ impl Sim {
             coin,
             size,
             limit,
-            fee: attempt.close.fee,
+            fee: market_close_fee(pass, coin, attempt.close.fee),
         };
         match self.liquidate_position(pass.feed, pass.address, &order) {
             Ok(fill) => {
@@ -840,6 +840,24 @@ fn zero_price_of(
         equity: figures.equity,
         maintenance: figures.maintenance,
     })
+}
+
+/// The close's fee, with a market's own `liquidation_fee` replacing the
+/// ladder's improvement cap when the listing names one (Lighter's per-market
+/// `liquidation_fee`: MKR 0 %, the rest 1 %). A schedule without the field
+/// keeps the ladder's cap.
+fn market_close_fee(pass: &Pass<'_>, coin: &str, fee: crate::rules::CloseFee) -> crate::rules::CloseFee {
+    match fee {
+        crate::rules::CloseFee::Improvement { cap, to } => {
+            let cap = pass
+                .feed
+                .registry_for_lookup(coin)
+                .and_then(|meta| meta.instrument(coin).and_then(|i| i.liquidation_fee))
+                .unwrap_or(cap);
+            crate::rules::CloseFee::Improvement { cap, to }
+        }
+        other => other,
+    }
 }
 
 /// The cross leg's close-out requirement: the sum of its positions' (Lighter's

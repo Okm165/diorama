@@ -510,6 +510,7 @@ mod tests {
             deployer_scale: None,
             growth_mode: false,
             fee_rates: None,
+            liquidation_fee: None,
         }
     }
 

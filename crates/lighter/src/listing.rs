@@ -198,6 +198,8 @@ fn instrument(detail: &MarketDetail) -> Option<Instrument> {
             taker: percent(detail.taker_fee),
             maker: percent(detail.maker_fee),
         }),
+        // The close's fee cap: each market's own `liquidation_fee` (MKR 0 %).
+        liquidation_fee: Some(percent(detail.liquidation_fee)),
     })
 }
 
@@ -217,6 +219,19 @@ pub(crate) mod tests {
         s.parse().unwrap()
     }
 
+    /// The liquidation fee is read per market: MKR lists 0 % (it is not
+    /// charged the venue's 1 %), ETH lists 1 %.
+    #[test]
+    fn the_liquidation_fee_is_read_per_market() {
+        let mkr = ETH
+            .replace(r#""symbol":"ETH","market_id":0"#, r#""symbol":"MKR","market_id":1"#)
+            .replace(r#""liquidation_fee":"1.0000""#, r#""liquidation_fee":"0.0000""#);
+        let body = format!(r#"{{"code":200,"order_book_details":[{mkr}],"spot_order_book_details":[]}}"#);
+        let listing = Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap();
+        let registry = listing.registry(&["MKR".to_string()]);
+        assert_eq!(registry.instrument("MKR").unwrap().liquidation_fee, Some(Decimal::ZERO));
+    }
+
     /// The live document reads as the engine's instrument: 2 % least initial
     /// (50x), 5 % default (20x), 1.2 % maintenance, 0.8 % close-out, two
     /// price and four size decimals, zero fees; and as the docs' crypto
@@ -233,6 +248,7 @@ pub(crate) mod tests {
         );
         assert_eq!((eth.max_leverage, eth.sz_decimals, eth.price_decimals), (50, 4, Some(2)));
         assert_eq!(eth.fee_rates.unwrap().taker, Decimal::ZERO);
+        assert_eq!(eth.liquidation_fee, Some(dec("0.01")), "the market's own 1 %");
         assert_eq!(registry.collateral_token, USDC);
         let rule = listing.by_id(0).unwrap().detail.premium_rule();
         assert_eq!(

@@ -241,7 +241,7 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 | the price an LLP takeover happens at | the mark; the leg's equity moves to the LLP once every position is taken, and stays with the account while one is refused |
 | how the LLP's initial margin is measured for its guard | its account value against its margin used, after the takeover |
 | the ADL ranking ("by leverage and unrealized PnL") and whose zero price binds | Hyperliquid's ranking `(mark/entry)·(notional/account value)` at the current mark; both sides close at the underwater position's zero price; the counterparty's own zero price is not checked |
-| the liquidation fee beyond "up to 1 %" | `min(1 % × notional, improvement over the zero price)`, venue-wide: 253 of 254 perps list `liquidation_fee` 1 %, MKR lists 0 % and is charged 1 % |
+| the liquidation fee beyond "up to 1 %" | `min(market's liquidation_fee × notional, improvement over the zero price)`: each market's own field (253 of 254 perps list 1 %, MKR lists 0 % and pays 0) |
 | the impact notional of the funding premium | the deployment's `impact_notional_usd` |
 | when in the minute the premium is sampled ("at a random time") | the minute's first pass; before the first sample, a zero premium's rate (the interest over 8) |
 | the transaction hash | 40 bytes as 80 hex digits without `0x`, Lighter's served form: `keccak256(tx_type ‖ tx_info)` and the sequence index (Lighter's own is its circuit's) |

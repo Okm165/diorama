@@ -439,3 +439,43 @@ fn the_view_margins_at_the_mark_for_admission_and_service() {
     assert!(v.perp_account_value < v.cross_maintenance_margin_used);
     assert_eq!(venue.sim.check_all(&venue.market, NOW).unwrap().len(), 1);
 }
+
+/// A venue whose ETH lists `fee` as its per-market liquidation fee.
+fn venue_with_fee(fee: Option<&str>) -> Venue {
+    let market = Fixture::new(vec![crate::instrument::Instrument {
+        liquidation_fee: fee.map(dec),
+        ..fractions_market("ETH", ETH)
+    }]);
+    market.quote("ETH", "100", "0.1");
+    Venue {
+        sim: Sim::new(super::SimState::default(), None, (1024, rules()), clock),
+        market,
+    }
+}
+
+/// The close's fee cap is the market's own `liquidation_fee`: MKR's 0 % pays
+/// nothing and a 1 % market keeps the documented 1 % of the close (inside the
+/// improvement over the zero price).
+#[test]
+fn a_markets_liquidation_fee_caps_the_close_fee() {
+    let llp_balance = |venue: &Venue| {
+        venue
+            .sim
+            .account(LLP)
+            .unwrap()
+            .map_or(Decimal::ZERO, |a| a.perp_balance(""))
+    };
+    // 1 %: the close's notional 981 × 1 % = 9.81, inside the 10 improvement.
+    let venue = venue_with_fee(Some("0.01"));
+    venue.open_long();
+    venue.market.quote("ETH", "98.2", "0.1");
+    venue.sim.check_all(&venue.market, NOW).unwrap();
+    assert_eq!(llp_balance(&venue), dec("9.81"));
+    // 0 % (MKR): the same close pays the LLP nothing.
+    let venue = venue_with_fee(Some("0"));
+    venue.open_long();
+    venue.market.quote("ETH", "98.2", "0.1");
+    venue.sim.check_all(&venue.market, NOW).unwrap();
+    assert_eq!(llp_balance(&venue), Decimal::ZERO);
+    assert_eq!(venue.balance(TRADER), dec("10"), "the realized loss alone");
+}

@@ -51,6 +51,7 @@ fn instrument(meta: &Meta, asset: &AssetInfo) -> Instrument {
         growth_mode: asset.growth_mode.as_deref() == Some("enabled"),
         // The fee schedule and the deployer scale decide the rates.
         fee_rates: None,
+        liquidation_fee: None,
     }
 }
 

@@ -80,6 +80,7 @@ pub fn fractions_market(name: &str, fractions: [&str; 4]) -> Instrument {
         deployer_scale: None,
         growth_mode: false,
         fee_rates: None,
+        liquidation_fee: None,
     }
 }
 
