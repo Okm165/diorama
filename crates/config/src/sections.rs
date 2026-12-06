@@ -322,6 +322,40 @@ pub struct LighterSection {
     /// in USDC: it takes positions over only while it keeps its initial
     /// margin, so an empty LLP would refuse every takeover.
     pub llp_collateral_usd: u64,
+    /// How an empty book side is seeded around each followed market's mark.
+    /// A deployment's values, not per market: every market seeds from its own
+    /// mark.
+    #[serde(default)]
+    pub book_seed: BookSeedSection,
+}
+
+/// `[services.venue_sim.lighter.book_seed]`: the two-sided book the venue
+/// serves when the source sends one side (or none). The best level sits
+/// `best_bps` from the mark, each next one `step_bps` further, `levels` a
+/// side, each `size_usd / px`. Every followed market uses its own mark, so
+/// one rule covers them all.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BookSeedSection {
+    /// The best seeded level's distance from the mark, in basis points.
+    pub best_bps: u32,
+    /// The distance between consecutive seeded levels, in basis points.
+    pub step_bps: u32,
+    /// The seeded levels per side.
+    pub levels: u32,
+    /// Each seeded level's notional, in USD.
+    pub size_usd: u64,
+}
+
+impl Default for BookSeedSection {
+    fn default() -> Self {
+        Self {
+            best_bps: 5,
+            step_bps: 5,
+            levels: 10,
+            size_usd: 250_000,
+        }
+    }
 }
 
 /// `[services.venue_sim.print_sync]`: the mirror's on-chain print follow.

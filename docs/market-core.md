@@ -156,7 +156,10 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   / 80 = 5 % default, 2 % least initial, 1.2 % maintenance, 0.8 %
   close-out), traded at its size and price decimals, at its own fee rates.
   The marks and index prices are the source's; the books are its best
-  resting orders aggregated into levels.
+  resting orders aggregated into levels. A side the source did not send is
+  seeded around the market's own mark from the deployment's `book_seed`
+  (`best_bps`, `step_bps`, `levels`, `size_usd`) through the same `Book` the
+  engine trades against, so every followed market is served two-sided.
 - **Margin figures**, Lighter's own and checked against a live account:
   `total_asset_value = collateral + Σ unrealized pnl`, initial and
   maintenance requirements `Σ position_value × fraction` at the mark (the
@@ -330,7 +333,8 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 `config/instances/diorama-venue/specialization.example.toml`): `source_url`,
 `markets`, `poll_interval_ms`, `book_depth`, `impact_notional_usd`, `api
 {addr, port}`, `ethereum_url`, `zklighter`, `batch_interval_secs`,
-`gateway_poll_interval_ms`, `llp_account_index`, `llp_collateral_usd`. The
+`gateway_poll_interval_ms`, `llp_account_index`, `llp_collateral_usd`, and the
+`book_seed` table (`best_bps`, `step_bps`, `levels`, `size_usd`). The
 venue's files live in the simulator's `state_dir`: `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the gateway's cursor),
 `lighter-sim.json` (the engine) and `lighter-feed.json` (the owned prices

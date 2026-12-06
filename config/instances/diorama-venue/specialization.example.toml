@@ -239,6 +239,17 @@ gateway_poll_interval_ms = 2000
 llp_account_index = 281474976710654
 llp_collateral_usd = 10000000
 
+# The served book is two-sided for every followed market: a side the source did
+# not send (the live sim's ETH asks only) is seeded around that market's own
+# mark through the same book the engine trades against. The best level sits
+# `best_bps` from the mark, each next one `step_bps` further, `levels` a side,
+# each `size_usd / px`. One rule for every market, not per-market values.
+[services.venue_sim.lighter.book_seed]
+best_bps = 5
+step_bps = 5
+levels = 10
+size_usd = 250000
+
 # Keep the mirror's on-chain spot prints in step with the sim's own oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out
 # of the consuming indexer's two ingestion bounds (a round may not diverge

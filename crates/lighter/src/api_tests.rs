@@ -8,6 +8,7 @@ use alloy_primitives::Address;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
+use rust_decimal::Decimal;
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -362,4 +363,49 @@ async fn the_served_margin_requirement_follows_the_mark() {
     assert_eq!(a["cross_initial_margin_requirement"], "6.000000", "120 × 5 %");
     assert_eq!(a["cross_maintenance_margin_requirement"], "1.440000", "120 × 1.2 %");
     assert_eq!(a["available_balance"], "1013.900000", "1019.9 − 6");
+}
+
+/// The served book is two-sided for every followed market: a source book with
+/// only asks (the live sim's shape) is seeded with bids around the market's
+/// own mark through the same book the engine trades against.
+#[tokio::test]
+async fn the_served_book_is_two_sided_around_the_mark() {
+    use crate::follow::{Follow, FollowPolicy};
+    use diorama_market::book::{Book, BookSeed, Level};
+    use std::time::Duration;
+    let venue = funded();
+    let listing = crate::listing::tests::listing();
+    let mark = listing.by_id(0).unwrap().detail.mark_price;
+    let asks = vec![
+        Level { px: mark + Decimal::ONE, sz: Decimal::from(5), n: 1 },
+        Level { px: mark + Decimal::from(2), sz: Decimal::from(5), n: 1 },
+    ];
+    let one_sided = Book {
+        coin: "ETH".into(),
+        time: 0,
+        levels: [Vec::new(), asks],
+        spread: None,
+    };
+    let policy = FollowPolicy {
+        poll: Duration::from_secs(1),
+        depth: 50,
+        impact_notional: Decimal::from(10_000),
+        seed: BookSeed {
+            best_bps: 5,
+            step_bps: 5,
+            levels: 10,
+            size_usd: Decimal::from(250_000),
+        },
+        timeout: Duration::from_secs(1),
+    };
+    let follow = Follow::new(venue.market.clone(), "http://127.0.0.1:1", policy).unwrap();
+    follow.land(listing, vec![one_sided], crate::now_ms()).unwrap();
+    let (_, book) = get(&venue, "/api/v1/orderBookOrders?market_id=0&limit=10").await;
+    let bids = book["bids"].as_array().unwrap();
+    let asks = book["asks"].as_array().unwrap();
+    assert!(!bids.is_empty(), "bids are seeded: {book}");
+    assert!(!asks.is_empty(), "the source's asks stay: {book}");
+    let bid: Decimal = bids[0]["price"].as_str().unwrap().parse().unwrap();
+    let ask: Decimal = asks[0]["price"].as_str().unwrap().parse().unwrap();
+    assert!(bid < mark && mark < ask, "bid {bid} < mark {mark} < ask {ask}");
 }

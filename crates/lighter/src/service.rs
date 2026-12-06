@@ -50,6 +50,12 @@ pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
         poll: Duration::from_millis(section.poll_interval_ms),
         depth: section.book_depth,
         impact_notional: Decimal::from(section.impact_notional_usd),
+        seed: diorama_market::book::BookSeed {
+            best_bps: section.book_seed.best_bps,
+            step_bps: section.book_seed.step_bps,
+            levels: section.book_seed.levels,
+            size_usd: Decimal::from(section.book_seed.size_usd),
+        },
         timeout: shared.rest_timeout,
     };
     tokio::spawn(Follow::new(market.clone(), &section.source_url, policy)?.run());

@@ -49,7 +49,7 @@ pub use sections::{
     JournalSection,
     OracleWord,
     LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
-    LighterSection, Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
+    BookSeedSection, LighterSection, Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
 };
 
 use std::path::Path;
@@ -336,6 +336,16 @@ mod tests {
         assert_eq!(lighter.markets, ["ETH", "BTC"]);
         assert_eq!(lighter.api.port, 8092);
         assert_eq!(lighter.llp_account_index, 281_474_976_710_654);
+        assert_eq!(
+            lighter.book_seed,
+            crate::BookSeedSection {
+                best_bps: 5,
+                step_bps: 5,
+                levels: 10,
+                size_usd: 250_000,
+            },
+            "the template states the two-sided seed"
+        );
     }
 
     use super::*;

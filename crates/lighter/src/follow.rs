@@ -24,7 +24,7 @@
 use crate::error::{Error, Result};
 use crate::listing::{Listed, Listing};
 use crate::market::LighterMarket;
-use diorama_market::book::{Book, Level};
+use diorama_market::book::{Book, BookSeed, Level};
 use diorama_market::market::Market;
 use diorama_market::plane::Quote;
 use diorama_market::premium::{impact_price, premium, PremiumWindow};
@@ -45,6 +45,9 @@ pub struct FollowPolicy {
     pub depth: u32,
     /// The notional the impact prices are taken at.
     pub impact_notional: Decimal,
+    /// How an empty book side is seeded around the mark: every followed
+    /// market, from its own mark.
+    pub seed: BookSeed,
     pub timeout: Duration,
 }
 
@@ -130,6 +133,13 @@ impl Follow {
         }
         for mut book in books {
             book.time = now;
+            // Every followed market is served two-sided: a source that sends
+            // only one side (the live sim's ETH asks) is seeded on the other
+            // around the market's own mark, through the same `Book` the
+            // engine trades against.
+            if let Some(listed) = listing.by_symbol(&book.coin) {
+                book = book.seed_empty_sides(listed.detail.mark_price, &self.policy.seed);
+            }
             self.market.plane().put_book(book, now);
         }
         for symbol in self.market.followed() {
@@ -237,6 +247,12 @@ mod tests {
             poll: Duration::from_secs(1),
             depth: 50,
             impact_notional: dec("1000"),
+            seed: BookSeed {
+                best_bps: 5,
+                step_bps: 5,
+                levels: 10,
+                size_usd: dec("100000"),
+            },
             timeout: Duration::from_secs(1),
         };
         Follow::new(market, "http://127.0.0.1:1", policy).unwrap()
