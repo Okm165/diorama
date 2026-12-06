@@ -80,8 +80,13 @@ pub struct TxRecord {
     pub at_ms: u64,
 }
 
-/// One order a `CreateOrder` placed: its static fields, and its outcome
-/// when it did not rest (a resting order's state is the engine's).
+/// One order a `CreateOrder` placed: the static fields Lighter serves that the
+/// engine's order does not carry (the client's index, the order type, the
+/// nonce and expiry, when it was created). The order's **live state** — open,
+/// filled, canceled and the filled amounts — is the engine's
+/// `RestingOrder`/`TerminalOrder`, found by the client id (`cloid`) the engine
+/// stores; this row is the projection of the static fields beside it, never a
+/// second status.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrderRecord {
     pub order_index: i64,
@@ -98,14 +103,14 @@ pub struct OrderRecord {
     pub time_in_force: u8,
     pub reduce_only: bool,
     pub order_expiry: i64,
-    /// Lighter's order status (`open`, `filled`, `canceled-…`).
+    /// Lighter's order status (`open`, `filled`, `canceled-…`), the fallback
+    /// for an IOC that never rested (the engine keeps no terminal row for the
+    /// direct take path); a resting or canceled order reads the engine's.
     pub status: String,
     pub filled_base: Decimal,
     pub filled_quote: Decimal,
     pub created_at: u64,
     pub updated_at: u64,
-    /// The engine's order id while it rests.
-    pub engine_oid: Option<u64>,
 }
 
 /// One secure withdrawal: debited on the exchange, claimable on L1 once the

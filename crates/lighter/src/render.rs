@@ -314,7 +314,7 @@ fn order_state(record: &OrderRecord, live: &Live) -> OrderState {
 pub fn fill(f: &UserFill, detail: &MarketDetail, records: &[OrderRecord]) -> OrderFill {
     let order_id = records
         .iter()
-        .find(|r| r.engine_oid == Some(f.oid) || (r.client_order_index > 0 && f.cloid == client_hex(r.client_order_index)))
+        .find(|r| r.client_order_index > 0 && f.cloid == client_hex(r.client_order_index))
         .map_or_else(|| f.oid.to_string(), |r| r.order_index.to_string());
     let kind = if f.oid == 0 { "deleverage" } else { "order" };
     OrderFill {

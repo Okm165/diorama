@@ -238,16 +238,18 @@ fn account_index(venue: &Venue, params: &BTreeMap<String, String>) -> Result<u64
 }
 
 impl Venue {
-    /// An order record's live state ([`Live`]).
+    /// An order record's live state ([`Live`]): the engine's order, found by
+    /// the client id (`cloid`) the engine stores for the record's client
+    /// index. No second status lives in the record.
     pub fn live(&self, account: u64, record: &OrderRecord) -> Result<Live> {
-        let Some(oid) = record.engine_oid else {
+        let Some(cloid) = crate::tx::client_id(record.client_order_index) else {
             return Ok(Live::of_record(record));
         };
         let who = AccountId::Index(account);
-        if let Some(resting) = self.sim.resting_by_oid(who, oid)? {
+        if let Some(resting) = self.sim.resting_by_cloid(who, cloid)? {
             return Ok(Live::resting(&resting));
         }
-        Ok(match self.sim.terminal_by_oid(who, oid)? {
+        Ok(match self.sim.terminal_by_cloid(who, cloid)? {
             Some(ended) => Live::ended(ended.status, ended.filled_sz, ended.avg_px),
             None => Live::of_record(record),
         })
@@ -268,30 +270,30 @@ impl Venue {
     }
 }
 
-/// The account's resting orders (one market's, when named).
+/// The account's resting orders (one market's, when named), read from the
+/// engine's own resting state by each record's client id.
 async fn account_active_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<Orders>> {
     let index = account_index(&venue, &params)?;
     let only = market_filter(&params)?;
-    let resting: Vec<u64> = venue
-        .sim
-        .resting_orders(Some(AccountId::Index(index)))?
-        .into_iter()
-        .map(|r| r.oid)
-        .collect();
-    let records = venue.read_state(|s| {
+    let who = AccountId::Index(index);
+    let records: Vec<OrderRecord> = venue.read_state(|s| {
         s.orders
             .get(&index)
-            .map(|orders| {
-                orders
-                    .iter()
-                    .filter(|o| o.engine_oid.is_some_and(|oid| resting.contains(&oid)))
-                    .filter(|o| only.is_none_or(|id| id == o.market_id))
-                    .cloned()
-                    .collect()
-            })
+            .map(|orders| orders.iter().cloned().collect())
             .unwrap_or_default()
     });
-    Ok(Json(venue.rendered(index, records)?))
+    let mut active = Vec::new();
+    for record in records {
+        let Some(cloid) = crate::tx::client_id(record.client_order_index) else {
+            continue;
+        };
+        if venue.sim.resting_by_cloid(who, cloid)?.is_some()
+            && only.is_none_or(|id| id == record.market_id)
+        {
+            active.push(record);
+        }
+    }
+    Ok(Json(venue.rendered(index, active)?))
 }
 
 /// The account's orders by client order index (at most 20).

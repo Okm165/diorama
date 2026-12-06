@@ -370,15 +370,6 @@ impl Venue {
             self.sim.cancel(who, &order.coin, order.oid, CancelSpeed::Normal)?;
             canceled.push(order.oid);
         }
-        self.with_state(|s| {
-            for record in s.orders.entry(account).or_default().iter_mut() {
-                if record.engine_oid.is_some_and(|oid| canceled.contains(&oid)) {
-                    record.status = "canceled".into();
-                    record.engine_oid = None;
-                }
-            }
-            Ok(())
-        })?;
         Ok(Executed {
             event: json!({ "canceled_orders": canceled.len() }),
         })
@@ -516,7 +507,7 @@ pub fn client_id(client_order_index: i64) -> Option<B128> {
 /// The order's record from its outcome.
 fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i64, u64), outcome: &Outcome) -> OrderRecord {
     let initial_base = Decimal::from(tx.base_amount) / detail.size_scale();
-    let (status, filled_base, filled_quote, engine_oid) = match outcome {
+    let (status, filled_base, filled_quote) = match outcome {
         Outcome::Placed { filled, resting } => {
             let (size, avg) = filled.unwrap_or((Decimal::ZERO, Decimal::ZERO));
             let status = match (resting, size == initial_base) {
@@ -524,9 +515,9 @@ fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i6
                 (None, true) => "filled",
                 (None, false) => "canceled-not-enough-liquidity",
             };
-            (status.to_string(), size, size * avg, *resting)
+            (status.to_string(), size, size * avg)
         }
-        Outcome::Refused(reason) => (refusal_status(reason).to_string(), Decimal::ZERO, Decimal::ZERO, None),
+        Outcome::Refused(reason) => (refusal_status(reason).to_string(), Decimal::ZERO, Decimal::ZERO),
     };
     OrderRecord {
         order_index,
@@ -546,7 +537,6 @@ fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i6
         filled_quote,
         created_at: now,
         updated_at: now,
-        engine_oid,
     }
 }
 

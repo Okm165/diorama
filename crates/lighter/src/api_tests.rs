@@ -258,6 +258,7 @@ async fn a_resting_order_is_open_until_cancel_all() {
     let (_, active) = get(&venue, "/api/v1/accountActiveOrders?account_index=700").await;
     assert_eq!(active["orders"], json!([]));
     let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=5").await;
+    assert_eq!(orders["orders"].as_array().unwrap().len(), 1, "one row, no second record");
     assert_eq!(orders["orders"][0]["status"], "canceled");
 }
 
