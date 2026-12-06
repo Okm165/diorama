@@ -223,8 +223,11 @@ venue = "BTC"
 # moves the dollar leg, and Aave's WBTC lands at the number times the ratio.
 feed_1 = "WBTC/USD (guard), BTC/USD (Aave)"
 # WBTC/WETH 0.3 % (token0 WBTC): held to BTC / ETH, the ratio of the two rows'
-# references, so a move of either asset moves it.
-pool_1 = "0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"
+# references, so a move of either asset moves it. WBTC/USDC 0.3 % (token0
+# WBTC): the pool a WBTC sale on chain 1 goes through (the consumer's
+# 0.3 % router), held to BTC; without it a liquidation's sale leaves it where
+# the sale did. No sale goes through USDT/USDC, so no row names that pool.
+pool_1 = ["0xCBCdF9626bC03E24f779434178A73a0B4bad62eD", "0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35"]
 token_1 = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
 arbitrage = true
 

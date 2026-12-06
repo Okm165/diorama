@@ -381,25 +381,27 @@ amount = 1000000
 
     /// The tracked table is the one the simulator mounts: it must load, and
     /// every pool the consumer sells through must be kept, on both chains:
-    /// chain 1's USDC/WETH and WBTC/WETH (the measured 1,709-against-1,396
-    /// defect) and chain 999's USDT0/USDC and WHYPE/USDC. Each chain stocks
-    /// every token its pools trade.
+    /// chain 1's USDC/WETH (the measured 1,709-against-1,396 defect),
+    /// WBTC/USDC (its WBTC sale) and WBTC/WETH, and chain 999's USDT0/USDC
+    /// and WHYPE/USDC. Each chain stocks every token its pools trade.
     #[test]
     fn the_tracked_table_keeps_every_pool_on_both_chains() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
         let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");
         let pools = table.pools();
-        let kept: Vec<(&str, &str, &str, bool)> = pools
+        let kept: Vec<(&str, String, &str, &str, bool)> = pools
             .iter()
-            .map(|p| (p.chain.as_str(), p.asset.as_str(), p.reference.as_str(), p.arbitrage))
+            .map(|p| (p.chain.as_str(), p.pool.to_string(), p.asset.as_str(), p.reference.as_str(), p.arbitrage))
             .collect();
+        let row = |chain, pool: &str, asset, reference| (chain, pool.to_string(), asset, reference, true);
         assert_eq!(
             kept,
             vec![
-                ("1", "WBTC", "BTC", true),
-                ("1", "WETH", "ETH", true),
-                ("999", "USDT", "@166", true),
-                ("999", "WHYPE", "HYPE", true)
+                row("1", "0xCBCdF9626bC03E24f779434178A73a0B4bad62eD", "WBTC", "BTC"),
+                row("1", "0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35", "WBTC", "BTC"),
+                row("1", "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", "WETH", "ETH"),
+                row("999", "0x55443b2A8Ee28dc35172d9e7D8982b4282415356", "USDT", "@166"),
+                row("999", "0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9", "WHYPE", "HYPE"),
             ]
         );
         for (id, stock) in [("1", 3), ("999", 3)] {
