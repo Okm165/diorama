@@ -952,15 +952,18 @@ impl Rpc {
     /// that rotates the gated method onto it would fail the same way.
     /// Retiring the claim moves the method to a member that answers it;
     /// unqualified calls still use this endpoint.
-    fn retire_capabilities(&self, endpoint: &str, roles: &[&str]) {
-        for role in self.pool.retire_capabilities(endpoint, roles) {
+    /// `true` when a claim was retired (the method has another claimant).
+    fn retire_capabilities(&self, endpoint: &str, roles: &[&str]) -> bool {
+        let retired = self.pool.retire_capabilities(endpoint, roles);
+        for role in &retired {
             tracing::warn!(
                 endpoint = %crate::endpoint_label(endpoint),
                 capability = %role,
                 "endpoint refused a capability-gated method (-32601); its claim is retired for \
-                 this process and the pool stops admitting it for that capability"
+                 this process and the gated method goes to its other claimants"
             );
         }
+        !retired.is_empty()
     }
 
     /// Retire one declared role of one endpoint (the capability audit's
@@ -1165,12 +1168,33 @@ impl Rpc {
 
     /// One body. With a `floor`, the body's first and last calls are its head
     /// witnesses ([`Self::head_body`] stages them) and only an endpoint whose
-    /// head has reached the floor answers it.
+    /// head has reached the floor answers it. A gated item refused by an
+    /// endpoint whose claim that refusal retires sends the body to the next
+    /// claimant (measured 2026-12-06: one of the venue follow's system-tx
+    /// batches refused by a claimant failed the whole pass); the last
+    /// claimant's refusal is the answer.
     async fn batch_once(
         &self,
         calls: &[Call],
         floor: Option<u64>,
     ) -> Result<Vec<std::result::Result<Box<RawValue>, RpcError>>> {
+        let mut left = self.pool.len();
+        loop {
+            let (answers, retired) = self.batch_attempt(calls, floor).await?;
+            left = left.saturating_sub(1);
+            if !retired || left == 0 {
+                return Ok(answers);
+            }
+        }
+    }
+
+    /// One body on one endpoint: its answers, and whether a refused gated
+    /// item retired that endpoint's claim.
+    async fn batch_attempt(
+        &self,
+        calls: &[Call],
+        floor: Option<u64>,
+    ) -> Result<(Vec<std::result::Result<Box<RawValue>, RpcError>>, bool)> {
         let (ids, body) = self.batch_request(calls)?;
         let witness = floor.and_then(|floor| {
             Some(HeadWitness {
@@ -1185,6 +1209,7 @@ impl Rpc {
         let (endpoint, responses) = self.post_batch(&body, &required, witness).await?;
         let mut by_id = Self::index_by_id(responses);
         let mut out = Vec::with_capacity(calls.len());
+        let mut retired = false;
         for (id, call) in ids.iter().zip(calls) {
             match by_id.remove(id) {
                 Some(response) => {
@@ -1196,7 +1221,7 @@ impl Rpc {
                     if let Err(payload) = &answer {
                         let caps = Self::required_capabilities(call.meta.method.as_ref());
                         if payload.code == METHOD_NOT_FOUND && !caps.is_empty() {
-                            self.retire_capabilities(&endpoint, caps);
+                            retired |= self.retire_capabilities(&endpoint, caps);
                         }
                     }
                     out.push(answer);
@@ -1204,7 +1229,7 @@ impl Rpc {
                 None => out.push(Err(missing_from_batch(*id))),
             }
         }
-        Ok(out)
+        Ok((out, retired))
     }
 
     /// The typed form of [`Self::batch`]: one method over many params, each
@@ -2503,6 +2528,145 @@ mod tests {
 
         liar_handle.join().expect("the liar exits");
         honest_handle.join().expect("the honest server exits");
+    }
+
+    /// A pool of system-tx claimants: `liar` refuses the method (`-32601`)
+    /// and is weighted to be asked first; the others answer it.
+    fn system_tx_claimants(liar: &str, others: &[&str]) -> Rpc {
+        let mut specs = vec![crate::pool::EndpointSpec::url(liar.to_string())];
+        specs[0].weight = u32::MAX;
+        specs.extend(
+            others
+                .iter()
+                .map(|url| crate::pool::EndpointSpec::url((*url).to_string())),
+        );
+        for spec in &mut specs {
+            spec.roles.insert("system_txs".into());
+            spec.roles.insert("batch".into());
+        }
+        let pool = EndpointPool::from_specs(specs, Scheme::Http, PoolPolicy::default())
+            .expect("a valid pool");
+        Rpc::with_pool(pool, Duration::from_secs(2)).expect("a valid client")
+    }
+
+    /// A gated item one claimant refuses is asked of the next in the same
+    /// call: the venue follow's system-tx batch answers, and the pass that
+    /// failed on 2026-12-06 does not; the refusing claim is retired.
+    #[tokio::test]
+    async fn a_refused_gated_batch_is_answered_by_the_next_claimant() {
+        let (liar, liar_handle) = serve_batch_once(true);
+        let (honest, honest_handle) = serve_batch_once(false);
+        let rpc = system_tx_claimants(&liar, &[&honest]);
+        let blocks = [(U64::from(1),), (U64::from(2),)];
+        let answers = rpc
+            .batch_typed::<Vec<Transaction>, _>("eth_getSystemTxsByBlockNumber", &blocks)
+            .await
+            .expect("the next claimant answers");
+        assert_eq!(answers, vec![Some(vec![]), Some(vec![])]);
+        assert_eq!(
+            rpc.pool().snapshot()[0].retired_roles,
+            vec!["system_txs".to_string()]
+        );
+        liar_handle.join().expect("the liar exits");
+        honest_handle.join().expect("the honest server exits");
+    }
+
+    /// The last claimant's refusal is the answer, and its claim stays: a
+    /// provider lagging its system-tx index for the newest block must not
+    /// leave the method no endpoint for the rest of the process.
+    #[tokio::test]
+    async fn the_last_claimant_of_a_gated_method_is_never_retired() {
+        let (liar, liar_handle) = serve_batch_once(true);
+        let rpc = system_tx_claimants(&liar, &[]);
+        let error = rpc
+            .batch_typed::<Vec<Transaction>, _>("eth_getSystemTxsByBlockNumber", &[(U64::from(1),)])
+            .await
+            .expect_err("the only claimant refused");
+        assert!(error.is_method_not_found(), "{error}");
+        assert!(rpc.pool().snapshot()[0].retired_roles.is_empty());
+        assert_eq!(rpc.pool().admit(u64::MAX, &["system_txs"]).indices, vec![0]);
+        liar_handle.join().expect("the liar exits");
+    }
+
+    /// One batch request's answer, item by item: each id refused with
+    /// `-32601` (`refuse`) or answered with an empty list.
+    fn serve_batch_once(refuse: bool) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let handle = std::thread::spawn(move || {
+            let Some(mut stream) = accept_within(&listener) else {
+                return;
+            };
+            let body = read_request_body(&mut stream);
+            let calls: Vec<serde_json::Value> = serde_json::from_str(&body).expect("a batch");
+            let answers: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|call| match refuse {
+                    true => serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32601, "message": "Method not found"}}),
+                    false => serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": []}),
+                })
+                .collect();
+            let answer = serde_json::to_string(&answers).expect("json");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                answer.len(),
+                answer
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// The listener's one connection, waited for at most five seconds (as
+    /// [`serve_once`] waits): a body sent to another claimant never comes.
+    fn accept_within(listener: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return Some(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+    }
+
+    /// One HTTP request's body, read up to its `content-length`.
+    fn read_request_body(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).expect("read the request");
+            request.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().expect("a length"))
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length || read == 0 {
+                    return body.to_string();
+                }
+            }
+        }
     }
 
     /// One HTTP request's answer, on a std thread: the smallest server that

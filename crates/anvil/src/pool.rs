@@ -458,6 +458,13 @@ impl EndpointPool {
             .max(1)
     }
 
+    /// How many endpoints serve `roles` now (declared and not retired).
+    pub fn claimants(&self, roles: &[&str]) -> usize {
+        (0..self.endpoints.len())
+            .filter(|index| self.serves(*index, roles))
+            .count()
+    }
+
     pub fn len(&self) -> usize {
         self.endpoints.len()
     }
@@ -509,8 +516,17 @@ impl EndpointPool {
     /// stays in the pool for every unqualified call, and only the gated
     /// method moves to a member that answers it.
     ///
+    /// The last endpoint that still serves a role is never retired: every
+    /// provider lags its own system-tx index for the newest block now and
+    /// then, and retiring each in turn on such a refusal would leave the
+    /// gated method no endpoint at all for the rest of the process (the
+    /// caller fails over to another claimant, or retries the pass).
+    ///
     /// `true` means this call made the transition (the caller logs once).
     pub fn retire_capability(&self, url: &str, role: &str) -> bool {
+        if self.claimants(&[role]) <= 1 {
+            return false;
+        }
         let Some((index, spec)) = self
             .endpoints
             .iter()
@@ -1220,8 +1236,12 @@ mod tests {
         );
     }
 
+    /// The last member that serves a role keeps it: refusals retire the
+    /// claims one by one down to one claimant, never to none (on 2026-12-06
+    /// the venue follow's pool was one retirement from no system-tx
+    /// endpoint for the rest of the process).
     #[test]
-    fn retiring_every_member_fails_closed_for_the_gated_role_only() {
+    fn the_last_claimant_of_a_role_is_never_retired() {
         let mut first = EndpointSpec::url("http://a");
         first.roles.insert("system_txs".into());
         let mut second = EndpointSpec::url("http://b");
@@ -1229,13 +1249,9 @@ mod tests {
         let pool =
             EndpointPool::from_specs([first, second], Scheme::Http, PoolPolicy::default()).unwrap();
         assert!(pool.retire_capability("http://a", "system_txs"));
-        assert!(pool.retire_capability("http://b", "system_txs"));
-        let admission = pool.admit(0, &["system_txs"]);
-        assert!(admission.indices.is_empty());
-        assert_eq!(
-            admission.retry_after_ms, 0,
-            "a retired role is absent, not cooling: waiting cannot change it"
-        );
+        assert!(!pool.retire_capability("http://b", "system_txs"));
+        assert_eq!(pool.claimants(&["system_txs"]), 1);
+        assert_eq!(pool.admit(0, &["system_txs"]).indices, vec![1]);
         assert_eq!(pool.admit(0, &[]).indices.len(), 2);
     }
 
