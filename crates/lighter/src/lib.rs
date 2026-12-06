@@ -47,13 +47,8 @@ pub use error::{Error, Result};
 /// The venue's name in a request that names one (the price authority).
 pub const VENUE: &str = "lighter";
 
-/// Wall time, ms since the epoch: the venue's clock.
-#[must_use]
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
+/// The venue's clock: the processes' one wall clock.
+pub use diorama_config::boot::now_ms;
 
 #[cfg(test)]
 mod design_assertions {

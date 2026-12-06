@@ -856,8 +856,12 @@ fn retired_roles<'a>(roles: impl Iterator<Item = &'a String>, health: &Health) -
         .collect()
 }
 
-/// The current wall clock in milliseconds. The pool's health is expressed in
-/// wall time so a restart does not inherit a stale monotonic base.
+/// Wall-clock milliseconds since the Unix epoch: the one clock every process
+/// reads (re-exported as `diorama_config::boot::now_ms`), for the pool's
+/// health, the simulators' served time, the feed bridge's deadlines and the
+/// CCTP store's timestamps. Wall time, so a restart does not inherit a stale
+/// monotonic base; callers compare deltas and ordering, never the absolute
+/// value.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
