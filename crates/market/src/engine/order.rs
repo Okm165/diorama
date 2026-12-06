@@ -20,6 +20,7 @@ use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use crate::rules::{CloseFee, DeployerScale, FeeSchedule, OrderRules, Rates};
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
+use crate::error::Refusal;
 use crate::{Error, Result};
 use crate::scope::scope_of;
 use crate::book::Consumption;
@@ -878,7 +879,8 @@ impl Sim {
         // with its balance held, exactly like a Gtc remainder.
         if req.tif == Tif::Alo {
             let Some(px) = req.limit_px else {
-                return Err(Error::bad_request(
+                return Err(Error::refused(
+                    Refusal::PostOnly,
                     "Post only order needs a limit price (a market order cannot rest).",
                 ));
             };
@@ -888,7 +890,7 @@ impl Sim {
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "none".into());
                 tracing::warn!(coin = %req.coin, bbo = %bbo, "post-only refused");
-                return Err(Error::bad_request(format!(
+                return Err(Error::refused(Refusal::PostOnly, format!(
                     "Post only order would have immediately matched, bbo was {bbo}."
                 )));
             }
@@ -900,7 +902,7 @@ impl Sim {
             }
             let oid = self
                 .rest_spot_remainder(placer, req, req.size, (&base, &quote), None)?
-                .ok_or_else(|| Error::bad_request("Post only order could not rest."))?;
+                .ok_or_else(|| Error::refused(Refusal::PostOnly, "Post only order could not rest."))?;
             return Ok(Placed {
                 fill: None,
                 resting: Some(oid),
@@ -922,7 +924,7 @@ impl Sim {
         // no-match (measured 2026-11-23 on `@107`, while the same order as Gtc
         // filled).
         if req.tif == Tif::Ioc && filled <= Decimal::ZERO {
-            return Err(Error::bad_request(match req.limit_px {
+            return Err(Error::refused(Refusal::NoLiquidity, match req.limit_px {
                 Some(_) => "Order could not immediately match against any resting orders.",
                 None => "No liquidity available for market order.",
             }));
@@ -1224,7 +1226,7 @@ impl Sim {
         }
         if let Some(reason) = self.tier_limit_refusal(feed, meta, address, req)? {
             tracing::warn!(coin = %req.coin, "order refused: margin tier limit");
-            return Err(Error::bad_request(reason));
+            return Err(Error::refused(Refusal::Margin, reason));
         }
         Ok(())
     }
@@ -1242,7 +1244,8 @@ impl Sim {
         let signed = req.size * req.side().sign();
         if super::account::same_direction(old, signed) {
             tracing::warn!(coin = %req.coin, "order refused: reduce-only cannot reduce");
-            return Err(Error::bad_request(
+            return Err(Error::refused(
+                Refusal::ReduceOnly,
                 "Reduce only order would increase position.",
             ));
         }
@@ -1324,7 +1327,7 @@ impl Sim {
             )));
         };
         if available < requirement {
-            return Err(Error::bad_request("Insufficient margin to place order."));
+            return Err(Error::refused(Refusal::Margin, "Insufficient margin to place order."));
         }
         Ok(())
     }
@@ -1504,7 +1507,8 @@ impl Sim {
     /// bbo) when it would cross, else rests.
     fn place_alo(&self, feed: &dyn Market, placer: Placer, req: &Order) -> Result<u64> {
         let Some(px) = req.limit_px else {
-            return Err(Error::bad_request(
+            return Err(Error::refused(
+                Refusal::PostOnly,
                 "Post only order needs a limit price (a market order cannot rest).",
             ));
         };
@@ -1514,7 +1518,7 @@ impl Sim {
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "none".into());
             tracing::warn!(coin = %req.coin, bbo = %bbo, "post-only refused");
-            return Err(Error::bad_request(format!(
+            return Err(Error::refused(Refusal::PostOnly, format!(
                 "Post only order would have immediately matched, bbo was {bbo}."
             )));
         }
@@ -2237,7 +2241,7 @@ impl Sim {
                     spot = ?probe.spot,
                     "order refused: insufficient margin"
                 );
-                return Err(Error::bad_request("Insufficient margin to place order."));
+                return Err(Error::refused(Refusal::Margin, "Insufficient margin to place order."));
             }
             super::account::apply_fill(account, facts, meta)
         })
@@ -2407,7 +2411,7 @@ fn walk_served_book(
     if filled <= Decimal::ZERO {
         // The venue's two depth refusals, by order type: a limit that cannot
         // match, and a market order with no liquidity.
-        return Err(Error::bad_request(match req.limit_px {
+        return Err(Error::refused(Refusal::NoLiquidity, match req.limit_px {
             Some(_) => "Order could not immediately match against any resting orders.",
             None => "No liquidity available for market order.",
         }));

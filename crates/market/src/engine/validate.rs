@@ -6,6 +6,7 @@
 use crate::instrument::Registry;
 use crate::rules::{MaxValue, OrderRules};
 use super::order::{bbo, Order, Tif, Tpsl, Trigger};
+use crate::error::Refusal;
 use crate::{Error, Result};
 use crate::book::BookAge;
 use crate::market::Market;
@@ -91,7 +92,7 @@ pub fn validate_price_band(feed: &dyn Market, band: Option<Decimal>, req: &Order
     let distance = (px - oracle).abs();
     let band = super::account::mul(oracle, share, "oracle band")?;
     if distance > band {
-        return Err(Error::bad_request("Order price too far from oracle"));
+        return Err(Error::refused(Refusal::OracleBand, "Order price too far from oracle"));
     }
     Ok(())
 }

@@ -31,6 +31,7 @@ use diorama_market::engine::order::{bbo, CancelSpeed, Order, Side, Tif};
 use diorama_market::id::AccountId;
 use diorama_market::market::Market;
 use diorama_market::money::mul;
+use diorama_market::Refusal;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
@@ -347,7 +348,7 @@ impl Venue {
                 filled: fill.map(|f| (f.total_sz, f.avg_px)),
                 resting,
             },
-            Err(e) => Outcome::Refused(e.to_string()),
+            Err(e) => Outcome::Refused(e.refusal()),
         }
     }
 
@@ -418,13 +419,14 @@ impl Venue {
     }
 }
 
-/// What the engine did with an order.
+/// What the engine did with an order: placed, or refused with the kind the
+/// engine named (`None`: a fault that is not a refusal).
 enum Outcome {
     Placed {
         filled: Option<(Decimal, Decimal)>,
         resting: Option<u64>,
     },
-    Refused(String),
+    Refused(Option<Refusal>),
 }
 
 /// The transaction's JSON, or Lighter's refusal.
@@ -517,7 +519,7 @@ fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i6
             };
             (status.to_string(), size, size * avg)
         }
-        Outcome::Refused(reason) => (refusal_status(reason).to_string(), Decimal::ZERO, Decimal::ZERO),
+        Outcome::Refused(refusal) => (refusal_status(*refusal).to_string(), Decimal::ZERO, Decimal::ZERO),
     };
     OrderRecord {
         order_index,
@@ -540,18 +542,15 @@ fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i6
     }
 }
 
-/// The order status of an engine refusal, in Lighter's names.
-fn refusal_status(reason: &str) -> &'static str {
-    let reason = reason.to_ascii_lowercase();
-    if reason.contains("reduce only") {
-        "canceled-reduce-only"
-    } else if reason.contains("margin") {
-        "canceled-margin-not-allowed"
-    } else if reason.contains("post only") || reason.contains("would have immediately matched") {
-        "canceled-post-only"
-    } else if reason.contains("match") || reason.contains("liquidity") {
-        "canceled-not-enough-liquidity"
-    } else {
-        "canceled"
+/// The order status of an engine refusal, in Lighter's names: one per kind
+/// the engine names, `canceled` for every other.
+#[must_use]
+pub fn refusal_status(refusal: Option<Refusal>) -> &'static str {
+    match refusal {
+        Some(Refusal::ReduceOnly) => "canceled-reduce-only",
+        Some(Refusal::Margin) => "canceled-margin-not-allowed",
+        Some(Refusal::PostOnly) => "canceled-post-only",
+        Some(Refusal::NoLiquidity) => "canceled-not-enough-liquidity",
+        Some(Refusal::Request | Refusal::OracleBand) | None => "canceled",
     }
 }

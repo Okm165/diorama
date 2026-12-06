@@ -559,7 +559,7 @@ impl Transfers for Sim {
         };
         match self.send_asset(&asset, feed) {
             Ok(()) => Ok(Applied::Applied),
-            Err(Error::BadRequest { reason }) => {
+            Err(Error::BadRequest { reason, .. }) => {
                 tracing::warn!(account = %from, %reason, "spot send refused");
                 Ok(Applied::Refused)
             }

@@ -154,7 +154,7 @@ fn send(
 
 fn refusal(result: Result<(), Error>) -> String {
     match result {
-        Err(Error::BadRequest { reason }) => reason,
+        Err(Error::BadRequest { reason, .. }) => reason,
         other => panic!("expected a refusal, got {other:?}"),
     }
 }

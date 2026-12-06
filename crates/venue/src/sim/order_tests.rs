@@ -1683,7 +1683,7 @@ fn margin_modes_and_the_leverage_bound_refuse_by_name() {
 }
 
 /// The docs' band: a limit more than 80 % from the oracle is refused by
-/// their own string.
+/// their own string, as the engine's `OracleBand` refusal.
 #[test]
 fn the_oracle_band_refuses_by_the_docs_string() {
     let feed = feed_with_book(
@@ -1699,6 +1699,8 @@ fn the_oracle_band_refuses_by_the_docs_string() {
         format!("{err}").contains("Order price too far from oracle"),
         "{err}"
     );
+    // The kind, which `/exchange`'s pre-validation reads instead of the text.
+    assert_eq!(err.refusal(), Some(diorama_market::Refusal::OracleBand));
     // 101 is inside the band.
     let mut ok = ioc(Side::Buy, "0.2");
     ok.limit_px = Some("101".parse().unwrap());

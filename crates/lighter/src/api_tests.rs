@@ -410,3 +410,26 @@ async fn the_served_book_is_two_sided_around_the_mark() {
     let ask: Decimal = asks[0]["price"].as_str().unwrap().parse().unwrap();
     assert!(bid < mark && mark < ask, "bid {bid} < mark {mark} < ask {ask}");
 }
+
+/// Each refusal the engine names reads back as its own Lighter status, by
+/// kind and never by the reason's text: a reduce-only order on a flat
+/// account, a post-only bid that would take the 100.10 ask, an IOC bid below
+/// the ask with nothing to take, and a market buy 1000 USDC cannot margin.
+#[tokio::test]
+async fn each_engine_refusal_reads_back_as_its_lighter_status() {
+    let venue = funded();
+    let cases = [
+        // (client, base, price), (type, time in force, reduce only), status
+        ((51, 10_000, 9_900), (0, 1, 1), "canceled-reduce-only"),
+        ((52, 10_000, 10_050), (0, 2, 0), "canceled-post-only"),
+        ((53, 10_000, 9_900), (0, 0, 0), "canceled-not-enough-liquidity"),
+        ((54, 10_000_000, 10_100), (1, 0, 0), "canceled-margin-not-allowed"),
+    ];
+    for (nonce, (order, kind, status)) in (1..).zip(cases) {
+        let (code, sent) = send(&venue, 14, &create_order(nonce, order, kind)).await;
+        assert_eq!(code, StatusCode::OK, "a refused order is an executed transaction: {sent}");
+        let uri = format!("/api/v1/accountOrders?account_index=700&client_order_indexes={}", order.0);
+        let (_, orders) = get(&venue, &uri).await;
+        assert_eq!(orders["orders"][0]["status"], status, "client order {}", order.0);
+    }
+}

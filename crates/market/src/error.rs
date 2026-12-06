@@ -6,9 +6,10 @@
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// A request the engine refuses (the venue's own wording where it has
-    /// one): nothing moved.
+    /// one): nothing moved. `refusal` is the kind, which each venue's adapter
+    /// maps to its own code or status; the reason is only ever served.
     #[error("{reason}")]
-    BadRequest { reason: String },
+    BadRequest { reason: String, refusal: Refusal },
 
     /// No live market context for the coin (no mark, no oracle).
     #[error("no live market context for `{coin}`")]
@@ -45,11 +46,56 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// The kind of a refusal, named where the engine refuses. A venue answers a
+/// refused order in its own vocabulary (Hyperliquid's error strings,
+/// Lighter's `canceled-…` statuses and codes); the adapter maps this kind and
+/// never reads the reason's text, so a reworded reason cannot change what a
+/// venue serves. A refusal no venue distinguishes is a [`Refusal::Request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A request the rules refuse that no venue answers by kind (its reason
+    /// says which).
+    Request,
+    /// A reduce-only order that would increase its position.
+    ReduceOnly,
+    /// The account cannot carry the order: its initial margin, or the
+    /// leverage tier the resulting position would need.
+    Margin,
+    /// A post-only order that would take, or cannot rest.
+    PostOnly,
+    /// An immediate order with nothing to take at its limit.
+    NoLiquidity,
+    /// A limit price outside the venue's band around the oracle.
+    OracleBand,
+}
+
 impl Error {
-    /// A refusal with its reason.
+    /// A refusal no venue distinguishes by kind, with its reason.
     pub fn bad_request(reason: impl Into<String>) -> Self {
+        Self::refused(Refusal::Request, reason)
+    }
+
+    /// A refusal of `kind`, with its reason.
+    pub fn refused(refusal: Refusal, reason: impl Into<String>) -> Self {
         Self::BadRequest {
             reason: reason.into(),
+            refusal,
+        }
+    }
+
+    /// The refusal's kind (`None`: the fault is not a refusal).
+    #[must_use]
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::BadRequest { refusal, .. } => Some(*refusal),
+            Self::NoMarket { .. }
+            | Self::Warming
+            | Self::Poisoned { .. }
+            | Self::Overflow { .. }
+            | Self::DivideByZero { .. }
+            | Self::NotConfigured { .. }
+            | Self::Venue { .. }
+            | Self::NotFound { .. } => None,
         }
     }
 }

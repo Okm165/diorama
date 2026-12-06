@@ -188,9 +188,8 @@ fn prevalidate(
                 position_szi,
             )
         {
-            let reason = e.to_string();
-            if reason.contains("too far from oracle") {
-                return Err(reason);
+            if e.refusal() == Some(diorama_market::Refusal::OracleBand) {
+                return Err(e.to_string());
             }
         }
     }

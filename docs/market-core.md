@@ -32,7 +32,7 @@ silent.
 | `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
 | `AccountId`, `Scope` (collateral) | `market::id`, `market::scope` | an account whatever key its venue uses (`Evm`, `Index`); one clearinghouse of an account |
 | `Sim`, `SimState`, `Account`, `Order`, … | `market::engine` | accounts, the matching lane, funding, the ladder, the tick |
-| `Error` | `market::error` | the core's faults; each adapter maps them one to one |
+| `Error`, `Refusal` | `market::error` | the core's faults, and a refusal's closed kind (reduce-only, margin, post-only, no liquidity, oracle band); each adapter maps them one to one, never by the reason's text |
 | checked money, `Side`/`Direction`, decimal text, the neutral account view | `market::{money, side, text, view, mode}` | |
 
 ### Rules as data

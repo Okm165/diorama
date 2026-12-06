@@ -57,7 +57,7 @@ pub mod side;
 pub mod text;
 pub mod view;
 
-pub use error::{Error, Result};
+pub use error::{Error, Refusal, Result};
 
 #[cfg(test)]
 mod purity {
