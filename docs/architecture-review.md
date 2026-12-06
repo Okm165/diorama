@@ -84,8 +84,8 @@ adapter and one in the engine.
 
 | Concept | Hyperliquid | Lighter | Finding |
 |---|---|---|---|
-| order refusal kind | the engine's `Error::BadRequest { reason }`, HL's own wording; `api/exchange.rs` finds the oracle band by `reason.contains("too far from oracle")` | `tx.rs::refusal_status` maps the same text to `canceled-reduce-only`, `-margin-not-allowed`, `-post-only`, `-not-enough-liquidity` by substring | **one concept read by parsing prose**: the engine knows the kind and throws it away; a reworded message silently changes Lighter's served status |
-| order admission before the lane | the lane's `OrderRules` (minimum, oracle band, max value) | `tx.rs::price_checks` (`min_base_amount`/`min_quote_amount` for an order that may rest) and `within_fat_finger` (5 % band against `min(mark, best ask)` / `max(mark, best bid)`) | the rule is data (a band, two per-market minimums) evaluated by adapter code; the minimums are listing fields the engine's `Instrument` does not carry |
+| order refusal kind | the engine's `Error::BadRequest { reason }`, HL's own wording; `api/exchange.rs` finds the oracle band by `reason.contains("too far from oracle")` | `tx.rs::refusal_status` maps the same text to `canceled-reduce-only`, `-margin-not-allowed`, `-post-only`, `-not-enough-liquidity` by substring | **one concept read by parsing prose**: the engine knows the kind and throws it away; a reworded message silently changes Lighter's served status (resolved by move 1) |
+| order admission before the lane | the lane's `OrderRules` (minimum, oracle band, max value) | `tx.rs::price_checks` (`min_base_amount`/`min_quote_amount` for an order that may rest) and `within_fat_finger` (5 % band against `min(mark, best ask)` / `max(mark, best bid)`) | the rule is data (a band, two per-market minimums) evaluated by adapter code; the minimums are listing fields the engine's `Instrument` does not carry (resolved by move 2) |
 | order record | the engine's `RestingOrder` / `TerminalOrder` | `state::OrderRecord`: client index, type, nonce, expiry, created_at, **and** a fallback `status`, `filled_base`, `filled_quote` for an IOC the engine kept no terminal row for | half moved (`c312dc4`); the engine's direct take path records no terminal order, so Lighter keeps a second status for it |
 | account existence | the engine's `SimState.activated` / `activation_owed` | `LighterState.accounts` (index → L1 owner, created_at) | two registries of "this account exists"; the engine's is HL's activation rule |
 | replay rule (nonces) | the engine's `SimState.nonces`: the 100 highest per signer (`sim/hl.rs::use_nonce`) | `LighterState.nonces`: sequential per (account, API key) | one concept, two rules, one in the engine and one in an adapter; a closed `NonceRule` in `Rules` would hold both |
@@ -95,7 +95,7 @@ adapter and one in the engine.
 | transfer history | `SimState.transfer_ledger` holding HL's JSON `delta` | `LighterState.txs` | the engine stores a venue's wire JSON |
 | engine persistence | `sim/mod.rs::load` | `venue.rs::Venue::load` | the same 15 lines: load `SimState`, wrap the store's fault as `Error::Venue`, `Sim::new` |
 | plane persistence | `feed/mod.rs::MarketFeed::{load, persist}` (two files) | `market.rs::LighterMarket::{load, persist}` (one file) | the same `Overrides` + journal, two layouts |
-| wall clock | `diorama_config::boot::now_ms`, re-exported as `crate::now_ms` | `lib.rs::now_ms`, its own body | one definition copied |
+| wall clock | `diorama_config::boot::now_ms`, re-exported as `crate::now_ms` | `lib.rs::now_ms`, its own body | one definition copied, three times with `anvil::pool::now_ms` (resolved by move 3) |
 | self-advance loop | `service.rs::spawn_tick` | `service.rs::spawn_tick` | the same loop around `Sim::evaluate` |
 | ADL ranking | HL's `(mark/entry)·(notional/account value)` | the same formula | not configurable: a `Ladder` names ADL's price but not its ranking |
 
@@ -104,9 +104,10 @@ adapter and one in the engine.
 **In the adapters:**
 
 - `crates/lighter/src/tx.rs`: the fat-finger band and the resting minimums
-  (above); the refusal-status mapping by substring.
+  (above); the refusal-status mapping by substring (both moved by moves 1
+  and 2).
 - `crates/venue/src/api/exchange.rs`: the oracle-band special case by
-  substring.
+  substring (move 1).
 - `crates/venue/src/sim/{transfer, fees}.rs`: HL's transfer rules (the
   activation fee, Core→EVM gas, `sendAsset` shapes) as code; they are HL's
   and belong to it, but as rules they are code, not data (move 7 of
@@ -169,11 +170,11 @@ venue that lists it.
 
 | # | Move | State |
 |---|---|---|
-| 1 | Order refusals as a closed kind the engine names; both adapters map the kind, none parses text | next |
-| 2 | Lighter's API admission (fat-finger band, resting minimums) as rule data the engine evaluates; the minimums as `Instrument` fields from the listing | next |
-| 3 | One wall clock (`diorama_config::boot::now_ms`) | next |
-| 4 | The cross-venue law: one process, one price authority, the same account concept on both venues; the CCTP round trip Ethereum → HyperEVM → Ethereum | next |
-| 5 | The engine's direct take path records a terminal order, so Lighter's `OrderRecord` keeps static fields only | remains |
+| 1 | Order refusals as a closed kind the engine names (`Refusal`); both adapters map the kind, none parses text | done, `848e1c4` |
+| 2 | Lighter's API admission (fat-finger band, resting minimums) as rule data the engine evaluates (`Rules.admission`, `engine::admission`); the minimums as `Instrument` fields from the listing | done, `8855326` |
+| 3 | One wall clock (`diorama_anvil::now_ms`, re-exported by config and Lighter) | done, `0f2e09b` |
+| 4 | The cross-venue law: one process, one price authority, the same account concept on both venues; the CCTP round trip Ethereum → HyperEVM → Ethereum | done, `fcac2b3`, `a428cba` |
+| 5 | The engine's direct take path records a terminal order (with its refusal kind), so Lighter's `OrderRecord` keeps static fields only; it changes Hyperliquid's served `orderStatus` for an IOC, so it needs a parity reading of the real venue first | remains |
 | 6 | One engine store helper and one plane store, used by both venues | remains |
 | 7 | A closed `NonceRule` and one delegated-signer concept in `Rules`/the engine; the chain cursor out of `SimState` | remains |
 | 8 | The spot lane, builder fees, unified accounts out of the perp engine into a module only Hyperliquid's rules switch on; `Tif` wire spellings into the HL adapter | remains |
@@ -187,3 +188,9 @@ is an EVM address, a Lighter account an index owned by one), so two engines of
 one type in one process, over one price authority, give the same laws with
 less coupling. It becomes worth doing only if a cross-venue margin rule (one
 collateral pool across venues) is ever simulated, which neither venue has.
+
+## 7. After the moves
+
+`cargo test --workspace`: 854 passed, 0 failed, 1 ignored (850 before the
+moves; the four new laws are the refusal statuses, the admission, the
+cross-venue trader and the CCTP round trip). `make lint`: clean.
