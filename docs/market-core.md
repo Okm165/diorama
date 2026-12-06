@@ -92,15 +92,17 @@ rung whose action closes something ends the walk. The actions:
   only while the vault's account value stays at or above its margin used;
   each changes hands at the mark, and the leg's equity follows once all are
   taken.
-- `Adl(PreviousMark | ZeroPrice)`: the opposite side, ranked by
-  `(mark/entry)·(notional/account value)`, closed against the underwater
+- `Adl { price: PreviousMark | ZeroPrice, rank }`: the opposite side,
+  ranked by `rank` (`ProfitTimesLeverage`, Hyperliquid's
+  `(mark/entry)·(notional/account value)`; or `LeverageThenPnl`, leverage
+  first and unrealized pnl breaking ties), closed against the underwater
   account at the previous mark or at the underwater position's zero price.
 
 | | Hyperliquid (`crates/venue/src/hyperliquid.rs`) | Lighter (`crates/lighter/src/rules.rs`) |
 |---|---|---|
 | margin | `Tiered { maintenance: 1/2 }` | `Fractions` (per market, from `orderBookDetails`) |
 | transfer | `InitialOrNotional { 0.1 }` | `Initial` |
-| ladder | below maintenance: `BookClose { Market, 20 % above $100k with a 30 s cooldown, Together, Notional(0) }`, escalate; below zero: `Adl(PreviousMark)`, defer; below ⅔ maintenance: `Backstop { HLP, TakesAll }`, defer; retry after 30 s | below close-out: `Backstop { LLP, InitialMargin }`, escalate, then `Adl(ZeroPrice)`, defer; below maintenance: `CancelAll`, escalate, then `BookClose { ZeroPrice, whole, OneByOne, Improvement { 1 %, LLP } }`, defer; retry after 30 s |
+| ladder | below maintenance: `BookClose { Market, 20 % above $100k with a 30 s cooldown, Together, Notional(0) }`, escalate; below zero: `Adl { PreviousMark, ProfitTimesLeverage }`, defer; below ⅔ maintenance: `Backstop { HLP, TakesAll }`, defer; retry after 30 s | below close-out: `Backstop { LLP, InitialMargin }`, escalate, then `Adl { ZeroPrice, ProfitTimesLeverage }`, defer; below maintenance: `CancelAll`, escalate, then `BookClose { ZeroPrice, whole, OneByOne, Improvement { 1 %, LLP } }`, defer; retry after 30 s |
 | fees | perp 4.5/1.5 bp, spot 7/4 bp, HIP-3 deployer scale, builder cap 10 bp | each market's own rates (`taker_fee`/`maker_fee`: 0 on all 254 perps, 2026-12-05); no spot, no deployer scale, no builder fee |
 | orders | in the lane: $10 minimum, 80 % oracle band, $30M / $5M / $2M / $500k by max leverage (25×, 20×, 10×, below), 10× for a limit | none in the lane; at the API: the market's `min_base_amount` and `min_quote_amount` for an order that may rest (`21706`), the 5 % fat-finger band for a limit order (`21733`) |
 | funding | the venue's published rate | derived: `market::premium` from the followed book and index |
@@ -266,7 +268,7 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 | the order in which a partial liquidation closes positions ("a heuristic") | the largest maintenance requirement first, one landed close per pass; the next pass re-judges the leg |
 | the price an LLP takeover happens at | the mark; the leg's equity moves to the LLP once every position is taken, and stays with the account while one is refused |
 | how the LLP's initial margin is measured for its guard | its account value against its margin used, after the takeover |
-| the ADL ranking ("by leverage and unrealized PnL") and whose zero price binds | Hyperliquid's ranking `(mark/entry)·(notional/account value)` at the current mark; both sides close at the underwater position's zero price; the counterparty's own zero price is not checked |
+| the ADL ranking ("by leverage and unrealized PnL") and whose zero price binds | Hyperliquid's ranking `(mark/entry)·(notional/account value)` at the current mark (`AdlRank::ProfitTimesLeverage`; `LeverageThenPnl` is the other reading of Lighter's words, one rules row away); both sides close at the underwater position's zero price; the counterparty's own zero price is not checked |
 | the liquidation fee beyond "up to 1 %" | `min(market's liquidation_fee × notional, improvement over the zero price)`: each market's own field (253 of 254 perps list 1 %, MKR lists 0 % and pays 0) |
 | the impact notional of the funding premium | the deployment's `impact_notional_usd` |
 | when in the minute the premium is sampled ("at a random time") | the minute's first pass; before the first sample, a zero premium's rate (the interest over 8) |
@@ -366,7 +368,8 @@ harness forwards it to the host on 31092.
 
 ## What resisted
 
-- The ADL ranking is Hyperliquid's formula for both venues.
+- The ADL ranking is a ladder parameter, and both venues use Hyperliquid's
+  formula: Lighter publishes none.
 - `dex:COIN` is still Hyperliquid's spelling of a collateral scope; Lighter
   has one scope, the default.
 - Move 7: the rest of Hyperliquid's values are still code (1,000 open

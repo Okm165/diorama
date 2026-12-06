@@ -3,7 +3,7 @@
 //! documented or measured value; the engine reads them from [`rules`] and
 //! names none.
 use diorama_market::rules::{
-    Action, Admission, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    Action, Adl, Admission, AdlPrice, AdlRank, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
     FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial,
     Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
@@ -93,7 +93,10 @@ fn ladder() -> Ladder {
             },
             Rung {
                 below: Level::Zero,
-                action: Action::Adl(AdlPrice::PreviousMark),
+                action: Action::Adl(Adl {
+                    price: AdlPrice::PreviousMark,
+                    rank: AdlRank::ProfitTimesLeverage,
+                }),
                 idle: Idle::Defer,
             },
             Rung {
@@ -146,7 +149,7 @@ mod tests {
         assert!(!rules.pre_liquidation);
         assert_eq!(
             rules.ladder.rungs[1].action,
-            Action::Adl(AdlPrice::PreviousMark)
+            Action::Adl(Adl { price: AdlPrice::PreviousMark, rank: AdlRank::ProfitTimesLeverage })
         );
     }
 }

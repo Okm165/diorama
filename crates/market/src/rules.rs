@@ -356,8 +356,30 @@ pub enum Action {
     BookClose(BookClose),
     /// The vault takes the leg's positions and margin over at the mark.
     Backstop(Backstop),
-    /// Close against the opposite side's accounts, at the price named.
-    Adl(AdlPrice),
+    /// Close against the opposite side's accounts, ranked and priced as
+    /// named.
+    Adl(Adl),
+}
+
+/// An auto-deleveraging: how the opposite side is ranked (highest first)
+/// and the price both sides close at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adl {
+    pub price: AdlPrice,
+    pub rank: AdlRank,
+}
+
+/// How ADL ranks the accounts on the opposite side, highest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdlRank {
+    /// Hyperliquid's documented index, `(mark / entry) · (notional / account
+    /// value)` at the ranking's mark (docs, Auto-deleveraging).
+    ProfitTimesLeverage,
+    /// Leverage (`notional / account value`) first, unrealized pnl at the
+    /// ranking's mark breaking ties: Lighter's words ("ranks users based on
+    /// their leverage and unrealized PnL") read in their order. Lighter
+    /// publishes no formula.
+    LeverageThenPnl,
 }
 
 /// A book close: at which price, in what slices, in what sequence, at what

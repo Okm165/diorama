@@ -25,7 +25,7 @@
 //!   codes. The matching makes none of the engine lane's order checks.
 use diorama_market::id::AccountId;
 use diorama_market::rules::{
-    Action, Admission, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    Action, Adl, Admission, AdlPrice, AdlRank, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
     FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung,
     Sequence, Share, TransferRule, VaultGuard,
 };
@@ -42,6 +42,15 @@ const LIQUIDATION_FEE_CAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 /// `min(mark, best ask) × (1 + 5 %)`, the mark alone when the book has no
 /// best on that side. A new perps limit order outside it is refused `21733`.
 pub const FAT_FINGER: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
+
+/// The ADL (Liquidations & LLP): at the underwater position's zero price,
+/// the opposite side ranked "based on their leverage and unrealized PnL".
+/// Lighter publishes no formula; Hyperliquid's index, a pnl ratio times
+/// leverage, is the reading kept (`AdlRank::LeverageThenPnl` is the other).
+const ADL: Adl = Adl {
+    price: AdlPrice::ZeroPrice,
+    rank: AdlRank::ProfitTimesLeverage,
+};
 
 /// How long a leg whose rescue found no executable action is left alone
 /// before the next attempt. Lighter's docs give no retry cadence; this is the
@@ -109,7 +118,7 @@ fn ladder(llp: AccountId) -> Ladder {
     Ladder {
         rungs: vec![
             rung(Level::CloseOut, Action::Backstop(takeover), Idle::Escalate),
-            rung(Level::CloseOut, Action::Adl(AdlPrice::ZeroPrice), Idle::Defer),
+            rung(Level::CloseOut, Action::Adl(ADL), Idle::Defer),
             rung(maintenance, Action::CancelAll, Idle::Escalate),
             rung(maintenance, Action::BookClose(close), Idle::Defer),
         ],
@@ -154,7 +163,7 @@ mod tests {
         assert!(rules.pre_liquidation);
         assert_eq!(
             rules.ladder.rungs[1].action,
-            Action::Adl(AdlPrice::ZeroPrice)
+            Action::Adl(ADL)
         );
     }
 }

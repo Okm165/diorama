@@ -16,7 +16,7 @@ use crate::id::AccountId;
 use crate::market::Market;
 use crate::mode::MarginMode;
 use crate::rules::{
-    Action, Admission, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    Action, Adl, Admission, AdlPrice, AdlRank, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
     FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Rates,
     Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
@@ -34,7 +34,7 @@ const ETH: [&str; 4] = ["0.05", "0.02", "0.012", "0.008"];
 const ALT: [&str; 4] = ["0.10", "0.0333", "0.02", "0.012"];
 
 /// The rules: Lighter's ladder, no trading fees.
-fn rules() -> Rules {
+pub(super) fn rules() -> Rules {
     let zero = Rates {
         taker: Decimal::ZERO,
         maker: Decimal::ZERO,
@@ -64,7 +64,7 @@ fn rules() -> Rules {
         ladder: Ladder {
             rungs: vec![
                 rung(Level::CloseOut, Action::Backstop(llp), Idle::Escalate),
-                rung(Level::CloseOut, Action::Adl(AdlPrice::ZeroPrice), Idle::Defer),
+                rung(Level::CloseOut, Action::Adl(Adl { price: AdlPrice::ZeroPrice, rank: AdlRank::ProfitTimesLeverage }), Idle::Defer),
                 rung(below, Action::CancelAll, Idle::Escalate),
                 rung(below, Action::BookClose(close), Idle::Defer),
             ],

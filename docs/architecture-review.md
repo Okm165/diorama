@@ -97,7 +97,7 @@ adapter and one in the engine.
 | plane persistence | `feed/mod.rs::MarketFeed::{load, persist}` (two files) | `market.rs::LighterMarket::{load, persist}` (one file) | the same `Overrides` + journal, two layouts |
 | wall clock | `diorama_config::boot::now_ms`, re-exported as `crate::now_ms` | `lib.rs::now_ms`, its own body | one definition copied, three times with `anvil::pool::now_ms` (resolved by move 3) |
 | self-advance loop | `service.rs::spawn_tick` | `service.rs::spawn_tick` | the same loop around `Sim::evaluate` |
-| ADL ranking | HL's `(mark/entry)·(notional/account value)` | the same formula | not configurable: a `Ladder` names ADL's price but not its ranking |
+| ADL ranking | HL's `(mark/entry)·(notional/account value)` | the same formula | not configurable: a `Ladder` names ADL's price but not its ranking (resolved: `Adl { price, rank }`) |
 
 ## 3. Engine logic in adapters, adapter logic in the engine
 
@@ -179,7 +179,7 @@ venue that lists it.
 | 7 | A closed `NonceRule` and one delegated-signer concept in `Rules`/the engine; the chain cursor out of `SimState` | remains |
 | 8 | The spot lane, builder fees, unified accounts out of the perp engine into a module only Hyperliquid's rules switch on; `Tif` wire spellings into the HL adapter | remains |
 | 9 | The engine's tests over the engine's own fixture (`market::engine::fixture`), not HL's `MarketFeed` | remains |
-| 10 | The ADL ranking as a ladder parameter | remains |
+| 10 | The ADL ranking as a ladder parameter | done |
 | 11 | Move 7 of `docs/market-core.md`: HL's remaining values as data | remains |
 
 One engine instance hosting both venues (rules per collateral scope instead

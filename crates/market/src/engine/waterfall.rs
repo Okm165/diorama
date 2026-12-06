@@ -21,7 +21,7 @@ use crate::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
 use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
 use super::order::{CancelSpeed, LiquidationClose};
-use crate::rules::{Action, AdlPrice, Backstop, BookClose, ClosePrice, Idle, LegFigures, Partial, Sequence, VaultGuard};
+use crate::rules::{Action, Adl, AdlPrice, AdlRank, Backstop, BookClose, ClosePrice, Idle, LegFigures, Partial, Sequence, VaultGuard};
 use super::{Account, Sim};
 use crate::Result;
 use crate::scope::scope_of;
@@ -311,7 +311,7 @@ impl Sim {
             }
             Action::BookClose(close) => self.liquidate_via_book(pass, leg, close, figures),
             Action::Backstop(backstop) => self.backstop(pass, leg, backstop, figures),
-            Action::Adl(price) => self.adl(pass, (leg, figures), *price),
+            Action::Adl(adl) => self.adl(pass, (leg, figures), *adl),
         }
     }
 
@@ -548,14 +548,14 @@ impl Sim {
     }
 
     /// Step 3: ADL — the platform must stay solvent. The opposite side is
-    /// ranked by `(mark/entry)·(notional/account_value)` and closed against
-    /// the underwater account at the rung's price: the *previous* mark
-    /// (Hyperliquid's docs) or the underwater position's zero price.
+    /// ranked by the rung's [`AdlRank`] and closed against the underwater
+    /// account at the rung's price: the *previous* mark (Hyperliquid's docs)
+    /// or the underwater position's zero price.
     fn adl(
         &self,
         pass: &Pass<'_>,
         (leg, figures): (Leg<'_>, LegFigures),
-        price: AdlPrice,
+        Adl { price, rank }: Adl,
     ) -> Result<Vec<String>> {
         let mut closed = Vec::new();
         for (coin, p) in &pass.account.positions {
@@ -567,7 +567,7 @@ impl Sim {
             };
             let meta = pass.feed.registry_for_lookup(coin);
             if matches!(
-                self.adl_coin(pass, (coin, p), at, meta.as_ref())?,
+                self.adl_coin(pass, (coin, p), (at, rank), meta.as_ref())?,
                 AdlOutcome::Acted
             ) {
                 closed.push(coin.clone());
@@ -612,7 +612,7 @@ impl Sim {
         &self,
         pass: &Pass<'_>,
         (coin, p): (&str, &account::Position),
-        at: AdlAt,
+        (at, rank): (AdlAt, AdlRank),
         meta: Option<&Registry>,
     ) -> Result<AdlOutcome> {
         let remaining = p.szi.abs();
@@ -624,6 +624,7 @@ impl Sim {
                 coin,
                 rank_at: at.rank,
                 direction,
+                rank,
             },
         )?;
         ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -712,20 +713,22 @@ impl Sim {
         Ok(())
     }
 
-    /// The ADL ranking: the opposite side, `(mark/entry)·(notional/account_value)`
-    /// at the ranking's mark, descending (docs).
+    /// The ADL ranking: the opposite side's accounts in positive value, each
+    /// with its key under the rung's [`AdlRank`] at the ranking's mark (the
+    /// caller sorts descending).
     fn adl_ranking(
         &self,
         feed: &dyn Market,
         address: AccountId,
         target: AdlTarget<'_>,
-    ) -> Result<Vec<(Decimal, AccountId, Decimal, Decimal)>> {
+    ) -> Result<Vec<(AdlKey, AccountId, Decimal, Decimal)>> {
         let AdlTarget {
             coin,
             rank_at: prev_mark,
             direction,
+            rank,
         } = target;
-        let mut ranked: Vec<(Decimal, AccountId, Decimal, Decimal)> = Vec::new();
+        let mut ranked: Vec<(AdlKey, AccountId, Decimal, Decimal)> = Vec::new();
         self.with_state(|st| {
             for (other, oa) in st.accounts.iter() {
                 if *other == address {
@@ -741,13 +744,19 @@ impl Sim {
                 if ov.margin_summary.account_value <= Decimal::ZERO {
                     continue;
                 }
-                let ratio = account::mul(
-                    account::ratio_or(prev_mark, op.entry_px, prev_mark),
-                    account::mul(op.szi.abs(), prev_mark, "adl notional")?
-                        / ov.margin_summary.account_value,
-                    "adl rank",
-                )?;
-                ranked.push((ratio, *other, op.szi.abs(), op.entry_px));
+                let leverage = account::mul(op.szi.abs(), prev_mark, "adl notional")?
+                    / ov.margin_summary.account_value;
+                let key = match rank {
+                    AdlRank::ProfitTimesLeverage => (
+                        account::mul(account::ratio_or(prev_mark, op.entry_px, prev_mark), leverage, "adl rank")?,
+                        Decimal::ZERO,
+                    ),
+                    AdlRank::LeverageThenPnl => (
+                        leverage,
+                        account::mul(op.szi, prev_mark - op.entry_px, "adl unrealized pnl")?,
+                    ),
+                };
+                ranked.push((key, *other, op.szi.abs(), op.entry_px));
             }
             Ok(())
         })?;
@@ -1002,7 +1011,11 @@ struct AdlTarget<'a> {
     coin: &'a str,
     rank_at: Decimal,
     direction: account::Direction,
+    rank: AdlRank,
 }
+
+/// An account's place in the ADL queue: compared as a pair, highest first.
+type AdlKey = (Decimal, Decimal);
 
 /// One coin's ADL prices: the mark the opposite side is ranked at, and the
 /// price both sides close at.
@@ -1111,4 +1124,62 @@ pub fn attempt_size(
         )?));
     }
     Ok(Attempt::Full(full))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fixture::{clock, dec, fractions_market, Fixture};
+    use crate::mode::MarginMode;
+
+    /// A long of `size` at `entry`, cross at 10x, on `balance`.
+    fn long(sim: &Sim, who: AccountId, (size, entry, balance): (&str, &str, &str)) {
+        sim.with_account(who, |a| {
+            a.credit_perp("", dec(balance), "test")?;
+            a.positions.insert(
+                "ETH".into(),
+                account::Position {
+                    szi: dec(size),
+                    entry_px: dec(entry),
+                    leverage: MarginMode::Cross,
+                    leverage_value: 10,
+                    margin_used: Decimal::ZERO,
+                    isolated_margin: Decimal::ZERO,
+                    funding_all_time: Decimal::ZERO,
+                    funding_since_open: Decimal::ZERO,
+                    funding_since_change: Decimal::ZERO,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The ADL ranking is the rung's parameter. At a mark of 100, A holds 10
+    /// ETH from 50 on nothing (account value 500: 2x leverage, the index
+    /// `(100/50)·2 = 4`, pnl 500) and B 30 ETH from 100 on 1000 (3x, index 3,
+    /// pnl 0). Hyperliquid's index ranks A first; leverage first ranks B.
+    #[test]
+    fn the_adl_ranking_is_the_rungs_parameter() {
+        let market = Fixture::new(vec![fractions_market("ETH", ["0.05", "0.02", "0.012", "0.008"])]);
+        market.quote("ETH", "100", "0.1");
+        let rules = crate::engine::fractions_tests::rules();
+        let sim = Sim::new(crate::engine::SimState::default(), None, (1024, rules), clock);
+        let (a, b, underwater) = (AccountId::Index(10), AccountId::Index(11), AccountId::Index(12));
+        long(&sim, a, ("10", "50", "0"));
+        long(&sim, b, ("30", "100", "1000"));
+        let order = |rank| {
+            let target = AdlTarget {
+                coin: "ETH",
+                rank_at: dec("100"),
+                direction: account::Direction::Short,
+                rank,
+            };
+            let mut ranked = sim.adl_ranking(&market, underwater, target).unwrap();
+            ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+            ranked.into_iter().map(|r| r.1).collect::<Vec<_>>()
+        };
+        assert_eq!(order(AdlRank::ProfitTimesLeverage), vec![a, b]);
+        assert_eq!(order(AdlRank::LeverageThenPnl), vec![b, a]);
+    }
 }
