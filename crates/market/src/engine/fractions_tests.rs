@@ -16,7 +16,7 @@ use crate::id::AccountId;
 use crate::market::Market;
 use crate::mode::MarginMode;
 use crate::rules::{
-    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    Action, Admission, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
     FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Rates,
     Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
@@ -83,6 +83,16 @@ fn rules() -> Rules {
         },
         pre_liquidation: false,
         funding: FundingRule::hourly(FundingSource::Published),
+        admission: admission(),
+    }
+}
+
+/// Lighter's checks at the API: the minimums of an order that may rest, and
+/// a 5 % fat-finger band.
+fn admission() -> Admission {
+    Admission {
+        resting_minimums: true,
+        fat_finger: Some(dec("0.05")),
     }
 }
 
@@ -444,6 +454,7 @@ fn the_view_margins_at_the_mark_for_admission_and_service() {
 fn venue_with_fee(fee: Option<&str>) -> Venue {
     let market = Fixture::new(vec![crate::instrument::Instrument {
         liquidation_fee: fee.map(dec),
+        minimums: None,
         ..fractions_market("ETH", ETH)
     }]);
     market.quote("ETH", "100", "0.1");
@@ -478,4 +489,43 @@ fn a_markets_liquidation_fee_caps_the_close_fee() {
     venue.sim.check_all(&venue.market, NOW).unwrap();
     assert_eq!(llp_balance(&venue), Decimal::ZERO);
     assert_eq!(venue.balance(TRADER), dec("10"), "the realized loss alone");
+}
+
+/// The venue's checks at its API, evaluated by the engine: an order that may
+/// rest is held to its market's minimums (0.002 ETH and 10 USD) and an
+/// immediate one is not; a limit bid above `min(mark, best ask) × 1.05` or an
+/// ask below `max(mark, best bid) × 0.95` is outside the fat-finger band,
+/// and a market order's worst price is not judged by it. Each refusal names
+/// its kind, which the venue answers in its own code.
+#[test]
+fn the_admission_holds_resting_minimums_and_the_fat_finger_band() {
+    use super::admission::Priced;
+    use crate::error::Refusal;
+    use crate::instrument::Minimums;
+    let mut eth = fractions_market("ETH", ETH);
+    eth.minimums = Some(Minimums {
+        base: dec("0.002"),
+        quote: dec("10"),
+    });
+    let market = Fixture::new(vec![eth]);
+    market.quote("ETH", "100", "0.1");
+    let sim = Sim::new(super::SimState::default(), None, (1024, rules()), clock);
+    let order = |is_buy, size: &str, px: &str, tif| Order {
+        coin: "ETH".into(),
+        is_buy,
+        size: dec(size),
+        limit_px: Some(dec(px)),
+        tif,
+        reduce_only: false,
+        cloid: None,
+        trigger: None,
+    };
+    let refusal = |o: &Order, priced| sim.admit(&market, o, priced).err().and_then(|e| e.refusal());
+    assert_eq!(refusal(&order(true, "0.05", "99", Tif::Gtc), Priced::Limit), Some(Refusal::BelowMinimum), "4.95 USD may rest");
+    assert_eq!(refusal(&order(true, "0.05", "99", Tif::Ioc), Priced::Limit), None, "an IOC never rests");
+    assert_eq!(refusal(&order(true, "1", "105", Tif::Gtc), Priced::Limit), None, "100 × 1.05");
+    assert_eq!(refusal(&order(true, "1", "105.01", Tif::Gtc), Priced::Limit), Some(Refusal::FatFinger));
+    assert_eq!(refusal(&order(true, "1", "105.01", Tif::Ioc), Priced::Worst), None, "a worst price is not banded");
+    assert_eq!(refusal(&order(false, "1", "95", Tif::Gtc), Priced::Limit), None, "100 × 0.95");
+    assert_eq!(refusal(&order(false, "1", "94.99", Tif::Gtc), Priced::Limit), Some(Refusal::FatFinger));
 }

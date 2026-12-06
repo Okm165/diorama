@@ -52,6 +52,7 @@ fn instrument(meta: &Meta, asset: &AssetInfo) -> Instrument {
         // The fee schedule and the deployer scale decide the rates.
         fee_rates: None,
         liquidation_fee: None,
+        minimums: None,
     }
 }
 

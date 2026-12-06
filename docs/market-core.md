@@ -21,9 +21,9 @@ silent.
 
 | Concept | Owner | Is |
 |---|---|---|
-| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules`, `FundingRule`, `pre_liquidation` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
+| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules`, `FundingRule`, `Admission`, `pre_liquidation` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
 | `Share`, `LegFigures` | `market::rules` | a fraction compared by cross-multiplication; a leg's equity, maintenance and close-out requirement |
-| `Instrument`, `Registry`, `Fractions`, `Isolation` | `market::instrument` | one market as the engine margins and trades it (scales, leverage table or fractions, fee rates, price decimals); one collateral scope's listing |
+| `Instrument`, `Registry`, `Fractions`, `Minimums`, `Isolation` | `market::instrument` | one market as the engine margins and trades it (scales, leverage table or fractions, fee rates, price decimals, the minimums of an order that may rest); one collateral scope's listing |
 | `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the liquidation price of a leg, the zero price of a close |
 | `PricePlane`, `Overrides`, `Quote` | `market::plane` | one venue's followed values with the scenario's owned values on top |
 | `Hold`, `Posture`, `Scope`, `JournalEntry` | `market::hold` | a held price's provenance |
@@ -57,8 +57,13 @@ notional)` stays behind); `TransferRule::Initial` is the plain floor.
 `minimum` notional (a reduce-only order that closes its position exempt),
 an `oracle_band`, and a `max_value` by the instrument's max leverage
 (`MaxValue { tiers, limit_multiple }`); each `None` checks nothing. A venue
-that judges an order at its API, before the transaction queues, does so in
-its adapter and names none here (Lighter: below).
+that judges an order at its API, before the transaction queues, names none
+here and names its checks as `Admission` instead: `resting_minimums` (an
+order that may rest carries at least its instrument's `Minimums`) and
+`fat_finger` (a limit inside a band around the mark and the book's best
+opposite price). The engine evaluates it (`engine::admission`, `Sim::admit`)
+and the adapter answers its `BelowMinimum` and `FatFinger` refusals in the
+venue's codes; Hyperliquid names `Admission::NONE`.
 
 `FundingRule` is how funding is paid: the `interval_ms` between whole
 payments and the `source` of the rate. `source: Published` is HL's (the

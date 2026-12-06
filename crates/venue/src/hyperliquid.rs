@@ -3,7 +3,7 @@
 //! documented or measured value; the engine reads them from [`rules`] and
 //! names none.
 use diorama_market::rules::{
-    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    Action, Admission, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
     FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial,
     Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
@@ -44,6 +44,8 @@ pub(crate) fn rules() -> Rules {
         // The venue publishes the hourly rate (docs: "funding is paid every
         // hour"); the engine reads it from the plane.
         funding: FundingRule::hourly(FundingSource::Published),
+        // Every order check is the lane's, as the venue matches.
+        admission: Admission::NONE,
     }
 }
 

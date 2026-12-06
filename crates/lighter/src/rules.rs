@@ -20,11 +20,12 @@
 //! - orders: judged at the API before the transaction queues (Order Types &
 //!   Matching, "Price Checks"; Core Concepts, "Integer prices and sizes"):
 //!   the market's own minimums for an order that may rest, and the
-//!   fat-finger band ([`FAT_FINGER`]) for a limit order (`crate::tx`). The
-//!   matching makes none of the engine lane's order checks.
+//!   fat-finger band ([`FAT_FINGER`]) for a limit order, as the rules'
+//!   `Admission` the engine evaluates and `crate::tx` answers in Lighter's
+//!   codes. The matching makes none of the engine lane's order checks.
 use diorama_market::id::AccountId;
 use diorama_market::rules::{
-    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    Action, Admission, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
     FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung,
     Sequence, Share, TransferRule, VaultGuard,
 };
@@ -78,6 +79,12 @@ pub fn rules(llp: AccountId) -> Rules {
         funding: FundingRule::hourly(FundingSource::Premium {
             samples_per_interval: 60,
         }),
+        // Judged at the API, before the transaction queues: the market's
+        // minimums for an order that may rest, the fat-finger band for a limit.
+        admission: Admission {
+            resting_minimums: true,
+            fat_finger: Some(FAT_FINGER),
+        },
     }
 }
 

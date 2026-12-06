@@ -31,6 +31,35 @@ pub struct Rules {
     pub pre_liquidation: bool,
     /// How funding is paid: the interval, and where the rate comes from.
     pub funding: FundingRule,
+    /// What the venue judges at its API before an order's transaction queues.
+    pub admission: Admission,
+}
+
+/// What a venue judges of a new order at its API, before its transaction
+/// queues, so a refusal spends no nonce (Lighter's price checks: Order Types
+/// & Matching, "Price Checks"). The engine evaluates it
+/// ([`crate::engine::admission`]); the adapter calls it before it queues and
+/// answers a refusal in its own code. A venue that judges orders only as it
+/// matches them names [`Admission::NONE`] (its checks are [`OrderRules`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Admission {
+    /// Whether an order that may rest (not immediate-or-cancel) is held to
+    /// its instrument's [`crate::instrument::Minimums`] ("Minimums apply to
+    /// maker orders").
+    pub resting_minimums: bool,
+    /// The fat-finger band, as a share of its reference: a limit bid at most
+    /// `min(mark, best ask) × (1 + band)`, a limit ask at least
+    /// `max(mark, best bid) × (1 − band)`, the mark alone when the book has
+    /// no best on that side. `None`: no band.
+    pub fat_finger: Option<Decimal>,
+}
+
+impl Admission {
+    /// No check at the API.
+    pub const NONE: Self = Self {
+        resting_minimums: false,
+        fat_finger: None,
+    };
 }
 
 /// How a venue funds positions: the interval a whole payment is made on, and
@@ -511,6 +540,7 @@ mod tests {
             growth_mode: false,
             fee_rates: None,
             liquidation_fee: None,
+            minimums: None,
         }
     }
 

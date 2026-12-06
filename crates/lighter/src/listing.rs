@@ -10,7 +10,7 @@
 //! decimal text in percent (`"1.0000"` = 1 %); the premium multiplier is in
 //! hundredths (`100` = 1).
 use crate::error::{Error, Result};
-use diorama_market::instrument::{Fractions, Instrument, Isolation, Registry};
+use diorama_market::instrument::{Fractions, Instrument, Isolation, Minimums, Registry};
 use diorama_market::premium::PremiumRule;
 use diorama_market::rules::Rates;
 use rust_decimal::Decimal;
@@ -200,6 +200,10 @@ fn instrument(detail: &MarketDetail) -> Option<Instrument> {
         }),
         // The close's fee cap: each market's own `liquidation_fee` (MKR 0 %).
         liquidation_fee: Some(percent(detail.liquidation_fee)),
+        minimums: Some(Minimums {
+            base: detail.min_base_amount,
+            quote: detail.min_quote_amount,
+        }),
     })
 }
 

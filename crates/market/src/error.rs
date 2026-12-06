@@ -67,6 +67,11 @@ pub enum Refusal {
     NoLiquidity,
     /// A limit price outside the venue's band around the oracle.
     OracleBand,
+    /// An order that may rest, below its market's least size or value.
+    BelowMinimum,
+    /// A limit price outside the venue's fat-finger band around the mark and
+    /// the book's best opposite price.
+    FatFinger,
 }
 
 impl Error {

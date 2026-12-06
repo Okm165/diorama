@@ -55,6 +55,18 @@ pub struct Instrument {
     /// close may pay (Lighter's per-market `liquidation_fee`, in percent;
     /// MKR lists 0). `None`: the ladder's fee applies.
     pub liquidation_fee: Option<Decimal>,
+    /// The least an order that may rest carries, when the market lists it
+    /// (Lighter's per-market minimums); read under the venue's
+    /// [`crate::rules::Admission`]. `None`: no listed minimum.
+    pub minimums: Option<Minimums>,
+}
+
+/// A market's least order: its size and its value at its price (Lighter's
+/// `min_base_amount` and `min_quote_amount`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Minimums {
+    pub base: Decimal,
+    pub quote: Decimal,
 }
 
 /// One market's margin requirements as fractions of its notional (Lighter's

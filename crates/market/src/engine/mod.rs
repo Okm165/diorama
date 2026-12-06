@@ -8,7 +8,8 @@
 //! The modules: `account` (the account math and the position totals),
 //! `funding` (one payment per boundary crossed), `ledger` (the per-account
 //! fill and funding history), `order` (the matching lane), `validate` (the
-//! lane's rules), `preliq` (Lighter's pre-liquidation admission), `waterfall`
+//! lane's rules), `admission` (a venue's checks at its API, before the
+//! lane), `preliq` (Lighter's pre-liquidation admission), `waterfall`
 //! (the liquidation ladder), `tick` (the self-advance automaton), `metrics`
 //! (the counters).
 //!
@@ -22,6 +23,7 @@
 //! The engine does no IO: it saves through the adapter's [`Saver`] and reads
 //! the adapter's clock.
 pub mod account;
+pub mod admission;
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
