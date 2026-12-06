@@ -34,15 +34,15 @@
 # and a chain-999 feed (the simulator's prints, e.g. xyz:GOLD) needs no row:
 # its venue market and its feed carry the same name.
 #
-# Chain 1's pools are held to the price authority too. They were left to
-# the fork on the belief that the engine mirrors them from the source at every
-# block; it does not (no pool is on the follow's watch-list), so a chain-1
-# pool is the fork pin's state plus the devnet's own swaps, exactly as a
-# chain-999 one is. Measured 2026-12-06 on the Ethereum mirror: USDC/WETH
-# 0.05 % priced ETH at 1,709.15 while the price authority, Aave's oracle and
-# both venue simulators read 1,395-1,397, and a liquidation sold 1.554 WETH
-# there at 1,708. A row's `pool_1` is kept by the same arbitrageur, on chain
-# 1's own account and stock (`[chain.1]`).
+# Chain 1's pools are held to the price authority too. The engine follows a
+# watched pool from the source only until the devnet first swaps in it; from
+# then on the pool is the devnet's whole (the watch-list's `own_whole`) and
+# nothing but this arbitrageur brings it back to the market, exactly as on
+# chain 999. Measured 2026-12-06 on the Ethereum mirror: USDC/WETH 0.05 %
+# priced ETH at 1,709.15 while the price authority, Aave's oracle and both
+# venue simulators read 1,395-1,397, and a liquidation sold 1.554 WETH there
+# at 1,708. A row's `pool_1` is kept by the same arbitrageur, on chain 1's
+# own account and stock (`[chain.1]`).
 #
 #   pool_<chain>   one v3 pool address, or a list of them
 #   token_<chain>  the asset's own token on that chain
@@ -119,9 +119,11 @@ account = "0x00000000000000000000000000000000005ce0a1"
 interval_ms = 12000
 gas_stipend_wei = "1000000000000000000"
 # A move is made in steps of at most 2 % of price each, up to 16 swaps a pass
-# (the next pass continues). One 22 % swap across USDC/WETH's real ticks
-# reverted `LS` (a liquidity underflow) on 2026-12-06; a refused step is
-# retried at half the size.
+# (the next pass continues); a refused step is retried at half the size.
+# The `LS` (liquidity underflow) a 22 % USDC/WETH swap reverted with on
+# 2026-12-06, and every step after it down to 1 bp, was the pool's storage
+# half followed and half the devnet's, not the move's size: see `own_whole`
+# in the Ethereum mirror's watch-list.
 max_step_bps = 200
 max_swaps_per_pass = 16
 # Mainnet's deep pools take large moves: USDC/WETH 0.05 % holds over

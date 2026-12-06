@@ -195,6 +195,15 @@ pub struct WatchEntry {
     pub address: Address,
     #[serde(default)]
     pub note: Option<String>,
+    /// Once the devnet writes any of this contract's storage, the follow
+    /// leaves the whole contract to it, until a hand-back returns it. For a
+    /// contract whose slots are only consistent together (an AMM pool's
+    /// price, active liquidity and ticks): followed slot by slot after a
+    /// local swap, a pool keeps its own price and liquidity while the
+    /// source's mints and burns rewrite its ticks, and the next swap that
+    /// crosses one underflows (Uniswap v3's `LS`).
+    #[serde(default)]
+    pub own_whole: bool,
 }
 
 /// reth's state window: a pin deeper than this cannot be replayed (measured:
@@ -289,6 +298,16 @@ impl Instance {
     /// The watched addresses, as the engine's COW scope.
     pub fn watch_set(&self) -> HashSet<Address> {
         self.watchlist.iter().map(|w| w.address).collect()
+    }
+
+    /// The watched contracts the devnet owns whole once it writes them
+    /// ([`WatchEntry::own_whole`]).
+    pub fn owned_whole_on_write(&self) -> std::collections::BTreeSet<Address> {
+        self.watchlist
+            .iter()
+            .filter(|w| w.own_whole)
+            .map(|w| w.address)
+            .collect()
     }
 
     /// Expand every `@name` endpoint reference against `[endpoints]`. The

@@ -938,8 +938,10 @@ port = 8096
         ] {
             let address: alloy_primitives::Address = pool.parse().expect("a pool");
             assert!(
-                inst.watchlist.iter().any(|w| w.address == address),
-                "the pool {pool} is watched"
+                inst.watchlist
+                    .iter()
+                    .any(|w| w.address == address && w.own_whole),
+                "the pool {pool} is watched, and owned whole once the devnet swaps in it"
             );
         }
         // The wstETH/WETH 0.01% pool is read by nothing: no feed quotes that

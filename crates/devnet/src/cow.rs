@@ -9,7 +9,9 @@
 //! declared closures (the venue's polled rung) — while the filter is one
 //! implementation over the shared currency (a BAL's changes). Account fields
 //! shadow as one unit; storage shadows per slot; fixture addresses are
-//! whole-account devnet-owned (the deploy is invisible to the scanner).
+//! whole-account devnet-owned (the deploy is invisible to the scanner); a
+//! contract configured `own_whole` is the devnet's whole once it writes any
+//! of it ([`claim_whole`]).
 use crate::closure::KeyClosure;
 use crate::shadow::Shadow;
 use alloy_eips::eip7928::{
@@ -144,6 +146,26 @@ pub fn filter_bal(
     }
     out.sort_by_key(|acct| acct.address);
     (out, stats)
+}
+
+/// Claim for the devnet every storage key a window changes in a contract it
+/// owns whole ([`Shadow::owns_whole`]): each becomes a mark, so the filter
+/// drops it and a hand-back of the contract's every key re-reads it from
+/// the source. Returns the keys newly marked. Marks without values: the
+/// devnet's value of a key it never wrote is the one already on the target.
+pub fn claim_whole(shadow: &mut Shadow, bal: &BlockAccessList) -> usize {
+    let mut claimed = 0;
+    for acct in bal {
+        if !shadow.owns_whole(&acct.address) {
+            continue;
+        }
+        for slot in &acct.storage_changes {
+            if shadow.mark_slot(acct.address, slot.slot) {
+                claimed += 1;
+            }
+        }
+    }
+    claimed
 }
 
 /// The read-side skip set: the keys a compose may skip *reading* because the
@@ -336,5 +358,41 @@ mod tests {
         assert_eq!(filtered[0].nonce_changes.len(), 1);
         assert_eq!(stats.skipped_shadowed, 1, "the fixture's code change");
         assert_eq!(stats.not_watched, 0);
+    }
+
+    /// A contract owned whole once written: followed key by key until the
+    /// devnet writes any of it; from then on the source's writes to its
+    /// other keys (a mint's ticks) are claimed and dropped, not applied
+    /// beside the devnet's price and liquidity; a contract not so configured
+    /// keeps the per-slot rule; a hand-back of every key returns it whole to
+    /// the follow, the claimed keys among those re-read.
+    #[test]
+    fn a_contract_owned_whole_is_followed_until_written_then_not_at_all() {
+        let pool = address!("00000000000000000000000000000000000000ee");
+        let token = address!("00000000000000000000000000000000000000ff");
+        let watch = WatchSet::new([pool, token].into_iter().collect());
+        let mut shadow = Shadow::default();
+        shadow.set_own_whole([pool].into_iter().collect());
+        let window = || -> BlockAccessList { vec![storage(pool, 9, 1), storage(token, 9, 2)] };
+
+        assert_eq!(claim_whole(&mut shadow, &window()), 0, "not written: followed");
+        assert_eq!(filter_bal(&watch, &shadow, window()).0.len(), 2);
+
+        // A local swap writes the pool's price; a transfer the token's slot 0.
+        shadow.mark_slot(pool, U256::ZERO);
+        shadow.mark_slot(token, U256::ZERO);
+        assert_eq!(claim_whole(&mut shadow, &window()), 1, "the pool's slot 9 claimed");
+        assert_eq!(claim_whole(&mut shadow, &window()), 0, "once");
+        let (kept, stats) = filter_bal(&watch, &shadow, window());
+        assert_eq!(kept.iter().map(|a| a.address).collect::<Vec<_>>(), vec![token]);
+        assert_eq!(stats.skipped_shadowed, 1);
+        assert!(shadow.slots[&pool].contains(&U256::from(9)), "a hand-back of all re-reads it");
+
+        for slot in shadow.slots[&pool].clone() {
+            shadow.unmark_slot(pool, slot);
+        }
+        assert!(!shadow.owns_whole(&pool));
+        assert_eq!(claim_whole(&mut shadow, &window()), 0);
+        assert_eq!(filter_bal(&watch, &shadow, window()).0.len(), 2, "followed again");
     }
 }

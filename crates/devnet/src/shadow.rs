@@ -44,6 +44,12 @@ pub struct Shadow {
     /// it is runtime state, never persisted.
     #[serde(skip)]
     pub fixtures: BTreeSet<Address>,
+    /// Contracts the devnet owns whole once it has written any of their
+    /// storage (the watch-list's `own_whole`): config, never persisted. The
+    /// ownership itself is the marks, so a hand-back of the contract's every
+    /// key returns it to the follow.
+    #[serde(skip)]
+    pub own_whole: BTreeSet<Address>,
 }
 
 /// The recorded account fields of one shadowed account (any subset).
@@ -130,6 +136,18 @@ impl Shadow {
     /// `fixture_addresses`).
     pub fn set_fixtures(&mut self, fixtures: BTreeSet<Address>) {
         self.fixtures = fixtures;
+    }
+
+    /// Install the contracts owned whole once written (boot: from the
+    /// watch-list).
+    pub fn set_own_whole(&mut self, own_whole: BTreeSet<Address>) {
+        self.own_whole = own_whole;
+    }
+
+    /// Does the devnet own this contract whole now: configured so, and some
+    /// of its storage already the devnet's?
+    pub fn owns_whole(&self, address: &Address) -> bool {
+        self.own_whole.contains(address) && self.slots.get(address).is_some_and(|s| !s.is_empty())
     }
 
     /// Every address the registry owns, fixtures included (the probe
@@ -320,8 +338,9 @@ impl Shadow {
         self.fixtures.iter().copied().collect()
     }
 
-    pub fn mark_slot(&mut self, address: Address, slot: U256) {
-        self.slots.entry(address).or_default().insert(slot);
+    /// Mark one slot; `true` when it was not marked before.
+    pub fn mark_slot(&mut self, address: Address, slot: U256) -> bool {
+        self.slots.entry(address).or_default().insert(slot)
     }
 
     pub fn slot_count(&self) -> usize {

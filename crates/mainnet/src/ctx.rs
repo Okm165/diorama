@@ -72,6 +72,7 @@ impl Ctx {
         let endpoint_policy = cfg.endpoint_policy();
         let (l1, engine) = cfg.take_mainnet()?;
         let plane = Plane::from_engine(&engine)?;
+        plane.own_whole(cfg.owned_whole_on_write())?;
         let drift = Drift::from_engine(&engine)?;
         // The timeout is the config's: source queries race the sync. The
         // source pool carries the instance's endpoint attributes and policy.

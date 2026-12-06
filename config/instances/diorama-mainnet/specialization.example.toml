@@ -173,17 +173,28 @@ note = "Universal Router"
 # pool this list does not. An entry added to a running mirror is adopted:
 # the engine folds its changes since the pin before it counts as followed
 # (`crates/devnet/src/adopt.rs`).
+#
+# `own_whole`: a pool's slots are only consistent together. Once a local
+# swap writes one, the devnet owns the pool whole and the follow leaves it
+# to the arbitrageur (`config/scenario.toml`); followed slot by slot, the
+# source's mints rewrote its ticks under the devnet's price and liquidity
+# and every swap across a tick reverted `LS` (measured 2026-12-06: USDC/WETH
+# stuck at 1,699 against a reference of 1,438). `POST /admin/shadow` with
+# `clear` and `all` hands a pool back to the source's truth.
 [[watchlist]]
 address = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
 note = "UniV3 WETH/USDC 0.05% (swap-rate feed; the executor's WETH sale)"
+own_whole = true
 
 [[watchlist]]
 address = "0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35"
 note = "UniV3 WBTC/USDC 0.3% (swap-rate feed; the executor's WBTC sale)"
+own_whole = true
 
 [[watchlist]]
 address = "0x3416cF6C708Da44DB2624D63ea0AAef7113527C6"
 note = "UniV3 USDT/USDC 0.01% (swap-rate feed; the executor's USDT sale)"
+own_whole = true
 
 # The two wstETH pools the swap-rate feeds still poll. Since the consumer
 # prices a bearing token as its underlying and sells it by its unwrap, no
@@ -192,10 +203,12 @@ note = "UniV3 USDT/USDC 0.01% (swap-rate feed; the executor's USDT sale)"
 [[watchlist]]
 address = "0xD340B57AAcDD10F96FC1CF10e15921936F41E29c"
 note = "UniV3 wstETH/WETH 0.05% (swap-rate feed)"
+own_whole = true
 
 [[watchlist]]
 address = "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863"
 note = "UniV3 wstETH/USDC 0.05% (swap-rate feed)"
+own_whole = true
 
 [[watchlist]]
 address = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"

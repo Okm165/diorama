@@ -184,6 +184,13 @@ impl Plane {
         self.state.save()
     }
 
+    /// Install the watch-list's contracts owned whole once written
+    /// ([`Shadow::own_whole`]).
+    pub fn own_whole(&self, contracts: std::collections::BTreeSet<Address>) -> Result<()> {
+        self.shadow.lock()?.set_own_whole(contracts);
+        Ok(())
+    }
+
     pub fn save_shadow(&self) -> Result<()> {
         shadow::save_registry(&self.shadow, &self.shadow_path, &self.metrics)
     }

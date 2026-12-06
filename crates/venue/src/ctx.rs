@@ -103,6 +103,7 @@ impl Ctx {
         let evm_chain_id = chain.evm_chain_id;
         let feeds = crate::feeds::NamedFeeds::new(&engine, prints);
         let plane = Plane::from_engine(&engine)?;
+        plane.own_whole(cfg.owned_whole_on_write())?;
         let drift = Drift::from_engine(&engine)?;
         // The engine's configured RPC budget, the same one the source reads
         // use: V is a local anvil and the public source is the slow side.

@@ -271,7 +271,11 @@ impl<'a> Composer<'a> {
         let (composed, compose) = self.compose(&skip, window).await?;
         let total = change_count(&composed.bal);
         let (bal, filter) = {
-            let shadow = shadow.lock()?;
+            let mut shadow = shadow.lock()?;
+            let claimed = crate::cow::claim_whole(&mut shadow, &composed.bal);
+            if claimed > 0 {
+                tracing::debug!(claimed, "follow: keys of contracts owned whole claimed");
+            }
             crate::cow::filter_bal(self.scope.watch(), &shadow, composed.bal)
         };
         let writes = diorama_anvil::flatten_bal(&bal);
