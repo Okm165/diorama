@@ -214,8 +214,9 @@ fn a_flat_schedule_margins_the_view() {
     let v = account::view(&account, &venue.market, venue.sim.rules(), "").unwrap();
     assert_eq!(v.cross_maintenance_margin_used, dec("12.000"), "1000 × 1.2 %");
     assert_eq!(v.asset_positions[0].max_leverage, 50);
-    // Equity 30 − 10 × 0.1 = 29, initial 1001 / 50 = 20.02.
-    assert_eq!(v.withdrawable, dec("8.98"));
+    // Equity 30 − 10 × 0.1 = 29, initial at the mark 1000 / 50 = 20 (the view
+    // margins at the mark, not the entry 100.1): withdrawable 9.0.
+    assert_eq!(v.withdrawable, dec("9.0"));
 }
 
 /// Below maintenance and above close-out the ladder cancels the account's
@@ -391,4 +392,49 @@ fn a_market_listing_its_own_rates_is_charged_them() {
     let meta = venue.market.registry_for_lookup("ETH");
     let rates = super::order::perp_rates(&rules().fees, meta.as_ref(), "ETH");
     assert_eq!(rates, own);
+}
+
+/// The view is the one margin source and it margins at the mark: the initial
+/// requirement is `notional / leverage` at the mark (not the entry), the
+/// admission figure is exactly the served figure, and a mark fall crosses the
+/// maintenance requirement although the position opened healthy.
+#[test]
+fn the_view_margins_at_the_mark_for_admission_and_service() {
+    let venue = Venue::new();
+    venue.open_long(); // 30 USDC, 10 ETH at 50x, filled 100.1, mark 100.
+    let view_now = |venue: &Venue| {
+        let account = venue.sim.account(TRADER).unwrap().unwrap();
+        account::view(&account, &venue.market, venue.sim.rules(), "").unwrap()
+    };
+    let v = view_now(&venue);
+    assert_eq!(account::initial_requirement(&v), dec("20"), "1000 / 50 at the mark");
+    assert_eq!(v.asset_positions[0].margin_used, dec("20"));
+    let admitted = venue
+        .sim
+        .available_for(&venue.market, TRADER, "", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        admitted,
+        v.perp_account_value - dec("20"),
+        "admission reads the served figure"
+    );
+    // Mark 120: the requirement follows the mark (1200 / 50 = 24); the entry
+    // 100.1 would still read 20.02.
+    venue.market.quote("ETH", "120", "0.1");
+    let v = view_now(&venue);
+    assert_eq!(account::initial_requirement(&v), dec("24"));
+    assert_eq!(v.asset_positions[0].margin_used, dec("24"));
+    let admitted = venue
+        .sim
+        .available_for(&venue.market, TRADER, "", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted, v.perp_account_value - dec("24"));
+    // Mark 98.2 crosses the maintenance requirement at the mark (equity 11 <
+    // 11.784), so the waterfall acts — the mark, not the entry, decides.
+    venue.market.quote("ETH", "98.2", "0.1");
+    let v = view_now(&venue);
+    assert!(v.perp_account_value < v.cross_maintenance_margin_used);
+    assert_eq!(venue.sim.check_all(&venue.market, NOW).unwrap().len(), 1);
 }

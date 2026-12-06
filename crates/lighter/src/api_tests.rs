@@ -342,3 +342,24 @@ async fn pre_liquidation_refuses_growth_and_a_falling_ratio_but_allows_a_safe_re
     assert_eq!(account["accounts"][0]["positions"][0]["position"], "0.5000");
     assert_eq!(next_nonce(&venue).await, 3);
 }
+
+/// The served margin requirement follows the mark — the same view the order
+/// admission reads: a 1 ETH long opened at 100.1 (mark 100) reads the initial
+/// 100 × 5 % = 5.00, and the mark at 120 reads 120 × 5 % = 6.00.
+#[tokio::test]
+async fn the_served_margin_requirement_follows_the_mark() {
+    let venue = funded();
+    let (status, sent) = send(&venue, 14, &create_order(1, (1, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (_, account) = get(&venue, "/api/v1/account?by=index&value=700").await;
+    let a = &account["accounts"][0];
+    assert_eq!(a["cross_initial_margin_requirement"], "5.000000");
+    assert_eq!(a["available_balance"], "994.900000");
+    crate::venue::tests::quote(&venue.market, "120");
+    let (_, account) = get(&venue, "/api/v1/account?by=index&value=700").await;
+    let a = &account["accounts"][0];
+    assert_eq!(a["total_asset_value"], "1019.900000", "1000 + 1 × (120 − 100.1)");
+    assert_eq!(a["cross_initial_margin_requirement"], "6.000000", "120 × 5 %");
+    assert_eq!(a["cross_maintenance_margin_requirement"], "1.440000", "120 × 1.2 %");
+    assert_eq!(a["available_balance"], "1013.900000", "1019.9 − 6");
+}

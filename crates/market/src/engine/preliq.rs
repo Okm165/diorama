@@ -42,7 +42,7 @@ impl Sim {
         };
         let dex = scope_of(&req.coin);
         let view = account::view(&account, feed, &self.rules, dex)?;
-        let initial = account::initial_requirement(&view)?;
+        let initial = account::initial_requirement(&view);
         let value = view.perp_account_value;
         let maintenance = view.cross_maintenance_margin_used;
         // At or above the initial requirement the account is healthy; below

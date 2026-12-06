@@ -328,9 +328,6 @@ harness forwards it to the host on 31092.
 
 ## What resisted
 
-- The engine's order lane reads the initial margin at entry, Lighter's at
-  the mark; the served figures and the withdrawal bound are Lighter's, the
-  order admission the engine's.
 - The ADL ranking is Hyperliquid's formula for both venues.
 - `dex:COIN` is still Hyperliquid's spelling of a collateral scope; Lighter
   has one scope, the default.

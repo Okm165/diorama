@@ -855,10 +855,20 @@ impl PositionTotals {
             Direction::Short => -facts.value,
         };
         self.notional = add(self.notional, facts.value, "total notional")?;
+        // The initial margin at the mark: the position's notional over its
+        // leverage (Lighter's `S_i × mark_i × I_i`, HL's
+        // `size × mark / leverage`). The stored `margin_used` is at the
+        // entry; the view is the one margin source, so the served and
+        // admission figures follow the mark.
+        let initial_at_mark = div(
+            facts.value,
+            Decimal::from(p.leverage_value.max(1)),
+            "initial margin",
+        )?;
         // An isolated position's `marginUsed` is its equity (margin plus
         // unrealized pnl), measured live: `rawUsd + positionValue` of the row.
         let served_margin = match p.leverage {
-            MarginMode::Cross => p.margin_used,
+            MarginMode::Cross => initial_at_mark,
             MarginMode::Isolated => add(
                 p.margin_used,
                 p.unrealized_pnl(facts.mark)?,
@@ -870,7 +880,7 @@ impl PositionTotals {
         self.cost_basis = add(self.cost_basis, p.cost_basis()?, COST_BASIS)?;
         if p.leverage == MarginMode::Cross {
             self.cross_notional = add(self.cross_notional, facts.value, "cross notional")?;
-            self.cross_margin = add(self.cross_margin, p.margin_used, "cross margin")?;
+            self.cross_margin = add(self.cross_margin, initial_at_mark, "cross margin")?;
             self.cross_maintenance = add(
                 self.cross_maintenance,
                 facts.maintenance,
@@ -893,6 +903,12 @@ fn position_row(
     margining: Margining<'_>,
 ) -> Result<PositionView> {
     let u_pnl = p.unrealized_pnl(facts.mark)?;
+    // The initial margin at the mark, the same figure the totals carry.
+    let initial_at_mark = div(
+        facts.value,
+        Decimal::from(p.leverage_value.max(1)),
+        "initial margin",
+    )?;
     // A position with no margin reads ROE 0 (the ratio's absent-denominator
     // fallback; `ratio_or` is where a raw `/` is allowed).
     let roe = ratio_or(u_pnl, p.margin_used, Decimal::ZERO);
@@ -921,7 +937,7 @@ fn position_row(
         }),
         liquidation_px,
         margin_used: match p.leverage {
-            MarginMode::Cross => p.margin_used,
+            MarginMode::Cross => initial_at_mark,
             MarginMode::Isolated => p.margin_used + u_pnl,
         },
         // The live bound for a tracked coin; for a coin the meta does not
@@ -1063,31 +1079,13 @@ pub fn transfer_floor(rule: &TransferRule, p: &Position, mark: Decimal) -> Resul
     rule.floor(notional, initial)
 }
 
-/// The account's initial margin requirement at the served mark: the sum over
-/// the cross positions of `position_value / leverage`. This is Lighter's
-/// `Σ S_i × mark_i × I_i` (docs, Liquidations & LLP: the initial fraction is
-/// the position's `1 / leverage`), the figure the served
-/// `cross_initial_margin_requirement` reads, and the threshold a pre-liquidated
-/// account sits below (`crate::engine::preliq`). A cross row's `position_value`
-/// and `leverage` are the mark's, so the requirement follows the mark, not the
-/// entry.
-pub fn initial_requirement(view: &AccountView) -> Result<Decimal> {
-    let mut total = Decimal::ZERO;
-    for row in &view.asset_positions {
-        if row.mode != MarginMode::Cross {
-            continue;
-        }
-        total = add(
-            total,
-            div(
-                row.position_value,
-                Decimal::from(row.leverage.max(1)),
-                "initial margin requirement",
-            )?,
-            "initial margin requirement",
-        )?;
-    }
-    Ok(total)
+/// The account's initial margin requirement at the served mark: the view's
+/// own cross figure, `Σ S_i × mark_i × I_i` (docs, Liquidations & LLP: the
+/// initial fraction is the position's `1 / leverage`). The served
+/// `cross_initial_margin_requirement` and the pre-liquidation entry threshold
+/// both read this one number (`crate::engine::preliq`).
+pub fn initial_requirement(view: &AccountView) -> Decimal {
+    view.cross_margin_summary.total_margin_used
 }
 
 /// The served `withdrawable`: the cross value above the transfer rule's floor

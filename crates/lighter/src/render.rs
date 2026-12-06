@@ -47,15 +47,12 @@ fn usdc(value: Decimal) -> String {
 }
 
 impl Venue {
-    /// The account's view and its figures (see the module docs).
+    /// The account's view and its figures (see the module docs). The margin
+    /// requirement is the view's own cross figure, at the mark: the served and
+    /// admission figures share one source ([`account::view`]).
     pub fn figures(&self, account: &Account) -> Result<(AccountView, Figures)> {
         let view = account::view(account, &*self.market, self.sim.rules(), "")?;
-        let initial = view
-            .asset_positions
-            .iter()
-            .filter(|row| row.mode == MarginMode::Cross)
-            .map(|row| row.position_value / Decimal::from(row.leverage.max(1)))
-            .sum::<Decimal>();
+        let initial = account::initial_requirement(&view);
         let figures = Figures {
             collateral: account.perp_balance(""),
             total_asset_value: view.perp_account_value,
