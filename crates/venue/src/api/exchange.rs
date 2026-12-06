@@ -40,10 +40,12 @@ use std::sync::Arc;
 /// for at least `f` (CoreWriter `approveBuilderFee`) and charged on every fill
 /// (see `order_builder`). The acting account is the venue's: the signer is
 /// recovered from the signature (`signing`) and acts for the account that
-/// registered it as an API wallet, or for its own — unless the body names
-/// `user`, the keyless harness shape (the anvil-impersonation analogue), whose
-/// signature is not checked. `vaultAddress` routes the action to that vault or
-/// subaccount (see `acting_owner`). The transfer actions (`usdClassTransfer`,
+/// registered it as an API wallet, or for its own. Only where the deployment
+/// turns `verify_signatures` off does a body naming `user` (the keyless
+/// harness shape, the anvil-impersonation analogue) act as that user with no
+/// signature checked. `vaultAddress` routes the action to that vault or
+/// subaccount (see `acting_owner`); with signatures verified it must be the
+/// signer's own account (`vault_refusal`). The transfer actions (`usdClassTransfer`,
 /// `sendAsset`, `spotSend`, `usdSend`) and the account setup (`approveAgent`,
 /// `approveBuilderFee`, `userSetAbstraction`, `agentSetAbstraction`) are
 /// `user_actions.rs`; the user-signed ones must be signed by the account's own
@@ -51,7 +53,7 @@ use std::sync::Arc;
 /// (`ensure_books`), and every asset id of a builder dex resolves to that
 /// dex's coins.
 pub(crate) async fn exchange(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Response> {
-    let req = match parse(&body) {
+    let req = match parse(&body, state.verify_signatures) {
         Ok(req) => req,
         Err(response) => return Ok(*response),
     };
@@ -87,8 +89,8 @@ fn plain(status: StatusCode, text: &'static str) -> Response {
 /// body that is not JSON is a 400, one that is JSON but not an action (a
 /// missing field, a type the venue does not define) a 422. The venue's body
 /// carries `nonce` and `signature` always; only the keyless harness shape
-/// (`user` named) may leave them out.
-fn parse(body: &[u8]) -> std::result::Result<ExchangeBody, Box<Response>> {
+/// (`user` named, signatures unverified) may leave them out.
+fn parse(body: &[u8], verify: bool) -> std::result::Result<ExchangeBody, Box<Response>> {
     let req: ExchangeBody = serde_json::from_slice(body).map_err(|e| {
         Box::new(match e.classify() {
             serde_json::error::Category::Data => {
@@ -101,10 +103,11 @@ fn parse(body: &[u8]) -> std::result::Result<ExchangeBody, Box<Response>> {
         .ok()
         .and_then(|v| {
             v.get("action")
-                .map(|a| super::shape::conforms(a, req.user.is_none()))
+                .map(|a| super::shape::conforms(a, verify || req.user.is_none()))
         })
         .unwrap_or(true);
-    let unsigned = req.user.is_none() && (req.signature.is_none() || req.nonce.is_none());
+    let keyless = req.user.is_some() && !verify;
+    let unsigned = !keyless && (req.signature.is_none() || req.nonce.is_none());
     let unknown_tag = matches!(req.action, ExchangeAction::Unmodeled)
         && !serde_json::from_slice::<ActionTag>(body)
             .is_ok_and(|t| crate::wire::KNOWN_ACTION_TAGS.contains(&t.action.r#type.as_str()));
@@ -401,14 +404,18 @@ fn acting_user(
     now_ms: u64,
 ) -> std::result::Result<(Address, Address), Box<Response>> {
     let refuse = |reason: String| Box::new(err_envelope(reason));
+    // The keyless harness shape names its account; a verifying venue reads
+    // the account from the signature alone, `user` or not (the venue's
+    // request has no such field).
+    let keyless = req.user.filter(|_| !state.verify_signatures);
     // The venue checks, before it recovers the signer, that a user-signed
     // action's own `nonce`/`time` is the request's nonce, and its network.
-    if req.user.is_none() {
+    if keyless.is_none() {
         if let Some(reason) = crate::api::shape::pre_signature_refusal(body) {
             return Err(refuse(reason.to_string()));
         }
     }
-    let (signer, account) = match req.user {
+    let (signer, account) = match keyless {
         Some(user) => (user, user),
         None => signed_account(state, body).map_err(refuse)?,
     };
@@ -432,7 +439,23 @@ fn acting_user(
     } else {
         acting_owner(req, account)
     };
+    if state.verify_signatures && owner != account {
+        return Err(refuse(vault_refusal(signer, owner)));
+    }
     Ok((signer, owner))
+}
+
+/// The refusal of a `vaultAddress` the signer does not control. The venue
+/// lets a master (or its API wallet) act for its sub-accounts and the vaults
+/// it leads; the mirror models no sub-account or vault masters, so with
+/// signatures verified no `vaultAddress` but the signer's own account is
+/// authorised. The venue's own text for this refusal is not published
+/// (docs/INTEGRATION.md, divergences).
+fn vault_refusal(signer: Address, vault: Address) -> String {
+    format!(
+        "venue-sim: {signer:#x} cannot act for vaultAddress {vault:#x}: the mirror models no \
+         sub-account or vault master (docs/INTEGRATION.md)"
+    )
 }
 
 /// The venue's own reading of a body without `user`: the signer recovered
@@ -1139,7 +1162,14 @@ mod tests {
 
     /// A state serving one ETH book (bids 100, asks 101) over an in-memory
     /// sim with `OWNER` funded and `BUILDER` a simulated account.
+    /// The builder fixture in the keyless harness shape (signatures not
+    /// verified: its laws are not about signatures).
     fn builder_state() -> Arc<ApiState> {
+        builder_state_with(false)
+    }
+
+    /// The builder fixture, signatures verified or not.
+    fn builder_state_with(verify: bool) -> Arc<ApiState> {
         let feed = crate::feed::MarketFeed::memory(vec!["ETH".into()]);
         let now = crate::now_ms();
         feed.put_meta(crate::sim::meta_with("ETH", 10), now);
@@ -1184,7 +1214,8 @@ mod tests {
                 std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
             )
-            .unwrap(),
+            .unwrap()
+            .with_signatures(verify),
         )
     }
 
@@ -1264,6 +1295,58 @@ mod tests {
         let out = post_order(&state, "null").await;
         assert_eq!(out["status"], "ok", "the harness shape: {out}");
         assert_eq!(state.sim.user_fills(owner).unwrap().len(), 2);
+    }
+
+    /// A buy of 2 ETH at 105 signed by `key`, routed to `vault` when named
+    /// (the vault is part of the signed hash), the body naming `user` when
+    /// given (the venue's request has no such field; it is not signed).
+    fn signed_envelope(key: &k256::ecdsa::SigningKey, nonce: u64, vault: Option<Address>, user: Option<&str>) -> String {
+        let action = r#"{"type":"order","orders":[{"a":0,"b":true,"p":"105","s":"2","r":false,"t":{"limit":{"tif":"Ioc"}}}],"grouping":"na"}"#;
+        let digest = crate::api::signing::signing_digest(action, nonce, vault, None).unwrap();
+        let (signature, recovery) = key.sign_prehash_recoverable(digest.as_slice()).unwrap();
+        let bytes = signature.to_bytes();
+        let (r, s) = (alloy_primitives::hex::encode(&bytes[..32]), alloy_primitives::hex::encode(&bytes[32..]));
+        let v = 27 + recovery.to_byte();
+        let vault = vault.map_or("null".to_string(), |v| format!(r#""{v:#x}""#));
+        let user = user.map(|u| format!(r#","user":"{u}""#)).unwrap_or_default();
+        format!(
+            r#"{{"action":{action},"nonce":{nonce},"signature":{{"r":"0x{r}","s":"0x{s}","v":{v}}},"vaultAddress":{vault},"expiresAfter":null{user}}}"#
+        )
+    }
+
+    /// With signatures verified (the deployment's default) the signature
+    /// alone names the account, as on the venue: the keyless envelope with no
+    /// signature is the venue's 422; a body naming the owner as `user` but
+    /// signed by a stranger is the venue's "User or API Wallet … does not
+    /// exist." and fills nothing; a `vaultAddress` the signer does not
+    /// control is refused; the owner's API wallet's own signature fills on
+    /// the owner.
+    #[tokio::test]
+    async fn verified_signatures_alone_name_the_acting_account() {
+        let state = builder_state_with(true);
+        let owner: Address = OWNER.parse().unwrap();
+        let keyless = format!(
+            r#"{{"action":{{"type":"order","orders":[{{"a":0,"b":true,"p":"105","s":"2","t":{{"limit":{{"tif":"Ioc"}}}}}}],"grouping":"na"}},"user":"{OWNER}","nonce":1}}"#
+        );
+        let (status, _, _) = post_raw(&state, &keyless).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "no signature, no action");
+
+        let (stranger, stranger_address) = key(0x22);
+        let nonce = crate::now_ms();
+        let out = post(&state, signed_envelope(&stranger, nonce, None, Some(OWNER))).await;
+        assert_eq!(out["response"], format!("User or API Wallet {stranger_address:#x} does not exist."), "{out}");
+
+        let (agent, agent_address) = key(0x11);
+        state.sim.note_agent(owner, agent_address, "agent").unwrap();
+        let vault = Address::repeat_byte(0x5a);
+        let out = post(&state, signed_envelope(&agent, nonce + 1, Some(vault), None)).await;
+        assert_eq!(out["status"], "err", "{out}");
+        assert!(out["response"].as_str().unwrap().contains("cannot act for vaultAddress"), "{out}");
+        assert!(state.sim.user_fills(owner).unwrap().is_empty(), "nothing filled");
+
+        let out = post(&state, signed_envelope(&agent, nonce + 2, None, Some("0x00000000000000000000000000000000000000e1"))).await;
+        assert_eq!(out["status"], "ok", "the API wallet's signature acts for its owner, `user` aside: {out}");
+        assert_eq!(state.sim.user_fills(owner).unwrap().len(), 1);
     }
 
     /// A key no account registered, a body changed after it was signed (it
@@ -1635,7 +1718,8 @@ mod tests {
                 std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
             )
-            .unwrap(),
+            .unwrap()
+            .with_signatures(false),
         )
     }
 
@@ -2414,14 +2498,12 @@ mod tests {
                 std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
             )
-            .unwrap(),
+            .unwrap()
+            .with_signatures(false),
         );
         let who: Address = OWNER.parse().unwrap();
         fund(&state, who, Perp, Some("xyz"), "1000");
-        assert!(
-            state.feed.book("xyz:TSLA", crate::now_ms()).is_none(),
-            "no book yet"
-        );
+        assert!(state.feed.book("xyz:TSLA", crate::now_ms()).is_none(), "no book yet");
         let out = act(
             &state,
             &order_action_json(&order_json(TSLA, true, "305", "Ioc", None)),

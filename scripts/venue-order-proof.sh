@@ -182,6 +182,12 @@ echo "-- D. the /exchange door (the venue's own envelope)"
 # the whole perp market, so its hand-back releases all of it).
 spost /control/crash "{\"coin\":\"$COIN\"}" | json 'd["owned"]' | grep -q False \
   && ok "the scripted base handed back to the live plane" || bad "hand-back failed"
+# The /exchange door below sends the keyless harness envelope (`user`, no
+# real signature): a deployment that verifies signatures (`verify_signatures`,
+# on by default) answers it with the venue's 422, so D and G run only against
+# a keyless deployment; a signed client is the proof there.
+keyless() { sipost /exchange "{\"action\":{\"type\":\"noop\"},\"user\":\"$ORDER_ACCT\",\"nonce\":$(date +%s%3N)}" >/dev/null 2>&1; }
+if keyless; then
 # The venue's nonce rule: the 100 highest per signer, window
 # (T − 2 d, T + 1 d) — so a fixture nonce must be a fresh millisecond stamp.
 nonce=$(date +%s%3N)
@@ -217,6 +223,10 @@ os=$(sipost /info "{\"type\":\"orderStatus\",\"user\":\"$ORDER_ACCT\",\"oid\":$o
 x=$(sipost /exchange "{\"action\":{\"type\":\"cancel\",\"cancels\":[]},\"user\":\"$ORDER_ACCT\"}")
 s=$(echo "$x" | json 'd["status"]')
 [ "$s" = "err" ] && ok "an empty cancel batch answers the venue's err envelope" || bad "cancel: $x"
+
+else
+  echo "  - skipped: the venue verifies signatures (the keyless envelope is its 422)"
+fi
 
 echo "-- E. the live book (real depth, handed back)"
 spost /control/set_book "{\"coin\":\"$COIN\"}" > /dev/null
@@ -255,6 +265,7 @@ filled1=$(metric venue_sim_orders_filled_total)
 [ "$filled1" -gt "$filled0" ] && ok "the fill counter moved ($filled0 -> $filled1)" || bad "orders_filled=$filled1"
 
 echo "-- G. the noop action (the venue's no-data success)"
+if keyless; then
 x=$(sipost /exchange "{\"action\":{\"type\":\"noop\"},\"user\":\"$ORDER_ACCT\",\"nonce\":$(date +%s%3N),\"signature\":{\"r\":\"0x01\",\"s\":\"0x02\",\"v\":27}}")
 [ "$(echo "$x" | json 'd.get("status")')" = "ok" ] && [ "$(echo "$x" | json 'd["response"]["type"]')" = "default" ] \
   && ok "noop answers the venue's default envelope" || bad "noop: $x"
@@ -262,6 +273,10 @@ x=$(sipost /exchange "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":$idx,\"
 echo "$x" | json 'd.get("status")' | grep -q err \
   && echo "$x" | json 'd["response"]' | grep -q "does not exist" \
   && ok "an order without \`user\` refuses by name (the signature recovers no account)" || bad "user-less order: $x"
+
+else
+  echo "  - skipped: the venue verifies signatures"
+fi
 
 echo "-- H. the freshness gate (a stalled live plane refuses by name)"
 x=$(spost /control/stall '{"seconds":45}')

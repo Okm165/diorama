@@ -88,9 +88,12 @@ export VENUE_INFO_URL=http://<node-ip>:31090
 export VENUE_INFO_URL=https://venue.<tailnet>.ts.net
 ```
 
-Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`
-(the account is the margin agent's EVM address; a devnet envelope may carry
-`user` explicitly). Spot is served symmetrically: `spotMeta` /
+Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`:
+the account is the one the signature names (its own key, or an API wallet
+it approved), as on the venue. A deployment that sets
+`services.venue_sim.verify_signatures = false` also takes the keyless
+envelope below, `user` named and nothing verified; nothing a real client
+does may depend on it. Spot is served symmetrically: `spotMeta` /
 `spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
 `PURR/USDC`, and a spot order's asset id is `10000 + pair.index` (for example
 `PURR/USDC` = `10000`, `@142` = `10142`). Spot fills settle tokens in
@@ -117,12 +120,12 @@ curl -s -X POST localhost:18100/exchange -d '{
 }'
 ```
 
-- **The acting account is `user`** (or `vaultAddress`); the order book, fills,
-  fees and funding all land on that account.
-- **Signatures are accepted, never verified** on the devnet — the simulator has
-  no key material (the anvil-impersonation analogue). A signature field is
-  optional; `nonce` is milliseconds and is consumed per account, so a retry
-  needs a fresh nonce.
+- **The acting account is the signer's** (an API wallet acts for the account
+  that approved it); the order book, fills, fees and funding all land on that
+  account. The keyless envelope above (`user` named, no signature) is
+  accepted only where `verify_signatures = false`; with signatures verified
+  (the default) it is the venue's 422. `nonce` is milliseconds and is
+  consumed per signer, so a retry needs a fresh nonce.
 - **`clearinghouseState` is the perp view**; the USDC a unified book deposited
   is spot — read `spotClearinghouseState` for it.
 - **Every HIP-3 dex is orderable.** An order's `a` resolves in the venue's own

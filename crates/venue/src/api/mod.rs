@@ -62,6 +62,11 @@ pub struct ApiState {
     /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
     /// 503s and not one line saying which gate refused.
     pub(crate) last_ready: std::sync::Mutex<Option<bool>>,
+    /// Whether `/exchange` acts only for the account its signature names, as
+    /// the venue does: the keyless harness envelope (`user`) names no one,
+    /// and a `vaultAddress` must be one the signer controls. On unless the
+    /// deployment turns it off ([`ApiState::with_signatures`]).
+    pub(crate) verify_signatures: bool,
 }
 
 impl ApiState {
@@ -94,7 +99,19 @@ impl ApiState {
             candles: Arc::new(candles::CandleHub::default()),
             arbitrage: None,
             last_ready: std::sync::Mutex::new(None),
+            verify_signatures: true,
         })
+    }
+
+    /// Whether signatures are verified. Off is the keyless harness shape:
+    /// `/exchange` takes the acting account from the envelope's `user` and
+    /// checks no signature, as no real venue does (a deployment's
+    /// `verify_signatures = false`, and the tests of laws that are not about
+    /// signatures).
+    #[must_use]
+    pub fn with_signatures(mut self, verify: bool) -> Self {
+        self.verify_signatures = verify;
+        self
     }
 
     /// Attach the arbitrageur (the deployment's scenario table declares

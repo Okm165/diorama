@@ -197,6 +197,10 @@ feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6"
 [services.venue_sim]
 # The deployment's state root: the sim pod's own PVC mount path.
 state_dir = "/state"
+# `/exchange` acts for the account an action's signature names, as the venue
+# does: the keyless envelope (`user`) is no authority and a `vaultAddress` must
+# be the signer's. Off only for a keyless harness; nothing may rely on it.
+verify_signatures = true
 # The market list the sim quotes and prices accounts from: the core perps plus
 # every HIP-3 builder-dex market the deployment needs. A `dex:coin` name makes
 # the poller fetch that dex's own meta (`metaAndAssetCtxs` with a `dex`

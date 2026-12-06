@@ -22,7 +22,8 @@ bridge does, never by a consumer's rules.
 
 | Surface | Real | Here |
 |---|---|---|
-| Hyperliquid signatures | verified | accepted, never verified; `user` may be named in the envelope |
+| Hyperliquid signatures | verified: the L1 action's phantom agent, a user-signed action's own struct; the signer is the account or its API wallet (refused: `User or API Wallet 0x… does not exist.`, <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/signing>) | the same, recovered and refused in the venue's words, while `verify_signatures` is on (the default); off, a keyless harness may name `user` in the envelope and nothing is verified |
+| Hyperliquid `vaultAddress` | a sub-account or vault the signer's master controls | no sub-account or vault masters are modelled: with signatures verified, a `vaultAddress` other than the signer's own account is refused by name (the venue's own text is not published) |
 | CoreWriter orders and vault transfers | delayed a few seconds; sends at once | applied in log order, at once |
 | Hyperliquid fills | one per crossed level, at that level's price | one fill at the average price |
 | Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |

@@ -142,7 +142,8 @@ fn build_planes(
         )?
         .with_ws_pool(ws_pool.clone())
         .with_arbitrageur(build_arbitrageur(sim_section, &feed)?)
-        .with_venue(lighter),
+        .with_venue(lighter)
+        .with_signatures(sim_section.verify_signatures),
     );
     Ok(Planes {
         feed,

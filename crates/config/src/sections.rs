@@ -276,6 +276,13 @@ pub struct VenueSimSection {
     /// control API (a simulator run without a devnet chain's pools).
     #[serde(default)]
     pub scenario_file: Option<PathBuf>,
+    /// Whether `/exchange` acts only for the account an action's signature
+    /// names, as Hyperliquid does: the keyless envelope (`user`) is not an
+    /// authority and a `vaultAddress` must be the signer's. On unless a
+    /// deployment turns it off for a keyless harness: off, the mirror accepts
+    /// what the venue refuses.
+    #[serde(default = "on")]
+    pub verify_signatures: bool,
     /// A Lighter venue on the same market core, in the same process
     /// (`diorama-lighter`). Absent = Hyperliquid alone.
     #[serde(default)]
