@@ -16,9 +16,9 @@ use crate::id::AccountId;
 use crate::market::Market;
 use crate::mode::MarginMode;
 use crate::rules::{
-    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
-    Ladder, Level, MarginSchedule, MaxValue, OrderRules, Rates, Rules, Rung, Sequence, Share,
-    TransferRule, VaultGuard,
+    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Rates,
+    Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
 use rust_decimal::Decimal;
 
@@ -82,6 +82,7 @@ fn rules() -> Rules {
             max_value: None,
         },
         pre_liquidation: false,
+        funding: FundingRule::hourly(FundingSource::Published),
     }
 }
 

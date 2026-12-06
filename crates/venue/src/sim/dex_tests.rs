@@ -205,7 +205,7 @@ fn funding_defers_per_dex_and_pays_into_the_dex_ledger() {
         .insert("flx:TSLA".into(), long("200", "20", 10));
 
     // `flx:TSLA` has no context yet: only the default dex accrues.
-    let moved = super::funding::accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    let moved = super::funding::accrue_funding(&mut account, &feed, 7_200_000, super::funding::HOUR_MS).unwrap();
     assert_eq!(moved, 1);
     assert_eq!(account.funded_at_ms(""), 7_200_000);
     assert_eq!(
@@ -219,7 +219,7 @@ fn funding_defers_per_dex_and_pays_into_the_dex_ledger() {
     // Once priced, the builder dex accrues into its own ledger.
     let default_after = account.perp_balance("");
     feed.put_ctx("flx:TSLA".into(), crate::wire::funding_ctx("200", "200"), 1);
-    let moved = super::funding::accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    let moved = super::funding::accrue_funding(&mut account, &feed, 7_200_000, super::funding::HOUR_MS).unwrap();
     assert_eq!(moved, 1);
     assert_eq!(account.funded_at_ms("flx"), 7_200_000);
     assert_eq!(account.perp_balance(""), default_after, "no double payment");

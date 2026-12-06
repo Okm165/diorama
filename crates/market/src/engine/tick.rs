@@ -486,7 +486,9 @@ impl Sim {
         let mut payments = 0u64;
         self.with_state(|state| {
             for account in state.accounts.values_mut() {
-                payments += funding::accrue_funding(account, feed, clock)? as u64;
+                payments +=
+                    funding::accrue_funding(account, feed, clock, self.rules.funding.interval_ms())?
+                        as u64;
             }
             Ok(())
         })?;

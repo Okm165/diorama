@@ -477,7 +477,7 @@ impl Sim {
         let address: AccountId = address.into();
         let clock = self.clock(self.now())?;
         self.with_account(address, |account| {
-            funding::accrue_funding(account, feed, clock)?;
+            funding::accrue_funding(account, feed, clock, self.rules.funding.interval_ms())?;
             let out = f(account);
             account.settle(feed)?;
             out

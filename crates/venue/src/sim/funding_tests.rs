@@ -38,7 +38,7 @@ fn funding_accrues_hourly_on_oracle() {
     let feed = feed_with_funding(&[("BTC", "100", "101")]);
     let mut account = funding_account();
     // One hour at rate 0.0000125 (the published hourly rate) on oracle 101.
-    let moved = accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    let moved = accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap();
     assert_eq!(moved, 1);
     let expected = -Decimal::ONE * Decimal::from(101) * Decimal::new(125, 7);
     assert_eq!(account.perp_balance(""), expected);
@@ -60,7 +60,7 @@ fn a_boundary_is_charged_the_rate_published_before_it() {
     let mut next = crate::wire::funding_ctx("100", "101");
     next.funding = Decimal::new(9, 4);
     feed.put_ctx("BTC".into(), next, 7_200_001);
-    let moved = accrue_funding(&mut account, &feed, 7_200_001).unwrap();
+    let moved = accrue_funding(&mut account, &feed, 7_200_001, HOUR_MS).unwrap();
     assert_eq!(moved, 1);
     let charged = -Decimal::ONE * Decimal::from(101) * Decimal::new(125, 7);
     assert_eq!(
@@ -80,10 +80,10 @@ fn funding_waits_for_every_coin_to_be_priced() {
     let feed = feed_with_funding(&[("BTC", "100", "100")]);
     let mut account = funding_account();
     account.positions.insert("ETH".into(), long_btc());
-    assert_eq!(accrue_funding(&mut account, &feed, 7_200_000).unwrap(), 0);
+    assert_eq!(accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap(), 0);
     assert_eq!(account.funded_at_ms(""), 3_600_000, "the stamp stays put");
     feed.put_ctx("ETH".into(), crate::wire::funding_ctx("100", "100"), 1);
-    assert_eq!(accrue_funding(&mut account, &feed, 7_200_000).unwrap(), 2);
+    assert_eq!(accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap(), 2);
     assert_eq!(account.funded_at_ms(""), 7_200_000);
 }
 
@@ -105,7 +105,7 @@ fn a_boundary_is_charged_the_rate_in_force_at_it_not_the_one_it_replaced() {
     higher.funding = Decimal::new(375, 7);
     feed.put_ctx("BTC".into(), higher, 5_400_000);
     feed.put_ctx("BTC".into(), crate::wire::funding_ctx("100", "101"), 7_199_999);
-    let moved = accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    let moved = accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap();
     assert_eq!(moved, 1);
     assert_eq!(
         account.perp_balance(""),
@@ -122,10 +122,10 @@ fn funding_pays_only_on_the_hour() {
     let feed = feed_with_funding(&[("BTC", "100", "101")]);
     let mut account = funding_account();
     // 59 minutes past the baseline: inside the interval, nothing moves.
-    assert_eq!(accrue_funding(&mut account, &feed, 7_140_000).unwrap(), 0);
+    assert_eq!(accrue_funding(&mut account, &feed, 7_140_000, HOUR_MS).unwrap(), 0);
     assert_eq!(account.perp_balance(""), Decimal::ZERO);
     // The next boundary pays the whole hour, not the elapsed fraction.
-    let moved = accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    let moved = accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap();
     assert_eq!(moved, 1);
     assert_eq!(
         account.perp_balance(""),
@@ -142,10 +142,10 @@ fn funding_payments_are_recorded_per_boundary() {
     let feed = feed_with_funding(&[("BTC", "100", "101")]);
     let mut account = funding_account();
     // Inside the hour: nothing recorded.
-    accrue_funding(&mut account, &feed, 7_140_000).unwrap();
+    accrue_funding(&mut account, &feed, 7_140_000, HOUR_MS).unwrap();
     assert!(account.fundings.is_empty());
     // The boundary at 2 h pays once.
-    accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap();
     let hourly = -Decimal::ONE * Decimal::from(101) * Decimal::new(125, 7);
     assert_eq!(account.fundings.len(), 1);
     let first = &account.fundings[0];
@@ -156,7 +156,7 @@ fn funding_payments_are_recorded_per_boundary() {
     assert_eq!(first.funding_rate, Decimal::new(125, 7));
     assert_eq!(first.n_samples, None);
     // A jump over three more boundaries records each one.
-    accrue_funding(&mut account, &feed, 18_000_000 + 1).unwrap();
+    accrue_funding(&mut account, &feed, 18_000_000 + 1, HOUR_MS).unwrap();
     let times: Vec<u64> = account.fundings.iter().map(|f| f.time).collect();
     assert_eq!(times, [7_200_000, 10_800_000, 14_400_000, 18_000_000]);
     let recorded: Decimal = account.fundings.iter().map(|f| f.usdc).sum();
@@ -172,6 +172,6 @@ fn a_deferred_accrual_records_nothing() {
     let feed = feed_with_funding(&[("BTC", "100", "100")]);
     let mut account = funding_account();
     account.positions.insert("ETH".into(), long_btc());
-    accrue_funding(&mut account, &feed, 7_200_000).unwrap();
+    accrue_funding(&mut account, &feed, 7_200_000, HOUR_MS).unwrap();
     assert!(account.fundings.is_empty());
 }

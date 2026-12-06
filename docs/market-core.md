@@ -21,7 +21,7 @@ silent.
 
 | Concept | Owner | Is |
 |---|---|---|
-| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
+| `Rules` = `MarginSchedule`, `TransferRule`, `Ladder`, `FeeSchedule`, `OrderRules`, `FundingRule`, `pre_liquidation` | `market::rules` | a venue's rules as data: closed enums, one instance per venue |
 | `Share`, `LegFigures` | `market::rules` | a fraction compared by cross-multiplication; a leg's equity, maintenance and close-out requirement |
 | `Instrument`, `Registry`, `Fractions`, `Isolation` | `market::instrument` | one market as the engine margins and trades it (scales, leverage table or fractions, fee rates, price decimals); one collateral scope's listing |
 | `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the liquidation price of a leg, the zero price of a close |
@@ -59,6 +59,17 @@ an `oracle_band`, and a `max_value` by the instrument's max leverage
 (`MaxValue { tiers, limit_multiple }`); each `None` checks nothing. A venue
 that judges an order at its API, before the transaction queues, does so in
 its adapter and names none here (Lighter: below).
+
+`FundingRule` is how funding is paid: the `interval_ms` between whole
+payments and the `source` of the rate. `source: Published` is HL's (the
+venue publishes the hourly rate; the engine reads it from the plane);
+`source: Premium { samples_per_interval }` is Lighter's (its source samples
+the minute, averages the hour and writes the rate into the plane). The
+engine's one [`crate::engine::funding`] lane charges a whole payment per
+interval boundary crossed either way. `Rules.pre_liquidation` names
+Lighter's `21111`: an account between its initial and maintenance
+requirements may only trade so that no position grows and its account-value
+to-maintenance ratio does not fall.
 
 The `Ladder` is walked only below maintenance. Each rung names a level
 (`Maintenance(share)`, `CloseOut`, `Zero`), an action and what an idle
@@ -127,7 +138,7 @@ the primary's asset-wide hold, as before.
 | 4 | The price plane and the `Market` trait | `18be915`, `f09a4fc` |
 | 5 | A core error and a neutral account view | `cbff5f3`, `72eb494` |
 | 6 | The engine moved into the core | `14ca799`, `6fe0a5f`, `159f415` |
-| 7 | The rest of HL's values as data: the $10 minimum, the 80 % oracle band and the max order value by leverage (`OrderRules`); 1,000 open orders, the funding interval, the activation fee and Core→EVM gas not done | in part (`OrderRules`) |
+| 7 | The rest of HL's values as data: the $10 minimum, the 80 % oracle band, the max order value by leverage (`OrderRules`) and the funding interval (`FundingRule`); 1,000 open orders, the activation fee and Core→EVM gas not done | in part (`OrderRules`, `FundingRule`) |
 | 8 | Lighter | `e55769c` (fractions, close-out), `e0086fa` (its ladder), `098caaa` (fees, premium funding), `0ce0da9` (price authority), `8af84e0` (the venue), `1d0ae93` (the LLP) |
 
 ## Lighter
@@ -332,6 +343,6 @@ harness forwards it to the host on 31092.
 - `dex:COIN` is still Hyperliquid's spelling of a collateral scope; Lighter
   has one scope, the default.
 - Move 7: the rest of Hyperliquid's values are still code (1,000 open
-  orders, the funding interval, the activation fee, Core→EVM gas, the
-  significant-figure rule where a market lists no price decimals). Lighter
-  lists its price decimals, so the last never reaches its orders.
+  orders, the activation fee, Core→EVM gas, the significant-figure rule
+  where a market lists no price decimals). Lighter lists its price decimals,
+  so the last never reaches its orders.

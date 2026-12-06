@@ -24,9 +24,9 @@
 //!   matching makes none of the engine lane's order checks.
 use diorama_market::id::AccountId;
 use diorama_market::rules::{
-    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
-    Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung, Sequence, Share, TransferRule,
-    VaultGuard,
+    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung,
+    Sequence, Share, TransferRule, VaultGuard,
 };
 use rust_decimal::Decimal;
 
@@ -73,6 +73,11 @@ pub fn rules(llp: AccountId) -> Rules {
         // Lighter's pre-liquidation (`21111`): an account between its initial
         // and maintenance requirements may only trade safely.
         pre_liquidation: true,
+        // Once a minute the source samples the premium; at the hour the 60
+        // samples' average sets the rate (docs, Funding).
+        funding: FundingRule::hourly(FundingSource::Premium {
+            samples_per_interval: 60,
+        }),
     }
 }
 
@@ -124,5 +129,25 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Lighter's data: hourly funding from 60 premium samples, pre-liquidation
+    /// on, and the ADL closing at the underwater position's zero price (where
+    /// Hyperliquid uses the previous mark).
+    #[test]
+    fn lighter_names_the_premium_funding_pre_liquidation_and_zero_price_adl() {
+        let rules = rules(AccountId::Index(1));
+        assert_eq!(rules.funding.interval_ms, 3_600_000);
+        assert_eq!(
+            rules.funding.source,
+            FundingSource::Premium {
+                samples_per_interval: 60
+            }
+        );
+        assert!(rules.pre_liquidation);
+        assert_eq!(
+            rules.ladder.rungs[1].action,
+            Action::Adl(AdlPrice::ZeroPrice)
+        );
     }
 }

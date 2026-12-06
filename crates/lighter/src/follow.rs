@@ -11,10 +11,16 @@
 //! index — so a scenario's held price and moved book are what funding sees —
 //! and the published rate is the hour's running average through the
 //! market's rule ([`diorama_market::premium`]). The docs sample "at a random
-//! time" within each minute; this source samples at the minute's first pass.
-//! They do not give the impact notional: it is the deployment's
-//! (`impact_notional_usd`). Before the first sample the rate is that of a
-//! zero premium, the interest component the docs call the default.
+//! time" within each minute and average the hour's 60 samples; this source
+//! samples at the minute's **first** pass instead: over an hour that is the
+//! same 60 samples, each minute weighted equally. The first-pass
+//! approximation stays because the source polls coarsely (its interval is
+//! seconds) and the venue's own sampling is uniform within the minute, so a
+//! sub-minute time-weighted average would be a finer grid than the venue
+//! publishes and would depend on the poll's phase. They do not give the
+//! impact notional: it is the deployment's (`impact_notional_usd`). Before
+//! the first sample the rate is that of a zero premium, the interest
+//! component the docs call the default.
 use crate::error::{Error, Result};
 use crate::listing::{Listed, Listing};
 use crate::market::LighterMarket;

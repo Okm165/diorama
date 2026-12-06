@@ -29,6 +29,53 @@ pub struct Rules {
     /// Hyperliquid has no such mode and names `false`; the engine's check is
     /// [`crate::engine::preliq`].
     pub pre_liquidation: bool,
+    /// How funding is paid: the interval, and where the rate comes from.
+    pub funding: FundingRule,
+}
+
+/// How a venue funds positions: the interval a whole payment is made on, and
+/// where the rate is read from. The engine's [`crate::engine::funding`] lane
+/// is one: it charges one whole payment per interval boundary crossed, priced
+/// from the plane's rate. Only the adapter's source differs — Hyperliquid's
+/// publishes the rate, Lighter's derives it from the book's premium (its
+/// source samples the minute, averages the hour and writes the rate into the
+/// plane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FundingRule {
+    /// The interval between payments (ms).
+    pub interval_ms: u64,
+    /// Where the rate at a boundary comes from.
+    pub source: FundingSource,
+}
+
+/// Where a venue's funding rate comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FundingSource {
+    /// The venue publishes the rate (Hyperliquid's hourly rate).
+    Published,
+    /// The rate is derived from the book's premium over the index, averaged
+    /// over the interval (Lighter's: `samples_per_interval` samples).
+    Premium { samples_per_interval: u32 },
+}
+
+impl FundingRule {
+    /// One hour in milliseconds: the documented cadence of both venues.
+    pub const HOUR_MS: u64 = 3_600_000;
+
+    /// An hourly rule with the named rate source.
+    #[must_use]
+    pub fn hourly(source: FundingSource) -> Self {
+        Self {
+            interval_ms: Self::HOUR_MS,
+            source,
+        }
+    }
+
+    /// The interval between payments (ms).
+    #[must_use]
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_ms
+    }
 }
 
 /// What the order lane refuses before an order trades, as the venue refuses

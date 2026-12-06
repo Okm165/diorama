@@ -3,9 +3,9 @@
 //! documented or measured value; the engine reads them from [`rules`] and
 //! names none.
 use diorama_market::rules::{
-    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule, Idle,
-    Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial, Rates, Rules, Rung, Sequence,
-    Share, TransferRule, VaultGuard,
+    Action, AdlPrice, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
+    FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial,
+    Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
@@ -41,6 +41,9 @@ pub(crate) fn rules() -> Rules {
         // Hyperliquid has no pre-liquidation mode (an order that cannot carry
         // its margin is simply refused); Lighter's rule is not modeled here.
         pre_liquidation: false,
+        // The venue publishes the hourly rate (docs: "funding is paid every
+        // hour"); the engine reads it from the plane.
+        funding: FundingRule::hourly(FundingSource::Published),
     }
 }
 
@@ -124,5 +127,24 @@ fn fees() -> FeeSchedule {
             growth: Decimal::new(1, 1),
         },
         builder_cap: 100,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hyperliquid publishes its hourly rate (the engine reads it from the
+    /// plane) and ADLs at the previous mark; it has no pre-liquidation mode.
+    #[test]
+    fn hyperliquid_names_published_funding_and_the_previous_mark_adl() {
+        let rules = rules();
+        assert_eq!(rules.funding.interval_ms, 3_600_000);
+        assert_eq!(rules.funding.source, FundingSource::Published);
+        assert!(!rules.pre_liquidation);
+        assert_eq!(
+            rules.ladder.rungs[1].action,
+            Action::Adl(AdlPrice::PreviousMark)
+        );
     }
 }
