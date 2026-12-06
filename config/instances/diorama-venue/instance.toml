@@ -24,8 +24,6 @@ evm_chain_id = 900000999
 # The EVM read pool (random healthy start, fail over, cool a failed endpoint
 # down). The market plane's REST and WS pools ride the same policy.
 source_urls = "@evm"
-api_urls = "@hyperliquid_info"
-ws_urls = "@hyperliquid_ws"
 # An explicit fork base, when the deployment pins one, lives in the
 # specialization's `[chains.venue]` as `fork_pin`.
 
@@ -54,6 +52,12 @@ chunk_size = 500
 [services.venue_sim]
 engine_admin_url = "@engine_admin"
 anvil_url = "@anvil"
+# Hyperliquid's upstream: the `/info` pool and the websocket, by their
+# endpoint groups (the host's specialization lists the URLs: ZAN first).
+[services.venue_sim.source]
+rest = "@hyperliquid_info"
+ws = "@hyperliquid_ws"
+
 # The scenario table (config/scenario.toml), mounted by the venue overlay's
 # `venue-scenario` ConfigMap: every chain's pools, the venue market each is
 # held to, and the arbitrageur's account and stock per chain. With it the

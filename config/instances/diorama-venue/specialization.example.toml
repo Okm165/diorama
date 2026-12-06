@@ -201,6 +201,12 @@ state_dir = "/state"
 # does: the keyless envelope (`user`) is no authority and a `vaultAddress` must
 # be the signer's. Off only for a keyless harness; nothing may rely on it.
 verify_signatures = true
+
+# Hyperliquid's upstream, the shape every venue's upstream has
+# ([services.venue_sim.lighter.source] below is the same): `rest` and `ws`
+# from the instance (`@hyperliquid_info`, `@hyperliquid_ws`), the cadence and
+# timeout from the defaults, the markets here.
+[services.venue_sim.source]
 # The market list the sim quotes and prices accounts from: the core perps plus
 # every HIP-3 builder-dex market the deployment needs. A `dex:coin` name makes
 # the poller fetch that dex's own meta (`metaAndAssetCtxs` with a `dex`
@@ -230,9 +236,6 @@ markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "L
 # margin, so an empty LLP would refuse every takeover. Its port is ClusterIP
 # only: the harness forwards it to the host (`FORWARD_VENUE_SIM`).
 [services.venue_sim.lighter]
-source_url = "https://mainnet.zklighter.elliot.ai"
-markets = ["ETH", "BTC"]
-poll_interval_ms = 2000
 book_depth = 50
 impact_notional_usd = 10000
 api = { addr = "0.0.0.0", port = 8092 }
@@ -249,6 +252,14 @@ llp_collateral_usd = 10000000
 # Off only for a keyless harness, and nothing may rely on it being off.
 verify_signatures = true
 chain_id = 304
+
+# Lighter's upstream, the same shape as Hyperliquid's ([services.venue_sim.source]):
+# its public REST API, polled (no websocket), and the perps followed.
+[services.venue_sim.lighter.source]
+rest = ["https://mainnet.zklighter.elliot.ai"]
+poll_interval_ms = 2000
+timeout_secs = 10
+markets = ["ETH", "BTC"]
 
 # The served book is two-sided for every followed market: a side the source did
 # not send (the live sim's ETH asks only) is seeded around that market's own

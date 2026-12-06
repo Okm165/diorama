@@ -49,7 +49,7 @@ pub use sections::{
     JournalSection,
     OracleWord,
     LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
-    BookSeedSection, ChainWiring, LighterSection, ScenarioWiring, Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
+    BookSeedSection, ChainWiring, LighterSection, ScenarioWiring, Services, VenueSource, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
 };
 
 use std::path::Path;
@@ -333,7 +333,9 @@ mod tests {
         .unwrap();
         let lighter: crate::LighterSection =
             template["services"]["venue_sim"]["lighter"].clone().try_into().unwrap();
-        assert_eq!(lighter.markets, ["ETH", "BTC"]);
+        assert_eq!(lighter.source.markets, ["ETH", "BTC"]);
+        assert_eq!(lighter.source.rest.primary(), "https://mainnet.zklighter.elliot.ai");
+        assert!(lighter.source.ws.is_none(), "Lighter's follow polls");
         assert_eq!(lighter.api.port, 8092);
         assert_eq!(lighter.llp_account_index, 281_474_976_710_654);
         assert_eq!(
@@ -481,8 +483,6 @@ profile = "venue"
 kind = "hyperliquid"
 evm_chain_id = 900000999
 source_url = "http://hl-rpc:8545"
-api_url = "https://api.hyperliquid.xyz"
-ws_url = "wss://api.hyperliquid.xyz/ws"
 
 [services.engine]
 state_dir = "/state"
@@ -552,7 +552,7 @@ port = 8080
         );
 
         let venue_src = format!(
-            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\n[services.venue_sim.source]\nrest = \"https://api.hyperliquid.xyz\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
             minimal_venue_instance()
         );
         let (venue, _) = load_str(&venue_src, &[]).unwrap();
@@ -614,7 +614,7 @@ port = 8080
     #[test]
     fn client_env_extends_the_generated_block() {
         let venue = format!(
-            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\n[services.venue_sim.source]\nrest = \"https://api.hyperliquid.xyz\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
             minimal_venue_instance()
         );
         let feeds = r#"[{"venue":"hyperliquid","accounts":[]}]"#;
@@ -833,7 +833,7 @@ port = 8096
     #[test]
     fn check_flags_zero_simulator_bounds() {
         let src = format!(
-            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\n[services.venue_sim.source]\nrest = \"https://api.hyperliquid.xyz\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
             minimal_venue_instance()
         );
         let (mut inst, _) = load_str(&src, &[]).unwrap();
@@ -1019,7 +1019,7 @@ port = 8096
 
         // A mainnet instance carrying venue sections:
         let src = format!(
-            "{}\n[chains.venue]\nkind = \"hyperliquid\"\nevm_chain_id = 900000999\nsource_url = \"http://hl-rpc:8545\"\napi_url = \"https://api.hyperliquid.xyz\"\nws_url = \"wss://api.hyperliquid.xyz/ws\"\n",
+            "{}\n[chains.venue]\nkind = \"hyperliquid\"\nevm_chain_id = 900000999\nsource_url = \"http://hl-rpc:8545\"\n",
             minimal_instance()
         );
         let (inst, _) = load_str(&src, &wiring()).unwrap();
@@ -1031,7 +1031,7 @@ port = 8096
 
         // A mainnet instance carrying the simulator's section:
         let src = format!(
-            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nmarkets = [\"BTC\"]\nterminal_orders = 1024\nbridge_poll_interval_ms = 1000\nsystem_gas_stipend_wei = \"1000000000000000000\"\npoll_interval_ms = 5000\ntick_interval_ms = 1000\nheartbeat_interval_secs = 60\nrest_timeout_secs = 10\nrpc_timeout_secs = 30\nadmin_timeout_secs = 45\n[services.venue_sim.info]\naddr = \"0.0.0.0\"\nport = 8090\n[services.venue_sim.control]\naddr = \"0.0.0.0\"\nport = 8091\n",
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nterminal_orders = 1024\nbridge_poll_interval_ms = 1000\nsystem_gas_stipend_wei = \"1000000000000000000\"\ntick_interval_ms = 1000\nheartbeat_interval_secs = 60\nrpc_timeout_secs = 30\nadmin_timeout_secs = 45\n[services.venue_sim.source]\nrest = \"https://api.hyperliquid.xyz\"\nmarkets = [\"BTC\"]\npoll_interval_ms = 5000\ntimeout_secs = 10\n[services.venue_sim.info]\naddr = \"0.0.0.0\"\nport = 8090\n[services.venue_sim.control]\naddr = \"0.0.0.0\"\nport = 8091\n",
             minimal_instance()
         );
         let (inst, _) = load_str(&src, &wiring()).unwrap();
@@ -1042,17 +1042,64 @@ port = 8096
         );
     }
 
+    /// The Ethereum fork's upstream is an instance row: a reth node on
+    /// another host, named by its IP, is the source the engine follows and
+    /// anvil T forks from (through the fork-source forwarder), with nothing
+    /// in code naming it.
+    #[test]
+    fn the_ethereum_upstream_is_a_row_that_can_name_a_host_by_ip() {
+        let src = minimal_instance().replace("http://reth:8545", "http://10.4.4.100:30645");
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        inst.check().unwrap();
+        assert_eq!(l1(&inst).source_urls.primary(), "http://10.4.4.100:30645");
+    }
+
+    /// Every venue's upstream is one shape, checked by one rule: the same
+    /// section under Hyperliquid (`[services.venue_sim.source]`) and Lighter
+    /// (`[services.venue_sim.lighter.source]`, the template's), each refused
+    /// by name for a zero cadence, a zero timeout or no market.
+    #[test]
+    fn every_venues_source_is_one_shape_checked_one_way() {
+        let template: toml::Value = toml::from_str(include_str!(
+            "../../../config/instances/diorama-venue/specialization.example.toml"
+        ))
+        .unwrap();
+        let lighter: crate::VenueSource =
+            template["services"]["venue_sim"]["lighter"]["source"].clone().try_into().unwrap();
+        let base = format!(
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\n[services.venue_sim.info]\nport = 8090\n[services.venue_sim.control]\nport = 8091\n",
+            minimal_venue_instance()
+        );
+        let hyperliquid = |source: &str| format!("{base}[services.venue_sim.source]\n{source}");
+        let (inst, _) = load_str(&hyperliquid("rest = \"https://api.hyperliquid.xyz\"\nmarkets = [\"ETH\"]\n"), &[]).unwrap();
+        inst.check().unwrap();
+        let hl = inst.services.venue_sim.as_ref().unwrap().source.clone();
+        assert_eq!(
+            (hl.poll_interval_ms, hl.timeout_secs, lighter.poll_interval_ms, lighter.timeout_secs),
+            (8000, 10, 2000, 10),
+            "the same fields, each venue's values"
+        );
+        let broken = "rest = \"https://api.hyperliquid.xyz\"\nmarkets = []\npoll_interval_ms = 0\ntimeout_secs = 0\n";
+        let (inst, _) = load_str(&hyperliquid(broken), &[]).unwrap();
+        let err = inst.check().unwrap_err().to_string();
+        for field in ["markets must name at least one market", "poll_interval_ms must be > 0", "timeout_secs must be > 0"] {
+            assert!(err.contains(&format!("services.venue_sim.source.{field}")), "{err}");
+        }
+    }
+
     #[test]
     fn the_simulator_sections_load_and_take() {
         let src = format!(
-            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nmarkets = [\"BTC\", \"ETH\"]\npoll_interval_ms = 5000\n[services.venue_sim.info]\nport = 8090\n[services.venue_sim.control]\nport = 8091\n",
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\n[services.venue_sim.source]\nrest = \"https://api.hyperliquid.xyz\"\nws = \"wss://api.hyperliquid.xyz/ws\"\nmarkets = [\"BTC\", \"ETH\"]\npoll_interval_ms = 5000\n[services.venue_sim.info]\nport = 8090\n[services.venue_sim.control]\nport = 8091\n",
             minimal_venue_instance()
         );
         let (mut inst, _) = load_str(&src, &[]).unwrap();
         inst.check().unwrap();
-        let (chain, sim) = inst.take_venue_sim().unwrap();
-        assert_eq!(chain.api_urls.primary(), "https://api.hyperliquid.xyz");
-        assert_eq!(sim.markets, vec!["BTC", "ETH"]);
+        let (_chain, sim) = inst.take_venue_sim().unwrap();
+        assert_eq!(sim.source.rest.primary(), "https://api.hyperliquid.xyz");
+        assert_eq!(sim.source.ws.as_ref().map(crate::WsEndpoints::primary), Some("wss://api.hyperliquid.xyz/ws"));
+        assert_eq!(sim.source.markets, vec!["BTC", "ETH"]);
+        assert_eq!((sim.source.poll_interval_ms, sim.source.timeout_secs), (5000, 10), "the timeout's default");
         assert_eq!(sim.info.port, 8090);
         assert_eq!(sim.control.port, 8091);
         assert_eq!(sim.tick_interval_ms, 1000);
@@ -1063,7 +1110,6 @@ port = 8096
             U256::from(1_000_000_000_000_000_000u64)
         );
         assert_eq!(sim.heartbeat_interval_secs, 60);
-        assert_eq!(sim.rest_timeout_secs, 10);
         assert_eq!(sim.rpc_timeout_secs, 30);
         assert_eq!(sim.admin_timeout_secs, 45);
         assert!(sim.engine_admin_url.is_none());

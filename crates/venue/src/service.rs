@@ -19,7 +19,7 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     boot::init_logging();
     let config = boot::service_config_or_exit(&args);
     let mut cfg = load_wiring(&config)?;
-    let (chain, sim_section) = cfg.take_venue_sim()?;
+    let (_chain, sim_section) = cfg.take_venue_sim()?;
     let lighter = spawn_lighter(&sim_section)?;
     let Planes {
         feed,
@@ -29,13 +29,13 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
         ws_pool,
         bridge_metrics,
         state,
-    } = build_planes(&cfg, &chain, &sim_section, lighter)?;
+    } = build_planes(&cfg, &sim_section, lighter)?;
 
     spawn_market_plane(&feed, api_client, ws_pool, &sim_section);
     spawn_plane_heartbeat(
         &feed,
         &sim,
-        chain.api_urls.primary(),
+        sim_section.source.rest.primary(),
         &bridge_metrics,
         Duration::from_secs(sim_section.heartbeat_interval_secs),
     );
@@ -51,8 +51,8 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     tracing::info!(
         info = %format!("{}:{}", sim_section.info.addr, sim_section.info.port),
         control = %format!("{}:{}", sim_section.control.addr, sim_section.control.port),
-        markets = sim_section.markets.len(),
-        api = %chain.api_urls,
+        markets = sim_section.source.markets.len(),
+        api = %sim_section.source.rest,
         "venue simulator listening"
     );
 
@@ -89,7 +89,6 @@ fn spawn_lighter(
         state_dir: &sim_section.state_dir,
         terminal_orders: sim_section.terminal_orders,
         tick: Duration::from_millis(sim_section.tick_interval_ms),
-        rest_timeout: Duration::from_secs(sim_section.rest_timeout_secs),
         rpc_timeout: Duration::from_secs(sim_section.rpc_timeout_secs),
     };
     let running = diorama_lighter::service::spawn(section, &shared).map_err(|e| crate::Error::MarketFault {
@@ -103,7 +102,6 @@ fn spawn_lighter(
 /// authority.
 fn build_planes(
     cfg: &diorama_config::Instance,
-    chain: &diorama_config::ChainVenue,
     sim_section: &diorama_config::VenueSimSection,
     lighter: Option<Arc<dyn diorama_market::authority::PriceHolder>>,
 ) -> crate::Result<Planes> {
@@ -111,9 +109,9 @@ fn build_planes(
     let feed = Arc::new(
         crate::feed::MarketFeed::load(
             sim_section.state_dir.join("feed.json"),
-            sim_section.markets.clone(),
+            sim_section.source.markets.clone(),
         )?
-        .with_spot_markets(sim_section.spot_markets.clone()),
+        .with_spot_markets(sim_section.source.spot_markets.clone()),
     );
     let engine = crate::sim::load(
         sim_section.state_dir.join("sim.json"),
@@ -122,14 +120,14 @@ fn build_planes(
     )?;
     let (sim, cursor) = (Arc::new(engine.sim), engine.cursor);
     let api_client = crate::feed::rest::RestClient::with_specs(
-        cfg.endpoint_specs(chain.api_urls.as_slice()),
+        cfg.endpoint_specs(sim_section.source.rest.as_slice()),
         policy,
-        Duration::from_secs(sim_section.rest_timeout_secs),
+        Duration::from_secs(sim_section.source.timeout_secs),
     )?;
     // The order door's on-demand book read fills a coin's gap before it fills.
     feed.attach_rest(api_client.clone());
     let ws_pool = diorama_anvil::EndpointPool::from_specs(
-        cfg.endpoint_specs(chain.ws_urls.as_slice()),
+        cfg.endpoint_specs(hyperliquid_ws(sim_section)?.as_slice()),
         diorama_anvil::Scheme::Ws,
         policy,
     )?;
@@ -157,6 +155,13 @@ fn build_planes(
         ws_pool,
         bridge_metrics,
         state,
+    })
+}
+
+/// Hyperliquid's websocket: its follow subscribes, so its source names one.
+fn hyperliquid_ws(sim_section: &diorama_config::VenueSimSection) -> crate::Result<&diorama_config::WsEndpoints> {
+    sim_section.source.ws.as_ref().ok_or(crate::Error::NotConfigured {
+        what: "services.venue_sim.source.ws (Hyperliquid's follow subscribes to the venue's websocket)",
     })
 }
 
@@ -229,13 +234,13 @@ fn load_wiring(config: &std::path::Path) -> crate::Result<diorama_config::Instan
         // pod's wiring too. Omitting them let an unresolved `${HL_INFO_API_URL}`
         // reach the consumer as a literal.
         let mut values: Vec<&str> = chain.source_urls.iter().collect();
-        values.extend(chain.api_urls.iter());
-        values.extend(chain.ws_urls.iter());
+        values.extend(sim.source.rest.iter());
+        values.extend(sim.source.ws.iter().flat_map(diorama_config::WsEndpoints::iter));
         values.push(&state_dir);
         values.push(sim.engine_admin_url.as_deref().unwrap_or_default());
         values.push(sim.anvil_url.as_deref().unwrap_or_default());
         if let Some(lighter) = &sim.lighter {
-            values.push(&lighter.source_url);
+            values.extend(lighter.source.rest.iter());
             values.push(lighter.ethereum_url.as_deref().unwrap_or_default());
         }
         diorama_config::require_resolved_logged("venue simulator wiring", &values, &unresolved)?;
@@ -253,7 +258,7 @@ fn spawn_market_plane(
     let poller = crate::feed::rest::Poller::new(
         feed.clone(),
         api_client,
-        Duration::from_millis(sim_section.poll_interval_ms),
+        Duration::from_millis(sim_section.source.poll_interval_ms),
     );
     let ws = crate::feed::ws::WsClient::new(feed.clone(), ws_pool);
     tokio::spawn(poller.run());

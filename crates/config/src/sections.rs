@@ -4,7 +4,7 @@
 //! `config/defaults.toml` (shared) or the instance file (deployment-specific).
 //! Fields carry no serde defaults: a key missing from both layers is a load
 //! error naming it.
-use crate::endpoints::Endpoints;
+use crate::endpoints::{Endpoints, WsEndpoints};
 use alloy_primitives::{Address, Bytes, U256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -224,30 +224,16 @@ pub struct VenueSimSection {
     /// has no native balance (the real chain's system txs pay no gas; the
     /// fork's do). A deployment fact, in wei.
     pub system_gas_stipend_wei: U256,
-    /// The markets whose books are cached and whose contexts are tracked; the
-    /// account plane prices every position from these (a position in an
-    /// untracked coin is a config error at the read that needs it). Empty is
-    /// the generic mirror; a project specialization supplies its set.
-    #[serde(default)]
-    pub markets: Vec<String>,
-    /// The mirrored **spot** pairs (`PURR/USDC`, `@1`, ...): the pairs whose
-    /// books are kept warm and whose marks gate readiness, as `markets` is for
-    /// perps. It is not the list of what can be traded or what `spotMeta`
-    /// serves: every pair the venue lists is both (its book is read on demand,
-    /// its orders use asset id `10000 + pair.index`). Empty = no spot book is
-    /// kept warm.
-    #[serde(default)]
-    pub spot_markets: Vec<String>,
-    /// REST cache cadence (WS pushes are the primary freshness source; the
-    /// budget meter gates this poller).
-    pub poll_interval_ms: u64,
+    /// Hyperliquid's upstream, `[services.venue_sim.source]`: its `/info`
+    /// pool and websocket (ZAN first on the mirror), the REST cadence (WS
+    /// pushes are the primary freshness source; the budget meter gates the
+    /// poller), the timeout of the `/info` lane (snapshots and the
+    /// untouched-account passthrough), and the markets followed.
+    pub source: VenueSource,
     /// The account plane's self-advance tick (funding, liquidations, persist).
     pub tick_interval_ms: u64,
     /// The market-plane heartbeat log cadence.
     pub heartbeat_interval_secs: u64,
-    /// HTTP timeout for the venue's `/info` lane (REST snapshots and the
-    /// untouched-account passthrough).
-    pub rest_timeout_secs: u64,
     /// HTTP timeout for the simulator's own RPC reads (the Core<->EVM bridge).
     pub rpc_timeout_secs: u64,
     /// HTTP timeout for the engine's admin call (`/admin/epoch`).
@@ -296,13 +282,12 @@ pub struct VenueSimSection {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LighterSection {
-    /// Lighter's public REST base the venue follows
-    /// (`https://mainnet.zklighter.elliot.ai`).
-    pub source_url: String,
-    /// The followed perp markets, by symbol: the only ones traded here.
-    pub markets: Vec<String>,
-    /// One pass of `orderBookDetails` and the followed books per interval.
-    pub poll_interval_ms: u64,
+    /// Lighter's upstream, `[services.venue_sim.lighter.source]`: its public
+    /// REST base (`https://mainnet.zklighter.elliot.ai`; the follow polls,
+    /// so no websocket), one pass of `orderBookDetails` and the followed
+    /// books per `poll_interval_ms`, and the perp markets followed (the only
+    /// ones traded here).
+    pub source: VenueSource,
     /// Resting orders asked per book side (`orderBookOrders` `limit`, at
     /// most 250).
     pub book_depth: u32,
@@ -354,6 +339,37 @@ fn on() -> bool {
 /// Lighter mainnet's chain id.
 fn lighter_mainnet() -> u32 {
     304
+}
+
+/// One simulated venue's upstream, the same shape for every venue
+/// (`[services.venue_sim.source]` for Hyperliquid,
+/// `[services.venue_sim.lighter.source]` for Lighter): adding a venue is one
+/// more of these. A provider whose key rides in its URL (ZAN's) keeps the
+/// URL in the host's `specialization.toml`; neither upstream takes an
+/// authorization header.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VenueSource {
+    /// The REST base(s), in failover order: URLs, or `@<group>` naming an
+    /// `[endpoints.<group>]` row.
+    pub rest: Endpoints,
+    /// The websocket stream(s), when the venue's follow subscribes (absent:
+    /// it polls).
+    #[serde(default)]
+    pub ws: Option<WsEndpoints>,
+    /// The REST poll's cadence.
+    pub poll_interval_ms: u64,
+    /// The REST reads' timeout.
+    pub timeout_secs: u64,
+    /// The perp markets followed (their books cached, their contexts
+    /// tracked; the account plane prices positions from these).
+    #[serde(default)]
+    pub markets: Vec<String>,
+    /// The spot pairs followed (`PURR/USDC`, `@1`, ...: books kept warm,
+    /// marks gating readiness). Not the list of what can be traded: every
+    /// pair the venue lists is, its book read on demand.
+    #[serde(default)]
+    pub spot_markets: Vec<String>,
 }
 
 /// `[services.venue_sim.scenario]`: the scenario table (`config/scenario.toml`,

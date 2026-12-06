@@ -20,7 +20,6 @@ pub struct Shared<'a> {
     pub state_dir: &'a Path,
     pub terminal_orders: usize,
     pub tick: Duration,
-    pub rest_timeout: Duration,
     pub rpc_timeout: Duration,
 }
 
@@ -35,7 +34,7 @@ pub struct Running {
 pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
     let market = Arc::new(LighterMarket::load(
         shared.state_dir.join("lighter-feed.json"),
-        section.markets.clone(),
+        section.source.markets.clone(),
     )?);
     let settings = Settings {
         llp: section.llp_account_index,
@@ -51,7 +50,7 @@ pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
         tracing::info!(llp = section.llp_account_index, %seeded, "lighter: the LLP seeded with its collateral");
     }
     let policy = FollowPolicy {
-        poll: Duration::from_millis(section.poll_interval_ms),
+        poll: Duration::from_millis(section.source.poll_interval_ms),
         depth: section.book_depth,
         impact_notional: Decimal::from(section.impact_notional_usd),
         seed: diorama_market::book::BookSeed {
@@ -60,9 +59,9 @@ pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
             levels: section.book_seed.levels,
             size_usd: Decimal::from(section.book_seed.size_usd),
         },
-        timeout: shared.rest_timeout,
+        timeout: Duration::from_secs(section.source.timeout_secs),
     };
-    tokio::spawn(Follow::new(market.clone(), &section.source_url, policy)?.run());
+    tokio::spawn(Follow::new(market.clone(), section.source.rest.primary(), policy)?.run());
     spawn_tick(venue.clone(), shared.tick);
     spawn_gateway(section, &venue, shared.rpc_timeout)?;
     let addr = format!("{}:{}", section.api.addr, section.api.port);
@@ -73,9 +72,9 @@ pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
         }
     });
     tracing::info!(
-        markets = %section.markets.join(" "),
+        markets = %section.source.markets.join(" "),
         api = %format!("{}:{}", section.api.addr, section.api.port),
-        source = %section.source_url,
+        source = %section.source.rest,
         gateway = section.ethereum_url.is_some(),
         "lighter venue running"
     );

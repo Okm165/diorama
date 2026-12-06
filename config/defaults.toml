@@ -156,7 +156,6 @@ port = 8080
 # 2026-11-21: budget_skips_total 11768 and pinned at cap). 8 s keeps the full
 # pass under the cap (≈990/min) with headroom for passthrough reads.
 [services.venue_sim]
-poll_interval_ms = 8000
 # The account plane's self-advance tick (funding, liquidations, persist).
 tick_interval_ms = 1000
 # The `orderStatus` terminal-history bound (a deployment memory policy).
@@ -168,11 +167,17 @@ bridge_poll_interval_ms = 1000
 system_gas_stipend_wei = "1000000000000000000"
 # The market-plane heartbeat log cadence.
 heartbeat_interval_secs = 60
-# HTTP timeouts: the venue `/info` lane, the simulator's RPC reads, and the
-# engine's admin call.
-rest_timeout_secs = 10
+# HTTP timeouts: the simulator's RPC reads and the engine's admin call.
 rpc_timeout_secs = 30
 admin_timeout_secs = 45
+
+# Hyperliquid's upstream (every venue's upstream is this one shape:
+# `rest`, `ws`, `poll_interval_ms`, `timeout_secs`, `markets`,
+# `spot_markets`). The cadence and timeout default here; the instance names
+# the endpoints and the specialization the markets.
+[services.venue_sim.source]
+poll_interval_ms = 8000
+timeout_secs = 10
 
 [services.venue_sim.info]
 addr = "0.0.0.0"

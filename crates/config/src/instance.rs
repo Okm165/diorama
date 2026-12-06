@@ -139,14 +139,6 @@ pub struct ChainVenue {
     /// re-pins against.
     #[serde(alias = "source_url")]
     pub source_urls: Endpoints,
-    /// The info REST API pool the simulator's market plane reads. A single
-    /// `api_url` is the one-endpoint form.
-    #[serde(alias = "api_url")]
-    pub api_urls: Endpoints,
-    /// The websocket pool the simulator's market plane subscribes to. A
-    /// single `ws_url` is the one-endpoint form.
-    #[serde(alias = "ws_url")]
-    pub ws_urls: WsEndpoints,
     /// The explicit fork base. `None` resolves a fresh pin at start-up; a
     /// configured pin preserves the deployment epoch across restarts and is
     /// the single home of the re-pin decision (the anvil init containers read
@@ -435,12 +427,6 @@ impl Instance {
             if let Err(error) = venue.source_urls.expand(groups) {
                 issues.push(format!("chains.venue.source_urls: {error}"));
             }
-            if let Err(error) = venue.api_urls.expand(groups) {
-                issues.push(format!("chains.venue.api_urls: {error}"));
-            }
-            if let Err(error) = venue.ws_urls.expand(groups) {
-                issues.push(format!("chains.venue.ws_urls: {error}"));
-            }
         }
     }
 
@@ -471,6 +457,7 @@ impl Instance {
             );
         }
         if let Some(sim) = &mut self.services.venue_sim {
+            expand_sources(sim, groups, issues);
             expand_optional_http(
                 "services.venue_sim.engine_admin_url",
                 &mut sim.engine_admin_url,
@@ -605,8 +592,7 @@ impl Instance {
             }
             check_evm_chain_id("chains.venue", venue.evm_chain_id, CHAIN_ID_HYPER_EVM, issues);
             check_http_urls("chains.venue.source_urls", &venue.source_urls, issues);
-            check_http_urls("chains.venue.api_urls", &venue.api_urls, issues);
-            check_ws_urls("chains.venue.ws_urls", &venue.ws_urls, issues);
+
         }
     }
 
@@ -1407,6 +1393,49 @@ fn check_http_urls(key: &str, values: &Endpoints, issues: &mut Vec<String>) {
     }
 }
 
+/// Every venue's upstream, its endpoint references resolved.
+fn expand_sources(sim: &mut VenueSimSection, groups: &BTreeMap<String, EndpointGroup>, issues: &mut Vec<String>) {
+    expand_source("services.venue_sim.source", &mut sim.source, groups, issues);
+    if let Some(lighter) = &mut sim.lighter {
+        expand_source("services.venue_sim.lighter.source", &mut lighter.source, groups, issues);
+    }
+}
+
+/// A venue's upstream: its endpoint references resolved.
+fn expand_source(
+    key: &str,
+    source: &mut crate::sections::VenueSource,
+    groups: &BTreeMap<String, EndpointGroup>,
+    issues: &mut Vec<String>,
+) {
+    if let Err(error) = source.rest.expand(groups) {
+        issues.push(format!("{key}.rest: {error}"));
+    }
+    if let Some(ws) = &mut source.ws {
+        if let Err(error) = ws.expand(groups) {
+            issues.push(format!("{key}.ws: {error}"));
+        }
+    }
+}
+
+/// A venue's upstream, checked the same way for every venue: its URLs, a
+/// cadence and a timeout that are not zero, at least one market followed.
+fn check_source(key: &str, source: &crate::sections::VenueSource, issues: &mut Vec<String>) {
+    if source.markets.is_empty() {
+        issues.push(format!("{key}.markets must name at least one market"));
+    }
+    check_http_urls(&format!("{key}.rest"), &source.rest, issues);
+    if let Some(ws) = &source.ws {
+        check_ws_urls(&format!("{key}.ws"), ws, issues);
+    }
+    if source.poll_interval_ms == 0 {
+        issues.push(format!("{key}.poll_interval_ms must be > 0"));
+    }
+    if source.timeout_secs == 0 {
+        issues.push(format!("{key}.timeout_secs must be > 0"));
+    }
+}
+
 fn check_ws_urls(key: &str, values: &WsEndpoints, issues: &mut Vec<String>) {
     for (index, value) in values.iter().enumerate() {
         check_url(
@@ -1598,9 +1627,6 @@ fn check_feed_bridge(fb: &FeedBridgeSection, issues: &mut Vec<String>) {
 /// and the optional chain URLs.
 fn check_venue_sim(sim: &VenueSimSection, issues: &mut Vec<String>) {
     require_path(&sim.state_dir, "services.venue_sim.state_dir", issues);
-    if sim.markets.is_empty() {
-        issues.push("services.venue_sim.markets must name at least one market".into());
-    }
     if sim.terminal_orders == 0 {
         issues.push("services.venue_sim.terminal_orders must be > 0".into());
     }
@@ -1610,17 +1636,11 @@ fn check_venue_sim(sim: &VenueSimSection, issues: &mut Vec<String>) {
     if sim.system_gas_stipend_wei.is_zero() {
         issues.push("services.venue_sim.system_gas_stipend_wei must be > 0".into());
     }
-    if sim.poll_interval_ms == 0 {
-        issues.push("services.venue_sim.poll_interval_ms must be > 0".into());
-    }
     if sim.tick_interval_ms == 0 {
         issues.push("services.venue_sim.tick_interval_ms must be > 0".into());
     }
     if sim.heartbeat_interval_secs == 0 {
         issues.push("services.venue_sim.heartbeat_interval_secs must be > 0".into());
-    }
-    if sim.rest_timeout_secs == 0 {
-        issues.push("services.venue_sim.rest_timeout_secs must be > 0".into());
     }
     if sim.rpc_timeout_secs == 0 {
         issues.push("services.venue_sim.rpc_timeout_secs must be > 0".into());
@@ -1633,6 +1653,10 @@ fn check_venue_sim(sim: &VenueSimSection, issues: &mut Vec<String>) {
     }
     if let Some(url) = &sim.anvil_url {
         check_http_url("services.venue_sim.anvil_url", url, issues);
+    }
+    check_source("services.venue_sim.source", &sim.source, issues);
+    if let Some(lighter) = &sim.lighter {
+        check_source("services.venue_sim.lighter.source", &lighter.source, issues);
     }
     for (id, chain) in sim.scenario.iter().flat_map(|s| &s.chains) {
         check_http_url(&format!("services.venue_sim.scenario.chains.{id}.rpc_url"), &chain.rpc_url, issues);

@@ -48,8 +48,6 @@ http = ["http://127.0.0.1:8545"]
 kind = "hyperliquid"
 evm_chain_id = 900000999
 source_urls = ["http://$UPSTREAM_REST"]
-api_urls = ["http://$UPSTREAM_REST"]
-ws_urls = ["ws://$UPSTREAM_WS"]
 
 [services.engine]
 state_dir = "$DIR/state"
@@ -60,6 +58,10 @@ status_log_interval_ms = 60000
 
 [services.venue_sim]
 state_dir = "$DIR/state"
+
+[services.venue_sim.source]
+rest = ["http://$UPSTREAM_REST"]
+ws = ["ws://$UPSTREAM_WS"]
 markets = ["ETH"]
 poll_interval_ms = 500
 

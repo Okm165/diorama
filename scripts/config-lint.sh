@@ -227,7 +227,7 @@ mainnet_instance=config/instances/diorama-mainnet/instance.toml
 venue_instance=config/instances/diorama-venue/instance.toml
 if [ -f "$mainnet_instance" ] && [ -f "$venue_instance" ]; then
     mainnet_only_sections="chains.l1 services.engine.source_sync services.engine.beacon"
-    venue_only_sections="chains.venue services.venue_sim services.venue_sim.scenario services.venue_sim.scenario.chains.1"
+    venue_only_sections="chains.venue services.venue_sim services.venue_sim.source services.venue_sim.scenario services.venue_sim.scenario.chains.1"
     mainnet_only_keys=""
     venue_only_keys="services.engine:boot_timeout_secs services.engine.loops:poll_interval_ms"
     a=$(toml_keys "$mainnet_instance")
