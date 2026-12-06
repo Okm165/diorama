@@ -116,12 +116,12 @@ impl Gateway {
     /// credited).
     async fn deposits(&self) -> Result<()> {
         let head = self.rpc.block_number().await?;
-        let Some(last) = self.venue.read_state(|s| s.gateway_block) else {
-            return self.venue.with_state(|s| {
-                s.gateway_block = Some(head);
-                Ok(())
-            });
-        };
+        let last = self.venue.cursor.get();
+        if last == 0 {
+            self.venue.cursor.set(head);
+            self.venue.sim.mark_dirty()?;
+            return Ok(());
+        }
         if head <= last {
             return Ok(());
         }
@@ -131,10 +131,9 @@ impl Gateway {
         for log in &logs {
             self.credit(log, tick)?;
         }
-        self.venue.with_state(|s| {
-            s.gateway_block = Some(head);
-            Ok(())
-        })
+        self.venue.cursor.set(head);
+        self.venue.sim.mark_dirty()?;
+        Ok(())
     }
 
     /// Credit one deposit log.

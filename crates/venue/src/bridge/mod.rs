@@ -48,6 +48,7 @@ use diorama_anvil::Rpc;
 use metrics::BridgeMetrics;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
+use diorama_devnet::venue_store::ChainCursor;
 use std::sync::Arc;
 use std::time::Duration;
 use system::{TokenInfo, Transfer};
@@ -92,8 +93,9 @@ impl DexRoute {
     }
 }
 
-/// The bridge's own cursor and the persisted state it needs. The cursor lives
-/// in the sim's state file (one state root per service).
+/// The bridge and its cursor. The cursor is the bridge's; the venue's engine
+/// file saves it in the engine's own write (`diorama_devnet::venue_store`),
+/// so a block's effects and its cursor land together.
 pub struct Bridge {
     target_rpc: Rpc,
     sim: Arc<Sim>,
@@ -105,10 +107,10 @@ pub struct Bridge {
     /// The last head whose timestamp was observed (one header read per new
     /// block; the sim's served `time` follows the venue chain's clock).
     observed_head: std::sync::atomic::AtomicU64,
-    /// The last scanned V block (0 = not anchored yet); persisted in the
-    /// sim's state so a restart does not lose the boundary activity mined
+    /// The last scanned V block (0 = not anchored yet); saved with the
+    /// engine so a restart does not lose the boundary activity mined
     /// meanwhile.
-    cursor: std::sync::atomic::AtomicU64,
+    cursor: Arc<ChainCursor>,
     /// The precompile answers last written into V's mocks (the diff base of
     /// [`Self::mirror_precompiles`]); empty = write everything.
     mirrored: std::sync::Mutex<std::collections::HashMap<(Address, U256), precompiles::Answer>>,
@@ -121,27 +123,23 @@ pub struct Bridge {
 impl Bridge {
     pub fn new(
         target_rpc: Rpc,
-        sim: Arc<Sim>,
+        (sim, cursor): (Arc<Sim>, Arc<ChainCursor>),
         feed: Arc<MarketFeed>,
         metrics: Arc<BridgeMetrics>,
         policy: BridgePolicy,
-    ) -> Result<Self> {
-        // A poisoned sim state must not read as "not anchored": that would
-        // re-anchor at the head and skip the boundary activity mined while
-        // the service was down.
-        let cursor = sim.bridge_cursor()?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             target_rpc,
             sim,
             feed,
             poll: policy.poll,
             system_gas_stipend: policy.system_gas_stipend,
             observed_head: std::sync::atomic::AtomicU64::new(0),
-            cursor: std::sync::atomic::AtomicU64::new(cursor),
+            cursor,
             mirrored: std::sync::Mutex::default(),
             trace_fault_spoken: std::sync::atomic::AtomicBool::new(false),
             metrics,
-        })
+        }
     }
 
     /// Run forever: one scan pass per configured interval.
@@ -191,27 +189,27 @@ impl Bridge {
             .await?
             .map(|fork| fork.block)
             .unwrap_or(0);
-        let mut from = self.cursor.load(Ordering::Relaxed);
+        let mut from = self.cursor.get();
         if from == 0 || from < pin || from > head {
             // First pass, a re-pin, or a chain reset under us: anchor at the
             // devnet's own range (never scan the source's blocks).
             let anchor = head.max(pin);
             from = anchor;
-            self.cursor.store(anchor, Ordering::Relaxed);
-            self.sim.set_bridge_cursor(anchor)?;
+            self.cursor.set(anchor);
+            self.sim.touch();
             tracing::info!(block = anchor, pin, head, "venue bridge anchored");
         }
         for n in (from + 1)..=head {
             self.scan_block(n).await?;
-            self.cursor.store(n, Ordering::Relaxed);
-            self.sim.set_bridge_cursor(n)?;
+            self.cursor.set(n);
+            self.sim.touch();
             // One atomic write per block: the cursor and the block's effects
             // land together, so a crash mid-block re-scans instead of
             // half-applying (a duplicate credit is a silent balance lie).
             self.sim.save_if_dirty()?;
         }
         self.metrics
-            .set_lag_blocks(head.saturating_sub(self.cursor.load(Ordering::Relaxed)));
+            .set_lag_blocks(head.saturating_sub(self.cursor.get()));
         // The L1 read precompiles follow the sim (trades move them too, not
         // only the chain's blocks); a failure here never stalls the scan.
         if let Err(e) = self.mirror_precompiles(head).await {

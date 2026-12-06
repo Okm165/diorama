@@ -17,14 +17,14 @@ use crate::listing::USDC_DECIMALS;
 use crate::market::LighterMarket;
 use crate::state::{AccountRow, LighterState, Withdrawal};
 use alloy_primitives::Address;
-use diorama_market::engine::{Saver, Sim, SimState};
+use diorama_devnet::venue_store::{open_engine, ChainCursor, Engine};
+use diorama_market::engine::Sim;
 use diorama_market::id::AccountId;
 use rust_decimal::Decimal;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const STATE: &str = "lighter venue state";
-const ENGINE: &str = "lighter engine state";
 
 /// The venue's deployment figures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,42 +79,45 @@ impl Signatures {
 pub struct Venue {
     pub market: Arc<LighterMarket>,
     pub sim: Sim,
+    /// The Ethereum gateway's scan cursor, saved with the engine.
+    pub cursor: Arc<ChainCursor>,
     state: Mutex<LighterState>,
     store: Option<PathBuf>,
     pub settings: Settings,
 }
 
 impl Venue {
-    /// The venue resuming `dir`'s files (`lighter.json`, `lighter-sim.json`).
+    /// The venue resuming `dir`'s files: `lighter.json` (its own state) and
+    /// `lighter-sim.json` (the engine with the gateway's cursor,
+    /// `diorama_devnet::venue_store`).
     pub fn load(dir: &Path, market: Arc<LighterMarket>, settings: Settings) -> Result<Self> {
         let path = dir.join("lighter.json");
-        let state = diorama_devnet::store::load::<LighterState>(&path, STATE)?.unwrap_or_default();
-        let engine_path = dir.join("lighter-sim.json");
-        let engine = diorama_devnet::store::load::<SimState>(&engine_path, ENGINE)?.unwrap_or_default();
-        let saver: Saver = Box::new(move |snapshot: &SimState| {
-            diorama_devnet::store::save(&engine_path, snapshot, ENGINE).map_err(|e| diorama_market::Error::Venue {
-                reason: e.to_string(),
-            })
-        });
+        let mut state = diorama_devnet::store::load::<LighterState>(&path, STATE)?.unwrap_or_default();
         let rules = crate::rules::rules(AccountId::Index(settings.llp));
-        Ok(Self {
-            market,
-            sim: Sim::new(engine, Some(saver), (settings.terminal_orders, rules), crate::now_ms),
-            state: Mutex::new(state),
-            store: Some(path),
-            settings,
-        })
+        let engine = open_engine(Some(dir.join("lighter-sim.json")), (settings.terminal_orders, rules), crate::now_ms, |_| {})?;
+        // A state written while the cursor lived in `lighter.json`: the
+        // engine's file takes it, saved before `lighter.json` forgets it.
+        if let (0, Some(block)) = (engine.cursor.get(), state.gateway_block.take()) {
+            engine.cursor.set(block);
+            engine.sim.mark_dirty()?;
+        }
+        Ok(Self::with_engine(market, engine, (state, Some(path)), settings))
     }
 
     /// A venue that persists nothing.
-    #[must_use]
-    pub fn memory(market: Arc<LighterMarket>, settings: Settings) -> Self {
+    pub fn memory(market: Arc<LighterMarket>, settings: Settings) -> Result<Self> {
         let rules = crate::rules::rules(AccountId::Index(settings.llp));
+        let engine = open_engine(None, (settings.terminal_orders, rules), crate::now_ms, |_| {})?;
+        Ok(Self::with_engine(market, engine, (LighterState::default(), None), settings))
+    }
+
+    fn with_engine(market: Arc<LighterMarket>, engine: Engine, (state, store): (LighterState, Option<PathBuf>), settings: Settings) -> Self {
         Self {
             market,
-            sim: Sim::new(SimState::default(), None, (settings.terminal_orders, rules), crate::now_ms),
-            state: Mutex::new(LighterState::default()),
-            store: None,
+            sim: engine.sim,
+            cursor: engine.cursor,
+            state: Mutex::new(state),
+            store,
             settings,
         }
     }
@@ -233,7 +236,7 @@ pub(crate) mod tests {
         let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
         market.put_listing(crate::listing::tests::listing());
         quote(&market, "100");
-        Venue::memory(market, settings(signatures))
+        Venue::memory(market, settings(signatures)).unwrap()
     }
 
     /// The tests' deployment figures, signatures as `signatures`.
@@ -265,6 +268,24 @@ pub(crate) mod tests {
             spread: None,
         };
         market.plane().put_book(book, now);
+    }
+
+    /// A `lighter.json` written while it held the gateway's cursor hands it
+    /// to the engine's file once: the cursor resumes from the engine, and
+    /// `lighter.json` no longer carries it.
+    #[test]
+    fn the_gateway_cursor_moves_into_the_engine_file() {
+        let dir = std::env::temp_dir().join(format!("diorama-lighter-cursor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lighter.json"), r#"{"gateway_block": 777}"#).unwrap();
+        let market = || Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
+        let venue = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
+        assert_eq!(venue.cursor.get(), 777);
+        venue.with_state(|_| Ok(())).unwrap();
+        assert!(!std::fs::read_to_string(dir.join("lighter.json")).unwrap().contains("gateway_block"));
+        let resumed = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
+        assert_eq!(resumed.cursor.get(), 777, "from the engine's file");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The LLP is seeded once: a restart over its existing account adds

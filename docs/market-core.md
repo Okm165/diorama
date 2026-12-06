@@ -361,9 +361,11 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 `gateway_poll_interval_ms`, `llp_account_index`, `llp_collateral_usd`, and the
 `book_seed` table (`best_bps`, `step_bps`, `levels`, `size_usd`). The
 venue's files live in the simulator's `state_dir`: `lighter.json` (accounts,
-nonces, transactions, orders, withdrawals, the gateway's cursor),
-`lighter-sim.json` (the engine) and `lighter-feed.json` (the owned prices
-and the journal). The venue-sim Service exposes it as `lighter` (8092, ClusterIP); the
+nonces, transactions, orders, withdrawals, the credited deposit logs),
+`lighter-sim.json` (the engine, with the gateway's cursor saved in the
+same write) and `lighter-feed.json` (the owned prices and the journal),
+the last two in the shape every venue shares
+(`diorama_devnet::venue_store`). The venue-sim Service exposes it as `lighter` (8092, ClusterIP); the
 harness forwards it to the host on 31092.
 
 ## What resisted

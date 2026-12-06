@@ -38,6 +38,7 @@ pub mod source;
 pub mod spine;
 pub mod state;
 pub mod store;
+pub mod venue_store;
 
 pub use error::{Error, Result};
 pub use shared::Shared;

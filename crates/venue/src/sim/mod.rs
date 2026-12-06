@@ -13,7 +13,7 @@
 //! or otherwise registered) is simulated, and persists to `sim.json` so a
 //! restart does not lose a scenario.
 pub(crate) use diorama_market::engine::{
-    account, order, stamp_funding_baseline, validate, Saver, Sim, SimState, TokenRef, ARTIFACT,
+    account, order, stamp_funding_baseline, validate, Sim, SimState, TokenRef,
 };
 #[cfg(test)]
 pub(crate) use diorama_market::engine::{funding, ledger, AdvanceOutcome, Flushed, ScopeKey};
@@ -48,37 +48,26 @@ pub(crate) use hl::{
 pub(crate) use metrics::RenderMetrics;
 pub(crate) use transfer::Transfers;
 
-use diorama_devnet::store;
-use diorama_market::Error;
+use diorama_devnet::venue_store;
 use std::path::PathBuf;
 
-/// Load Hyperliquid's engine from its state file (absent = first boot,
-/// empty): `terminal_orders` is the deployment's `orderStatus` history
-/// bound, `rules` the venue's. The engine saves back to the same file.
+/// Load Hyperliquid's engine and its bridge's cursor from the venue's engine
+/// file (absent = first boot, empty; `diorama_devnet::venue_store`):
+/// `terminal_orders` is the deployment's `orderStatus` history bound, `rules`
+/// the venue's. The engine saves back to the same file, the cursor with it.
 pub(crate) fn load(
     path: PathBuf,
     terminal_orders: usize,
     rules: rules::Rules,
-) -> crate::error::Result<Sim> {
-    let mut state = store::load::<SimState>(&path, ARTIFACT)?.unwrap_or_default();
-    // A loaded account's scenario provenance is its persisted fixture.
-    for account in state.accounts.values_mut() {
-        account.scripted = seed::fixture_of(account.control.clone())
-            .is_some_and(|fixture| fixture.changes_account_state());
-    }
-    let saver: Saver = Box::new(move |snapshot: &SimState| {
-        // The engine speaks the market core's faults; a store write fault
-        // keeps its text (and its HTTP class) as the core's venue fault.
-        store::save(&path, snapshot, ARTIFACT).map_err(|e| Error::Venue {
-            reason: crate::error::Error::from(e).to_string(),
-        })
-    });
-    Ok(Sim::new(
-        state,
-        Some(saver),
-        (terminal_orders, rules),
-        crate::now_ms,
-    ))
+) -> crate::error::Result<venue_store::Engine> {
+    let engine = venue_store::open_engine(Some(path), (terminal_orders, rules), crate::now_ms, |state| {
+        // A loaded account's scenario provenance is its persisted fixture.
+        for account in state.accounts.values_mut() {
+            account.scripted = seed::fixture_of(account.control.clone())
+                .is_some_and(|fixture| fixture.changes_account_state());
+        }
+    })?;
+    Ok(engine)
 }
 
 /// An in-memory engine under Hyperliquid's rules (tests only: no production
@@ -991,7 +980,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sim.json");
         let a = Address::repeat_byte(0xaa);
-        let sim = crate::sim::load(path.clone(), 1024, crate::hyperliquid::rules()).unwrap();
+        let sim = crate::sim::load(path.clone(), 1024, crate::hyperliquid::rules()).unwrap().sim;
         sim.credit_spot(
             a,
             TokenRef {
@@ -1002,7 +991,7 @@ mod tests {
         )
         .unwrap();
         sim.save().unwrap();
-        let reloaded = crate::sim::load(path, 1024, crate::hyperliquid::rules()).unwrap();
+        let reloaded = crate::sim::load(path, 1024, crate::hyperliquid::rules()).unwrap().sim;
         let total = reloaded
             .account(a)
             .unwrap()

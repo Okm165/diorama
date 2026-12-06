@@ -102,7 +102,7 @@ fn lighter() -> Arc<Venue> {
         // The keyless shape: this law is about the two venues' rules.
         signatures: diorama_lighter::venue::Signatures::unverified(),
     };
-    let venue = Arc::new(Venue::memory(market, settings));
+    let venue = Arc::new(Venue::memory(market, settings).unwrap());
     venue
         .deposit("log:0", (LIGHTER_INDEX, TRADER), 1_000_000_000)
         .expect("the deposit lands");

@@ -90,11 +90,11 @@ adapter and one in the engine.
 | account existence | the engine's `SimState.activated` / `activation_owed` | `LighterState.accounts` (index → L1 owner, created_at) | two registries of "this account exists"; the engine's is HL's activation rule |
 | replay rule (nonces) | the engine's `SimState.nonces`: the 100 highest per signer (`sim/hl.rs::use_nonce`) | `LighterState.nonces`: sequential per (account, API key) | one concept, two rules, one in the engine and one in an adapter; a closed `NonceRule` in `Rules` would hold both |
 | delegated signer | `Account.agents` (approveAgent) in the engine | `LighterState.api_keys` | same concept, two shapes |
-| chain-boundary cursor and dedupe | `SimState.bridge_cursor` (in the engine) | `LighterState.gateway_block`, `deposits` | the HL bridge's cursor sits inside the engine's state; Lighter's in its adapter |
+| chain-boundary cursor and dedupe | `SimState.bridge_cursor` (in the engine) | `LighterState.gateway_block`, `deposits` | the HL bridge's cursor sits inside the engine's state; Lighter's in its adapter (resolved: each boundary owns a `ChainCursor`, which the shared engine file writes in the engine's own write) |
 | pending withdrawal | `bridge/` (withdraw3, Core→EVM) | `LighterState.withdrawals` with the batch interval | same lifecycle (debited, claimable after a delay, paid on L1), two models |
 | transfer history | `SimState.transfer_ledger` holding HL's JSON `delta` | `LighterState.txs` | the engine stores a venue's wire JSON |
-| engine persistence | `sim/mod.rs::load` | `venue.rs::Venue::load` | the same 15 lines: load `SimState`, wrap the store's fault as `Error::Venue`, `Sim::new` |
-| plane persistence | `feed/mod.rs::MarketFeed::{load, persist}` (two files) | `market.rs::LighterMarket::{load, persist}` (one file) | the same `Overrides` + journal, two layouts |
+| engine persistence | `sim/mod.rs::load` | `venue.rs::Venue::load` | the same 15 lines: load `SimState`, wrap the store's fault as `Error::Venue`, `Sim::new` (resolved: `diorama_devnet::venue_store::open_engine`) |
+| plane persistence | `feed/mod.rs::MarketFeed::{load, persist}` (two files) | `market.rs::LighterMarket::{load, persist}` (one file) | the same `Overrides` + journal, two layouts (resolved: `venue_store::PlaneFile`, one layout; HL's two files read once) |
 | wall clock | `diorama_config::boot::now_ms`, re-exported as `crate::now_ms` | `lib.rs::now_ms`, its own body | one definition copied, three times with `anvil::pool::now_ms` (resolved by move 3) |
 | self-advance loop | `service.rs::spawn_tick` | `service.rs::spawn_tick` | the same loop around `Sim::evaluate` |
 | ADL ranking | HL's `(mark/entry)·(notional/account value)` | the same formula | not configurable: a `Ladder` names ADL's price but not its ranking (resolved: `Adl { price, rank }`) |
@@ -175,8 +175,8 @@ venue that lists it.
 | 3 | One wall clock (`diorama_anvil::now_ms`, re-exported by config and Lighter) | done, `0f2e09b` |
 | 4 | The cross-venue law: one process, one price authority, the same account concept on both venues; the CCTP round trip Ethereum → HyperEVM → Ethereum | done, `fcac2b3`, `a428cba` |
 | 5 | The engine's direct take path records a terminal order (with its refusal kind), so Lighter's `OrderRecord` keeps static fields only; it changes Hyperliquid's served `orderStatus` for an IOC, so it needs a parity reading of the real venue first | remains |
-| 6 | One engine store helper and one plane store, used by both venues | remains |
-| 7 | A closed `NonceRule` and one delegated-signer concept in `Rules`/the engine; the chain cursor out of `SimState` | remains |
+| 6 | One engine store helper and one plane store, used by both venues | done |
+| 7 | A closed `NonceRule` and one delegated-signer concept in `Rules`/the engine; the chain cursor out of `SimState` | the cursor done; the rest next |
 | 8 | The spot lane, builder fees, unified accounts out of the perp engine into a module only Hyperliquid's rules switch on; `Tif` wire spellings into the HL adapter | remains |
 | 9 | The engine's tests over the engine's own fixture (`market::engine::fixture`), not HL's `MarketFeed` | remains |
 | 10 | The ADL ranking as a ladder parameter | done |

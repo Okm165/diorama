@@ -9,6 +9,9 @@ description = "The devnet plane: shadow registry (COW), journal, state (epoch pi
 [dependencies]
 diorama-anvil = { path = "../anvil" }
 diorama-config = { path = "../config" }
+# The pure market core: a venue's engine and price plane, saved by
+# `venue_store` for every simulated venue.
+diorama-market = { path = "../market" }
 alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-network-primitives = { workspace = true }

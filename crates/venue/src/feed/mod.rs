@@ -36,11 +36,11 @@ use diorama_market::instrument::Registry;
 use budget::Budget;
 use dex::{dex_of_coin, DexRegistry, PerpDexInfo};
 use hold::{Hold, JournalEntry};
-use diorama_devnet::store;
 use metrics::FeedMetrics;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use diorama_devnet::venue_store::PlaneFile;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
@@ -212,11 +212,9 @@ pub struct MarketFeed {
     /// funding context, and their orders settle into the spot balance ledger.
     /// Empty is the perp-only mirror.
     pub spot_markets: Vec<String>,
-    /// The overrides' state file; `None` keeps them in memory only.
-    path: Option<PathBuf>,
-    /// Serializes persists (snapshot + write): a concurrent pair must not let
-    /// an older snapshot's rename land last.
-    persist_lock: std::sync::Mutex<()>,
+    /// Where the held values and the journal persist (in memory only when
+    /// it names no file).
+    file: PlaneFile,
     /// The venue API client the on-demand book read uses (attached by the
     /// service; absent in fixtures, where [`Self::ensure_book`] only serves
     /// what is cached).
@@ -234,18 +232,18 @@ pub struct MarketFeed {
 impl MarketFeed {
     /// Load the persisted overrides beside the live cache.
     pub fn load(path: PathBuf, markets: Vec<String>) -> Result<Self> {
-        let overrides = store::load::<Overrides>(&path, "feed overrides")?.unwrap_or_default();
-        let journal =
-            store::load::<VecDeque<JournalEntry>>(&journal_path(&path), "scenario journal")?.unwrap_or_default();
+        // One file of the overrides and the journal (every venue's shape); a
+        // state written in the two-file layout reads, and is rewritten whole.
+        let journal = journal_path(&path);
+        let file = PlaneFile::new(Some(path), PLANE).reading_legacy_journal(journal);
         Ok(Self {
             cache: RwLock::new(Cache::default()),
-            plane: PricePlane::new(overrides, journal),
+            plane: file.load()?,
             budget: Budget::default(),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
-            path: Some(path),
-            persist_lock: std::sync::Mutex::new(()),
+            file,
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
             changes: tokio::sync::watch::channel(0).0,
@@ -262,8 +260,7 @@ impl MarketFeed {
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
-            path: None,
-            persist_lock: std::sync::Mutex::new(()),
+            file: PlaneFile::new(None, PLANE),
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
             changes: tokio::sync::watch::channel(0).0,
@@ -824,22 +821,10 @@ impl MarketFeed {
         }
     }
 
-    /// Append one journal entry and write the journal file.
+    /// Append one journal entry and write the plane's file.
     fn record(&self, entry: JournalEntry) -> Result<()> {
-        let snapshot = self.plane.record(entry);
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        // Off the runtime's workers as a whole: the turn is held by another
-        // persist for as long as its disk write takes.
-        diorama_config::boot::off_worker(|| {
-            let _serial = self
-                .persist_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store::save(&journal_path(path), &snapshot, "scenario journal")?;
-            Ok(())
-        })
+        self.plane.record(entry);
+        self.persist()
     }
 
     pub fn own_funding(&self, coin: &str, rate: Decimal, expires_ms: Option<u64>) -> Result<()> {
@@ -1509,24 +1494,13 @@ impl MarketFeed {
         }
     }
 
+    /// Write the held values and the journal (`PlaneFile`: the snapshot and
+    /// the write in one critical section, so an older snapshot never lands
+    /// last). Off the runtime's workers as a whole: the section is held by
+    /// another persist for as long as its disk write takes, and a worker that
+    /// waits for it stops the info port with it.
     fn persist(&self) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        // The snapshot and the write under one lock: concurrent persists must
-        // not let an older snapshot's rename land last (a restart would then
-        // reload the staler overrides). Off the runtime's workers as a whole:
-        // the lock is held by another persist for as long as its disk write
-        // takes, and a worker that waits for it stops the info port with it.
-        diorama_config::boot::off_worker(|| {
-            let _serial = self
-                .persist_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let overrides = self.plane.overrides();
-            store::save(path, &overrides, "feed overrides")?;
-            Ok(())
-        })
+        diorama_config::boot::off_worker(|| Ok(self.file.persist(&self.plane)?))
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Cache> {
@@ -1544,8 +1518,12 @@ impl MarketFeed {
 
 }
 
-/// The scenario journal's file: beside the overrides' (`feed.json` →
-/// `scenario-journal.json`).
+/// The plane file's name in faults.
+const PLANE: &str = "feed held prices";
+
+/// Where the two-file layout kept the scenario journal: beside the
+/// overrides' (`feed.json` → `scenario-journal.json`); read once, never
+/// written.
 fn journal_path(overrides: &std::path::Path) -> PathBuf {
     overrides.with_file_name("scenario-journal.json")
 }

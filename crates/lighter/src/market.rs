@@ -11,24 +11,14 @@ use crate::error::Result;
 use crate::listing::{Listing, USDC, USDC_DECIMALS};
 use diorama_market::authority::PriceHolder;
 use diorama_market::book::{Book, Consumption};
-use diorama_market::hold::{Hold, JournalEntry};
+use diorama_devnet::venue_store::PlaneFile;
+use diorama_market::hold::Hold;
 use diorama_market::instrument::Registry;
 use diorama_market::market::{Market, SpotPair, SpotToken};
-use diorama_market::plane::{Overrides, PriceOverride, PricePlane};
+use diorama_market::plane::{PriceOverride, PricePlane};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError, RwLock};
-
-/// What persists: the owned values and the journal.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Persisted {
-    #[serde(default)]
-    overrides: Overrides,
-    #[serde(default)]
-    journal: VecDeque<JournalEntry>,
-}
+use std::sync::{PoisonError, RwLock};
 
 const ARTIFACT: &str = "lighter market overrides";
 
@@ -37,17 +27,17 @@ pub struct LighterMarket {
     plane: PricePlane,
     listing: RwLock<Option<(Listing, Registry)>>,
     followed: Vec<String>,
-    store: Option<PathBuf>,
-    persist_lock: Mutex<()>,
+    /// Where the owned values and the journal persist.
+    file: PlaneFile,
 }
 
 impl LighterMarket {
     /// The market resuming the owned values persisted at `path`.
     pub fn load(path: PathBuf, followed: Vec<String>) -> Result<Self> {
-        let persisted = diorama_devnet::store::load::<Persisted>(&path, ARTIFACT)?.unwrap_or_default();
+        let file = PlaneFile::new(Some(path), ARTIFACT);
         Ok(Self {
-            plane: PricePlane::new(persisted.overrides, persisted.journal),
-            store: Some(path),
+            plane: file.load()?,
+            file,
             ..Self::memory(followed)
         })
     }
@@ -59,8 +49,7 @@ impl LighterMarket {
             plane: PricePlane::default(),
             listing: RwLock::new(None),
             followed,
-            store: None,
-            persist_lock: Mutex::new(()),
+            file: PlaneFile::new(None, ARTIFACT),
         }
     }
 
@@ -114,16 +103,7 @@ impl LighterMarket {
 
     /// Write the owned values and the journal.
     fn persist(&self) -> Result<()> {
-        let Some(path) = &self.store else {
-            return Ok(());
-        };
-        let _serial = self.persist_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let persisted = Persisted {
-            overrides: self.plane.overrides(),
-            journal: self.plane.journal().into(),
-        };
-        diorama_devnet::store::save(path, &persisted, ARTIFACT)?;
-        Ok(())
+        Ok(self.file.persist(&self.plane)?)
     }
 }
 

@@ -24,6 +24,7 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     let Planes {
         feed,
         sim,
+        cursor,
         api_client,
         ws_pool,
         bridge_metrics,
@@ -38,7 +39,7 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
         &bridge_metrics,
         Duration::from_secs(sim_section.heartbeat_interval_secs),
     );
-    spawn_bridge(&sim_section, &sim, &feed, &bridge_metrics)?;
+    spawn_bridge(&sim_section, (&sim, &cursor), &feed, &bridge_metrics)?;
     crate::print_sync::spawn(&sim_section, &feed, state.http.clone());
     spawn_arbitrageur(&state);
     spawn_tick(
@@ -67,6 +68,8 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
 struct Planes {
     feed: Arc<crate::feed::MarketFeed>,
     sim: Arc<crate::sim::Sim>,
+    /// The bridge's cursor, saved in the engine's file with the engine.
+    cursor: Arc<diorama_devnet::venue_store::ChainCursor>,
     api_client: crate::feed::rest::RestClient,
     ws_pool: diorama_anvil::EndpointPool,
     bridge_metrics: Arc<crate::bridge::metrics::BridgeMetrics>,
@@ -112,11 +115,12 @@ fn build_planes(
         )?
         .with_spot_markets(sim_section.spot_markets.clone()),
     );
-    let sim = Arc::new(crate::sim::load(
+    let engine = crate::sim::load(
         sim_section.state_dir.join("sim.json"),
         sim_section.terminal_orders,
         crate::hyperliquid::rules(),
-    )?);
+    )?;
+    let (sim, cursor) = (Arc::new(engine.sim), engine.cursor);
     let api_client = crate::feed::rest::RestClient::with_specs(
         cfg.endpoint_specs(chain.api_urls.as_slice()),
         policy,
@@ -148,6 +152,7 @@ fn build_planes(
     Ok(Planes {
         feed,
         sim,
+        cursor,
         api_client,
         ws_pool,
         bridge_metrics,
@@ -302,7 +307,7 @@ fn spawn_plane_heartbeat(
 /// CoreWriter actions become sim state.
 fn spawn_bridge(
     sim_section: &diorama_config::VenueSimSection,
-    sim: &Arc<crate::sim::Sim>,
+    (sim, cursor): (&Arc<crate::sim::Sim>, &Arc<diorama_devnet::venue_store::ChainCursor>),
     feed: &Arc<crate::feed::MarketFeed>,
     metrics: &Arc<crate::bridge::metrics::BridgeMetrics>,
 ) -> crate::Result<()> {
@@ -312,14 +317,14 @@ fn spawn_bridge(
                 diorama_anvil::Rpc::new(v_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
             let bridge = crate::bridge::Bridge::new(
                 v,
-                sim.clone(),
+                (sim.clone(), cursor.clone()),
                 feed.clone(),
                 metrics.clone(),
                 crate::bridge::BridgePolicy {
                     poll: Duration::from_millis(sim_section.bridge_poll_interval_ms),
                     system_gas_stipend: sim_section.system_gas_stipend_wei,
                 },
-            )?;
+            );
             tokio::spawn(bridge.run());
         }
         None => {

@@ -1,9 +1,10 @@
 //! What the Lighter venue keeps beside its engine: the accounts Lighter keys
 //! by index with the L1 address that owns each, the next nonce of each
 //! (account, API key), the transactions `sendTx` executed, the orders they
-//! placed, the secure withdrawals waiting for the L1 batch, and the gateway's
-//! cursor on the Ethereum fork. Persisted as one JSON file; the engine's own
-//! accounts (balances, positions, fills) persist in the engine's.
+//! placed, the secure withdrawals waiting for the L1 batch, and the deposit
+//! logs the gateway credited. Persisted as one JSON file; the engine's own
+//! accounts (balances, positions, fills) and the gateway's cursor persist in
+//! the engine's (`diorama_devnet::venue_store`).
 use alloy_primitives::Address;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -43,9 +44,10 @@ pub struct LighterState {
     /// The last sequence index handed out (a transaction's and an order's).
     #[serde(default)]
     pub sequence: u64,
-    /// The last Ethereum block the gateway scanned (`None`: it starts at the
-    /// head it first sees).
-    #[serde(default)]
+    /// The gateway's cursor as a file written before the engine's file
+    /// carried it holds it: read once by `Venue::load`, never written (the
+    /// cursor is `Venue::cursor`, saved with the engine).
+    #[serde(default, skip_serializing)]
     pub gateway_block: Option<u64>,
     /// The deposit logs credited (`tx hash:log index`), so a rescan never
     /// credits one twice.

@@ -74,10 +74,6 @@ pub struct SimState {
     /// The sim clock's offset from wall time (ms); `advance` scripts jumps.
     #[serde(default)]
     pub clock_offset_ms: i64,
-    /// The bridge's last scanned V block (0 = not anchored yet). Persisted so
-    /// a sim restart does not lose the boundary activity mined meanwhile.
-    #[serde(default)]
-    pub bridge_cursor: u64,
     /// The matching lane's order-id counter (monotonic across the scenario).
     #[serde(default)]
     pub next_oid: u64,
@@ -411,21 +407,6 @@ impl Sim {
         self.state.lock().is_err()
     }
 
-    /// The bridge's scan cursor (0 = not anchored).
-    pub fn bridge_cursor(&self) -> Result<u64> {
-        self.with_state(|state| Ok(state.bridge_cursor))
-    }
-
-    /// Move the bridge's cursor (persisted with the next save).
-    pub fn set_bridge_cursor(&self, block: u64) -> Result<()> {
-        self.with_state(|state| {
-            state.bridge_cursor = block;
-            Ok(())
-        })?;
-        self.dirty.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
     // ---- scenario mutations ----------------------------------------------
 
     /// `deal`: mint funds into the account (perp wallet or spot token).
@@ -570,9 +551,10 @@ impl Sim {
     /// A reset is an **epoch boundary**, not just an account wipe. Leaving the
     /// resting book, terminal history, nonces, cooldowns or previous marks
     /// behind makes the new epoch inherit orders and replay fences from the
-    /// old one. The bridge cursor is the exception: it is a V-block anchor,
-    /// not scenario state, and clearing it would re-scan (and potentially
-    /// re-credit) the bridge's history. It is retained and named in the log.
+    /// old one. A chain boundary's cursor is not the engine's (the venue's
+    /// store keeps it beside the engine's state): a reset leaves it, since
+    /// clearing it would re-scan, and possibly re-credit, the boundary's
+    /// history.
     pub fn reset(&self) -> Result<u64> {
         let epoch = self.with_state(|state| {
             let accounts = state.accounts.len();
@@ -595,8 +577,7 @@ impl Sim {
                 epoch = state.epoch,
                 accounts,
                 resting,
-                bridge_cursor = state.bridge_cursor,
-                "control: reset blanked the scenario (bridge cursor retained)"
+                "control: reset blanked the scenario (the chain cursor is the boundary's: retained)"
             );
             Ok(state.epoch)
         })?;

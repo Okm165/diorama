@@ -1603,6 +1603,7 @@ dependencies = [
  "axum",
  "diorama-anvil",
  "diorama-config",
+ "diorama-market",
  "futures-util",
  "reqwest",
  "rust_decimal",
