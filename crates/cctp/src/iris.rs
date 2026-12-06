@@ -261,7 +261,7 @@ pub(crate) struct MessageQuery {
     pub transaction_hash: Option<String>,
 }
 
-async fn messages(
+pub(crate) async fn messages(
     State(state): State<Arc<IrisState>>,
     Path(source_domain): Path<Domain>,
     Query(query): Query<MessageQuery>,

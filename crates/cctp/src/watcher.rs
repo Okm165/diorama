@@ -925,6 +925,10 @@ pub(crate) fn cursor_off_base(cursor: u64, head: u64, pin: Option<u64>) -> bool 
 }
 
 #[cfg(test)]
+#[path = "round_trip_tests.rs"]
+mod round_trip_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::transfer::tests_support::sample_raw_message;
@@ -1012,7 +1016,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn watcher(
+    pub(super) fn watcher(
         dir: &std::path::Path,
         destination_domain: Domain,
         finality_delay: Duration,
