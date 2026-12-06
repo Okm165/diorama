@@ -71,6 +71,18 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+/// The smallest step a refused move is cut to (one basis point of price).
+const MIN_STEP_BPS: u32 = 1;
+
+/// How a chain's arbitrageur cuts a move into swaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stepping {
+    /// The farthest one swap moves the price, in basis points.
+    max_step_bps: u32,
+    /// The most swaps one pass sends to one pool.
+    max_swaps: u32,
+}
+
 /// What a pool is: its two tokens, their decimals, its fee tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PoolFacts {
@@ -271,6 +283,25 @@ impl Pool {
         )
     }
 
+    /// The next swap's limit from `now` toward `goal`: the price moved by at
+    /// most `step_bps`, `goal` itself once within reach.
+    fn step_limit(&self, now: U256, goal: U256, step_bps: u32) -> Result<U256> {
+        let (price, aim) = (self.price_at(now)?, self.price_at(goal)?);
+        let step = Decimal::from(step_bps) / Decimal::from(10_000);
+        let next = if aim > price {
+            aim.min(price * (Decimal::ONE + step))
+        } else {
+            aim.max(price * (Decimal::ONE - step))
+        };
+        if next == aim {
+            return Ok(goal);
+        }
+        let limit = self.limit_for(next)?;
+        // A step too small to move the word is the goal (the rounding would
+        // otherwise leave the pass where it is).
+        Ok(if limit == now { goal } else { limit })
+    }
+
     /// The direction that moves the pool from `now` to `target`: token1 per
     /// token0 falls when token0 is sold in.
     fn leg(&self, now: U256, target: U256) -> (Leg, Token) {
@@ -346,6 +377,8 @@ pub(crate) struct Arbitrageur {
     feed: Arc<MarketFeed>,
     account: Address,
     interval: Duration,
+    /// How a move is cut into swaps (the chain's declared bounds).
+    stepping: Stepping,
     rows: Vec<ScenarioPool>,
     /// Each row's token on this chain with the market it is held to.
     quotes: HashMap<Address, String>,
@@ -382,6 +415,10 @@ impl Arbitrageur {
             feed,
             account: declared.arbitrageur.account,
             interval: Duration::from_millis(declared.arbitrageur.interval_ms),
+            stepping: Stepping {
+                max_step_bps: declared.arbitrageur.max_step_bps,
+                max_swaps: declared.arbitrageur.max_swaps_per_pass,
+            },
             rows,
             stock_rows: declared.arbitrageur.stock.clone(),
             resolved: tokio::sync::OnceCell::new(),
@@ -417,11 +454,16 @@ impl Arbitrageur {
         let resolved = match self.resolved().await {
             Ok(resolved) => resolved,
             Err(e) => {
-                self.say(Address::ZERO, tracing::Level::ERROR, &e.to_string());
+                // A chain still starting (a transport fault on the first
+                // reads) is retried on every pass: the facts are read once
+                // they answer.
+                self.say(Address::ZERO, tracing::Level::ERROR, &format!("{e}; retried on every pass"));
                 return;
             }
         };
-        self.unsay(Address::ZERO);
+        if self.said_lock().remove(&Address::ZERO).is_some() {
+            tracing::info!(chain = %self.chain_id, "arbitrageur: the chain's pool facts are read; keeping its pools");
+        }
         for pool in resolved.pools.iter().filter(|pool| pool.row.arbitrage) {
             match self.keep(pool, now_ms).await {
                 Ok(Kept::Silent) => {
@@ -433,10 +475,23 @@ impl Arbitrageur {
                 }
                 Ok(Kept::Traded(moved)) => {
                     self.unsay(pool.row.pool);
+                    if !moved.complete {
+                        tracing::warn!(
+                            chain = %self.chain_id, asset = %moved.asset, pool = %moved.pool,
+                            price_after = %moved.price_after, target = %moved.target, steps = moved.steps,
+                            "arbitrageur: the pass's swap budget ran out short of the reference; the next pass continues"
+                        );
+                    }
                     self.record(moved, Cause::Band);
                 }
                 Ok(Kept::Held | Kept::Inside) => self.unsay(pool.row.pool),
-                Err(e) => self.say(pool.row.pool, tracing::Level::ERROR, &e.to_string()),
+                Err(e) => {
+                    self.say(pool.row.pool, tracing::Level::ERROR, &e.to_string());
+                    tracing::warn!(
+                        chain = %self.chain_id, asset = %pool.row.asset, pool = %pool.row.pool, error = %e,
+                        "arbitrageur: the pool was not moved this pass; it is retried on the next"
+                    );
+                }
             }
         }
     }
@@ -501,44 +556,97 @@ impl Arbitrageur {
         }
     }
 
-    /// Move the pool to `target`: size the swap with the pool's own quoter,
-    /// make sure the account holds the input, send it with the target as the
-    /// price limit, and read the pool back. The one way a pool on V is moved.
+    /// Move the pool to `target` in bounded steps: each swap's price limit is
+    /// at most the chain's `max_step_bps` from where the pool is, sized by the
+    /// pool's own quoter, funded from the declared stock, sent and read back;
+    /// a step the chain refuses (a revert, a quote that falls short) is tried
+    /// again at half the size, down to [`MIN_STEP_BPS`]. A pass sends at most
+    /// `max_swaps_per_pass` swaps: a move still short then is reported
+    /// incomplete and continues on the next pass. The one way a pool is moved.
     async fn settle(&self, pool: &Pool, target: Decimal) -> Result<Move> {
         let _turn = self.turn.lock().await;
-        let limit = pool.limit_for(target)?;
+        let goal = pool.limit_for(target)?;
         let before = self.chain.sqrt_price(pool.row.pool).await?;
-        if before == limit {
+        if before == goal {
             return Ok(Move::already_there(pool, target, before));
         }
-        let (leg, token_in) = pool.leg(before, limit);
-        let reach = self.chain.input_to_reach(leg, limit).await?;
-        if reach.sqrt_after != limit {
-            return Err(Fault::Shallow {
+        let (_, token_in) = pool.leg(before, goal);
+        let (mut now, mut spent, mut steps) = (before, U256::ZERO, 0u32);
+        let mut step_bps = self.stepping.max_step_bps;
+        let mut last_refusal = None;
+        while now != goal && steps < self.stepping.max_swaps {
+            let limit = pool.step_limit(now, goal, step_bps)?;
+            match self.swap_step(pool, (now, limit), target).await? {
+                Ok((after, used)) => {
+                    steps += 1;
+                    spent = spent.saturating_add(used);
+                    tracing::info!(
+                        chain = %self.chain_id, asset = %pool.row.asset, pool = %pool.row.pool, step = steps, step_bps,
+                        price_before = %pool.shown(now), price_after = %pool.shown(after), target = %target,
+                        amount_in = %report::whole(used, token_in.decimals), token_in = %token_in.address,
+                        "arbitrageur: step swapped"
+                    );
+                    now = after;
+                }
+                Err(refusal) if step_bps > MIN_STEP_BPS => {
+                    tracing::warn!(
+                        chain = %self.chain_id, asset = %pool.row.asset, pool = %pool.row.pool, step_bps,
+                        error = %refusal, "arbitrageur: step refused; halving it"
+                    );
+                    step_bps = (step_bps / 2).max(MIN_STEP_BPS);
+                    last_refusal = Some(refusal);
+                }
+                Err(refusal) => {
+                    last_refusal = Some(refusal);
+                    break;
+                }
+            }
+        }
+        if steps == 0 {
+            return Err(last_refusal.unwrap_or_else(|| unmoved(pool, target, now)));
+        }
+        let mut moved = Move::swapped(pool, target, (before, now), (token_in, spent));
+        moved.steps = steps;
+        moved.complete = now == goal;
+        Ok(moved)
+    }
+
+    /// One swap from `now` to `limit`. The outer error is a fault no smaller
+    /// step mends (the inventory, the faucet); the inner one is the chain
+    /// refusing this step (a revert, a quote that falls short of the limit),
+    /// which a smaller step may get past.
+    async fn swap_step(&self, pool: &Pool, (now, limit): (U256, U256), target: Decimal) -> Result<Result<(U256, U256)>> {
+        let (leg, token_in) = pool.leg(now, limit);
+        let reach = match self.chain.input_to_reach(leg, limit).await {
+            Ok(reach) if reach.sqrt_after == limit => reach,
+            Ok(reach) => return Ok(Err(Fault::Shallow {
                 asset: pool.row.asset.clone(),
                 target,
                 reached: pool.shown(reach.sqrt_after),
             }
-            .into());
-        }
+            .into())),
+            Err(e) => return Ok(Err(e)),
+        };
         let offered = self.fund(pool, token_in, target, reach.amount_in).await?;
-        self.chain.swap(leg, offered, limit).await?;
+        if let Err(e) = self.chain.swap(leg, offered, limit).await {
+            return Ok(Err(e));
+        }
         let after = self.chain.sqrt_price(pool.row.pool).await?;
         let spent = offered.saturating_sub(self.chain.balance(leg.token_in).await?);
         // The limit stopped the swap unless it spent everything it was given:
         // a pool that reads elsewhere a block later was moved by someone else
-        // after this swap reached its target, which is not this swap's fault.
+        // after this swap reached its limit, which is not this swap's fault.
         if after != limit && spent >= offered {
-            return Err(Fault::StoppedShort {
+            return Ok(Err(Fault::StoppedShort {
                 asset: pool.row.asset.clone(),
                 target,
                 reached: pool.shown(after),
                 spent: report::whole(spent, token_in.decimals),
                 token: token_in.address,
             }
-            .into());
+            .into()));
         }
-        Ok(Move::swapped(pool, target, (before, after), (token_in, spent)))
+        Ok(Ok((after, spent)))
     }
 
     /// Make sure the account holds `needed` of the input token, and answer
@@ -729,10 +837,11 @@ impl Arbitrageur {
     }
 
     fn unsay(&self, pool: Address) {
-        self.said
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&pool);
+        self.said_lock().remove(&pool);
+    }
+
+    fn said_lock(&self) -> std::sync::MutexGuard<'_, HashMap<Address, String>> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Each pool's last move, as now.
@@ -822,6 +931,16 @@ impl Arbitrageurs {
     }
 }
 
+/// The refusal of a move that sent nothing.
+fn unmoved(pool: &Pool, target: Decimal, now: U256) -> Error {
+    Fault::Shallow {
+        asset: pool.row.asset.clone(),
+        target,
+        reached: pool.shown(now),
+    }
+    .into()
+}
+
 /// Why a pool was swapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
@@ -844,6 +963,8 @@ impl Cause {
                 price_after = %moved.price_after,
                 amount_in = %moved.amount_in,
                 token_in = %moved.token_in,
+                steps = moved.steps,
+                complete = moved.complete,
                 "arbitrageur: pool outside its fee band, swapped to the venue's price"
             ),
             Cause::Scenario => tracing::info!(
@@ -854,6 +975,8 @@ impl Cause {
                 price_after = %moved.price_after,
                 amount_in = %moved.amount_in,
                 token_in = %moved.token_in,
+                steps = moved.steps,
+                complete = moved.complete,
                 "arbitrageur: pool swapped by a scenario's step"
             ),
         }

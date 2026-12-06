@@ -118,6 +118,12 @@ account = "0x00000000000000000000000000000000005ce0a1"
 # T mines about one block in twelve seconds: one pass a block.
 interval_ms = 12000
 gas_stipend_wei = "1000000000000000000"
+# A move is made in steps of at most 2 % of price each, up to 16 swaps a pass
+# (the next pass continues). One 22 % swap across USDC/WETH's real ticks
+# reverted `LS` (a liquidity underflow) on 2026-12-06; a refused step is
+# retried at half the size.
+max_step_bps = 200
+max_swaps_per_pass = 16
 # Mainnet's deep pools take large moves: USDC/WETH 0.05 % holds over
 # $100M in range, and the measured 18 % gap is tens of thousands of WETH.
 [[chain.1.arbitrageur.stock]]

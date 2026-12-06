@@ -66,6 +66,26 @@ pub struct ScenarioArbitrageur {
     /// The inventory the harness mints for the account, per token.
     #[serde(default)]
     pub stock: Vec<ScenarioStock>,
+    /// The farthest one swap moves a pool's price, in basis points of the
+    /// price it starts from: a move is made in steps of at most this, each
+    /// with its own price limit, so a forked pool's real tick liquidity is
+    /// crossed a little at a time (one 22 % swap on mainnet's USDC/WETH
+    /// reverted `LS`, a liquidity underflow, on 2026-12-06). A refused step
+    /// is retried at half the size.
+    #[serde(default = "default_step_bps")]
+    pub max_step_bps: u32,
+    /// The most swaps one pass sends to one pool; a move still short of the
+    /// reference after them continues on the next pass.
+    #[serde(default = "default_swaps_per_pass")]
+    pub max_swaps_per_pass: u32,
+}
+
+fn default_step_bps() -> u32 {
+    200
+}
+
+fn default_swaps_per_pass() -> u32 {
+    16
 }
 
 /// `[[chain.<id>.arbitrageur.stock]]`: one token's declared inventory.
@@ -298,6 +318,16 @@ impl ScenarioArbitrageur {
         if self.interval_ms == 0 {
             issues.push(format!(
                 "[chain.{chain}.arbitrageur] interval_ms is 0 (a pass needs a cadence)"
+            ));
+        }
+        if self.max_step_bps == 0 || self.max_step_bps > 10_000 {
+            issues.push(format!(
+                "[chain.{chain}.arbitrageur] max_step_bps must be in 1..=10000 (a swap moves the price by at most this)"
+            ));
+        }
+        if self.max_swaps_per_pass == 0 {
+            issues.push(format!(
+                "[chain.{chain}.arbitrageur] max_swaps_per_pass is 0 (a pass could never move a pool)"
             ));
         }
         if self.gas_stipend_wei.is_zero() {

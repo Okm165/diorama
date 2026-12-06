@@ -47,6 +47,8 @@ swap_quoter = "0x03A918028f22D9E1473B7959C927AD7425A45C7C"
 account = "0x00000000000000000000000000000000005ce0a1"
 interval_ms = 2000
 gas_stipend_wei = "1000000000000000000"
+# These laws are about the band: one swap makes any move.
+max_step_bps = 10000
 
 {stock}
 [asset.WHYPE]
@@ -86,6 +88,15 @@ struct FakeState {
     /// Somebody else's swap landing right after a quote: the pool is here
     /// when the quoted swap is sent.
     after_quote: Option<U256>,
+    /// A forked pool's sparse tick liquidity: a quote or a swap that moves
+    /// the price by more than this many basis points reverts `LS` (Uniswap
+    /// v3's liquidity underflow while crossing ticks).
+    revert_beyond_bps: Option<u32>,
+    /// The next this many quotes revert whatever their size.
+    failing_quotes: u32,
+    /// The next this many reads of a pool's facts fail as a chain still
+    /// starting does (`eth_call: transport`).
+    failing_facts: u32,
 }
 
 /// A pool whose liquidity is constant across the range a test moves it, a
@@ -144,9 +155,27 @@ impl FakeChain {
 
 use alloy_primitives::ruint::UintTryFrom;
 
+/// Whether a move from `now` to `target` (sqrt words) moves the price by more
+/// than `bps` basis points.
+fn beyond(now: U256, target: U256, bps: u32) -> bool {
+    let (now2, target2) = (U512::from(now) * U512::from(now), U512::from(target) * U512::from(target));
+    let gap = if target2 > now2 { target2 - now2 } else { now2 - target2 };
+    gap * U512::from(10_000u32) > now2 * U512::from(bps)
+}
+
+fn reverted() -> Error {
+    Error::bad_request("execution reverted: LS")
+}
+
 impl Chain for FakeChain {
     fn pool_facts(&self, pool: Address) -> BoxFuture<'_, Result<PoolFacts>> {
-        let facts = self.state().pools.get(&pool).map(|p| p.facts);
+        let mut state = self.state();
+        if state.failing_facts > 0 {
+            state.failing_facts -= 1;
+            return Box::pin(async move { Err(Error::bad_request("eth_call: transport (the chain is starting)")) });
+        }
+        let facts = state.pools.get(&pool).map(|p| p.facts);
+        drop(state);
         Box::pin(async move { facts.ok_or_else(|| Error::bad_request("no such pool")) })
     }
 
@@ -166,6 +195,11 @@ impl Chain for FakeChain {
 
     fn input_to_reach(&self, leg: Leg, target: U256) -> BoxFuture<'_, Result<Reach>> {
         let mut state = self.state();
+        let sparse = state.revert_beyond_bps.is_some_and(|bps| beyond(state.pools[&leg.pool].sqrt, target, bps));
+        if sparse || state.failing_quotes > 0 {
+            state.failing_quotes = state.failing_quotes.saturating_sub(1);
+            return Box::pin(async move { Err(reverted()) });
+        }
         let pool = &state.pools[&leg.pool];
         let reached = match pool.floor {
             Some(floor) if target < floor => floor,
@@ -205,6 +239,9 @@ impl Chain for FakeChain {
 
     fn swap(&self, leg: Leg, amount_in: U256, target: U256) -> BoxFuture<'_, Result<()>> {
         let mut state = self.state();
+        if state.revert_beyond_bps.is_some_and(|bps| beyond(state.pools[&leg.pool].sqrt, target, bps)) {
+            return Box::pin(async move { Err(reverted()) });
+        }
         let need = Self::need(&state.pools[&leg.pool], target);
         let spent = need.min(amount_in);
         let pool = state.pools.get_mut(&leg.pool).expect("the pool");
@@ -658,36 +695,43 @@ async fn a_faucet_that_does_not_deal_is_a_fault_and_nothing_is_sent() {
 }
 
 /// The pool moves away between the quote and the swap, and the account held
-/// only what the quote asked for: the swap spends all of it, ends short, and
-/// says so with what it spent.
+/// only what the quote asked for: the swap spends all of it and ends short,
+/// a refused step; the next, smaller step starts from where the pool is,
+/// refills the stock and reaches the reference.
 #[tokio::test]
-async fn a_swap_that_spends_everything_and_falls_short_is_a_fault() {
+async fn a_swap_that_falls_short_is_continued_by_a_smaller_step() {
     let world = World::new("61.210960", "61.9995");
     let quoted = FakeChain::need(&world.chain.state().pools[&WHYPE_POOL], whype_at("61.9995"));
     world.chain.state().balances.insert(USDC, quoted);
     world.chain.state().after_quote = Some(whype_at("60.0"));
-    let refused = world.arbitrageur.step("WHYPE", None, NOW).await;
-    let Err(Error::Arbitrage(fault)) = refused else {
-        panic!("expected a fault, got {refused:?}");
-    };
-    assert!(matches!(*fault, Fault::StoppedShort { .. }), "{fault}");
-    let spent = report::whole(quoted, 6);
-    assert!(fault.to_string().contains(&format!("spent all {spent} of token {USDC}")), "{fault}");
-    assert!(world.whype_price().await < d("61.9995"));
+    let moved = world.arbitrageur.step("WHYPE", None, NOW).await.expect("the move completes");
+    assert!(moved.complete && moved.steps >= 1, "{moved:?}");
+    assert!(world.chain.swaps() >= 2, "the short swap and the steps after it");
+    assert!(at_reference(world.whype_gap("61.9995").await));
 }
 
 // ---- the pool and the table ------------------------------------------------
 
+/// A pool whose liquidity ends at 50 is moved toward 40 as far as its
+/// liquidity goes (each quote that falls short is a refused step, halved),
+/// reported short of the target; from there no step moves it, and the next
+/// move is the fault naming where a swap stops, with nothing sent.
 #[tokio::test]
-async fn a_pool_with_no_liquidity_to_the_price_is_a_fault_and_nothing_is_sent() {
+async fn a_pool_without_liquidity_to_the_price_is_moved_to_where_it_ends() {
     let world = World::new("61.932", "61.932");
     world.chain.state().pools.get_mut(&WHYPE_POOL).expect("the pool").floor = Some(whype_at("50"));
+    let moved = world.arbitrageur.step("WHYPE", Some(d("40")), NOW).await.expect("moved part of the way");
+    assert!(!moved.complete, "{moved:?}");
+    let price = world.whype_price().await;
+    assert!(price >= d("50") && price < d("50.1"), "at the liquidity's end: {price}");
+    world.chain.push(WHYPE_POOL, whype_at("50"));
+    let swaps = world.chain.swaps();
     let refused = world.arbitrageur.step("WHYPE", Some(d("40")), NOW).await;
     let Err(Error::Arbitrage(fault)) = refused else {
         panic!("expected a fault, got {refused:?}");
     };
-    assert!(fault.to_string().contains("has no liquidity to 40: a swap stops at 50"), "{fault}");
-    assert_eq!(world.chain.swaps(), 0);
+    assert!(fault.to_string().contains("has no liquidity to 40"), "{fault}");
+    assert_eq!(world.chain.swaps(), swaps, "nothing sent");
 }
 
 #[tokio::test]
@@ -814,6 +858,7 @@ swap_quoter = "0x03A918028f22D9E1473B7959C927AD7425A45C7C"
 account = "0x00000000000000000000000000000000005ce0a1"
 interval_ms = 2000
 gas_stipend_wei = "1000000000000000000"
+max_step_bps = 10000
 {stock}
 [asset.WHYPE]
 venue = "HYPE @107"
@@ -890,4 +935,78 @@ async fn one_step_after_a_move_keeps_every_pool_on_both_forks_inside_its_band() 
     }
     let wbtc = math::price_at(mainnet.sqrt_price(WBTC_POOL).await.expect("slot0"), WBTC_ORIENTATION).expect("a price");
     assert!(math::gap(wbtc, d("85000") / d("1200")).is_some_and(|gap| gap.abs() < d("0.003")), "BTC / ETH: {wbtc}");
+}
+
+// ---- bounded steps -----------------------------------------------------------
+
+/// Chain 1's arbitrageur over `chain`, the authority at ETH 1,396 and BTC
+/// 85,000 (chain 1's declared stepping: 200 bps a swap, 16 swaps a pass).
+fn mainnet_lane(chain: &Arc<FakeChain>) -> (Arbitrageur, Arc<MarketFeed>) {
+    let feed = venue("62.20", "0.998975");
+    authority(&feed, ("1396", "85000", "62.20"), NOW);
+    let lane = Arbitrageur::from_table(&two_chain_table(), ("1", chain.clone() as Arc<dyn Chain>), feed.clone()).expect("chain 1");
+    (lane, feed)
+}
+
+async fn weth_price(chain: &FakeChain) -> Decimal {
+    math::price_at(chain.sqrt_price(WETH_POOL).await.expect("slot0"), WETH_ORIENTATION).expect("a price")
+}
+
+/// The live defect: one swap across a forked pool's real ticks from 1,709 to
+/// 1,396 reverts `LS`. With swaps that revert past 150 bps, the move is made
+/// in steps: the first 200 bps step is refused and halved, each later step
+/// moves at most 100 bps, the pass's 16 swaps leave it short and say so, and
+/// the next pass finishes inside the pool's band at the reference.
+#[tokio::test]
+async fn a_large_move_is_made_in_bounded_steps_past_a_pool_that_reverts_big_swaps() {
+    let chain = mainnet_chain();
+    chain.state().revert_beyond_bps = Some(150);
+    let (lane, _feed) = mainnet_lane(&chain);
+    lane.pass(NOW).await;
+    let first = lane.moves_now().into_iter().find(|m| m.pool == WETH_POOL).expect("the WETH pool moved");
+    assert!(!first.complete, "16 steps of 1 % do not cover 18 %");
+    assert_eq!(first.steps, 16);
+    let after_one = weth_price(&chain).await;
+    assert!(after_one < d("1709.15") && after_one > d("1396"), "moved part of the way: {after_one}");
+    assert!(chain.state().swaps.iter().all(|s| s.0 != WETH_POOL || s.2 > U256::ZERO));
+    lane.pass(NOW).await;
+    let second = lane.moves_now().into_iter().find(|m| m.pool == WETH_POOL).expect("moved again");
+    assert!(second.complete, "the next pass reaches the reference");
+    assert!(math::gap(weth_price(&chain).await, d("1396")).is_some_and(|gap| gap.abs() < d("0.0005")));
+}
+
+/// A pool whose every step is refused in one pass (each halving down to one
+/// basis point reverts) is not moved and says so; the next pass tries it
+/// again, and once the chain takes the swaps the pool is back at the
+/// reference.
+#[tokio::test]
+async fn a_pool_that_failed_is_retried_on_the_next_pass() {
+    let chain = mainnet_chain();
+    // Eight refusals a pool (200 bps halved down to one), for both of chain
+    // 1's pools.
+    chain.state().failing_quotes = 16;
+    let (lane, _feed) = mainnet_lane(&chain);
+    lane.pass(NOW).await;
+    assert!(math::gap(weth_price(&chain).await, d("1709.15")).is_some_and(|gap| gap.abs() < d("0.000001")), "nothing moved");
+    let said = lane.status(NOW).await.pools.into_iter().find(|p| p.pool == WETH_POOL).and_then(|p| p.said);
+    assert!(said.is_some_and(|said| said.contains("LS")), "the refusal is in the status");
+    for _ in 0..3 {
+        lane.pass(NOW).await;
+    }
+    assert!(math::gap(weth_price(&chain).await, d("1396")).is_some_and(|gap| gap.abs() < d("0.0005")), "retried until it moved");
+}
+
+/// The pod-start race: V does not answer the first reads of the pools'
+/// facts. The pass says so and keeps nothing; the next pass reads them again
+/// and keeps the pools.
+#[tokio::test]
+async fn the_chains_facts_are_read_again_after_a_startup_fault() {
+    let world = World::new("59.70", "62.20");
+    world.chain.state().failing_facts = 1;
+    world.arbitrageur.pass(NOW).await;
+    assert_eq!(world.chain.swaps(), 0, "nothing kept while the chain is unread");
+    let status = world.arbitrageur.status(NOW).await;
+    assert!(status.fault.is_none(), "read again by the status itself once the chain answers");
+    world.arbitrageur.pass(NOW).await;
+    assert!(at_reference(world.whype_gap("62.20").await), "kept once the facts are read");
 }

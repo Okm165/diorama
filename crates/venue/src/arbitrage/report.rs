@@ -25,6 +25,11 @@ pub(crate) struct Move {
     pub amount_in: String,
     pub token_in: Address,
     pub at_ms: u64,
+    /// The swaps the move took (bounded steps; 0 when already there).
+    pub steps: u32,
+    /// Whether the pool reached the target; `false`: a pass's swap budget
+    /// ran out first, and the next pass continues.
+    pub complete: bool,
 }
 
 impl Move {
@@ -38,6 +43,8 @@ impl Move {
             target,
             price_after: price,
             amount_in: "0".to_string(),
+            steps: 0,
+            complete: true,
             token_in: Address::ZERO,
             at_ms: crate::now_ms(),
         }
@@ -62,6 +69,8 @@ impl Move {
             amount_in: whole(spent.1, spent.0.decimals),
             token_in: spent.0.address,
             at_ms: crate::now_ms(),
+            steps: 1,
+            complete: true,
         }
     }
 }
