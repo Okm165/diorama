@@ -22,7 +22,7 @@ crates/market/src/engine/account.rs	pool_after_maintenance	lines	95	60	market
 crates/market/src/engine/account.rs	settle_spot_fill	lines	72	60	market
 crates/market/src/engine/funding.rs	accrue_dex	lines	84	60	market
 crates/market/src/engine/order.rs	Sim.cancel_with	depth	6	5	market
-crates/market/src/engine/order.rs	Sim.place_spot	lines	224	60	market
+crates/market/src/engine/order.rs	Sim.place_spot	lines	222	60	market
 crates/market/src/engine/order.rs	Sim.place_with_builder	lines	89	60	market
 crates/market/src/engine/order.rs	Sim.settle_spot_makers	lines	93	60	market
 crates/venue/src/sim/seed.rs	AccountSeed.apply_to	lines	67	60	venue

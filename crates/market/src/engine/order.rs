@@ -234,6 +234,10 @@ impl<'de> Deserialize<'de> for Reduce {
 
 pub use crate::side::Side;
 
+/// The refusal of a post-only order without a limit price (spot and perp
+/// alike): a market order cannot rest.
+const POST_ONLY_NEEDS_LIMIT: &str = "Post only order needs a limit price (a market order cannot rest).";
+
 /// Move a finished order into the bounded terminal history (`orderStatus`
 /// answers for filled and canceled orders, as the venue's does).
 fn terminalize(
@@ -879,10 +883,7 @@ impl Sim {
         // with its balance held, exactly like a Gtc remainder.
         if req.tif == Tif::Alo {
             let Some(px) = req.limit_px else {
-                return Err(Error::refused(
-                    Refusal::PostOnly,
-                    "Post only order needs a limit price (a market order cannot rest).",
-                ));
+                return Err(Error::refused(Refusal::PostOnly, POST_ONLY_NEEDS_LIMIT));
             };
             let own = self.resting_orders(Some(placer.address))?;
             if crosses(feed, req, &own) {
@@ -1507,10 +1508,7 @@ impl Sim {
     /// bbo) when it would cross, else rests.
     fn place_alo(&self, feed: &dyn Market, placer: Placer, req: &Order) -> Result<u64> {
         let Some(px) = req.limit_px else {
-            return Err(Error::refused(
-                Refusal::PostOnly,
-                "Post only order needs a limit price (a market order cannot rest).",
-            ));
+            return Err(Error::refused(Refusal::PostOnly, POST_ONLY_NEEDS_LIMIT));
         };
         let resting = self.resting_orders(Some(placer.address))?;
         if crosses(feed, req, &resting) {
