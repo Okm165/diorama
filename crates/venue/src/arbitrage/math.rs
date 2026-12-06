@@ -133,6 +133,16 @@ pub(crate) fn outside_band(gap: Decimal, fee_pips: u32) -> bool {
     gap.abs() > band(fee_pips)
 }
 
+/// Whether a move from `from` toward `goal` (sqrt words) has nothing left
+/// to do at `now`: the pool is at the goal or past it, on the far side.
+pub(super) fn reached(from: U256, goal: U256, now: U256) -> bool {
+    if goal >= from {
+        now >= goal
+    } else {
+        now <= goal
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

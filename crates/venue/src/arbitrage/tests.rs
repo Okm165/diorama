@@ -167,6 +167,14 @@ fn reverted() -> Error {
     Error::bad_request("execution reverted: LS")
 }
 
+/// Uniswap v3's `SPL`: a swap's price limit must lie beyond the pool's
+/// price, on the side the swap moves it (down when token0 goes in).
+fn past_limit(pool: &FakePool, leg: &Leg, limit: U256) -> Option<Error> {
+    let falls = leg.token_in == pool.facts.token0;
+    let valid = if falls { limit < pool.sqrt } else { limit > pool.sqrt };
+    (!valid).then(|| Error::bad_request("execution reverted: SPL"))
+}
+
 impl Chain for FakeChain {
     fn pool_facts(&self, pool: Address) -> BoxFuture<'_, Result<PoolFacts>> {
         let mut state = self.state();
@@ -201,6 +209,9 @@ impl Chain for FakeChain {
             return Box::pin(async move { Err(reverted()) });
         }
         let pool = &state.pools[&leg.pool];
+        if let Some(spl) = past_limit(pool, &leg, target) {
+            return Box::pin(async move { Err(spl) });
+        }
         let reached = match pool.floor {
             Some(floor) if target < floor => floor,
             _ => target,
@@ -241,6 +252,9 @@ impl Chain for FakeChain {
         let mut state = self.state();
         if state.revert_beyond_bps.is_some_and(|bps| beyond(state.pools[&leg.pool].sqrt, target, bps)) {
             return Box::pin(async move { Err(reverted()) });
+        }
+        if let Some(spl) = past_limit(&state.pools[&leg.pool], &leg, target) {
+            return Box::pin(async move { Err(spl) });
         }
         let need = Self::need(&state.pools[&leg.pool], target);
         let spent = need.min(amount_in);
@@ -1010,3 +1024,39 @@ async fn the_chains_facts_are_read_again_after_a_startup_fault() {
     world.arbitrageur.pass(NOW).await;
     assert!(at_reference(world.whype_gap("62.20").await), "kept once the facts are read");
 }
+
+/// The live 2026-12-06 17:00:14 trace: another swap takes USDC/WETH to the
+/// reference between the quote and the arbitrageur's swap, whose limit is
+/// then behind the price (`SPL`). The move is done, not a failure: no
+/// halving, no fault in the status, nothing swapped back, and the pool
+/// stays where the other swap left it.
+#[tokio::test]
+async fn a_pool_another_swap_took_to_the_target_is_done() {
+    let chain = mainnet_chain();
+    let at = math::sqrt_price_for(d("1396"), WETH_ORIENTATION).expect("a limit");
+    chain.state().after_quote = Some(at);
+    let (lane, _feed) = mainnet_lane(&chain);
+    let moved = lane.step("WETH", None, NOW).await.expect("done, not refused");
+    assert!(moved.complete && !moved.swapped && moved.steps == 0, "{moved:?}");
+    assert_eq!(chain.state().swaps.iter().filter(|s| s.0 == WETH_POOL).count(), 0);
+    assert_eq!(chain.sqrt_price(WETH_POOL).await.expect("slot0"), at);
+    let said = lane.status(NOW).await.pools.into_iter().find(|p| p.pool == WETH_POOL).and_then(|p| p.said);
+    assert!(said.is_none(), "no fault said: {said:?}");
+}
+
+/// Past the target too: another swap overshoots it (1,390 against 1,396)
+/// mid-move. The next step is sized from where the pool reads, so it asks
+/// for nothing beyond the target and swaps nothing back; the move is done.
+#[tokio::test]
+async fn no_step_asks_past_the_target() {
+    let chain = mainnet_chain();
+    let past = math::sqrt_price_for(d("1390"), WETH_ORIENTATION).expect("a limit");
+    let (lane, _feed) = mainnet_lane(&chain);
+    // One step of 2 % first; the other swap lands after the second quote.
+    lane.step("WETH", Some(d("1675")), NOW).await.expect("one step");
+    chain.state().after_quote = Some(past);
+    let moved = lane.step("WETH", Some(d("1396")), NOW).await.expect("done");
+    assert!(moved.complete, "{moved:?}");
+    assert_eq!(chain.sqrt_price(WETH_POOL).await.expect("slot0"), past, "not swapped back toward 1,396");
+}
+

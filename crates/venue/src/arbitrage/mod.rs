@@ -562,7 +562,11 @@ impl Arbitrageur {
     /// a step the chain refuses (a revert, a quote that falls short) is tried
     /// again at half the size, down to [`MIN_STEP_BPS`]. A pass sends at most
     /// `max_swaps_per_pass` swaps: a move still short then is reported
-    /// incomplete and continues on the next pass. The one way a pool is moved.
+    /// incomplete and continues on the next pass. Each step is sized from
+    /// where the pool reads now, so none asks past the target; a pool at or
+    /// past the target (another swap took it there) is done, and a refused
+    /// step after which it reads there is done too, not a failure. The one
+    /// way a pool is moved.
     async fn settle(&self, pool: &Pool, target: Decimal) -> Result<Move> {
         let _turn = self.turn.lock().await;
         let goal = pool.limit_for(target)?;
@@ -571,10 +575,14 @@ impl Arbitrageur {
             return Ok(Move::already_there(pool, target, before));
         }
         let (_, token_in) = pool.leg(before, goal);
-        let (mut now, mut spent, mut steps) = (before, U256::ZERO, 0u32);
+        let (mut spent, mut steps) = (U256::ZERO, 0u32);
         let mut step_bps = self.stepping.max_step_bps;
         let mut last_refusal = None;
-        while now != goal && steps < self.stepping.max_swaps {
+        while steps < self.stepping.max_swaps {
+            let now = self.chain.sqrt_price(pool.row.pool).await?;
+            if math::reached(before, goal, now) {
+                break;
+            }
             let limit = pool.step_limit(now, goal, step_bps)?;
             match self.swap_step(pool, (now, limit), target).await? {
                 Ok((after, used)) => {
@@ -586,8 +594,8 @@ impl Arbitrageur {
                         amount_in = %report::whole(used, token_in.decimals), token_in = %token_in.address,
                         "arbitrageur: step swapped"
                     );
-                    now = after;
                 }
+                Err(_) if self.at_price(pool, (before, goal), target).await? => break,
                 Err(refusal) if step_bps > MIN_STEP_BPS => {
                     tracing::warn!(
                         chain = %self.chain_id, asset = %pool.row.asset, pool = %pool.row.pool, step_bps,
@@ -602,13 +610,22 @@ impl Arbitrageur {
                 }
             }
         }
-        if steps == 0 {
-            return Err(last_refusal.unwrap_or_else(|| unmoved(pool, target, now)));
+        let now = self.chain.sqrt_price(pool.row.pool).await?;
+        settled(pool, target, (before, goal, now), (token_in, spent, steps), last_refusal)
+    }
+
+    /// After a refused step: is the pool at or past the target now (another
+    /// swap took it there)? Then the move is done, and says so at INFO.
+    async fn at_price(&self, pool: &Pool, (before, goal): (U256, U256), target: Decimal) -> Result<bool> {
+        let now = self.chain.sqrt_price(pool.row.pool).await?;
+        let done = math::reached(before, goal, now);
+        if done {
+            tracing::info!(
+                chain = %self.chain_id, asset = %pool.row.asset, pool = %pool.row.pool,
+                price = %pool.shown(now), target = %target, "arbitrageur: at price"
+            );
         }
-        let mut moved = Move::swapped(pool, target, (before, now), (token_in, spent));
-        moved.steps = steps;
-        moved.complete = now == goal;
-        Ok(moved)
+        Ok(done)
     }
 
     /// One swap from `now` to `limit`. The outer error is a fault no smaller
@@ -932,6 +949,29 @@ impl Arbitrageurs {
 }
 
 /// The refusal of a move that sent nothing.
+/// A move's outcome, the pool read at `now`: done when it is at or past the
+/// goal (with no swap of ours, already there); short with swaps, reported
+/// incomplete; short with none, the last refusal.
+fn settled(
+    pool: &Pool,
+    target: Decimal,
+    (before, goal, now): (U256, U256, U256),
+    (token_in, spent, steps): (Token, U256, u32),
+    last_refusal: Option<Error>,
+) -> Result<Move> {
+    let done = math::reached(before, goal, now);
+    if steps == 0 {
+        if done {
+            return Ok(Move::already_there(pool, target, now));
+        }
+        return Err(last_refusal.unwrap_or_else(|| unmoved(pool, target, now)));
+    }
+    let mut moved = Move::swapped(pool, target, (before, now), (token_in, spent));
+    moved.steps = steps;
+    moved.complete = done;
+    Ok(moved)
+}
+
 fn unmoved(pool: &Pool, target: Decimal, now: U256) -> Error {
     Fault::Shallow {
         asset: pool.row.asset.clone(),
