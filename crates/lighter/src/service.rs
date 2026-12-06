@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::follow::{Follow, FollowPolicy};
 use crate::gateway::Gateway;
 use crate::market::LighterMarket;
-use crate::venue::{Settings, Venue};
+use crate::venue::{Settings, Signatures, Venue};
 use diorama_config::LighterSection;
 use rust_decimal::Decimal;
 use std::path::Path;
@@ -41,6 +41,10 @@ pub fn spawn(section: &LighterSection, shared: &Shared<'_>) -> Result<Running> {
         llp: section.llp_account_index,
         batch_interval_ms: section.batch_interval_secs.saturating_mul(1000),
         terminal_orders: shared.terminal_orders,
+        signatures: Signatures {
+            verify: section.verify_signatures,
+            chain_id: section.chain_id,
+        },
     };
     let venue = Arc::new(Venue::load(shared.state_dir, market.clone(), settings)?);
     if let Some(seeded) = venue.seed_llp(section.llp_collateral_usd)? {

@@ -35,6 +35,44 @@ pub struct Settings {
     pub batch_interval_ms: u64,
     /// The engine's bound on its terminal-order history.
     pub terminal_orders: usize,
+    /// Whether and at which chain id signatures are verified.
+    pub signatures: Signatures,
+}
+
+/// How the venue checks what its clients sign (`crate::signature`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signatures {
+    /// Whether `sendTx` verifies a transaction's signature against the key
+    /// the account registered, a registration's L1 signature against its
+    /// owner, and whether the private reads require a valid auth token. On
+    /// by default: the mirror refuses what the venue refuses. Off is the
+    /// harness's keyless shape, which no real client can rely on.
+    pub verify: bool,
+    /// The chain id a transaction is signed for (Lighter mainnet: 304).
+    pub chain_id: u32,
+}
+
+impl Signatures {
+    /// Lighter mainnet's chain id.
+    pub const MAINNET: u32 = 304;
+
+    /// Verified at mainnet's chain id.
+    #[must_use]
+    pub fn verified() -> Self {
+        Self {
+            verify: true,
+            chain_id: Self::MAINNET,
+        }
+    }
+
+    /// Not verified (the harness's keyless shape).
+    #[must_use]
+    pub fn unverified() -> Self {
+        Self {
+            verify: false,
+            chain_id: Self::MAINNET,
+        }
+    }
 }
 
 /// The venue (see the module docs).
@@ -183,17 +221,29 @@ pub fn usdc(amount: u128) -> Result<Decimal> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A venue quoting ETH at 100 with a deep book at 99.9 / 100.1.
+    /// A venue quoting ETH at 100 with a deep book at 99.9 / 100.1, in the
+    /// harness's keyless shape (signatures not verified: these tests hold
+    /// other laws).
     pub(crate) fn venue() -> Venue {
+        venue_with(Signatures::unverified())
+    }
+
+    /// The same venue, signatures as `signatures`.
+    pub(crate) fn venue_with(signatures: Signatures) -> Venue {
         let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
         market.put_listing(crate::listing::tests::listing());
         quote(&market, "100");
-        let settings = Settings {
+        Venue::memory(market, settings(signatures))
+    }
+
+    /// The tests' deployment figures, signatures as `signatures`.
+    pub(crate) fn settings(signatures: Signatures) -> Settings {
+        Settings {
             llp: 1,
             batch_interval_ms: 60_000,
             terminal_orders: 1024,
-        };
-        Venue::memory(market, settings)
+            signatures,
+        }
     }
 
     /// Quote ETH at `px`, the book 0.1 either side, deep.

@@ -33,6 +33,9 @@ const LIGHTER_ETH: &str = r#"{"code":200,"order_book_details":[{"symbol":"ETH","
 /// The trader's L1 address: its Hyperliquid account, and the owner of its
 /// Lighter account.
 const TRADER: Address = Address::repeat_byte(0x7a);
+/// A compressed secp256k1 point to register as the trader's API key (the
+/// curve's generator: this law runs unverified and signs nothing).
+const GENERATOR: [u8; 33] = alloy_primitives::hex!("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
 /// The Lighter account the trader's deposit creates.
 const LIGHTER_INDEX: u64 = 700;
 
@@ -96,13 +99,15 @@ fn lighter() -> Arc<Venue> {
         llp: 1,
         batch_interval_ms: 60_000,
         terminal_orders: 1024,
+        // The keyless shape: this law is about the two venues' rules.
+        signatures: diorama_lighter::venue::Signatures::unverified(),
     };
     let venue = Arc::new(Venue::memory(market, settings));
     venue
         .deposit("log:0", (LIGHTER_INDEX, TRADER), 1_000_000_000)
         .expect("the deposit lands");
     let key = json!({
-        "AccountIndex": LIGHTER_INDEX, "ApiKeyIndex": 3, "PubKey": (0u8..33).collect::<Vec<_>>(),
+        "AccountIndex": LIGHTER_INDEX, "ApiKeyIndex": 3, "PubKey": GENERATOR.to_vec(),
         "ExpiredAt": 0, "Nonce": 0, "Sig": "", "L1Sig": ""
     });
     venue.send_tx(54, &key.to_string()).expect("the key registers");

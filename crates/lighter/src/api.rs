@@ -2,8 +2,10 @@
 //! Lighter's query parameters and response shapes
 //! (<https://docs.lighter.xyz/api>). A missing or malformed parameter is
 //! Lighter's `20001 invalid param`; every refusal is its `ResultCode` with
-//! HTTP 400. The `authorization` header the private reads require is
-//! accepted and not checked (the mirror holds no API key registry).
+//! HTTP 400. The private reads (`accountActiveOrders`, `accountOrders`,
+//! `accountOrderFills`) require the `authorization` header's auth token, as
+//! Lighter does, when the deployment verifies signatures
+//! (`crate::signature::Token`; `20013 invalid auth` otherwise).
 //!
 //! - `GET  /api/v1/orderBookDetails?market_id=&filter=`
 //! - `GET  /api/v1/orderBookOrders?market_id=&limit=`
@@ -17,7 +19,8 @@
 //! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
 //! - `POST /api/v1/sendTx` (form: `tx_type`, `tx_info`, `price_protection`)
 //! - `GET  /api/v1/withdrawalDelay`
-use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_PARAM, TX_NOT_FOUND};
+use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_AUTH, INVALID_PARAM, TX_NOT_FOUND};
+use crate::signature::{ApiKey, Token};
 use crate::listing::MarketDetail;
 use crate::render::{self, Live};
 use crate::state::{AccountRow, OrderRecord};
@@ -28,6 +31,8 @@ use crate::wire::{
 };
 use alloy_primitives::Address;
 use axum::extract::{Form, Query, State};
+use axum::http::header::AUTHORIZATION;
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use diorama_market::id::AccountId;
@@ -231,6 +236,32 @@ async fn accounts_by_l1_address(State(venue): State<Arc<Venue>>, Query(params): 
 }
 
 /// The account's index, which must exist.
+/// The account a private read is for. When the deployment verifies
+/// signatures, the `authorization` header's token must parse, name a key the
+/// account registered, be unexpired and be that key's signature (Lighter's
+/// `20013 invalid auth` otherwise), and the read is the token's account's: an
+/// `account_index` naming another is refused (`accountOrders`' defaults to
+/// the token's). Unverified, it is the `account_index`'s.
+fn private_account(venue: &Venue, headers: &HeaderMap, params: &BTreeMap<String, String>) -> Result<u64> {
+    if !venue.settings.signatures.verify {
+        return account_index(venue, params);
+    }
+    let header = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| Error::rejected_with(INVALID_AUTH, "missing authorization"))?;
+    let token = Token::parse(header)?;
+    let key = venue
+        .read_state(|s| s.api_key(token.account, token.api_key))
+        .and_then(|bytes| ApiKey::from_bytes(&bytes));
+    token.verify(key, crate::now_ms())?;
+    if params.get("account_index").is_some_and(|named| named.parse::<u64>().ok() != Some(token.account)) {
+        return Err(Error::rejected_with(INVALID_AUTH, "token is for another account"));
+    }
+    venue.account_row(token.account)?;
+    Ok(token.account)
+}
+
 fn account_index(venue: &Venue, params: &BTreeMap<String, String>) -> Result<u64> {
     let index: u64 = parsed(params, "account_index")?;
     venue.account_row(index)?;
@@ -272,8 +303,8 @@ impl Venue {
 
 /// The account's resting orders (one market's, when named), read from the
 /// engine's own resting state by each record's client id.
-async fn account_active_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<Orders>> {
-    let index = account_index(&venue, &params)?;
+async fn account_active_orders(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<Orders>> {
+    let index = private_account(&venue, &headers, &params)?;
     let only = market_filter(&params)?;
     let who = AccountId::Index(index);
     let records: Vec<OrderRecord> = venue.read_state(|s| {
@@ -297,8 +328,8 @@ async fn account_active_orders(State(venue): State<Arc<Venue>>, Query(params): P
 }
 
 /// The account's orders by client order index (at most 20).
-async fn account_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<Orders>> {
-    let index = account_index(&venue, &params)?;
+async fn account_orders(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<Orders>> {
+    let index = private_account(&venue, &headers, &params)?;
     let wanted: Vec<i64> = param(&params, "client_order_indexes")?
         .split(',')
         .map(|i| i.trim().parse())
@@ -318,8 +349,8 @@ async fn account_orders(State(venue): State<Arc<Venue>>, Query(params): Params) 
 
 /// The account's fills in one market between two Unix seconds, newest
 /// first, at most `limit`.
-async fn account_order_fills(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<OrderFills>> {
-    let index = account_index(&venue, &params)?;
+async fn account_order_fills(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<OrderFills>> {
+    let index = private_account(&venue, &headers, &params)?;
     let id: u16 = parsed(&params, "market_id")?;
     let limit: usize = parsed(&params, "limit")?;
     let (from, to) = param(&params, "between_timestamps")?
@@ -380,7 +411,7 @@ async fn api_keys(State(venue): State<Arc<Venue>>, Query(params): Params) -> Res
                         account_index: index,
                         api_key_index: *key,
                         nonce: s.next_nonce(index, *key),
-                        key_type: 1,
+                        key_type: ApiKey::from_bytes(public).map_or(1, ApiKey::key_type),
                         public_key: alloy_primitives::hex::encode(public),
                     })
                     .collect()

@@ -238,6 +238,13 @@ batch_interval_secs = 300
 gateway_poll_interval_ms = 2000
 llp_account_index = 281474976710654
 llp_collateral_usd = 10000000
+# Signatures are verified as Lighter verifies them: a transaction's against the
+# key its account registered (an ECDSA key's personal signature of the
+# transaction's Poseidon2 hash at `chain_id`), a key registration's L1
+# signature against the account's owner, and the private reads' auth token.
+# Off only for a keyless harness, and nothing may rely on it being off.
+verify_signatures = true
+chain_id = 304
 
 # The served book is two-sided for every followed market: a side the source did
 # not send (the live sim's ETH asks only) is seeded around that market's own

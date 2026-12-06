@@ -14,10 +14,16 @@ diorama-anvil = { path = "../anvil" }
 diorama-config = { path = "../config" }
 # The atomic JSON store the venue persists its state through.
 diorama-devnet = { path = "../devnet" }
-alloy-primitives = { workspace = true }
+# `k256`: the owner's L1 signature on a key registration is recovered.
+alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-rpc-types-eth = { workspace = true }
 alloy-sol-types = { workspace = true }
 axum = { workspace = true }
+# A transaction's `Sig` is Go's encoding of bytes: base64.
+base64 = { workspace = true }
+# An ECDSA API key's signature is verified against its registered public key
+# (no recovery id: Lighter's `Sig` is `r || s`).
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 reqwest = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }

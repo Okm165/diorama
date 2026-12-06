@@ -35,6 +35,7 @@ bridge does, never by a consumer's rules.
 | Iris message fields | `message`, `attestation`, `status`, `eventNonce`, `decodedMessage`, `cctpVersion`, `delayReason`, … | `message`, `attestation`, `status`, and the mirror's `burnLogIndex` |
 | CCTP finality executed | 1000 for a fast burn Circle can serve (its fee and its allowance), else 2000 | 2000 for every burn, after `finality_delay_secs`: a fast burn pays the standard fee |
 | CCTP attester | Circle's | a devnet key in the real transmitter's attester set; verification real |
+| Lighter signatures | Schnorr keys on mainnet, ECDSA keys on testnet; each verified | ECDSA keys verified as Lighter verifies them (`21120`, `21504`, `20013`); Schnorr keys cannot be registered (`ChangePubKey` is `21505`); `verify_signatures = false` turns verification off for a keyless harness |
 | Lighter order checks | the market's minimums, the 5 % fat-finger band, a mark filter (`21734`), pre-liquidation (`21111`) | the minimums, the band and pre-liquidation; no mark filter (its threshold is not published) |
 | Lighter, the rest | | `docs/market-core.md`, "What is not" |
 

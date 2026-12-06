@@ -1,0 +1,95 @@
+{
+  "api_public": "02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+  "auth_token": "4102444800:700:3:0e9ce4943b8712d143a1f9de13ac4be8f6bd96de4a957248029940caf07187a338ce1722b6d4780c59099717952d4d5676e9a03c5f4ba6e48fa4e87ca58aa234",
+  "chain_id": 304,
+  "owner": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+  "poseidon2": [
+    {
+      "in": [],
+      "out": "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "in": [
+        "0"
+      ],
+      "out": "1cc3145a75f1ab638273d45f3c163881281438ebb436917a2d451041d0f18795ca7f811cc77c1f93"
+    },
+    {
+      "in": [
+        "1",
+        "2",
+        "3",
+        "4"
+      ],
+      "out": "ae5eafee8cff4398268ee28f7318fc162bc614be2baa395a3f0836dc887ba8f3fbe01e66200e0667"
+    },
+    {
+      "in": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8"
+      ],
+      "out": "130676cf339cd3c59d37b533125292cf4a1993a87b43b2edbfb0a4c057a09e5c42abd14b9ccf0133"
+    },
+    {
+      "in": [
+        "18446744069414584320",
+        "9223372036854775808",
+        "4294967295",
+        "304",
+        "14",
+        "4102444800000",
+        "700",
+        "3",
+        "0",
+        "281474976710655",
+        "100",
+        "275000",
+        "1",
+        "0",
+        "9",
+        "10",
+        "11"
+      ],
+      "out": "c93049c1f1a96bb77f25f3921f5faf0e089dd5e44c22921aaf69c360ef13873a96604c5b5eb040b8"
+    }
+  ],
+  "transactions": [
+    {
+      "name": "change_ecdsa_pub_key",
+      "tx_type": 54,
+      "tx_info": "{\"AccountIndex\":700,\"ApiKeyIndex\":3,\"PubKey\":[2,70,109,127,202,229,99,229,203,9,160,209,135,11,181,128,52,72,4,97,120,121,161,73,73,207,34,40,95,27,174,63,39],\"L1Sig\":\"0x0b9baddbc39d3bb6bfcabe9fb51837512fd7e3666a56c20ee43e09a83f6c2d9e329ead8b56b4b7fa2f5a9d3c8f321ce71f5e6dcc072cb5f42bc1716e7e1c48f41c\",\"ExpiredAt\":4102444800000,\"Nonce\":0,\"Sig\":\"mchr4A3aLUdrmZn2PjtJ7irK/FH5+FC49pbNUGfKYm5HkhmF4gl4BaGDHvg4Zwl9O6cqRjRnGxsDcYDFA52VMg==\",\"L2TxAttributes\":null}",
+      "signed_hash": "1a579cd6a4eb54a48f934d05017a6b57072af349ff6155c29e8614aaba3dc800aa244b9f0c357c62"
+    },
+    {
+      "name": "create_order",
+      "tx_type": 14,
+      "tx_info": "{\"AccountIndex\":700,\"ApiKeyIndex\":3,\"MarketIndex\":0,\"ClientOrderIndex\":42,\"BaseAmount\":10000,\"Price\":10100,\"IsAsk\":0,\"Type\":1,\"TimeInForce\":0,\"ReduceOnly\":0,\"TriggerPrice\":0,\"OrderExpiry\":0,\"ExpiredAt\":4102444800000,\"Nonce\":1,\"Sig\":\"iibms3HHsFtZTgu4C3y3N/o8SS6XobdPUnOA6jhbcgFJ19z7Xa0Yr1DXPcGa4+xY9+yX/iT1djdBHM+nZpvy3A==\",\"L2TxAttributes\":null}",
+      "signed_hash": "4466228020ba307b610083afdc9fc946b4e4e5399a6e2ffbfa673d385ec0bbd229e19b4527c47733"
+    },
+    {
+      "name": "cancel_all_orders_market_0",
+      "tx_type": 16,
+      "tx_info": "{\"AccountIndex\":700,\"ApiKeyIndex\":3,\"TimeInForce\":0,\"Time\":0,\"ExpiredAt\":4102444800000,\"Nonce\":2,\"Sig\":\"CTUMeFddn9AZTKqzS8mdiu7UwE86Sde5RZriI2/e1y9U3XFYo2Su154GTFhSjJhmAPQbXnyIFx02eGl4anHWOg==\",\"L2TxAttributes\":{\"5\":0}}",
+      "signed_hash": "46062d96b6a115fe098f38a347857dad0c993310295ba4529bb707dd996a46a3f7372d2951788dac"
+    },
+    {
+      "name": "withdraw",
+      "tx_type": 13,
+      "tx_info": "{\"FromAccountIndex\":700,\"ApiKeyIndex\":3,\"AssetIndex\":3,\"RouteType\":0,\"Amount\":5000000000123,\"ExpiredAt\":4102444800000,\"Nonce\":3,\"Sig\":\"olnZINeCOKzv4dT4cjCWpZYWyW0GxatOsjryqGtY6DlAih6rtItJFOX0qe7iRx0wxQ/Uex2Nyv/lDe0Nu8WfWA==\",\"L2TxAttributes\":null}",
+      "signed_hash": "ba2478381f8dd9409eee0b814710ca45c15f67e615bd59d471f4e51084cc16ff0fe8e80f33014782"
+    },
+    {
+      "name": "revoke",
+      "tx_type": 54,
+      "tx_info": "{\"AccountIndex\":700,\"ApiKeyIndex\":3,\"PubKey\":[2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],\"L1Sig\":\"\",\"ExpiredAt\":4102444800000,\"Nonce\":4,\"Sig\":\"SXI+6e0f7C6yDzDK/O9nljxGtiSYf7NvkiHwJ5luRf8y9TFate/MvjKkdpijxaoJ9Eu5ztzAO2kw3+koEkrU6g==\",\"L2TxAttributes\":null}",
+      "signed_hash": "3873fab18c1f7bc12f7ef946618a6b2bd7303ee758cb11ea66dcf022adb2a2a91a5f74f6f40643f4"
+    }
+  ]
+}

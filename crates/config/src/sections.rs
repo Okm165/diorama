@@ -327,6 +327,26 @@ pub struct LighterSection {
     /// mark.
     #[serde(default)]
     pub book_seed: BookSeedSection,
+    /// Whether `sendTx` verifies each transaction's signature against the
+    /// key its account registered (and a registration's L1 signature against
+    /// the owner), and the private reads require a valid auth token, as
+    /// Lighter does. On unless a deployment turns it off for a keyless
+    /// harness: off, the mirror accepts what the venue refuses.
+    #[serde(default = "on")]
+    pub verify_signatures: bool,
+    /// The chain id transactions are signed for (Lighter mainnet: 304).
+    #[serde(default = "lighter_mainnet")]
+    pub chain_id: u32,
+}
+
+/// A switch that is on unless a deployment names it off.
+fn on() -> bool {
+    true
+}
+
+/// Lighter mainnet's chain id.
+fn lighter_mainnet() -> u32 {
+    304
 }
 
 /// `[services.venue_sim.lighter.book_seed]`: the two-sided book the venue

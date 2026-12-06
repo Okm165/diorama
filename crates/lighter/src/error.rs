@@ -24,6 +24,15 @@ impl Code {
 pub const INVALID_PARAM: Code = Code::new(20_001, "invalid param ");
 /// `AppErrInactiveOrderBook`.
 pub const INACTIVE_ORDER_BOOK: Code = Code::new(20_008, "order book does not exist or is delisted");
+/// `AppErrInvalidAuth`: an auth token that does not parse, names no
+/// registered key, has expired or is not the key's signature.
+pub const INVALID_AUTH: Code = Code::new(20_013, "invalid auth");
+/// `AppErrInvalidSignature`: a transaction's `Sig` is not its key's
+/// signature of the transaction's hash.
+pub const INVALID_SIGNATURE: Code = Code::new(21_120, "invalid signature");
+/// `AppErrFailToL1Signature`: a key registration without the owner's L1
+/// signature of its message.
+pub const FAIL_TO_L1_SIGNATURE: Code = Code::new(21_504, "fail to l1 signature");
 /// `AppErrInvalidExpireTime`.
 pub const INVALID_EXPIRE_TIME: Code = Code::new(20_011, "invalid expired time");
 /// `AppErrAccountNotFound`.

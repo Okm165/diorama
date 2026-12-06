@@ -26,10 +26,10 @@ fn deposited() -> Arc<Venue> {
     venue
 }
 
-/// The 33-byte compressed key every test registers (its bytes are its index:
-/// the stand-in checks the length, not the curve).
+/// The 33-byte compressed key every test registers: lighter-go's vectors'
+/// API key, a point on secp256k1 as Lighter requires.
 fn public() -> Vec<u8> {
-    (0u8..33).map(|i| i + 2).collect()
+    crate::signature::tests::vector_key().to_vec()
 }
 
 /// A `ChangeECDSAPubKey` as lighter-go encodes it: the key installed at the
@@ -432,4 +432,95 @@ async fn each_engine_refusal_reads_back_as_its_lighter_status() {
         let (_, orders) = get(&venue, &uri).await;
         assert_eq!(orders["orders"][0]["status"], status, "client order {}", order.0);
     }
+}
+
+/// A venue that verifies signatures, its account 700 owned by the vectors'
+/// owner and funded with 1000 USDC.
+fn verified() -> Arc<Venue> {
+    let venue = Arc::new(crate::venue::tests::venue_with(crate::venue::Signatures::verified()));
+    let owner: Address = crate::signature::tests::vectors()["owner"].as_str().unwrap().parse().unwrap();
+    venue.deposit("log:0", (ACCOUNT, owner), 1_000_000_000).unwrap();
+    venue
+}
+
+/// lighter-go's signed transaction `name` (`fixtures/lighter-go.json`).
+fn signed(name: &str) -> Value {
+    let vectors = crate::signature::tests::vectors();
+    let tx = vectors["transactions"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap().clone();
+    serde_json::from_str(tx["tx_info"].as_str().unwrap()).unwrap()
+}
+
+/// `tx` signed by another secp256k1 key than the one registered (its own
+/// hash, as a client of the wrong key would sign it).
+fn signed_by_another_key(mut tx: Value) -> Value {
+    use base64::Engine as _;
+    use k256::ecdsa::signature::hazmat::PrehashSigner as _;
+    let order: crate::tx::CreateOrder = serde_json::from_value(tx.clone()).unwrap();
+    let hash = order.signed_hash(304).unwrap();
+    let mut preimage = b"\x19Ethereum Signed Message:\n40".to_vec();
+    preimage.extend_from_slice(&hash);
+    let digest = alloy_primitives::keccak256(preimage);
+    let other = k256::ecdsa::SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let signature: k256::ecdsa::Signature = other.sign_prehash(digest.as_slice()).unwrap();
+    tx["Sig"] = json!(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()));
+    tx
+}
+
+/// With verification on, lighter-go's own key registration (the key's
+/// signature and the owner's L1 signature) and its own signed market order
+/// pass end to end. An order signed by another key is Lighter's `21120` and
+/// spends no nonce; the same order unsigned is too; a registration whose L1
+/// signature is not the owner's is `21504`.
+#[tokio::test]
+async fn lighter_gos_signatures_pass_and_another_keys_are_refused() {
+    let venue = verified();
+    let mut forged = signed("change_ecdsa_pub_key");
+    forged["L1Sig"] = json!(format!("0x{}", "11".repeat(65)));
+    let (status, refused) = send(&venue, 54, &forged).await;
+    assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(21504)), "{refused}");
+    let (status, sent) = send(&venue, 54, &signed("change_ecdsa_pub_key")).await;
+    assert_eq!(status, StatusCode::OK, "lighter-go's registration: {sent}");
+
+    let (status, refused) = send(&venue, 14, &signed_by_another_key(signed("create_order"))).await;
+    assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(21120)), "{refused}");
+    let mut unsigned = signed("create_order");
+    unsigned["Sig"] = json!("");
+    let (_, refused) = send(&venue, 14, &unsigned).await;
+    assert_eq!(refused["code"], json!(21120), "{refused}");
+    let (_, nonce) = get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await;
+    assert_eq!(nonce["nonce"], json!(1), "a refused signature spends no nonce");
+
+    let (status, sent) = send(&venue, 14, &signed("create_order")).await;
+    assert_eq!(status, StatusCode::OK, "lighter-go's order: {sent}");
+    let position = venue.sim.account(diorama_market::id::AccountId::Index(ACCOUNT)).unwrap().unwrap();
+    assert_eq!(position.positions["ETH"].szi, Decimal::ONE, "the order filled");
+}
+
+/// With verification on, the private reads take Lighter's auth token: none,
+/// another account's, or one signed by an unregistered key index is `20013`;
+/// lighter-go's own token reads the account's orders.
+#[tokio::test]
+async fn a_private_read_needs_the_accounts_auth_token() {
+    let venue = verified();
+    send(&venue, 54, &signed("change_ecdsa_pub_key")).await;
+    let token = crate::signature::tests::vectors()["auth_token"].as_str().unwrap().to_string();
+    let read = |auth: Option<String>, uri: &'static str| {
+        let venue = venue.clone();
+        async move {
+            let mut request = Request::get(uri);
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            call(&venue, request.body(Body::empty()).unwrap()).await
+        }
+    };
+    let orders = "/api/v1/accountOrders?account_index=700&client_order_indexes=42";
+    let (status, refused) = read(None, orders).await;
+    assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(20013)), "{refused}");
+    let (_, refused) = read(Some(token.replace(":3:", ":4:")), orders).await;
+    assert_eq!(refused["code"], json!(20013), "key index 4 holds no key: {refused}");
+    let (_, refused) = read(Some(token.clone()), "/api/v1/accountActiveOrders?account_index=701").await;
+    assert_eq!(refused["code"], json!(20013), "another account: {refused}");
+    let (status, served) = read(Some(token), orders).await;
+    assert_eq!((status, served["code"].clone()), (StatusCode::OK, json!(200)), "{served}");
 }
