@@ -14,7 +14,7 @@
 //! output as this does.
 
 /// The Goldilocks prime.
-const P: u64 = 0xFFFF_FFFF_0000_0001;
+pub(crate) const P: u64 = 0xFFFF_FFFF_0000_0001;
 const WIDTH: usize = 12;
 const RATE: usize = 8;
 const ROUNDS_F_HALF: usize = 4;
@@ -81,16 +81,16 @@ const DIAGONAL: [u64; WIDTH] = [
     0xa207_7d7d_fbb6_06b5, 0xf3fa_ac6f_aee3_78ae, 0x0c63_88b5_1545_e883, 0xd27d_bb69_4491_7b60,
 ];
 
-fn reduce(x: u128) -> u64 {
+pub(crate) fn reduce(x: u128) -> u64 {
     // The remainder of a division by a u64 modulus fits in u64.
     u64::try_from(x % u128::from(P)).unwrap_or_default()
 }
 
-fn add(a: u64, b: u64) -> u64 {
+pub(crate) fn add(a: u64, b: u64) -> u64 {
     reduce(u128::from(a) + u128::from(b))
 }
 
-fn mul(a: u64, b: u64) -> u64 {
+pub(crate) fn mul(a: u64, b: u64) -> u64 {
     reduce(u128::from(a) * u128::from(b))
 }
 

@@ -28,7 +28,7 @@ use crate::error::{
 use crate::listing::{MarketDetail, USDC};
 use crate::state::{AccountRow, OrderRecord, TxRecord, Withdrawal};
 use crate::venue::Venue;
-use alloy_primitives::{keccak256, B128};
+use alloy_primitives::B128;
 use diorama_market::engine::admission::Priced;
 use diorama_market::engine::order::{CancelSpeed, Order, Tif};
 use diorama_market::id::AccountId;
@@ -37,7 +37,7 @@ use diorama_market::Refusal;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
-use crate::signature::{decode_sig, is_revoked_ecdsa, is_valid_ecdsa, ApiKey, Attributes};
+use crate::signature::{check_l1_signature, decode_sig, is_valid_ecdsa, is_valid_schnorr, ApiKey, Attributes};
 
 /// `TxTypeL2Withdraw`.
 pub const WITHDRAW: u8 = 13;
@@ -47,6 +47,8 @@ pub const CREATE_ORDER: u8 = 14;
 pub const CANCEL_ALL_ORDERS: u8 = 16;
 /// `TxTypeChangeECDSAPubKey`: an ECDSA API key registered at an account.
 pub const CHANGE_ECDSA_PUB_KEY: u8 = 54;
+/// `TxTypeL2ChangePubKey`: a Schnorr API key registered at an account.
+pub const CHANGE_PUB_KEY: u8 = 8;
 
 /// Order types (`LimitOrder`, `MarketOrder`); the trigger and TWAP types are
 /// not simulated.
@@ -131,9 +133,27 @@ pub struct Withdraw {
     pub attributes: Option<Attributes>,
 }
 
-/// `ChangeECDSAPubKeyTxInfo`: the key installed at the account's index, at
-/// its L2 signature (`Sig`) and the owner's L1 one (`L1Sig`). Neither is
-/// verified here, as no signature is (module docs).
+/// `L2ChangePubKeyTxInfo`: a Schnorr key (40 bytes, an ECgFp5 point's
+/// encoding) installed at the account's index, with its L2 signature (`Sig`)
+/// and the owner's L1 one (`L1Sig`), both verified (`crate::signature`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ChangePubKey {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub pub_key: Vec<u8>,
+    #[serde(default, rename = "L1Sig")]
+    pub l1_sig: String,
+    pub expired_at: i64,
+    pub nonce: i64,
+    #[serde(default)]
+    pub sig: String,
+    #[serde(default, rename = "L2TxAttributes")]
+    pub attributes: Option<Attributes>,
+}
+
+/// `ChangeECDSAPubKeyTxInfo`: the key installed at the account's index, with
+/// its L2 signature (`Sig`) and the owner's L1 one (`L1Sig`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ChangeEcdsaPubKey {
@@ -149,6 +169,17 @@ pub struct ChangeEcdsaPubKey {
     pub sig: String,
     #[serde(default, rename = "L2TxAttributes")]
     pub attributes: Option<Attributes>,
+}
+
+/// A key registration of either scheme, as its transaction carries it.
+struct Registration<'a> {
+    key: ApiKey,
+    /// The transaction's signed hash.
+    hash: [u8; 40],
+    /// The installed key's signature of it (the current key's, revoking).
+    sig: &'a str,
+    /// The owner's L1 signature and the message it signs.
+    l1: (&'a str, String),
 }
 
 /// The fields every transaction is admitted on.
@@ -175,47 +206,77 @@ struct Executed {
 impl Venue {
     /// Admit and execute one transaction (see the module docs).
     pub fn send_tx(&self, tx_type: u8, tx_info: &str) -> Result<Sent> {
+        let chain_id = self.settings.signatures.chain_id;
+        let sent = (tx_type, tx_info);
         match tx_type {
             CREATE_ORDER => {
                 let tx: CreateOrder = parse(tx_info)?;
                 let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
                 let row = self.admit(signer)?;
-                let key = self.require_key(signer)?;
-                self.check_signature(key, || tx.signed_hash(self.settings.signatures.chain_id), &tx.sig)?;
+                let hash = tx.signed_hash(chain_id)?;
+                self.check_signature(self.require_key(signer)?, &hash, &tx.sig)?;
                 let executed = self.create_order(&tx, signer.account)?;
-                self.commit((tx_type, tx_info), signer, row, &executed)
+                self.commit((sent, hash), signer, row, &executed)
             }
             CANCEL_ALL_ORDERS => {
                 let tx: CancelAllOrders = parse(tx_info)?;
                 let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
                 let row = self.admit(signer)?;
-                let key = self.require_key(signer)?;
-                self.check_signature(key, || tx.signed_hash(self.settings.signatures.chain_id), &tx.sig)?;
+                let hash = tx.signed_hash(chain_id)?;
+                self.check_signature(self.require_key(signer)?, &hash, &tx.sig)?;
                 let executed = self.cancel_all(&tx, signer.account)?;
-                self.commit((tx_type, tx_info), signer, row, &executed)
+                self.commit((sent, hash), signer, row, &executed)
             }
             WITHDRAW => {
                 let tx: Withdraw = parse(tx_info)?;
                 let signer = signer(tx.from_account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
                 let row = self.admit(signer)?;
-                let key = self.require_key(signer)?;
-                self.check_signature(key, || tx.signed_hash(self.settings.signatures.chain_id), &tx.sig)?;
-                self.withdraw(&tx, signer, row, (tx_type, tx_info))
+                let hash = tx.signed_hash(chain_id)?;
+                self.check_signature(self.require_key(signer)?, &hash, &tx.sig)?;
+                self.withdraw(&tx, signer, row, (sent, hash))
             }
-            CHANGE_ECDSA_PUB_KEY => {
-                let tx: ChangeEcdsaPubKey = parse(tx_info)?;
-                let installed = <[u8; 33]>::try_from(tx.pub_key.as_slice())
-                    .ok()
-                    .filter(is_valid_ecdsa)
-                    .ok_or_else(|| Error::rejected(INVALID_PUB_KEY))?;
-                let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
-                let row = self.admit(signer)?;
-                self.check_registration(&tx, signer, row, &installed)?;
-                let executed = self.register(&tx, signer.account)?;
-                self.commit((tx_type, tx_info), signer, row, &executed)
-            }
+            CHANGE_PUB_KEY | CHANGE_ECDSA_PUB_KEY => self.key_registration(sent),
             _ => Err(Error::rejected(UNSUPPORTED_TX_TYPE)),
         }
+    }
+
+    /// A key registration: a Schnorr key (`ChangePubKey`, 8) or an ECDSA key
+    /// (`ChangeECDSAPubKey`, 54), each checked as a point of its scheme (or
+    /// its scheme's zero key) before anything else (`21108`).
+    fn key_registration(&self, sent: (u8, &str)) -> Result<Sent> {
+        let chain_id = self.settings.signatures.chain_id;
+        let invalid = || Error::rejected(INVALID_PUB_KEY);
+        if sent.0 == CHANGE_PUB_KEY {
+            let tx: ChangePubKey = parse(sent.1)?;
+            let key = <[u8; 40]>::try_from(tx.pub_key.as_slice()).ok().filter(is_valid_schnorr).ok_or_else(invalid)?;
+            let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
+            let registration = Registration {
+                key: ApiKey::Schnorr(key),
+                hash: tx.signed_hash(chain_id, &key)?,
+                sig: &tx.sig,
+                l1: (&tx.l1_sig, tx.l1_message(&key)),
+            };
+            return self.registration(sent, signer, &registration);
+        }
+        let tx: ChangeEcdsaPubKey = parse(sent.1)?;
+        let key = <[u8; 33]>::try_from(tx.pub_key.as_slice()).ok().filter(is_valid_ecdsa).ok_or_else(invalid)?;
+        let signer = signer(tx.account_index, tx.api_key_index, tx.nonce, tx.expired_at)?;
+        let registration = Registration {
+            key: ApiKey::Ecdsa(key),
+            hash: tx.signed_hash(chain_id, &key)?,
+            sig: &tx.sig,
+            l1: (&tx.l1_sig, tx.l1_message(chain_id, &key)),
+        };
+        self.registration(sent, signer, &registration)
+    }
+
+    /// A key registration of either scheme: admitted, its signatures checked
+    /// (`check_registration`), the key installed, the transaction recorded.
+    fn registration(&self, sent: (u8, &str), signer: Signer, registration: &Registration<'_>) -> Result<Sent> {
+        let row = self.admit(signer)?;
+        self.check_registration(signer, row, registration)?;
+        let executed = self.register(registration, signer)?;
+        self.commit((sent, registration.hash), signer, row, &executed)
     }
 
     /// Lighter's checks before a transaction queues: the account, the
@@ -250,53 +311,55 @@ impl Venue {
     /// Whether `sig` is `key`'s signature of the transaction's hash
     /// (Lighter's `21120` otherwise), when the deployment verifies
     /// signatures. Refused before the nonce is spent.
-    fn check_signature(&self, key: ApiKey, hash: impl FnOnce() -> Result<[u8; 40]>, sig: &str) -> Result<()> {
+    fn check_signature(&self, key: ApiKey, hash: &[u8; 40], sig: &str) -> Result<()> {
         if !self.settings.signatures.verify {
             return Ok(());
         }
-        key.verify(&hash()?, &decode_sig(sig)?).map_err(crate::signature::Fault::refusal)
+        key.verify(hash, &decode_sig(sig)?).map_err(crate::signature::Fault::refusal)
     }
 
     /// A registration's signatures, when the deployment verifies them: the
     /// installed key signs the transaction (it proves the key is held) and the
     /// account's owner signs Lighter's registration message (`21504`). A
-    /// revocation is signed by the key it revokes and needs no L1 signature
-    /// (ECDSA API keys guide, "Revoking a key").
-    fn check_registration(&self, tx: &ChangeEcdsaPubKey, signer: Signer, row: AccountRow, installed: &[u8; 33]) -> Result<()> {
+    /// revocation (the scheme's zero key) is signed by the key it revokes and
+    /// needs no L1 signature (ECDSA API keys guide, "Revoking a key").
+    fn check_registration(&self, signer: Signer, row: AccountRow, registration: &Registration<'_>) -> Result<()> {
         if !self.settings.signatures.verify {
             return Ok(());
         }
-        let chain_id = self.settings.signatures.chain_id;
-        if is_revoked_ecdsa(installed) {
+        if registration.key.is_revoked() {
             let current = self.require_key(signer)?;
-            return self.check_signature(current, || tx.signed_hash(chain_id, installed), &tx.sig);
+            return self.check_signature(current, &registration.hash, registration.sig);
         }
-        self.check_signature(ApiKey::Ecdsa(*installed), || tx.signed_hash(chain_id, installed), &tx.sig)?;
-        tx.check_l1_signature(chain_id, installed, row.l1_address)
+        self.check_signature(registration.key, &registration.hash, registration.sig)?;
+        let (l1_sig, message) = &registration.l1;
+        check_l1_signature(l1_sig, message, row.l1_address)
     }
 
-    /// Install an ECDSA public key (33 bytes, compressed) at its index.
-    fn register(&self, tx: &ChangeEcdsaPubKey, account: u64) -> Result<Executed> {
+    /// Install the registration's key at its index.
+    fn register(&self, registration: &Registration<'_>, signer: Signer) -> Result<Executed> {
+        let bytes = registration.key.bytes();
         self.with_state(|s| {
-            s.set_api_key(account, tx.api_key_index, tx.pub_key.clone());
+            s.set_api_key(signer.account, signer.api_key, bytes);
             Ok(())
         })?;
         Ok(Executed {
             event: json!({
-                "type": "ChangeEcdsaPubKey", "account_index": account,
-                "api_key_index": tx.api_key_index
+                "type": if registration.key.key_type() == 0 { "ChangePubKey" } else { "ChangeEcdsaPubKey" },
+                "account_index": signer.account,
+                "api_key_index": signer.api_key
             }),
         })
     }
 
     /// Spend the nonce and record the executed transaction.
-    fn commit(&self, (tx_type, info): (u8, &str), signer: Signer, row: AccountRow, executed: &Executed) -> Result<Sent> {
+    fn commit(&self, ((tx_type, info), digest): ((u8, &str), [u8; 40]), signer: Signer, row: AccountRow, executed: &Executed) -> Result<Sent> {
         let at_ms = crate::now_ms();
         self.with_state(|s| {
             let nonce = u64::try_from(signer.nonce).unwrap_or_default();
             s.spend_nonce((signer.account, signer.api_key), self.sim.rules().nonces, nonce);
             let sequence_index = s.next_sequence();
-            let hash = tx_hash(tx_type, info, sequence_index);
+            let hash = alloy_primitives::hex::encode(digest);
             s.record_tx(TxRecord {
                 hash: hash.clone(),
                 tx_type,
@@ -419,7 +482,7 @@ impl Venue {
     /// L1 to the account's owner once the batch interval has passed. Less
     /// than 1 USDC, or more than the served `available_balance` (and the
     /// collateral itself: unrealized gains stay), are Lighter's refusals.
-    fn withdraw(&self, tx: &Withdraw, signer: Signer, row: AccountRow, sent: (u8, &str)) -> Result<Sent> {
+    fn withdraw(&self, tx: &Withdraw, signer: Signer, row: AccountRow, sent: ((u8, &str), [u8; 40])) -> Result<Sent> {
         if u32::try_from(tx.asset_index).ok() != Some(USDC) || tx.route_type != ROUTE_PERPS {
             return Err(Error::rejected(RESTRICTED_WITHDRAWAL));
         }
@@ -484,17 +547,6 @@ fn signer(account: i64, api_key: u8, nonce: i64, expired_at: i64) -> Result<Sign
     })
 }
 
-/// The transaction's hash: 40 bytes as 80 hex digits, Lighter's served form
-/// (`keccak256(tx_type ‖ tx_info)` and the sequence index; Lighter's own
-/// hash is its circuit's, which the mirror does not compute).
-fn tx_hash(tx_type: u8, info: &str, sequence: u64) -> String {
-    let mut preimage = vec![tx_type];
-    preimage.extend_from_slice(info.as_bytes());
-    let digest = keccak256(&preimage);
-    let mut bytes = digest.to_vec();
-    bytes.extend_from_slice(&sequence.to_be_bytes());
-    alloy_primitives::hex::encode(bytes)
-}
 
 /// The engine's admission refusal in Lighter's code, so it spends no nonce
 /// (Core Concepts, "When a rejected transaction consumes its nonce"): an

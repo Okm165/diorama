@@ -29,6 +29,7 @@
 pub mod api;
 #[cfg(test)]
 mod api_tests;
+pub mod ecgfp5;
 pub mod error;
 pub mod follow;
 pub mod gateway;

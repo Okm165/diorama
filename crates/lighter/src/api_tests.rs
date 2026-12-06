@@ -524,3 +524,50 @@ async fn a_private_read_needs_the_accounts_auth_token() {
     let (status, served) = read(Some(token), orders).await;
     assert_eq!((status, served["code"].clone()), (StatusCode::OK, json!(200)), "{served}");
 }
+
+/// lighter-go's Schnorr transaction `name` as JSON.
+fn schnorr_signed(name: &str) -> Value {
+    serde_json::from_str(&crate::signature::tests::schnorr_tx(name).0).unwrap()
+}
+
+/// Lighter mainnet's scheme end to end, verification on: lighter-go's
+/// `ChangePubKey` (type 8; the Schnorr key's signature and the owner's L1
+/// one) registers the key, served as `key_type` 0; its signed market order
+/// executes and the transaction is known by its 40-byte signed hash; a
+/// signature of another hash is `21120` and spends no nonce; a
+/// registration with a foreign L1 signature is `21504`; the Schnorr auth
+/// token reads the account's orders.
+#[tokio::test]
+async fn lighter_mainnets_schnorr_keys_sign_and_are_verified() {
+    let venue = verified();
+    let mut forged = schnorr_signed("change_pub_key");
+    forged["L1Sig"] = json!(format!("0x{}", "11".repeat(65)));
+    let (_, refused) = send(&venue, 8, &forged).await;
+    assert_eq!(refused["code"], json!(21504), "{refused}");
+    let (status, sent) = send(&venue, 8, &schnorr_signed("change_pub_key")).await;
+    assert_eq!(status, StatusCode::OK, "lighter-go's ChangePubKey: {sent}");
+    let (_, keys) = get(&venue, "/api/v1/apikeys?account_index=700&api_key_index=3").await;
+    assert_eq!(keys["api_keys"][0]["key_type"], json!(0), "{keys}");
+
+    let mut other = schnorr_signed("create_order");
+    other["Sig"] = schnorr_signed("withdraw")["Sig"].clone();
+    let (_, refused) = send(&venue, 14, &other).await;
+    assert_eq!(refused["code"], json!(21120), "{refused}");
+    let (_, nonce) = get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await;
+    assert_eq!(nonce["nonce"], json!(1), "a refused signature spends no nonce");
+
+    let (status, sent) = send(&venue, 14, &schnorr_signed("create_order")).await;
+    assert_eq!(status, StatusCode::OK, "lighter-go's Schnorr order: {sent}");
+    let signed_hash = crate::signature::tests::schnorr_tx("create_order").1;
+    assert_eq!(sent["tx_hash"], json!(signed_hash), "known by its signed hash");
+    let (_, tx) = get(&venue, &format!("/api/v1/tx?by=hash&value={signed_hash}")).await;
+    assert_eq!(tx["type"], json!(14), "{tx}");
+
+    let token = crate::signature::tests::schnorr_vectors()["auth_token"]["token"].as_str().unwrap().to_string();
+    let request = Request::get("/api/v1/accountOrders?account_index=700&client_order_indexes=42")
+        .header("authorization", token)
+        .body(Body::empty())
+        .unwrap();
+    let (status, orders) = call(&venue, request).await;
+    assert_eq!((status, orders["orders"][0]["status"].clone()), (StatusCode::OK, json!("filled")), "{orders}");
+}

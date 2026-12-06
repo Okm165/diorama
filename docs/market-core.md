@@ -189,8 +189,10 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   (`Type` 0/1), IOC, GTT or post-only (`TimeInForce` 0/1/2), reduce-only,
   with a `ClientOrderIndex`; `CancelAllOrders` (16) immediate, for every
   market or one (`L2TxAttributes` 5); `Withdraw` (13), secure, USDC on the
-  perps route; `ChangeECDSAPubKey` (54), a 33-byte compressed ECDSA key
-  (a secp256k1 point, or the revoked key `0x02` and 32 zero bytes)
+  perps route; `ChangePubKey` (8), a 40-byte Schnorr key (an ECgFp5
+  point's encoding, or the zero key to revoke: Lighter mainnet's scheme),
+  and `ChangeECDSAPubKey` (54), a 33-byte compressed ECDSA key (a
+  secp256k1 point, or the revoked key `0x02` and 32 zero bytes: testnet's),
   installed at an index. Each is admitted as Lighter admits it: the account
   exists (`21100`), `ExpiredAt` has not passed (`20011`), the nonce is the
   API key's next (`21104`, per account and key, from 0). Every type but the
@@ -199,20 +201,25 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   with its `key_type` and hex public key). With `verify_signatures` (on by
   default), each transaction's `Sig` is its key's signature of the
   transaction's 40-byte Poseidon2 hash at `chain_id` (`21120 invalid
-  signature` otherwise, spending no nonce): an ECDSA key signs it as an
-  EIP-191 personal message, 64 bytes `r ‖ s`, low-s (80 with 16 zero bytes
-  accepted, 65 refused). A registration is signed by the key it installs
-  and its L1 message by the account's owner (`21504 fail to l1
-  signature`); a revocation by the key it revokes, with no L1 signature.
-  The private reads (`accountActiveOrders`, `accountOrders`,
-  `accountOrderFills`) take the `authorization` header's token,
-  `{deadline}:{account}:{key}:{hex r ‖ s}` signed over the text before the
-  signature (`20013 invalid auth` when it is missing, malformed, expired,
-  for another account, or not the registered key's). Sources: the ECDSA
-  API keys guide
+  signature` otherwise, spending no nonce): a Schnorr key signs the hash
+  over ECgFp5, 80 bytes `s ‖ e` (`crate::ecgfp5`, from poseidon_crypto
+  v0.0.15); an ECDSA key signs it as an EIP-191 personal message, 64 bytes
+  `r ‖ s`, low-s (80 with 16 zero bytes accepted, 65 refused). A
+  registration is signed by the key it installs and its L1 message
+  (Lighter's registration template, per scheme) by the account's owner
+  (`21504 fail to l1 signature`); a revocation by the key it revokes, with
+  no L1 signature. A transaction is known by its signed hash, 40 bytes as
+  80 lowercase hex digits (`tx_hash`, `tx?by=hash`). The private reads
+  (`accountActiveOrders`, `accountOrders`, `accountOrderFills`) take the
+  `authorization` header's token, `{deadline}:{account}:{key}:{hex sig}`:
+  an ECDSA key's personal signature of the text before the signature, a
+  Schnorr key's signature of that text's Poseidon2 hash (`20013 invalid
+  auth` when it is missing, malformed, expired, for another account, or
+  not the registered key's). Sources: the ECDSA API keys guide
   (<https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys>)
-  and lighter-go v1.0.14; the hash and signatures are held to lighter-go's
-  own outputs (`crates/lighter/fixtures/lighter-go.json`). A `CreateOrder` is
+  and lighter-go v1.0.14; the hashes and signatures are held to
+  lighter-go's own outputs (`crates/lighter/fixtures/lighter-go.json`,
+  `lighter-go-schnorr.json`). A `CreateOrder` is
   also held to Lighter's price checks at the API: an order that may rest
   (good-till-time, post-only) is at least the market's `min_base_amount`
   and `min_quote_amount` (`21706`), and a limit order's price is inside the
@@ -237,12 +244,8 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 
 ### What is not
 
-- Schnorr API keys (`key_type` 0, the only kind Lighter mainnet accepts
-  today): the legacy `ChangePubKey` (8) is `21505 unsupported tx type`, and
-  the Schnorr verifier (ECgFp5) is the second arm of
-  `signature::ApiKey::verify`, not yet written: a Schnorr key's signature is
-  refused. Read-only API tokens (`tokens_create`) are not served. Every
-  other transaction type is `21505 unsupported tx type`.
+- Read-only API tokens (`tokens_create`) are not served. Every
+  transaction type not listed above is `21505 unsupported tx type`.
 - Order types other than limit and market (stop-loss, take-profit, TWAP),
   scheduled cancel-all (`21501`), modify, cancel one order, grouped orders,
   leverage and margin-mode updates, isolated margin set by transaction,
@@ -273,7 +276,7 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 | the liquidation fee beyond "up to 1 %" | `min(market's liquidation_fee × notional, improvement over the zero price)`: each market's own field (253 of 254 perps list 1 %, MKR lists 0 % and pays 0) |
 | the impact notional of the funding premium | the deployment's `impact_notional_usd` |
 | when in the minute the premium is sampled ("at a random time") | the minute's first pass; before the first sample, a zero premium's rate (the interest over 8) |
-| the transaction hash | 40 bytes as 80 hex digits without `0x`, Lighter's served form: `keccak256(tx_type ‖ tx_info)` and the sequence index (Lighter's own is its circuit's) |
+| the transaction hash | the signed hash, as lighter-go computes it: 40 bytes (the Poseidon2 hash of the transaction's fields, its attributes aggregated) as 80 lowercase hex digits without `0x` |
 | the units of `queued_at`, `executed_at`, `committed_at`, `verified_at` | milliseconds; `verified_at` is 0 until the batch interval has passed; `transaction_time` is microseconds (documented) |
 | the units of an order's `created_at`, `updated_at` | seconds, as its `timestamp` (documented) |
 | the status of an IOC that filled in part | `canceled-not-enough-liquidity`, with its filled amounts |

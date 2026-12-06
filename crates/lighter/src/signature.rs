@@ -10,21 +10,25 @@
 //!   hash as an EIP-191 personal message, `keccak256("\x19Ethereum Signed
 //!   Message:\n40" ‖ hash)`, and sends `r ‖ s`, 64 bytes, low-s (80 bytes
 //!   whose last 16 are zero are accepted; 65 are refused);
-//! - a Schnorr key (`key_type` 0, 40 bytes; the scheme Lighter mainnet still
-//!   requires) signs the hash itself over the ECgFp5 curve. It is the second
-//!   verifier of [`ApiKey::verify`]: its arm is the place it goes, and until
-//!   it is written a Schnorr signature is not accepted;
-//! - a key registration (`ChangeECDSAPubKey`) also carries the owner's L1
-//!   signature of Lighter's registration message, recovered to the
-//!   account's L1 address; a revocation (`0x02` and 32 zero bytes) does not;
+//! - a Schnorr key (`key_type` 0, 40 bytes: an ECgFp5 point's encoding; the
+//!   scheme Lighter mainnet requires) signs the hash itself, 80 bytes `s ‖ e`
+//!   ([`crate::ecgfp5`]);
+//! - a key registration (`ChangePubKey` for a Schnorr key, type 8;
+//!   `ChangeECDSAPubKey`, type 54) is signed by the key it installs and also
+//!   carries the owner's L1 signature of Lighter's registration message,
+//!   recovered to the account's L1 address; a revocation (the scheme's zero
+//!   key) is signed by the key it revokes, with no L1 signature;
 //! - a private read carries `authorization: {deadline}:{account}:{key}:{sig}`,
-//!   `sig` the key's personal signature of the text before it, in hex
-//!   without `0x`.
+//!   `sig` in hex without `0x`: an ECDSA key's personal signature of the text
+//!   before it, a Schnorr key's signature of that text's Poseidon2 hash (its
+//!   bytes as little-endian eight-byte elements, the last zero-padded);
+//! - a transaction is known by its signed hash, 40 bytes in lowercase hex.
 //!
 //! The refusals are Lighter's: `21120 invalid signature`, `21504 fail to l1
 //! signature`, `20013 invalid auth: …` ([`crate::error`]).
 use crate::error::{Error, Result, FAIL_TO_L1_SIGNATURE, INVALID_AUTH, INVALID_SIGNATURE};
 use crate::poseidon::{elements, hash_to_quintic};
+use crate::tx::ChangePubKey;
 use crate::tx::{CancelAllOrders, ChangeEcdsaPubKey, CreateOrder, Withdraw};
 use alloy_primitives::{keccak256, Address};
 use base64::Engine as _;
@@ -37,6 +41,8 @@ const WITHDRAW: u64 = 13;
 const CREATE_ORDER: u64 = 14;
 const CANCEL_ALL_ORDERS: u64 = 16;
 const CHANGE_ECDSA_PUB_KEY: u64 = 54;
+/// `TxTypeL2ChangePubKey`: a Schnorr key's registration.
+const CHANGE_PUB_KEY: u64 = 8;
 
 /// An ECDSA signature's length (`r ‖ s`), and the Schnorr-length form a
 /// client may pad it to.
@@ -61,8 +67,7 @@ pub enum Fault {
     Malformed,
     /// A well-formed signature by another key, or of another message.
     Mismatch,
-    /// A Schnorr key: its verifier is not written yet (module docs).
-    SchnorrUnverified,
+
 }
 
 impl Fault {
@@ -70,7 +75,6 @@ impl Fault {
         match self {
             Fault::Malformed => "malformed signature",
             Fault::Mismatch => "signature does not match the key",
-            Fault::SchnorrUnverified => "schnorr signatures are not verified by this mirror yet",
         }
     }
 
@@ -89,6 +93,15 @@ impl ApiKey {
             return Some(ApiKey::Ecdsa(ecdsa));
         }
         <[u8; 40]>::try_from(bytes).ok().map(ApiKey::Schnorr)
+    }
+
+    /// The key's bytes, as registered and served.
+    #[must_use]
+    pub fn bytes(self) -> Vec<u8> {
+        match self {
+            ApiKey::Ecdsa(key) => key.to_vec(),
+            ApiKey::Schnorr(key) => key.to_vec(),
+        }
     }
 
     /// Lighter's `key_type`.
@@ -110,12 +123,21 @@ impl ApiKey {
         }
     }
 
-    /// Whether `signature` is this key's signature of `message` as Lighter
-    /// verifies it: a transaction's 40-byte hash, or an auth token's text.
-    pub fn verify(self, message: &[u8], signature: &[u8]) -> std::result::Result<(), Fault> {
+    /// Whether `signature` is this key's signature of a transaction's
+    /// 40-byte signed hash, as Lighter verifies it.
+    pub fn verify(self, hash: &[u8; 40], signature: &[u8]) -> std::result::Result<(), Fault> {
         match self {
-            ApiKey::Ecdsa(key) => verify_ecdsa(&key, message, signature),
-            ApiKey::Schnorr(_) => Err(Fault::SchnorrUnverified),
+            ApiKey::Ecdsa(key) => verify_ecdsa(&key, hash, signature),
+            ApiKey::Schnorr(key) => verify_schnorr(&key, hash, signature),
+        }
+    }
+
+    /// Whether `signature` is this key's signature of an auth token's text:
+    /// an ECDSA key signs the text, a Schnorr key the text's Poseidon2 hash.
+    pub fn verify_text(self, text: &str, signature: &[u8]) -> std::result::Result<(), Fault> {
+        match self {
+            ApiKey::Ecdsa(key) => verify_ecdsa(&key, text.as_bytes(), signature),
+            ApiKey::Schnorr(key) => verify_schnorr(&key, &text_hash(text), signature),
         }
     }
 }
@@ -133,11 +155,43 @@ pub fn is_valid_ecdsa(key: &[u8; 33]) -> bool {
     is_revoked_ecdsa(key) || k256::ecdsa::VerifyingKey::from_sec1_bytes(key).is_ok()
 }
 
+/// Whether `key` is an ECgFp5 point's encoding or the revoked key (all
+/// zero).
+#[must_use]
+pub fn is_valid_schnorr(key: &[u8; 40]) -> bool {
+    key.iter().all(|b| *b == 0) || crate::ecgfp5::is_point(key)
+}
+
 /// EIP-191's personal-message digest.
 fn personal_digest(message: &[u8]) -> [u8; 32] {
     let mut preimage = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
     preimage.extend_from_slice(message);
     keccak256(preimage).0
+}
+
+/// A text's Poseidon2 hash, as lighter-go hashes an auth token's text: its
+/// bytes as little-endian eight-byte elements, the last zero-padded.
+#[must_use]
+pub fn text_hash(text: &str) -> [u8; 40] {
+    let elements: Vec<u64> = text
+        .as_bytes()
+        .chunks(8)
+        .map(|chunk| {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(word)
+        })
+        .collect();
+    hash_to_quintic(&elements)
+}
+
+fn verify_schnorr(key: &[u8; 40], hash: &[u8; 40], signature: &[u8]) -> std::result::Result<(), Fault> {
+    let signature = <&[u8; 80]>::try_from(signature).map_err(|_| Fault::Malformed)?;
+    if crate::ecgfp5::verify(key, hash, signature) {
+        Ok(())
+    } else {
+        Err(Fault::Mismatch)
+    }
 }
 
 fn verify_ecdsa(key: &[u8; 33], message: &[u8], signature: &[u8]) -> std::result::Result<(), Fault> {
@@ -286,17 +340,46 @@ impl ChangeEcdsaPubKey {
 
     /// Whether the owner signed the registration (`21504` otherwise).
     pub fn check_l1_signature(&self, chain_id: u32, key: &[u8; 33], owner: Address) -> Result<()> {
-        let refused = || Error::rejected(FAIL_TO_L1_SIGNATURE);
-        let bytes = alloy_primitives::hex::decode(self.l1_sig.trim_start_matches("0x")).map_err(|_| refused())?;
-        let signature = alloy_primitives::Signature::from_raw(&bytes).map_err(|_| refused())?;
-        let signer = signature
-            .recover_address_from_msg(self.l1_message(chain_id, key))
-            .map_err(|_| refused())?;
-        if signer != owner {
-            return Err(refused());
-        }
-        Ok(())
+        check_l1_signature(&self.l1_sig, &self.l1_message(chain_id, key), owner)
     }
+}
+
+impl ChangePubKey {
+    /// The hash the registration's key signs: the key's five elements.
+    pub fn signed_hash(&self, chain_id: u32, key: &[u8; 40]) -> Result<[u8; 40]> {
+        let mut fields = vec![
+            u64::from(chain_id), CHANGE_PUB_KEY, fe(self.nonce), fe(self.expired_at), fe(self.account_index),
+            u64::from(self.api_key_index),
+        ];
+        fields.extend(elements(key));
+        tx_hash(&fields, self.attributes.as_ref())
+    }
+
+    /// The message the account's owner signs (`TemplateChangePubKey`).
+    #[must_use]
+    pub fn l1_message(&self, key: &[u8; 40]) -> String {
+        let hex10 = |value: u64| format!("0x{value:016x}");
+        format!(
+            "Register Lighter Account\n\npubkey: 0x{}\nnonce: {}\naccount index: {}\napi key index: {}\nOnly sign this message for a trusted client!",
+            alloy_primitives::hex::encode(key),
+            hex10(fe(self.nonce)),
+            hex10(fe(self.account_index)),
+            hex10(u64::from(self.api_key_index)),
+        )
+    }
+}
+
+/// Whether `l1_sig` (hex, 65 bytes) is `owner`'s personal signature of
+/// `message` (`21504` otherwise).
+pub fn check_l1_signature(l1_sig: &str, message: &str, owner: Address) -> Result<()> {
+    let refused = || Error::rejected(FAIL_TO_L1_SIGNATURE);
+    let bytes = alloy_primitives::hex::decode(l1_sig.trim_start_matches("0x")).map_err(|_| refused())?;
+    let signature = alloy_primitives::Signature::from_raw(&bytes).map_err(|_| refused())?;
+    let signer = signature.recover_address_from_msg(message).map_err(|_| refused())?;
+    if signer != owner {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// An auth token, parsed: who it reads for, until when, and its signature.
@@ -328,7 +411,7 @@ impl Token {
             .ok()
             .filter(|_| !signature.starts_with("0x"))
             .ok_or_else(|| invalid_auth("failed to decode signature"))?;
-        if signature.len() != ECDSA_SIGNATURE {
+        if signature.len() != ECDSA_SIGNATURE && signature.len() != PADDED_SIGNATURE {
             return Err(invalid_auth("invalid signature length"));
         }
         Ok(Self {
@@ -346,7 +429,7 @@ impl Token {
         if self.deadline.saturating_mul(1000) < now_ms {
             return Err(invalid_auth("token expired"));
         }
-        key.verify(self.message.as_bytes(), &self.signature)
+        key.verify_text(&self.message, &self.signature)
             .map_err(|fault| invalid_auth(fault.detail()))
     }
 }
@@ -417,8 +500,8 @@ pub(crate) mod tests {
 
     /// A signature is the registered key's or it is refused: another chain
     /// id's hash, a flipped byte, the 65-byte form and a high `s` do not
-    /// verify; the 80-byte padded form does; a Schnorr key has no verifier
-    /// yet.
+    /// verify; the 80-byte padded form does; a Schnorr signature is 80
+    /// bytes.
     #[test]
     fn only_the_keys_signature_of_this_hash_verifies() {
         let key = ApiKey::Ecdsa(vector_key());
@@ -439,7 +522,7 @@ pub(crate) mod tests {
         let parsed = k256::ecdsa::Signature::from_slice(&sig).unwrap();
         let high = k256::ecdsa::Signature::from_scalars(parsed.r().to_bytes(), (-*parsed.s()).to_bytes()).unwrap();
         assert_eq!(key.verify(&hash, &high.to_bytes()), Err(Fault::Malformed), "high s");
-        assert_eq!(ApiKey::Schnorr([7; 40]).verify(&hash, &[0; 80]), Err(Fault::SchnorrUnverified));
+        assert_eq!(ApiKey::Schnorr([7; 40]).verify(&hash, &[0; 64]), Err(Fault::Malformed), "a Schnorr signature is 80 bytes");
     }
 
     /// lighter-go's auth token parses and verifies until its deadline; a
@@ -457,5 +540,64 @@ pub(crate) mod tests {
         assert!(token.verify(Some(ApiKey::Ecdsa(other)), 1_000).is_err());
         assert!(token.verify(None, 1_000).is_err());
         assert!(Token::parse(&text.replace(":3:", ":3:0x")).is_err(), "0x is refused");
+    }
+
+    /// lighter-go's Schnorr vectors (`fixtures/lighter-go-schnorr.json`).
+    pub(crate) fn schnorr_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../fixtures/lighter-go-schnorr.json")).unwrap()
+    }
+
+    /// The Schnorr vectors' transaction `name`: its JSON and signed hash.
+    pub(crate) fn schnorr_tx(name: &str) -> (String, String) {
+        let vectors = schnorr_vectors();
+        let tx = vectors["transactions"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap().clone();
+        (tx["tx_info"].as_str().unwrap().into(), tx["signed_hash"].as_str().unwrap().into())
+    }
+
+    /// Every Schnorr-signed transaction's hash is lighter-go's (a
+    /// `ChangePubKey`, an order, a cancel-all with its attribute, a
+    /// withdrawal) and its `Sig` verifies against the registered key; the
+    /// registration's L1 message is lighter-go's and recovers to the owner;
+    /// another hash, or a signature of another hash, does not verify (21120).
+    #[test]
+    fn lighter_gos_schnorr_transactions_hash_and_verify() {
+        let vectors = schnorr_vectors();
+        let public: [u8; 40] = alloy_primitives::hex::decode(vectors["api_public"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let key = ApiKey::Schnorr(public);
+        let hex = |hash: [u8; 40]| alloy_primitives::hex::encode(hash);
+        let (info, hash) = schnorr_tx("change_pub_key");
+        let change: ChangePubKey = serde_json::from_str(&info).unwrap();
+        assert_eq!(change.pub_key, public.to_vec());
+        assert_eq!(hex(change.signed_hash(304, &public).unwrap()), hash);
+        assert_eq!(key.verify(&change.signed_hash(304, &public).unwrap(), &sig_of(&info)), Ok(()));
+        let owner: Address = vectors["owner"].as_str().unwrap().parse().unwrap();
+        assert!(check_l1_signature(&change.l1_sig, &change.l1_message(&public), owner).is_ok());
+        let (info, hash) = schnorr_tx("create_order");
+        let order: CreateOrder = serde_json::from_str(&info).unwrap();
+        assert_eq!(hex(order.signed_hash(304).unwrap()), hash);
+        assert_eq!(key.verify(&order.signed_hash(304).unwrap(), &sig_of(&info)), Ok(()));
+        let (info, hash) = schnorr_tx("cancel_all_orders_market_0");
+        let cancel: CancelAllOrders = serde_json::from_str(&info).unwrap();
+        assert_eq!(hex(cancel.signed_hash(304).unwrap()), hash);
+        assert_eq!(key.verify(&cancel.signed_hash(304).unwrap(), &sig_of(&info)), Ok(()));
+        let (info, hash) = schnorr_tx("withdraw");
+        let withdraw: Withdraw = serde_json::from_str(&info).unwrap();
+        assert_eq!(hex(withdraw.signed_hash(304).unwrap()), hash);
+        let withdraw_sig = sig_of(&info);
+        assert_eq!(key.verify(&withdraw.signed_hash(304).unwrap(), &withdraw_sig), Ok(()));
+        assert_eq!(key.verify(&order.signed_hash(304).unwrap(), &withdraw_sig), Err(Fault::Mismatch), "another hash's signature");
+        assert_eq!(key.verify(&order.signed_hash(300).unwrap(), &sig_of(&schnorr_tx("create_order").0)), Err(Fault::Mismatch));
+    }
+
+    /// lighter-go's Schnorr auth token: the text's Poseidon2 hash is
+    /// lighter-go's, and the token verifies until its deadline.
+    #[test]
+    fn lighter_gos_schnorr_auth_token_verifies() {
+        let vectors = schnorr_vectors();
+        let public: [u8; 40] = alloy_primitives::hex::decode(vectors["api_public"].as_str().unwrap()).unwrap().try_into().unwrap();
+        assert_eq!(alloy_primitives::hex::encode(text_hash("4102444800:700:3")), vectors["auth_token"]["hash"].as_str().unwrap());
+        let token = Token::parse(vectors["auth_token"]["token"].as_str().unwrap()).unwrap();
+        assert!(token.verify(Some(ApiKey::Schnorr(public)), 1_000).is_ok());
+        assert!(token.verify(Some(ApiKey::Schnorr(crate::ecgfp5::tests::public_of_seven())), 1_000).is_err());
     }
 }

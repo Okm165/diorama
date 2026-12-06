@@ -14,3 +14,20 @@ directory holding `lighter-go/main.go` as `main.go`, with
       go get github.com/elliottech/lighter-go@2d0bde55ac924128ed2e530c80ab8a48c1ac895b && go mod tidy && go run .'
 
 which prints this file.
+
+`lighter-go-schnorr.json`: the same for Lighter mainnet's Schnorr keys
+(ECgFp5 over Poseidon2), computed by lighter-go v1.0.14 with poseidon_crypto
+v0.0.15 on 6 Dec 2026 by `lighter-go-schnorr/main.go`: multiples of the
+curve's generator encoded; signatures of three hashes by a fixed test key
+(`SchnorrSignHashedMessage`, each verified before it is printed); a
+`ChangePubKey` (its L1 message signed by the owner), a market `CreateOrder`,
+a `CancelAllOrders` naming market 0 and a `Withdraw`, each signed by
+lighter-go's Schnorr key manager at chain id 304; and an auth token
+(`ConstructAuthToken`) with its text's Poseidon2 hash. A Schnorr signature
+draws a random nonce, so the signatures differ on every run (each verifies);
+everything else is the same. Made again from an empty directory holding
+`lighter-go-schnorr/main.go` as `main.go`, with Go and
+
+    go mod init vectors && go get github.com/elliottech/lighter-go@2d0bde55ac924128ed2e530c80ab8a48c1ac895b \
+      && go mod tidy && go run .
+
