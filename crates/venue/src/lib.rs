@@ -68,6 +68,9 @@ pub use service::{main_entry, sim_entry};
 use diorama_config::boot::now_ms;
 
 #[cfg(test)]
+mod cross_venue_tests;
+
+#[cfg(test)]
 mod design_assertions {
     /// The Rust-for-Rustaceans pin: every public type is
     /// Send + Sync + Sized + Unpin by construction, asserted at compile time.
