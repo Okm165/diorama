@@ -19,7 +19,7 @@
 //! status, not a refused transaction.
 use crate::error::{
     Error, Result, FAT_FINGER_PRICE, INACTIVE_ORDER_BOOK, INVALID_EXPIRE_TIME, INVALID_NONCE, INVALID_ORDER_AMOUNT,
-    INVALID_PUB_KEY, INVALID_TX_INFO, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH,
+    INVALID_PUB_KEY, INVALID_TX_INFO, PRE_LIQUIDATION, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH,
     WITHDRAWAL_TOO_LOW,
 };
 use crate::listing::{MarketDetail, USDC};
@@ -264,6 +264,7 @@ impl Venue {
         let detail = self.followed_market(tx.market_index)?;
         let order = engine_order(tx, &detail)?;
         self.price_checks(tx, &detail, &order)?;
+        self.pre_liquidation(account, &order)?;
         let outcome = self.place(account, &order, tx.time_in_force);
         let now = crate::now_ms();
         let record = self.with_state(|s| {
@@ -300,6 +301,22 @@ impl Venue {
         }
         if tx.kind == LIMIT && !within_fat_finger(&*self.market, &order.coin, order.is_buy, price)? {
             return Err(Error::rejected(FAT_FINGER_PRICE));
+        }
+        Ok(())
+    }
+
+    /// Lighter's pre-liquidation rule (`21111`): while the account's value sits
+    /// between its initial and maintenance requirements, an order may only
+    /// leave every position no larger and not lower the value to maintenance
+    /// ratio. The engine computes the rule (`pre_liquidation_refusal`); this
+    /// names Lighter's refusal so the API serves `21111` and the nonce is not
+    /// spent.
+    fn pre_liquidation(&self, account: u64, order: &Order) -> Result<()> {
+        if self
+            .sim
+            .pre_liquidation_refusal(&*self.market, AccountId::Index(account), order)?
+        {
+            return Err(Error::rejected(PRE_LIQUIDATION));
         }
         Ok(())
     }

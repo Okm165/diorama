@@ -81,6 +81,7 @@ fn rules() -> Rules {
             oracle_band: None,
             max_value: None,
         },
+        pre_liquidation: false,
     }
 }
 

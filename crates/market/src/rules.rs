@@ -23,6 +23,12 @@ pub struct Rules {
     pub ladder: Ladder,
     pub fees: FeeSchedule,
     pub orders: OrderRules,
+    /// Whether an account between its initial and maintenance requirements may
+    /// only trade so that no position grows and its account value to
+    /// maintenance ratio does not fall (Lighter's pre-liquidation, `21111`).
+    /// Hyperliquid has no such mode and names `false`; the engine's check is
+    /// [`crate::engine::preliq`].
+    pub pre_liquidation: bool,
 }
 
 /// What the order lane refuses before an order trades, as the venue refuses

@@ -43,7 +43,13 @@ fn register(nonce: i64, public: &[u8]) -> Value {
 /// The venue with 1000 USDC deposited and the test key registered at its
 /// first nonce: every test's transactions on that key start at nonce 1.
 fn funded() -> Arc<Venue> {
-    let venue = deposited();
+    funded_with(1_000_000_000)
+}
+
+/// The venue with `units` of USDC deposited and the test key registered.
+fn funded_with(units: u128) -> Arc<Venue> {
+    let venue = Arc::new(venue());
+    venue.deposit("log:0", (ACCOUNT, owner()), units).unwrap();
     venue
         .send_tx(54, &register(0, &public()).to_string())
         .expect("the key registers");
@@ -287,4 +293,52 @@ async fn the_served_listing_carries_a_held_price() {
     assert_eq!(eth["min_initial_margin_fraction"], 200, "the rest is the source's own");
     let (_, book) = get(&venue, "/api/v1/orderBookOrders?market_id=0&limit=5").await;
     assert_eq!(book["bids"][0]["price"], "79.92", "the book moved with the price");
+}
+
+/// A pre-liquidated account (its value between the initial and maintenance
+/// requirements) may only trade so that no position grows and its value to
+/// maintenance ratio does not fall. 10 USDC, 1 ETH bought at 100.1, the mark
+/// at 94: value 3.9 is below the initial 4.7 and above the maintenance 1.128.
+async fn pre_liquidated() -> Arc<Venue> {
+    let venue = funded_with(10_000_000);
+    let (status, sent) = send(&venue, 14, &create_order(1, (1, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    crate::venue::tests::quote(&venue.market, "94");
+    venue
+}
+
+/// One sell of 0.5 ETH at `price` (an ask, IOC).
+fn sell(nonce: i64, client: i64, price: u32) -> Value {
+    let mut order = create_order(nonce, (client, 5_000, price), (0, 0, 0));
+    order["IsAsk"] = json!(1);
+    order
+}
+
+/// Lighter's pre-liquidation (`21111`): a growing order is refused and spends
+/// no nonce; an order that shrinks the position but realizes a loss larger
+/// than the maintenance it frees is refused; the same sell at the bid lifts the
+/// ratio and executes.
+#[tokio::test]
+async fn pre_liquidation_refuses_growth_and_a_falling_ratio_but_allows_a_safe_reduction() {
+    let venue = pre_liquidated().await;
+    // Buy 0.1 ETH at 95: the position would grow — 21111, no nonce spent.
+    let (status, refused) = send(&venue, 14, &create_order(2, (2, 1_000, 9_500), (0, 0, 0))).await;
+    assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(21_111)));
+    assert_eq!(next_nonce(&venue).await, 2, "the refusal spends no nonce");
+    // Sell 0.5 ETH at 89.30 (the fat-finger lower edge): the realized loss
+    // takes the value to 1.55 while the maintenance falls to 0.564 — the
+    // ratio 2.75 is below 3.46, so the trade is refused.
+    let (status, refused) = send(&venue, 14, &sell(2, 3, 8_930)).await;
+    assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(21_111)));
+    assert_eq!(next_nonce(&venue).await, 2);
+
+    // The same sell at the bid, 93.90: the ratio rises from 3.46 to 6.83.
+    let venue = pre_liquidated().await;
+    let (status, sent) = send(&venue, 14, &sell(2, 4, 9_390)).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=4").await;
+    assert_eq!(orders["orders"][0]["status"], "filled");
+    let (_, account) = get(&venue, "/api/v1/account?by=index&value=700").await;
+    assert_eq!(account["accounts"][0]["positions"][0]["position"], "0.5000");
+    assert_eq!(next_nonce(&venue).await, 3);
 }

@@ -32,6 +32,12 @@ pub const ACCOUNT_NOT_FOUND: Code = Code::new(21_100, "account not found");
 pub const INVALID_ACCOUNT_INDEX: Code = Code::new(21_102, "invalid account index");
 /// `AppErrInvalidPubKey`: the key at the index is revoked or was never registered.
 pub const INVALID_PUB_KEY: Code = Code::new(21_108, "invalid PublicKey, please run changePubKey");
+/// `AppErrPreLiquidation`: the account is between its initial and maintenance
+/// requirements and the order would grow a position or lower its health.
+pub const PRE_LIQUIDATION: Code = Code::new(
+    21_111,
+    "account is in pre-liquidation and the transaction doesn't increase the account health",
+);
 /// `AppErrInvalidNonce`.
 pub const INVALID_NONCE: Code = Code::new(21_104, "invalid nonce");
 /// `AppErrWithdrawalAmountTooLow`.

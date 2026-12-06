@@ -70,6 +70,9 @@ pub fn rules(llp: AccountId) -> Rules {
             oracle_band: None,
             max_value: None,
         },
+        // Lighter's pre-liquidation (`21111`): an account between its initial
+        // and maintenance requirements may only trade safely.
+        pre_liquidation: true,
     }
 }
 

@@ -8,8 +8,9 @@
 //! The modules: `account` (the account math and the position totals),
 //! `funding` (one payment per boundary crossed), `ledger` (the per-account
 //! fill and funding history), `order` (the matching lane), `validate` (the
-//! lane's rules), `waterfall` (the liquidation ladder), `tick` (the
-//! self-advance automaton), `metrics` (the counters).
+//! lane's rules), `preliq` (Lighter's pre-liquidation admission), `waterfall`
+//! (the liquidation ladder), `tick` (the self-advance automaton), `metrics`
+//! (the counters).
 //!
 //! Time: the engine has its own clock (`wall + offset`, offset = 0 until
 //! `advance` scripts a jump). Funding steps at the boundary on that clock and
@@ -29,6 +30,7 @@ pub mod funding;
 pub mod ledger;
 pub mod metrics;
 pub mod order;
+pub mod preliq;
 mod takeover;
 pub mod tick;
 pub mod validate;

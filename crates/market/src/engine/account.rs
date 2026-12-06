@@ -1063,6 +1063,33 @@ pub fn transfer_floor(rule: &TransferRule, p: &Position, mark: Decimal) -> Resul
     rule.floor(notional, initial)
 }
 
+/// The account's initial margin requirement at the served mark: the sum over
+/// the cross positions of `position_value / leverage`. This is Lighter's
+/// `Σ S_i × mark_i × I_i` (docs, Liquidations & LLP: the initial fraction is
+/// the position's `1 / leverage`), the figure the served
+/// `cross_initial_margin_requirement` reads, and the threshold a pre-liquidated
+/// account sits below (`crate::engine::preliq`). A cross row's `position_value`
+/// and `leverage` are the mark's, so the requirement follows the mark, not the
+/// entry.
+pub fn initial_requirement(view: &AccountView) -> Result<Decimal> {
+    let mut total = Decimal::ZERO;
+    for row in &view.asset_positions {
+        if row.mode != MarginMode::Cross {
+            continue;
+        }
+        total = add(
+            total,
+            div(
+                row.position_value,
+                Decimal::from(row.leverage.max(1)),
+                "initial margin requirement",
+            )?,
+            "initial margin requirement",
+        )?;
+    }
+    Ok(total)
+}
+
 /// The served `withdrawable`: the cross value above the transfer rule's floor
 /// over the cross summary (isolated margins are the positions' own; the info
 /// endpoint's own example pins the flat case).

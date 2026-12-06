@@ -38,6 +38,9 @@ pub(crate) fn rules() -> Rules {
         ladder: ladder(),
         fees: fees(),
         orders: orders(),
+        // Hyperliquid has no pre-liquidation mode (an order that cannot carry
+        // its margin is simply refused); Lighter's rule is not modeled here.
+        pre_liquidation: false,
     }
 }
 

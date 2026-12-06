@@ -180,7 +180,11 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   and `min_quote_amount` (`21706`), and a limit order's price is inside the
   fat-finger band, an ask at least `max(mark, best bid) × 0.95`, a bid at
   most `min(mark, best ask) × 1.05` (`21733`). Those refusals spend no
-  nonce. The engine's lane makes none of Hyperliquid's order checks on a
+  nonce. An order is also held to pre-liquidation (`21111`): while the
+  account's value sits between its initial and maintenance requirements, an
+  order may only leave every position no larger and not lower the value to
+  maintenance ratio, judged at the order's limit (a market order's worst
+  price). The engine's lane makes none of Hyperliquid's order checks on a
   Lighter order (no $10 minimum, no oracle band, no max value by
   leverage). An admitted
   transaction executes at once: `tx` serves status 2 (executed) — a safe
@@ -205,12 +209,6 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   sub-accounts, transfers, fast withdrawals, spot markets, public pools,
   staking, RFQ, integrators, binary options. A GTT order rests until it is
   canceled or filled: its `OrderExpiry` is recorded, not enforced.
-- Pre-liquidation (`21111`: an account between its initial and maintenance
-  requirements may only trade so that no position grows and its account
-  value to maintenance ratio does not fall): Lighter judges it on the
-  trade's result, which the engine's lane does not compute; the lane admits
-  an order on its own margin check, which reads the initial margin at entry
-  (`size · entry / leverage`) where Lighter reads it at the mark.
 - The limit-order mark filter (`21734`; Lighter publishes no threshold) and
   `price_protection=false` (`sendTx` always checks the fat-finger band).
 - Open-interest limits, the order quote limit, `force_reduce_only`, trading
