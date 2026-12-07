@@ -35,6 +35,9 @@ resources:
   # gitignored host.toml, mounted at /etc/mirror. The generator FAILS the build
   # when host.toml is absent - the no-silent-gap behavior.
   - ../../../config/units/ethereum
+  # The venue whose cash crosses through Ethereum (config/units/lighter: one
+  # pod from the `venue` kind's template, k8s/kinds/venue), beside its chain.
+  - ../../../config/units/lighter
 
 # The cluster facts every claim and every repo image derives from: the one
 # storage-class substitution point and the one registry point (components/

@@ -17,7 +17,7 @@ scenario = "/etc/scenario/scenario.toml"
 # API, in-cluster (its unit's Service).
 [pools.venues]
 hyperliquid = "http://hyperliquid.diorama-venue.svc.cluster.local:8091"
-lighter = "http://lighter.diorama-venue.svc.cluster.local:8091"
+lighter = "http://lighter.diorama-mainnet.svc.cluster.local:8091"
 
 # Keep the chain's prints in step with a venue's oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out

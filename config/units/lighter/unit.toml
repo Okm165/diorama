@@ -9,7 +9,10 @@
 [unit]
 name = "lighter"
 kind = "venue"
-namespace = "diorama-venue"
+# Beside the chain its cash crosses: Lighter's deposits and exits go through
+# its contracts on Ethereum (the gateway), so it runs in Ethereum's namespace,
+# as Hyperliquid runs beside HyperEVM.
+namespace = "diorama-mainnet"
 
 # Lighter: it follows Lighter's public REST market data for the listed
 # markets, serves Lighter's REST API, and credits

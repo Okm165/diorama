@@ -115,20 +115,27 @@ http() {
   [ "${code:0:1}" = 2 ] || die "$deploy refused (HTTP $code): ${out%$'\n'*}"
   printf '%s\n' "${out%$'\n'*}"
 }
+# The venue pods (the `venue` kind, each beside the chain its cash crosses:
+# `<namespace>/<name>` across both mirrors): each serves its own control API,
+# and a move across venues is this script's - one request to each.
+venues() {
+  $KUBECTL get deploy -A -l app.kubernetes.io/component=venue \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{end}'
+}
+# The namespace/name of a venue by its unit's name.
+venue_ref() { venues | tr ' ' '\n' | grep -m1 "/$1\$" || die "no venue pod named $1"; }
 # The row's venue's info API (its prices as the venue serves them).
 sim_info() {
   [ -n "$HOME_VENUE" ] || die "the asset names no venue (its row's \`venue\`)"
-  http "$V_NS" "$HOME_VENUE" -d "$1" localhost:8090/info
+  local ref; ref=$(venue_ref "$HOME_VENUE")
+  http "${ref%/*}" "${ref#*/}" -d "$1" localhost:8090/info
 }
-# The venue pods (the `venue` kind): each serves its own control API, and a
-# move across venues is this script's - one request to each.
-venues() { $KUBECTL -n "$V_NS" get deploy -l app.kubernetes.io/component=venue -o jsonpath='{.items[*].metadata.name}'; }
-# venue_control <venue> <route> <body>: the venue's answer; a venue that does
-# not list the asset answers 404 and is skipped (nothing printed).
+# venue_control <namespace/venue> <route> <body>: the venue's answer; a venue
+# that does not list the asset answers 404 and is skipped (nothing printed).
 venue_control() {
-  local venue="$1" out code
-  out=$($KUBECTL -n "$V_NS" exec "deploy/$venue" -- curl -sS -m 60 -H 'content-type: application/json' \
-    -w '\n%{http_code}' -d "$3" "localhost:8091/control/$2") || die "$venue in $V_NS did not answer"
+  local ns="${1%/*}" venue="${1#*/}" out code
+  out=$($KUBECTL -n "$ns" exec "deploy/$venue" -- curl -sS -m 60 -H 'content-type: application/json' \
+    -w '\n%{http_code}' -d "$3" "localhost:8091/control/$2") || die "$venue in $ns did not answer"
   code=${out##*$'\n'}
   case "$code" in
     2*) printf '%s\n' "${out%$'\n'*}" ;;
@@ -143,13 +150,13 @@ venues_price() { # venues_price <scope> <body>
   local venue answer list
   if [ "$1" = perp ]; then
     [ -n "$HOME_VENUE" ] || die "a perp-only move needs the asset's row to name its venue"
-    list="$HOME_VENUE"
+    list=$(venue_ref "$HOME_VENUE")
   else
     list=$(venues)
   fi
   for venue in $list; do
     answer=$(venue_control "$venue" price "$2")
-    [ -z "$answer" ] || printf '%s %s\n' "$venue" "$answer"
+    [ -z "$answer" ] || printf '%s %s\n' "${venue#*/}" "$answer"
   done
 }
 # Hand a market back to the live source on every venue that holds it.
@@ -249,11 +256,11 @@ SCENARIOS=""
 scenarios() {
   local venue out code records=""
   for venue in $(venues); do
-    out=$($KUBECTL -n "$V_NS" exec "deploy/$venue" -- curl -sS -m 30 -w '\n%{http_code}' localhost:8091/control/scenarios) \
-      || die "$venue in $V_NS did not answer"
+    out=$($KUBECTL -n "${venue%/*}" exec "deploy/${venue#*/}" -- curl -sS -m 30 -w '\n%{http_code}' localhost:8091/control/scenarios) \
+      || die "${venue#*/} in ${venue%/*} did not answer"
     code=${out##*$'\n'}
     [ "$code" = 200 ] || { SCENARIOS=""; return 0; }
-    records="$records$(echo "${out%$'\n'*}" | jq -c --arg v "$venue" '.held |= map(. + {venue: $v}) | .journal |= map(. + {venue: $v})')"$'\n'
+    records="$records$(echo "${out%$'\n'*}" | jq -c --arg v "${venue#*/}" '.held |= map(. + {venue: $v}) | .journal |= map(. + {venue: $v})')"$'\n'
   done
   SCENARIOS=$(printf '%s' "$records" | jq -cs '{held: map(.held[]), journal: map(.journal[]), scripted_books: map(.scripted_books[]), funding: map(.funding[]), stalled_until_ms: (map(.stalled_until_ms) | max // 0)}')
 }

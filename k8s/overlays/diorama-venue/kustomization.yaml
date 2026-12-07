@@ -31,15 +31,13 @@ configMapGenerator:
 resources:
   - namespace.yaml
   - ../../base/diorama-venue
-  # Four units share this namespace until each kind has its own: the HyperEVM
-  # chain unit (config/units/hyperevm: the anvil, engine and fork-source pods),
-  # the two venue units (config/units/hyperliquid and config/units/lighter:
-  # each its own pod from the `venue` kind's template, k8s/kinds/venue) and
-  # the pools unit (config/units/pools: pool-keeper). Each generator FAILS the
-  # build when its host.toml is absent.
+  # The units beside HyperEVM: the chain unit (config/units/hyperevm: the
+  # anvil, engine and fork-source pods), the venue its cash crosses through it
+  # (config/units/hyperliquid: one pod from the `venue` kind's template,
+  # k8s/kinds/venue) and the pools unit (config/units/pools: pool-keeper).
+  # Each generator FAILS the build when its host.toml is absent.
   - ../../../config/units/hyperevm
   - ../../../config/units/hyperliquid
-  - ../../../config/units/lighter
   - ../../../config/units/pools
   # The scenario table (config/scenario.toml), mounted into pool-keeper at
   # /etc/scenario: every chain's pools and the account that keeps them at the
@@ -49,11 +47,6 @@ resources:
 # The cluster facts every claim and every repo image derives from: the one
 # storage-class substitution point and the one registry point (components/
 # storage, components/registry). Both are shared by all three instances.
-# Every object of the instance, the kind templates' included, carries the
-# instance's name (`make logs` selects by it).
-labels:
-  - pairs: { app.kubernetes.io/part-of: diorama-venue }
-
 components:
   - ../../components/storage
   - ../../components/registry

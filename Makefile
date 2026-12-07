@@ -230,7 +230,7 @@ build: ## Build + import the instance's images, tagged with their sources' commi
 	    $(RUNTIME) save -o "$(IMG_TAR)" "$$want" || exit 1; \
 	    $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \
 	  fi; \
-	  grep -rlF "image: $$name:" k8s/base --include="*.yaml" | xargs -r sed -i "s#image: $$name:[^ ]*#image: $$want#"; \
+	  grep -rlF "image: $$name:" k8s/base k8s/kinds --include="*.yaml" | xargs -r sed -i "s#image: $$name:[^ ]*#image: $$want#"; \
 	done
 	@rm -f "$(IMG_TAR)"
 	@echo "local images at $(IMAGE_TAG): $(foreach ref,$(LOCAL_IMAGES),$(firstword $(subst :, ,$(ref))))"

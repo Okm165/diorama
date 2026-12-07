@@ -295,7 +295,7 @@ LAG_FIRST=$($KUBECTL -n "$T_NS" exec deploy/engine -- curl -s -m 10 localhost:80
 LAG_FIRST_AT=$(now)
 $KUBECTL -n "$V_NS" rollout status deploy/engine --timeout=1560s
 $KUBECTL -n "$V_NS" rollout status deploy/hyperliquid --timeout=600s
-$KUBECTL -n "$V_NS" rollout status deploy/lighter --timeout=600s
+$KUBECTL -n "$T_NS" rollout status deploy/lighter --timeout=600s
 $KUBECTL -n "$C_NS" rollout status deploy/cctp-bridge --timeout=960s
 
 # ---- 6. assert -----------------------------------------------------------------

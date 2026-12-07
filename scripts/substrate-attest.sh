@@ -124,7 +124,7 @@ else
 fi
 
 echo "== venue market plane =="
-for venue in $("$K" -n "$NS_VENUE" get deploy -l app.kubernetes.io/component=venue -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+for venue in $("$K" get deploy -A -l app.kubernetes.io/component=venue -o jsonpath='{range .items[*]}{.metadata.name}.{.metadata.namespace}{" "}{end}' 2>/dev/null); do
   sim_ready=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$venue:8091/readyz" 2>/dev/null | tr -d '\r')
   if [ "$sim_ready" = "200" ]; then
     ok "$venue /readyz 200 (market plane fresh)"

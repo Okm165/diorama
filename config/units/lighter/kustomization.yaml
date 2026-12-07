@@ -17,6 +17,10 @@ labels:
   - pairs: { app.kubernetes.io/name: lighter }
     includeSelectors: true
     includeTemplates: true
+  # The instance the unit runs in (its unit.toml's namespace): `make logs`
+  # selects by it.
+  - pairs: { app.kubernetes.io/part-of: diorama-mainnet }
+    includeTemplates: true
 
 # The template's objects take the unit's name; its pod mounts the unit's own
 # Secret and claim (each named here, so two venues in one namespace never
