@@ -117,7 +117,11 @@ spec:
             # composition (exit 137 at 13:50Z). The venue engine was already
             # raised to 2Gi for the same reason; match it. The applier is
             # stateless and resumes from the journal.
-            limits: { memory: 2Gi }
+            # 2026-12-07: 1Gi (the owner bounds every pod on the shared node).
+            # Working sets that day: 86 MiB (chain 1) and 35 MiB (chain 999).
+            # Not 512Mi: that ceiling OOMed in a wide-window composition
+            # (2026-11-06, exit 137), and 1Gi still halves the old bound.
+            limits: { memory: 1Gi }
       volumes:
         - name: instance
           secret: { secretName: ethereum-unit, defaultMode: 288 }

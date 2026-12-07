@@ -112,7 +112,11 @@ spec:
             # restart resets the follow cursor to the pin). 2Gi is the OOM
             # ceiling for a wide catch-up window; the steady state stays tiny.
             requests: { cpu: "5m", memory: 64Mi }
-            limits: { memory: 2Gi }
+            # 2026-12-07: 1Gi (the owner bounds every pod on the shared node).
+            # Working sets that day: 86 MiB (chain 1) and 35 MiB (chain 999).
+            # Not 512Mi: that ceiling OOMed in a wide-window composition
+            # (2026-11-06, exit 137), and 1Gi still halves the old bound.
+            limits: { memory: 1Gi }
       volumes:
         - name: instance
           secret: { secretName: hyperevm-unit, defaultMode: 288 }

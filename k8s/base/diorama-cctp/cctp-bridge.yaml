@@ -104,8 +104,9 @@ spec:
             # No CPU limit. Measured 2026-10-31 (60 s sample): ~2m CPU,
             # 10-11 MiB RSS. The request tracks the measured steady state; the
             # limit stays the OOM ceiling for a boot/reconnect spike.
+            # 15 MiB measured 2026-12-07; bounded for the shared node.
             requests: { cpu: "5m", memory: 16Mi }
-            limits: { memory: 384Mi }
+            limits: { memory: 256Mi }
       volumes:
         - name: instance
           # The bridge's own instance, not the venue's: one process = one

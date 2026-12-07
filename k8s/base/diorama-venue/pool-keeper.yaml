@@ -55,8 +55,9 @@ spec:
             timeoutSeconds: 30
             failureThreshold: 3
           resources:
-            requests: { cpu: "5m", memory: 32Mi }
-            limits: { memory: 256Mi }
+            # A few MiB: the scenario table, the holds and its HTTP clients.
+            requests: { cpu: "5m", memory: 16Mi }
+            limits: { memory: 128Mi }
       volumes:
         - name: instance
           secret: { secretName: pools-unit, defaultMode: 288 }

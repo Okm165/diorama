@@ -75,11 +75,11 @@ spec:
             timeoutSeconds: 30
             failureThreshold: 3
           resources:
-            # No CPU limit. Measured 2026-10-31 (60 s sample, the Hyperliquid
-            # venue): ~4m CPU, 23-24 MiB RSS. The limit is the OOM ceiling for
-            # a market-plane catch-up spike.
-            requests: { cpu: "5m", memory: 32Mi }
-            limits: { memory: 1Gi }
+            # No CPU limit. Measured 2026-12-07: 289 MiB for both venues in one
+            # process (Hyperliquid the larger: its market plane and books);
+            # 512Mi bounds each venue's pod on the shared node.
+            requests: { cpu: "5m", memory: 256Mi }
+            limits: { memory: 512Mi }
       volumes:
         - name: unit
           secret: { secretName: venue-unit, defaultMode: 288 }

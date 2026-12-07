@@ -375,8 +375,16 @@ spec:
             # (2 Gi, the 2026-10-31 steady state) sat 2× under the working set.
             # The request now covers the measured steady state with headroom;
             # the limit stays the OOM ceiling for fork materialization spikes.
-            requests: { cpu: "100m", memory: 8Gi }
-            limits: { memory: 16Gi }
+            # 2026-12-07: the node is shared, so the limit is a bound on the
+            # node's risk, not a spike ceiling (the owner: never a catastrophic
+            # failure of the cluster). Measured that day: a boot from the
+            # 1.4 GB state dump reaches 6.4 GB anonymous memory within minutes
+            # and holds it; the cgroup's peak was 8.2 GB with the dump's 1.4 GB
+            # of page cache in it (reclaimable). 8 GiB leaves ~1.6 GiB above
+            # the anonymous working set: an OOM is a restart from the last
+            # dump, one pod, never the node.
+            requests: { cpu: "100m", memory: 4Gi }
+            limits: { memory: 8Gi }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }

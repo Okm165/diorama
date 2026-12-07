@@ -11,5 +11,6 @@ resources:
   # exist on the cluster stays Pending forever - the bridge's build used to
   # name `diorama-retain`, the class name the mirrors left behind.
   - ../shared
+  - limits.yaml
   - cctp-bridge.yaml
   - pvcs.yaml

@@ -60,8 +60,10 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 3
           resources:
+            # 5-12 MiB measured 2026-12-07: it forwards one request at a time
+            # and keeps nothing.
             requests: { cpu: "5m", memory: 16Mi }
-            limits: { memory: 128Mi }
+            limits: { memory: 64Mi }
       volumes:
         - name: instance
           secret: { secretName: ethereum-unit, defaultMode: 288 }

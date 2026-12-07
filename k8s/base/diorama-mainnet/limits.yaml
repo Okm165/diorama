@@ -1,0 +1,26 @@
+# The namespace's memory bounds: no pod runs unbounded, and the namespace as a
+# whole cannot take more than its ceiling, so a leak or a spike fails one pod
+# and never the node (the owner, 2026-12-07: "run minimalistic, limit memory in
+# all pods; we can go slower, but never a catastrophic failure of the
+# cluster" - the node's 94 GiB are shared with other projects).
+#
+# A container that names no memory gets the defaults below; every container in
+# this tree names its own, sized from its measured working set.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: memory-defaults
+spec:
+  limits:
+    - type: Container
+      default: { memory: 256Mi }
+      defaultRequest: { memory: 32Mi }
+---
+# The ceiling over every pod's limit: anvil-t 8Gi + engine 1Gi + fork-source 64Mi + lighter 512Mi, with room for one Recreate's new pod beside the others and a claim-copy helper.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: memory-ceiling
+spec:
+  hard:
+    limits.memory: 12Gi
