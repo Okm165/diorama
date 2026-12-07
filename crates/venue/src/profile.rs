@@ -140,10 +140,10 @@ mod tests {
     fn the_bundle_pins_the_venue_divergences() {
         let path = std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../config/instances/diorama-venue/instance.toml"
+            "/../../config/units/hyperevm/unit.toml"
         ));
-        let (mut inst, _) = diorama_config::Instance::inspect(path).unwrap();
-        let (_, engine) = inst.take_venue().unwrap();
+        let (mut inst, _) = diorama_config::Unit::inspect(path).unwrap();
+        let engine = inst.take_chain().unwrap().engine;
         let rpc = Arc::new(
             diorama_anvil::Rpc::new("http://127.0.0.1:1", std::time::Duration::from_secs(1))
                 .unwrap(),

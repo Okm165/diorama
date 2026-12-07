@@ -358,13 +358,15 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 
 ### Running it
 
-`[services.venue_sim.lighter]` (on in
-`config/instances/diorama-venue/specialization.example.toml`): `source_url`,
-`markets`, `poll_interval_ms`, `book_depth`, `impact_notional_usd`, `api
-{addr, port}`, `ethereum_url`, `zklighter`, `batch_interval_secs`,
-`gateway_poll_interval_ms`, `llp_account_index`, `llp_collateral_usd`, and the
+A `[venue.<name>]` row with `protocol = "lighter"` (`config/units/venues/
+unit.toml`): the shape every venue row has — `gateway` (the chain its cash
+moves through, a `[chains]` row: `ethereum`), `gateway_poll_interval_ms`,
+`verify_signatures`, `api {addr, port}`, the `source` (`rest`, `ws` empty: it
+polls, `poll_interval_ms`, `timeout_secs`, `markets`, `spot_markets`) — and its
+`adapter` table: `chain_id`, `book_depth`, `impact_notional_usd`, `zklighter`,
+`batch_interval_secs`, `llp_account_index`, `llp_collateral_usd`, and the
 `book_seed` table (`best_bps`, `step_bps`, `levels`, `size_usd`). The
-venue's files live in the simulator's `state_dir`: `lighter.json` (accounts,
+venue's files live in the venues' `state_dir`: `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the credited deposit logs),
 `lighter-sim.json` (the engine, with the gateway's cursor saved in the
 same write) and `lighter-feed.json` (the owned prices and the journal),

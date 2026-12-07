@@ -1,7 +1,7 @@
 //! The applier driver: T's lifecycle from boot to the steady state.
 //!
 //! T is a fork-mode anvil forking chain 1 and answering its own wire id
-//! (`[chains.l1] evm_chain_id`, the mirror rule's 900000001). The driver's jobs: the boot asserts
+//! (its `[chains]` row's `evm_chain_id`, the mirror rule's 900000001). The driver's jobs: the boot asserts
 //! (wait, the chain identity, the epoch anchor, the capability audit), the
 //! devnet applier loop (one T block per applied parent block), the shadow
 //! scanner, the source-sync supervisor, and the on-demand probe run. The
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Ethereum mainnet: the chain T forks and the source pool must serve (a code
-/// fact). T itself answers `[chains.l1] evm_chain_id`.
+/// fact). T itself answers its `[chains]` row's `evm_chain_id`.
 const MAINNET_CHAIN_ID: u64 = diorama_config::CHAIN_ID_ETHEREUM;
 
 /// T's name in every fault it raises (one spelling; the venue's is `anvil-v`).
@@ -37,7 +37,7 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
         ctx,
         ANVIL,
         diorama_devnet::engine::ChainIds {
-            target: ctx.l1.evm_chain_id,
+            target: ctx.evm_chain_id,
             source: MAINNET_CHAIN_ID,
         },
         Duration::from_secs(ctx.engine.boot_timeout_secs),
@@ -72,7 +72,7 @@ async fn next_block(ctx: &Ctx) -> Result<Next> {
         .set(&ctx.mainnet_metrics.source_follow_head, follow);
     // Schedule a small margin behind the head: the applier mines one T block
     // per applied parent block, so the follow head *is* the devnet's cadence.
-    let follow = follow.saturating_sub(ctx.l1.follow_margin_blocks);
+    let follow = follow.saturating_sub(ctx.chain.follow_margin_blocks);
     observe_source_head(ctx).await;
 
     let head = ctx.target_rpc.block_number().await?;

@@ -8,7 +8,7 @@
 #
 # At boot the bridge verifies the wiring on both chains (fail closed), installs
 # the devnet attester through the contracts' own setters, and funds the relay
-# wallet. The [services.cctp_bridge] section of the mounted instance file carries the
+# wallet. The [bridge] section of the mounted unit file carries the
 # chain endpoints, the relay key and the attester seed.
 ---
 apiVersion: apps/v1
@@ -40,9 +40,9 @@ spec:
         - name: cctp-bridge
           image: localhost/diorama-cctp-bridge:3bd2cde
           imagePullPolicy: IfNotPresent
-          args: ["run", "--config", "/etc/mirror/instance.toml"]
+          args: ["run", "--config", "/etc/mirror/unit.toml"]
           # No env: the configuration is the mounted specialization file
-          # (/etc/mirror/specialization.toml beside the instance file), which
+          # (/etc/mirror/host.toml beside the unit file), which
           # carries the chain endpoints, the state root and the relay key. The
           # instance unit is a Secret (not a ConfigMap) because it carries that
           # funded key.
@@ -111,7 +111,7 @@ spec:
           # The bridge's own instance, not the venue's: one process = one
           # profile. A second bridge provider is a second configmap and
           # deployment with the same shape.
-          secret: { secretName: cctp-instance, defaultMode: 288 }
+          secret: { secretName: cctp-unit, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: cctp-state }
 ---

@@ -677,7 +677,7 @@ def is_loopback_host(host: str) -> bool:
 
 
 def spec_upstream(path: str) -> str:
-    """The chain source a Diorama specialization names: `[endpoints.evm] http`, first entry.
+    """The chain source a Diorama unit's host file names: `[endpoints.evm] http`, first entry.
 
     The one home of an external source URL; a guard in front of it reads the
     file instead of carrying a second copy of the address."""
@@ -693,7 +693,7 @@ def main() -> int:
     upstream.add_argument("--upstream", help="raw mirror RPC, e.g. http://127.0.0.1:31546")
     upstream.add_argument(
         "--upstream-spec",
-        help="a specialization.toml whose [endpoints.evm] http names the upstream (the external chain source)",
+        help="a unit's host.toml whose [endpoints.evm] http names the upstream (the external chain source)",
     )
     parser.add_argument("--allow-chain-id", type=int, default=None, help="refuse to start if the upstream chain id differs")
     parser.add_argument("--max-body", type=int, default=1_048_576, help="maximum request body in bytes")

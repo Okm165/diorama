@@ -19,8 +19,9 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     boot::init_logging();
     let config = boot::service_config_or_exit(&args);
     let mut cfg = load_wiring(&config)?;
-    let (_chain, sim_section) = cfg.take_venue_sim()?;
-    let lighter = spawn_lighter(&sim_section)?;
+    let venues = cfg.take_venues()?;
+    let hl = Hyperliquid::of(&cfg, &venues)?;
+    let lighter = spawn_lighter(&cfg, &venues)?;
     let Planes {
         feed,
         sim,
@@ -29,30 +30,33 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
         ws_pool,
         bridge_metrics,
         state,
-    } = build_planes(&cfg, &sim_section, lighter)?;
+    } = build_planes(&cfg, &venues, &hl, lighter)?;
 
-    spawn_market_plane(&feed, api_client, ws_pool, &sim_section);
+    spawn_market_plane(&feed, api_client, ws_pool, &hl.row.source);
     spawn_plane_heartbeat(
         &feed,
         &sim,
-        sim_section.source.rest.primary(),
+        hl.row.source.rest.primary(),
         &bridge_metrics,
-        Duration::from_secs(sim_section.heartbeat_interval_secs),
+        Duration::from_secs(venues.process.heartbeat_interval_secs),
     );
-    spawn_bridge(&sim_section, (&sim, &cursor), &feed, &bridge_metrics)?;
-    crate::print_sync::spawn(&sim_section, &feed, state.http.clone());
+    spawn_bridge(&venues.process, &hl, (&sim, &cursor), &feed, &bridge_metrics)?;
+    if let Some(pools) = &venues.pools {
+        let chain = cfg.chain_row(&pools.print_sync.chain)?;
+        crate::print_sync::spawn(&pools.print_sync, chain, &venues.process, &feed, state.http.clone());
+    }
     spawn_arbitrageur(&state);
     spawn_tick(
         &sim,
         &feed,
-        Duration::from_millis(sim_section.tick_interval_ms),
+        Duration::from_millis(venues.process.tick_interval_ms),
     );
-    let (info, control) = serve(&sim_section, &state);
+    let (info, control) = serve(&hl.row.api, &venues.process.control, &state);
     tracing::info!(
-        info = %format!("{}:{}", sim_section.info.addr, sim_section.info.port),
-        control = %format!("{}:{}", sim_section.control.addr, sim_section.control.port),
-        markets = sim_section.source.markets.len(),
-        api = %sim_section.source.rest,
+        info = %format!("{}:{}", hl.row.api.addr, hl.row.api.port),
+        control = %format!("{}:{}", venues.process.control.addr, venues.process.control.port),
+        markets = hl.row.source.markets.len(),
+        api = %hl.row.source.rest,
         "venue simulator listening"
     );
 
@@ -62,6 +66,37 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     control.abort();
     sim.save()?;
     Ok(())
+}
+
+/// The process's Hyperliquid row (`protocol = "hyperliquid"`): its row, its
+/// protocol's parameters and its gateway chain.
+struct Hyperliquid {
+    row: diorama_config::VenueRow,
+    params: diorama_config::adapters::HyperliquidParams,
+    gateway: diorama_config::ChainRow,
+}
+
+impl Hyperliquid {
+    /// The one Hyperliquid row this process serves.
+    fn of(cfg: &diorama_config::Unit, venues: &diorama_config::Venues) -> crate::Result<Self> {
+        let mut rows = venues
+            .rows
+            .iter()
+            .filter(|(_, row)| row.protocol == diorama_config::Protocol::Hyperliquid);
+        let (Some((name, row)), None) = (rows.next(), rows.next()) else {
+            return Err(crate::Error::NotConfigured {
+                what: "exactly one [venue.<name>] row with protocol = \"hyperliquid\"",
+            });
+        };
+        let params = row
+            .adapter(name)
+            .map_err(|reason| crate::Error::MarketFault { reason })?;
+        Ok(Self {
+            row: row.clone(),
+            params,
+            gateway: cfg.chain_row(&row.gateway)?.clone(),
+        })
+    }
 }
 
 /// The simulator's planes and the API state built over them.
@@ -76,76 +111,80 @@ struct Planes {
     state: Arc<crate::api::ApiState>,
 }
 
-/// The Lighter venue beside Hyperliquid, when the section configures one
-/// (`diorama-lighter`): its own source, engine, API and gateway, and its side
-/// of the price authority.
+/// The process's Lighter rows (`protocol = "lighter"`, at most one here):
+/// each its own source, engine, API and gateway, and its side of the price
+/// authority.
 fn spawn_lighter(
-    sim_section: &diorama_config::VenueSimSection,
+    cfg: &diorama_config::Unit,
+    venues: &diorama_config::Venues,
 ) -> crate::Result<Option<Arc<dyn diorama_market::authority::PriceHolder>>> {
-    let Some(section) = &sim_section.lighter else {
+    let Some((name, row)) = venues
+        .rows
+        .iter()
+        .find(|(_, row)| row.protocol == diorama_config::Protocol::Lighter)
+    else {
         return Ok(None);
     };
-    let shared = diorama_lighter::service::Shared {
-        state_dir: &sim_section.state_dir,
-        terminal_orders: sim_section.terminal_orders,
-        tick: Duration::from_millis(sim_section.tick_interval_ms),
-        rpc_timeout: Duration::from_secs(sim_section.rpc_timeout_secs),
+    let fault = |reason: String| crate::Error::MarketFault {
+        reason: format!("the lighter venue: {reason}"),
     };
-    let running = diorama_lighter::service::spawn(section, &shared).map_err(|e| crate::Error::MarketFault {
-        reason: format!("the lighter venue: {e}"),
-    })?;
+    let params = row.adapter(name).map_err(fault)?;
+    let gateway = cfg.chain_row(&row.gateway)?;
+    let shared = diorama_lighter::service::Shared {
+        state_dir: &venues.process.state_dir,
+        terminal_orders: venues.process.terminal_orders,
+        tick: Duration::from_millis(venues.process.tick_interval_ms),
+        rpc_timeout: Duration::from_secs(venues.process.rpc_timeout_secs),
+        gateway_rpc: &gateway.rpc,
+    };
+    let running = diorama_lighter::service::spawn(row, &params, &shared).map_err(|e| fault(e.to_string()))?;
     Ok(Some(running.market))
 }
 
-/// Build the market/account planes and the API state from the instance's
-/// endpoint specs and the simulator section; `lighter` joins the price
+/// Build the market/account planes and the API state from the unit's
+/// endpoint specs and the Hyperliquid row; `lighter` joins the price
 /// authority.
 fn build_planes(
-    cfg: &diorama_config::Instance,
-    sim_section: &diorama_config::VenueSimSection,
+    cfg: &diorama_config::Unit,
+    venues: &diorama_config::Venues,
+    hl: &Hyperliquid,
     lighter: Option<Arc<dyn diorama_market::authority::PriceHolder>>,
 ) -> crate::Result<Planes> {
+    let (process, source) = (&venues.process, &hl.row.source);
     let policy = cfg.endpoint_policy();
     let feed = Arc::new(
-        crate::feed::MarketFeed::load(
-            sim_section.state_dir.join("feed.json"),
-            sim_section.source.markets.clone(),
-        )?
-        .with_spot_markets(sim_section.source.spot_markets.clone()),
+        crate::feed::MarketFeed::load(process.state_dir.join("feed.json"), source.markets.clone())?
+            .with_spot_markets(source.spot_markets.clone()),
     );
     let engine = crate::sim::load(
-        sim_section.state_dir.join("sim.json"),
-        sim_section.terminal_orders,
+        process.state_dir.join("sim.json"),
+        process.terminal_orders,
         crate::hyperliquid::rules(),
     )?;
     let (sim, cursor) = (Arc::new(engine.sim), engine.cursor);
     let api_client = crate::feed::rest::RestClient::with_specs(
-        cfg.endpoint_specs(sim_section.source.rest.as_slice()),
+        cfg.endpoint_specs(source.rest.as_slice()),
         policy,
-        Duration::from_secs(sim_section.source.timeout_secs),
+        Duration::from_secs(source.timeout_secs),
     )?;
     // The order door's on-demand book read fills a coin's gap before it fills.
     feed.attach_rest(api_client.clone());
-    let ws_pool = diorama_anvil::EndpointPool::from_specs(
-        cfg.endpoint_specs(hyperliquid_ws(sim_section)?.as_slice()),
-        diorama_anvil::Scheme::Ws,
-        policy,
-    )?;
+    let ws_pool = ws_pool(cfg, source)?;
     let bridge_metrics = Arc::new(crate::bridge::metrics::BridgeMetrics::default());
     let state = Arc::new(
         crate::api::ApiState::new(
             feed.clone(),
             sim.clone(),
             api_client.clone(),
-            sim_section.engine_admin_url.clone(),
+            Some(hl.gateway.admin.clone()),
             Some(bridge_metrics.clone()),
-            Duration::from_secs(sim_section.admin_timeout_secs),
-            Duration::from_millis(sim_section.tick_interval_ms),
+            Duration::from_secs(process.admin_timeout_secs),
+            Duration::from_millis(process.tick_interval_ms),
         )?
         .with_ws_pool(ws_pool.clone())
-        .with_arbitrageur(build_arbitrageur(sim_section, &feed)?)
+        .with_arbitrageur(build_arbitrageur(cfg, venues, &feed)?)
         .with_venue(lighter)
-        .with_signatures(sim_section.verify_signatures),
+        .with_signatures(hl.row.verify_signatures),
     );
     Ok(Planes {
         feed,
@@ -158,57 +197,54 @@ fn build_planes(
     })
 }
 
-/// Hyperliquid's websocket: its follow subscribes, so its source names one.
-fn hyperliquid_ws(sim_section: &diorama_config::VenueSimSection) -> crate::Result<&diorama_config::WsEndpoints> {
-    sim_section.source.ws.as_ref().ok_or(crate::Error::NotConfigured {
-        what: "services.venue_sim.source.ws (Hyperliquid's follow subscribes to the venue's websocket)",
-    })
+/// The websocket pool the market plane subscribes through: the row's `ws`,
+/// which a venue whose follow subscribes must name.
+fn ws_pool(cfg: &diorama_config::Unit, source: &diorama_config::VenueSource) -> crate::Result<diorama_anvil::EndpointPool> {
+    if source.ws.is_empty() {
+        return Err(crate::Error::NotConfigured {
+            what: "the hyperliquid row's source.ws (its follow subscribes to the venue's websocket)",
+        });
+    }
+    Ok(diorama_anvil::EndpointPool::from_specs(
+        cfg.endpoint_specs(source.ws.as_slice()),
+        diorama_anvil::Scheme::Ws,
+        cfg.endpoint_policy(),
+    )?)
 }
 
-/// The arbitrageur of the mounted scenario table's chain-999 pools
-/// (`services.venue_sim.scenario_file`). No table, or a table with no pool,
-/// is a simulator without one. A table that declares pools on a deployment
-/// with no V or no engine faucet is a boot error: a declared writer that
-/// cannot write must not start as if it could.
+/// The arbitrageur of the mounted scenario table's pools (`[pools]`). No
+/// table, or a table with no pool, is a process without one. A table that
+/// declares pools on a chain `[chains]` has no row for is a boot error: a
+/// declared writer that cannot write must not start as if it could.
 fn build_arbitrageur(
-    sim_section: &diorama_config::VenueSimSection,
+    cfg: &diorama_config::Unit,
+    venues: &diorama_config::Venues,
     feed: &Arc<crate::feed::MarketFeed>,
 ) -> crate::Result<Option<Arc<crate::arbitrage::Arbitrageurs>>> {
-    let Some(scenario) = &sim_section.scenario else {
+    let Some(pools) = &venues.pools else {
         return Ok(None);
     };
-    let table = diorama_config::ScenarioTable::load(&scenario.file)?;
+    let table = diorama_config::ScenarioTable::load(&pools.scenario)?;
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(sim_section.admin_timeout_secs))
+        .timeout(Duration::from_secs(venues.process.admin_timeout_secs))
         .build()?;
     let mut lanes = Vec::new();
     for (id, declared) in table.pool_chains() {
-        let (rpc_url, engine_admin) = chain_wiring(sim_section, scenario, id)?;
-        let rpc = diorama_anvil::Rpc::new(rpc_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
-        let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http.clone(), engine_admin, declared));
+        let chain = id
+            .parse()
+            .ok()
+            .and_then(|id| cfg.chain_by_id(id))
+            .map(|(_, row)| row)
+            .ok_or(crate::Error::NotConfigured {
+                what: "a [chains] row for every chain the scenario table declares pools on",
+            })?;
+        let rpc = diorama_anvil::Rpc::new(&chain.rpc, Duration::from_secs(venues.process.rpc_timeout_secs))?;
+        let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http.clone(), &chain.admin, declared));
         if let Some(lane) = crate::arbitrage::Arbitrageur::from_table(&table, (id, chain), feed.clone()) {
             lanes.push(Arc::new(lane));
         }
     }
     Ok(crate::arbitrage::Arbitrageurs::new(lanes).map(Arc::new))
-}
-
-/// How the simulator reaches chain `id`'s anvil and engine admin: V's are
-/// `anvil_url` and `engine_admin_url`, any other chain's its
-/// `services.venue_sim.scenario.chains.<id>` row.
-fn chain_wiring<'a>(
-    sim_section: &'a diorama_config::VenueSimSection,
-    scenario: &'a diorama_config::ScenarioWiring,
-    id: &str,
-) -> crate::Result<(&'a str, &'a str)> {
-    let wired = if id == "999" {
-        sim_section.anvil_url.as_deref().zip(sim_section.engine_admin_url.as_deref())
-    } else {
-        scenario.chains.get(id).map(|c| (c.rpc_url.as_str(), c.engine_admin_url.as_str()))
-    };
-    wired.ok_or(crate::Error::NotConfigured {
-        what: "the wiring of a chain the scenario table declares pools on (chain 999: services.venue_sim.anvil_url and engine_admin_url; any other: services.venue_sim.scenario.chains.<id>)",
-    })
 }
 
 /// The arbitrageur's passes, when the deployment has one.
@@ -223,28 +259,21 @@ fn spawn_arbitrageur(state: &Arc<crate::api::ApiState>) {
     arbitrageur.spawn();
 }
 
-/// Load the instance and require this pod's wiring to be resolved: one
-/// instance file, many readers — the venue engine's and the bridge's
-/// references stay unresolved here, by design.
-fn load_wiring(config: &std::path::Path) -> crate::Result<diorama_config::Instance> {
-    let (cfg, unresolved) = diorama_config::Instance::inspect(config)?;
-    if let (Some(chain), Some(sim)) = (cfg.chains.venue.as_ref(), cfg.services.venue_sim.as_ref()) {
-        let state_dir = sim.state_dir.to_string_lossy().to_string();
-        // The simulator owns the market plane: its REST and WS pools are this
-        // pod's wiring too. Omitting them let an unresolved `${HL_INFO_API_URL}`
-        // reach the consumer as a literal.
-        let mut values: Vec<&str> = chain.source_urls.iter().collect();
-        values.extend(sim.source.rest.iter());
-        values.extend(sim.source.ws.iter().flat_map(diorama_config::WsEndpoints::iter));
-        values.push(&state_dir);
-        values.push(sim.engine_admin_url.as_deref().unwrap_or_default());
-        values.push(sim.anvil_url.as_deref().unwrap_or_default());
-        if let Some(lighter) = &sim.lighter {
-            values.extend(lighter.source.rest.iter());
-            values.push(lighter.ethereum_url.as_deref().unwrap_or_default());
-        }
-        diorama_config::require_resolved_logged("venue simulator wiring", &values, &unresolved)?;
+/// Load the unit and require this pod's wiring to be resolved: every venue's
+/// upstream and the state root.
+fn load_wiring(config: &std::path::Path) -> crate::Result<diorama_config::Unit> {
+    let (cfg, unresolved) = diorama_config::Unit::inspect(config)?;
+    let state_dir = cfg
+        .venues
+        .as_ref()
+        .map(|venues| venues.state_dir.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut values: Vec<&str> = vec![&state_dir];
+    for row in cfg.venue.values() {
+        values.extend(row.source.rest.iter());
+        values.extend(row.source.ws.iter());
     }
+    diorama_config::require_resolved_logged("venues wiring", &values, &unresolved)?;
     Ok(cfg)
 }
 
@@ -253,12 +282,12 @@ fn spawn_market_plane(
     feed: &Arc<crate::feed::MarketFeed>,
     api_client: crate::feed::rest::RestClient,
     ws_pool: diorama_anvil::EndpointPool,
-    sim_section: &diorama_config::VenueSimSection,
+    source: &diorama_config::VenueSource,
 ) {
     let poller = crate::feed::rest::Poller::new(
         feed.clone(),
         api_client,
-        Duration::from_millis(sim_section.source.poll_interval_ms),
+        Duration::from_millis(source.poll_interval_ms),
     );
     let ws = crate::feed::ws::WsClient::new(feed.clone(), ws_pool);
     tokio::spawn(poller.run());
@@ -323,34 +352,27 @@ fn spawn_plane_heartbeat(
     });
 }
 
-/// The Core↔EVM bridge (when V is configured): system-address credits and
+/// The Core↔EVM bridge on the gateway chain: system-address credits and
 /// CoreWriter actions become sim state.
 fn spawn_bridge(
-    sim_section: &diorama_config::VenueSimSection,
+    process: &diorama_config::VenuesSection,
+    hl: &Hyperliquid,
     (sim, cursor): (&Arc<crate::sim::Sim>, &Arc<diorama_devnet::venue_store::ChainCursor>),
     feed: &Arc<crate::feed::MarketFeed>,
     metrics: &Arc<crate::bridge::metrics::BridgeMetrics>,
 ) -> crate::Result<()> {
-    match &sim_section.anvil_url {
-        Some(v_url) => {
-            let v =
-                diorama_anvil::Rpc::new(v_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
-            let bridge = crate::bridge::Bridge::new(
-                v,
-                (sim.clone(), cursor.clone()),
-                feed.clone(),
-                metrics.clone(),
-                crate::bridge::BridgePolicy {
-                    poll: Duration::from_millis(sim_section.bridge_poll_interval_ms),
-                    system_gas_stipend: sim_section.system_gas_stipend_wei,
-                },
-            );
-            tokio::spawn(bridge.run());
-        }
-        None => {
-            tracing::warn!("services.sim.anvil_url is not set: the Core<->EVM bridge is disabled");
-        }
-    }
+    let rpc = diorama_anvil::Rpc::new(&hl.gateway.rpc, Duration::from_secs(process.rpc_timeout_secs))?;
+    let bridge = crate::bridge::Bridge::new(
+        rpc,
+        (sim.clone(), cursor.clone()),
+        feed.clone(),
+        metrics.clone(),
+        crate::bridge::BridgePolicy {
+            poll: Duration::from_millis(hl.row.gateway_poll_interval_ms),
+            system_gas_stipend: hl.params.system_gas_stipend_wei,
+        },
+    );
+    tokio::spawn(bridge.run());
     Ok(())
 }
 
@@ -380,14 +402,15 @@ fn spawn_tick(sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, t
 /// Serve the two listeners: the info API the consumer reads, the control API the
 /// harness drives. The handles are the shutdown tail's.
 fn serve(
-    sim_section: &diorama_config::VenueSimSection,
+    info: &diorama_config::HttpSection,
+    control: &diorama_config::HttpSection,
     state: &Arc<crate::api::ApiState>,
 ) -> (
     tokio::task::JoinHandle<crate::Result<()>>,
     tokio::task::JoinHandle<crate::Result<()>>,
 ) {
-    let info_addr = format!("{}:{}", sim_section.info.addr, sim_section.info.port);
-    let control_addr = format!("{}:{}", sim_section.control.addr, sim_section.control.port);
+    let info_addr = format!("{}:{}", info.addr, info.port);
+    let control_addr = format!("{}:{}", control.addr, control.port);
     let info = tokio::spawn(crate::api::serve(
         info_addr,
         crate::api::info_router(state.clone()),
@@ -416,14 +439,21 @@ struct Cli {
 enum Cmd {
     /// Run the engine loops and the HTTP API.
     Run {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: std::path::PathBuf,
     },
     /// Run the forwarder anvil V forks through (bounded attempts, failover
     /// between the instance's fork sources).
     ForkSource {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: std::path::PathBuf,
+    },
+    /// Write the unit's anvil start values to a file the anvil pod sources.
+    AnvilEnv {
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
+        config: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
     },
     /// End-to-end self test against a public RPC + one scratch Anvil fork.
     Selftest {
@@ -431,7 +461,7 @@ enum Cmd {
         rpc: String,
         #[arg(long)]
         target_rpc: String,
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: std::path::PathBuf,
         /// Minimum windows to compose (the run continues until a window
         /// composes a change).
@@ -467,6 +497,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     match cli.cmd {
         Cmd::Run { config } => run(config).await,
         Cmd::ForkSource { config } => diorama_devnet::fork_source::run(&config).await,
+        Cmd::AnvilEnv { config, out } => Ok(diorama_config::boot::write_anvil_env(&config, &out)?),
         Cmd::Selftest {
             rpc,
             target_rpc,
@@ -531,7 +562,7 @@ async fn run(config: std::path::PathBuf) -> Result<()> {
 /// variable, never a literal used as an endpoint; the other services'
 /// references in the same instance file are not this pod's to provide.
 fn require_wiring(
-    cfg: &diorama_config::Instance,
+    cfg: &diorama_config::Unit,
     unresolved: &[String],
     what: &'static str,
     endpoints: &[&str],
@@ -546,12 +577,12 @@ impl diorama_devnet::engine::EngineService for Ctx {
         "venue engine wiring"
     }
 
-    fn urls(cfg: &diorama_config::Instance) -> Result<(diorama_config::Endpoints, String)> {
-        Ok(cfg.venue_urls()?)
+    fn urls(cfg: &diorama_config::Unit) -> Result<(diorama_config::Endpoints, String)> {
+        Ok(cfg.chain_urls()?)
     }
 
     fn context(
-        cfg: diorama_config::Instance,
+        cfg: diorama_config::Unit,
         source_urls: &diorama_config::Endpoints,
         target_url: &str,
     ) -> Result<Self> {

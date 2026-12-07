@@ -1,0 +1,697 @@
+//! Cross-validation: every unit's structural rules, each failure naming the
+//! key and the reason. The kind decides which sections a unit carries; the
+//! chains table is checked for every unit (it is shared).
+use alloy_primitives::Address;
+use std::collections::{BTreeMap, HashSet};
+
+use crate::endpoints::{EndpointGroup, Endpoints, WsEndpoints, HTTPS_SCHEME, HTTP_SCHEME};
+use crate::sections::{CctpSection, EngineAnvil, EngineSection, FeedBridgeSection, VenueSource};
+use crate::chain_id::mirror_chain_id;
+use crate::unit::{Kind, Unit, RETH_STATE_WINDOW_BLOCKS};
+use crate::ConfigError;
+
+/// The attributes one endpoint group or nested entry declares for its URLs:
+/// the capability set, the chain the endpoint must answer, its pool weight
+/// and its `eth_getLogs` cap.
+type Attributes = (
+    std::collections::BTreeSet<String>,
+    Option<u64>,
+    u32,
+    Option<u64>,
+);
+
+/// The one cross-group conflict check, shared by flat URLs and nested
+/// entries: a URL declared twice must carry the same capabilities, chain,
+/// weight and log cap, or the pool's admission would depend on which
+/// declaration the loader happened to expand first.
+fn check_seen(
+    seen: &mut BTreeMap<String, Attributes>,
+    key: &str,
+    url: &str,
+    attributes: &Attributes,
+    issues: &mut Vec<String>,
+) {
+    match seen.get(url) {
+        None => {
+            seen.insert(url.to_string(), attributes.clone());
+        }
+        Some(known) if known == attributes => {}
+        Some(_) => issues.push(format!(
+            "{key}: {} is also declared in another endpoint group with \
+             different capabilities/chain_id/weight/max_log_range",
+            diorama_anvil::endpoint_label(url)
+        )),
+    }
+}
+
+/// One nested entry: its capability names must parse through the typed
+/// vocabulary, its URLs must carry a valid scheme, and its attribute tuple
+/// participates in the same cross-group conflict check as flat URLs.
+fn check_endpoint_entry(
+    key: &str,
+    group: &EndpointGroup,
+    entry: &crate::endpoints::EndpointEntry,
+    seen: &mut BTreeMap<String, Attributes>,
+    issues: &mut Vec<String>,
+) {
+    if let Err(why) = group.capabilities_for(&entry.url) {
+        issues.push(format!("{key}: {why}"));
+    }
+    let entry_attributes = (
+        entry.capabilities.iter().cloned().collect(),
+        entry.chain_id,
+        entry.weight,
+        entry.max_log_range,
+    );
+    for url in [Some(&entry.url), entry.ws.as_ref()] {
+        let Some(url) = url else { continue };
+        if !url.starts_with("http://")
+            && !url.starts_with("https://")
+            && !url.starts_with("ws://")
+            && !url.starts_with("wss://")
+        {
+            issues.push(format!(
+                "{key}: entry {} is not an http(s)/ws(s) URL",
+                diorama_anvil::endpoint_label(url)
+            ));
+        }
+        check_seen(seen, key, url, &entry_attributes, issues);
+    }
+    if entry.weight == 0 {
+        issues.push(format!(
+            "{key}: entry {} weight must be >= 1",
+            diorama_anvil::endpoint_label(&entry.url)
+        ));
+    }
+    if entry.max_log_range == Some(0) {
+        issues.push(format!(
+            "{key}: entry {} max_log_range must be > 0",
+            diorama_anvil::endpoint_label(&entry.url)
+        ));
+    }
+}
+
+impl Unit {
+    /// Cross-validation. Every failure names the key and the reason.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        let mut issues = Vec::new();
+        self.check_kind(&mut issues);
+        self.check_chains(&mut issues);
+        self.check_endpoint_groups(&mut issues);
+        self.check_endpoint_policy(&mut issues);
+        self.check_sections(&mut issues);
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Invalid { issues })
+        }
+    }
+
+    /// Exactly the kind's sections are present: a chain unit carries its
+    /// chain and engine, the venues unit its process and at least one venue
+    /// row, a bridge its bridge. Composition happens across units, never
+    /// inside one file.
+    fn check_kind(&self, issues: &mut Vec<String>) {
+        let present = [
+            ("chain", self.chain.is_some()),
+            ("engine", self.engine.is_some()),
+            ("watchlist", !self.watchlist.is_empty()),
+            ("venues", self.venues.is_some()),
+            ("venue", !self.venue.is_empty()),
+            ("pools", self.pools.is_some()),
+            ("bridge", self.bridge.is_some()),
+        ];
+        let own = self.unit.kind.sections();
+        let required: &[&str] = match self.unit.kind {
+            Kind::Chain => &["chain", "engine"],
+            Kind::Venues => &["venues", "venue"],
+            Kind::Bridge => &["bridge"],
+        };
+        let kind = format!("{:?}", self.unit.kind).to_lowercase();
+        for (section, is_present) in present {
+            if is_present && !own.contains(&section) {
+                issues.push(format!("a {kind} unit must not carry [{section}]"));
+            }
+            if !is_present && required.contains(&section) {
+                issues.push(format!("a {kind} unit requires [{section}]"));
+            }
+        }
+    }
+
+    /// The chains table: every row's wire id is the mirror of its real id,
+    /// its addresses are http URLs; a chain unit is a row.
+    fn check_chains(&self, issues: &mut Vec<String>) {
+        for (name, row) in &self.chains {
+            check_evm_chain_id(&format!("chains.{name}"), row.evm_chain_id, row.id, issues);
+            check_http_url(&format!("chains.{name}.rpc"), &row.rpc, issues);
+            check_http_url(&format!("chains.{name}.admin"), &row.admin, issues);
+        }
+        if self.unit.kind == Kind::Chain && !self.chains.contains_key(&self.unit.name) {
+            issues.push(format!(
+                "unit.name `{}` is a chain unit's name but not a row of [chains]",
+                self.unit.name
+            ));
+        }
+        if let Some(chain) = &self.chain {
+            if chain.fork_offset >= RETH_STATE_WINDOW_BLOCKS {
+                issues.push(format!(
+                    "chain.fork_offset {} is outside the source's {}-block state window",
+                    chain.fork_offset, RETH_STATE_WINDOW_BLOCKS
+                ));
+            }
+            if chain.fork_pin == Some(0) {
+                issues.push("chain.fork_pin must be a positive block number".into());
+            }
+            check_http_urls("chain.source", &chain.source, issues);
+            check_http_urls("chain.fork", &chain.fork, issues);
+        }
+    }
+
+    /// The shared pool policy is a config table, so a value that would make a
+    /// call return without an attempt or spin hot is a config error here, not
+    /// a runtime surprise in a lane.
+    fn check_endpoint_policy(&self, issues: &mut Vec<String>) {
+        let policy = &self.endpoint_defaults;
+        if policy.rounds == 0 {
+            issues.push("endpoint_defaults.rounds must be >= 1".into());
+        }
+        if policy.max_attempts == 0 {
+            issues.push("endpoint_defaults.max_attempts must be >= 1".into());
+        }
+        if policy.cooldown_base_ms == 0 {
+            issues.push("endpoint_defaults.cooldown_base_ms must be > 0".into());
+        }
+        if policy.cooldown_max_ms < policy.cooldown_base_ms {
+            issues.push("endpoint_defaults.cooldown_max_ms must be >= cooldown_base_ms".into());
+        }
+        if policy.emergency_probe_ms == 0 {
+            issues.push("endpoint_defaults.emergency_probe_ms must be > 0".into());
+        }
+    }
+
+    /// Endpoint groups: attributes must be usable, and one URL must not be
+    /// declared twice with different roles/chain id/weight/log cap. The
+    /// loader expands a URL list before the pool sees it, so a conflicting
+    /// duplicate across groups would otherwise be resolved by group order.
+    fn check_endpoint_groups(&self, issues: &mut Vec<String>) {
+        let mut seen: BTreeMap<String, Attributes> = BTreeMap::new();
+        for (name, group) in &self.endpoints {
+            let key = format!("endpoints.{name}");
+            if group.weight == 0 {
+                issues.push(format!("{key}.weight must be >= 1"));
+            }
+            if group.max_log_range == Some(0) {
+                issues.push(format!("{key}.max_log_range must be > 0"));
+            }
+            let attributes = (
+                group.roles.iter().cloned().collect(),
+                group.chain_id,
+                group.weight,
+                group.max_log_range,
+            );
+            for entry in &group.entries {
+                check_endpoint_entry(&key, group, entry, &mut seen, issues);
+            }
+            for url in group.http.iter().chain(group.ws.iter()) {
+                for part in url.split(',') {
+                    let part = part.trim().trim_end_matches('/');
+                    if part.is_empty() {
+                        continue;
+                    }
+                    check_seen(&mut seen, &key, part, &attributes, issues);
+                }
+            }
+        }
+    }
+
+    fn check_sections(&self, issues: &mut Vec<String>) {
+        if let Some(eng) = &self.engine {
+            check_engine(eng, issues);
+        }
+        if let Some(venues) = &self.venues {
+            check_venues(venues, issues);
+        }
+        self.check_venue_rows(issues);
+        self.check_pools(issues);
+        if let Some(cctp) = &self.bridge {
+            check_cctp(self, cctp, issues);
+        }
+    }
+
+    /// Every venue row: a gateway that is a chain, its protocol's own
+    /// parameters, its upstream, and a port no other listener takes.
+    fn check_venue_rows(&self, issues: &mut Vec<String>) {
+        let mut ports: BTreeMap<u16, String> = BTreeMap::new();
+        if let Some(venues) = &self.venues {
+            ports.insert(venues.control.port, "venues.control".into());
+        }
+        for (name, row) in &self.venue {
+            let key = format!("venue.{name}");
+            if !self.chains.contains_key(&row.gateway) {
+                issues.push(format!("{key}.gateway `{}` is not a row of [chains]", row.gateway));
+            }
+            if row.gateway_poll_interval_ms == 0 {
+                issues.push(format!("{key}.gateway_poll_interval_ms must be > 0"));
+            }
+            if let Err(why) = row.protocol.check(row, name) {
+                issues.push(why);
+            }
+            check_source(&format!("{key}.source"), &row.source, issues);
+            if let Some(other) = ports.insert(row.api.port, format!("{key}.api")) {
+                issues.push(format!("{key}.api.port {} is also {other}'s", row.api.port));
+            }
+        }
+    }
+
+    /// The pool keeper's rows: the feeds' chain is a chain, their venue a row.
+    fn check_pools(&self, issues: &mut Vec<String>) {
+        let Some(pools) = &self.pools else {
+            return;
+        };
+        let sync = &pools.print_sync;
+        if !self.chains.contains_key(&sync.chain) {
+            issues.push(format!("pools.print_sync.chain `{}` is not a row of [chains]", sync.chain));
+        }
+        if !self.venue.contains_key(&sync.venue) {
+            issues.push(format!("pools.print_sync.venue `{}` is not a [venue.<name>] row", sync.venue));
+        }
+        require_path(&pools.scenario, "pools.scenario", issues);
+    }
+}
+
+/// The venues process: its state root and every cadence and timeout positive.
+fn check_venues(venues: &crate::sections::VenuesSection, issues: &mut Vec<String>) {
+    require_path(&venues.state_dir, "venues.state_dir", issues);
+    for (field, value) in [
+        ("terminal_orders", venues.terminal_orders as u64),
+        ("tick_interval_ms", venues.tick_interval_ms),
+        ("heartbeat_interval_secs", venues.heartbeat_interval_secs),
+        ("rpc_timeout_secs", venues.rpc_timeout_secs),
+        ("admin_timeout_secs", venues.admin_timeout_secs),
+    ] {
+        if value == 0 {
+            issues.push(format!("venues.{field} must be > 0"));
+        }
+    }
+}
+
+/// The composable CCTP topology: unique chain ids/domains, concrete
+/// addresses, and lanes that name declared chains. A two-chain topology may
+/// omit lanes (the legacy pair is the single lane); three or more chains must
+/// state their lanes so the direction is never guessed.
+fn check_cctp_chains(unit: &Unit, cctp: &CctpSection, issues: &mut Vec<String>) {
+    let ids = check_cctp_chain_list(unit, cctp, issues);
+    // A bridge needs two ends. A one-chain topology parses and passes a naive
+    // check but cannot boot (`build_lanes` refuses it); reject it here, where
+    // the operator reads the error.
+    if cctp.chains.len() < 2 {
+        issues.push(
+            "bridge.chains must declare at least two chains (a bridge needs a source \
+             and a destination)"
+                .into(),
+        );
+    }
+    if cctp.chains.len() > 2 && cctp.lanes.is_empty() {
+        issues.push(
+            "bridge.lanes must state the directed lanes when more than two chains are \
+             configured"
+                .into(),
+        );
+    }
+    check_cctp_lanes(cctp, &ids, issues);
+}
+
+/// The chain list: each a row of `[chains]`, named once, on a domain of its
+/// own, with concrete contract addresses. Returns the declared names for the
+/// lane check.
+fn check_cctp_chain_list(unit: &Unit, cctp: &CctpSection, issues: &mut Vec<String>) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let mut domains = HashSet::new();
+    for (index, chain) in cctp.chains.iter().enumerate() {
+        let key = format!("bridge.chains[{index}]");
+        if !unit.chains.contains_key(&chain.chain) {
+            issues.push(format!("{key}.chain `{}` is not a row of [chains]", chain.chain));
+        }
+        if !ids.insert(chain.chain.clone()) {
+            issues.push(format!("{key}.chain `{}` is duplicated", chain.chain));
+        }
+        if !domains.insert(chain.domain) {
+            issues.push(format!(
+                "{key}.domain {} is duplicated (a CCTP domain is unique)",
+                chain.domain
+            ));
+        }
+        for (field, address) in [
+            ("usdc", chain.usdc),
+            ("token_messenger", chain.token_messenger),
+            ("message_transmitter", chain.message_transmitter),
+        ] {
+            if address == Address::ZERO {
+                issues.push(format!("{key}.{field} must not be the zero address"));
+            }
+        }
+        if chain.token_minter == Some(Address::ZERO) {
+            issues.push(format!(
+                "{key}.token_minter must not be the zero address when present"
+            ));
+        }
+    }
+    ids
+}
+
+/// The directed lanes: both endpoints declared, no self-lane, no duplicate.
+fn check_cctp_lanes(cctp: &CctpSection, ids: &HashSet<String>, issues: &mut Vec<String>) {
+    let mut lanes = HashSet::new();
+    for (index, lane) in cctp.lanes.iter().enumerate() {
+        let key = format!("bridge.lanes[{index}]");
+        if !ids.contains(&lane.source) {
+            issues.push(format!(
+                "{key}.source `{}` is not a declared chain",
+                lane.source
+            ));
+        }
+        if !ids.contains(&lane.destination) {
+            issues.push(format!(
+                "{key}.destination `{}` is not a declared chain",
+                lane.destination
+            ));
+        }
+        if lane.source == lane.destination {
+            issues.push(format!("{key} must not burn and mint on the same chain"));
+        }
+        if !lanes.insert((lane.source.clone(), lane.destination.clone())) {
+            issues.push(format!(
+                "{key} duplicates the lane {} -> {}",
+                lane.source, lane.destination
+            ));
+        }
+        let mut thresholds = HashSet::new();
+        for (fee_index, fee) in lane.fees.iter().enumerate() {
+            if fee.finality_threshold == 0 {
+                issues.push(format!(
+                    "{key}.fees[{fee_index}].finalityThreshold must be > 0"
+                ));
+            }
+            if !thresholds.insert(fee.finality_threshold) {
+                issues.push(format!(
+                    "{key}.fees[{fee_index}] duplicates finalityThreshold {}",
+                    fee.finality_threshold
+                ));
+            }
+        }
+    }
+}
+
+/// The CCTP bridge's coherence: endpoints, the secret-shaped relay key (never
+/// a path), the deterministic attester seed, and ordered gas thresholds.
+fn check_cctp(unit: &Unit, cctp: &CctpSection, issues: &mut Vec<String>) {
+    require_path(&cctp.state_dir, "bridge.state_dir", issues);
+    check_cctp_chains(unit, cctp, issues);
+    // After `${VAR}` expansion the value must be the 32-byte hex key; a raw
+    // reference is checked once the deployment expands it.
+    if !cctp.signer.relay_key.contains("${") && !looks_like_secret(&cctp.signer.relay_key) {
+        issues.push(
+            "bridge.relay_key must be a 32-byte hex key (or a ${VAR} reference), \
+             never a path"
+                .into(),
+        );
+    }
+    if cctp.signer.attester_seed.trim().is_empty() {
+        issues.push("bridge.attester_seed must not be empty".into());
+    }
+    if cctp.scan_chunk_blocks == 0 {
+        issues.push("bridge.scan_chunk_blocks must be > 0".into());
+    }
+    check_cctp_timing(cctp, issues);
+    if cctp.gas.balance_critical_wei >= cctp.gas.balance_low_wei {
+        issues
+            .push("bridge.balance_critical_wei must be below balance_low_wei".into());
+    }
+}
+
+/// The bridge's receipt/retry cadence: every value positive, and the poll no
+/// longer than the timeout it sits inside.
+fn check_cctp_timing(cctp: &CctpSection, issues: &mut Vec<String>) {
+    if cctp.poll_interval_ms == 0 {
+        issues.push("bridge.poll_interval_ms must be > 0".into());
+    }
+    if cctp.rpc_timeout_secs == 0 {
+        issues.push("bridge.rpc_timeout_secs must be > 0".into());
+    }
+    if cctp.boot_timeout_secs == 0 {
+        issues.push("bridge.boot_timeout_secs must be > 0".into());
+    }
+    if cctp.receipt_timeout_secs == 0 {
+        issues.push("bridge.receipt_timeout_secs must be > 0".into());
+    }
+    if cctp.receipt_poll_ms == 0 {
+        issues.push("bridge.receipt_poll_ms must be > 0".into());
+    }
+    if cctp.receipt_poll_ms > cctp.receipt_timeout_secs.saturating_mul(1_000) {
+        issues.push(
+            "bridge.receipt_poll_ms must not exceed receipt_timeout_secs".into(),
+        );
+    }
+    if cctp.max_send_attempts == 0 {
+        issues.push("bridge.max_send_attempts must be > 0".into());
+    }
+    if cctp.status_log_interval_ms == 0 {
+        issues.push("bridge.status_log_interval_ms must be > 0".into());
+    }
+}
+
+/// One chain section's wire id against the mirror rule.
+fn check_evm_chain_id(key: &str, evm_chain_id: u64, real: u64, issues: &mut Vec<String>) {
+    let want = mirror_chain_id(real);
+    if evm_chain_id != want {
+        issues.push(format!(
+            "{key}.evm_chain_id {evm_chain_id} breaks the mirror rule: a mirror of chain {real} \
+             answers {want} (900_000_000 + {real}), never the real id"
+        ));
+    }
+}
+
+
+fn require_path(path: &std::path::Path, field: &str, issues: &mut Vec<String>) {
+    if path.as_os_str().is_empty() {
+        issues.push(format!("{field} must not be empty"));
+    }
+}
+
+fn check_http_url(key: &str, value: &str, issues: &mut Vec<String>) {
+    check_url(key, value, [HTTP_SCHEME, HTTPS_SCHEME], "http(s)", issues);
+}
+
+/// A list check: every entry is a concrete HTTP URL (or an unresolved
+/// `${VAR}`, which `require_resolved` reports at the owning service).
+fn check_http_urls(key: &str, values: &Endpoints, issues: &mut Vec<String>) {
+    for (index, value) in values.iter().enumerate() {
+        check_url(
+            &format!("{key}[{index}]"),
+            value,
+            [HTTP_SCHEME, HTTPS_SCHEME],
+            "http(s)",
+            issues,
+        );
+    }
+}
+
+/// A venue's upstream, checked the same way for every venue: its URLs, a
+/// cadence and a timeout that are not zero, at least one market followed.
+fn check_source(key: &str, source: &VenueSource, issues: &mut Vec<String>) {
+    if source.markets.is_empty() {
+        issues.push(format!("{key}.markets must name at least one market"));
+    }
+    check_http_urls(&format!("{key}.rest"), &source.rest, issues);
+    check_ws_urls(&format!("{key}.ws"), &source.ws, issues);
+    if source.poll_interval_ms == 0 {
+        issues.push(format!("{key}.poll_interval_ms must be > 0"));
+    }
+    if source.timeout_secs == 0 {
+        issues.push(format!("{key}.timeout_secs must be > 0"));
+    }
+}
+
+fn check_ws_urls(key: &str, values: &WsEndpoints, issues: &mut Vec<String>) {
+    for (index, value) in values.iter().enumerate() {
+        check_url(
+            &format!("{key}[{index}]"),
+            value,
+            [crate::endpoints::WS_SCHEME, crate::endpoints::WSS_SCHEME],
+            "ws(s)",
+            issues,
+        );
+    }
+}
+
+/// One URL check: the value carries one of `schemes` and a host — or it is a
+/// deploy-time `${VAR}` reference, validated after expansion (`inspect`
+/// reports the unresolved names separately).
+fn check_url(key: &str, value: &str, schemes: [&str; 2], what: &str, issues: &mut Vec<String>) {
+    if value.contains("${") {
+        return;
+    }
+    if value.contains(',') {
+        issues.push(format!(
+            "{key} is a comma-separated list; a single {what} URL is required here"
+        ));
+        return;
+    }
+    let host = schemes.iter().find_map(|s| value.strip_prefix(s));
+    let ok = matches!(host, Some(h) if !h.is_empty() && !h.starts_with('/') && !h.contains(char::is_whitespace));
+    if !ok {
+        // The entry is named by its key and its label, never its text: a
+        // malformed URL is as likely to hold a key as a valid one.
+        issues.push(format!(
+            "{key} ({}) is not a {what} URL with a host",
+            diorama_anvil::endpoint_label(value)
+        ));
+    }
+}
+
+/// A 64+ character hex blob is secret material, not a path.
+fn looks_like_secret(value: &str) -> bool {
+    let hex = value.trim().strip_prefix("0x").unwrap_or(value.trim());
+    hex.len() >= 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The anvil shape: the profile's target endpoint, a parseable http URL. One
+/// field for both profiles (the endpoint is a deployment fact).
+fn check_engine_anvil(anvil: &EngineAnvil, issues: &mut Vec<String>) {
+    match &anvil.target_url {
+        Some(url) => check_http_url("engine.anvil.target_url", url, issues),
+        None => issues.push("the engine requires [engine.anvil].target_url".into()),
+    }
+}
+
+/// The engine's declared bounds: a zero boot budget or rotation threshold
+/// would disable the wait or grow the log without limit.
+fn check_engine_bounds(eng: &EngineSection, issues: &mut Vec<String>) {
+    if eng.boot_timeout_secs == 0 {
+        issues.push("engine.boot_timeout_secs must be > 0".into());
+    }
+    if eng.drift_rotate_bytes == 0 {
+        issues.push("engine.drift_rotate_bytes must be > 0".into());
+    }
+    if eng.scripted_feed_heartbeat_secs == 0 {
+        issues.push("engine.scripted_feed_heartbeat_secs must be > 0".into());
+    }
+    check_oracle_words(eng, issues);
+    let fork = &eng.fork_source;
+    if fork.point_read_timeouts_ms.is_empty() || fork.other_timeouts_ms.is_empty() {
+        issues.push("engine.fork_source: each timeout list needs at least one attempt".into());
+    }
+    // anvil gives up on a fork request after its own --timeout (20 s in the
+    // manifests): the forwarder must have answered before that.
+    for (name, list) in [
+        ("point_read_timeouts_ms", &fork.point_read_timeouts_ms),
+        ("other_timeouts_ms", &fork.other_timeouts_ms),
+    ] {
+        if list.contains(&0) || list.iter().sum::<u64>() > 18_000 {
+            issues.push(format!(
+                "engine.fork_source.{name}: every attempt needs a budget and the attempts must sum to at most 18000 ms (anvil stops waiting at 20 s)"
+            ));
+        }
+    }
+}
+
+/// The named oracle words: unique names, and every word is one the follow
+/// mirrors (a fixed closure of its adapter). A word the follow does not write
+/// would be listed as following its source while nothing wrote it.
+fn check_oracle_words(eng: &EngineSection, issues: &mut Vec<String>) {
+    let mut names = HashSet::new();
+    for (i, word) in eng.oracle_words.iter().enumerate() {
+        if word.name.is_empty() || !names.insert(word.name.as_str()) {
+            issues.push(format!(
+                "engine.oracle_words[{i}].name `{}` must be non-empty and unique",
+                word.name
+            ));
+        }
+        let mirrored = eng
+            .closures
+            .fixed
+            .iter()
+            .any(|fixed| fixed.contract == word.adapter && fixed.slots.contains(&word.slot));
+        if !mirrored {
+            issues.push(format!(
+                "engine.oracle_words[{i}] `{}`: its slot is not in a [[engine.closures.fixed]] of adapter {}, so the follow would never write it",
+                word.name, word.adapter
+            ));
+        }
+    }
+}
+
+/// The engine's section: the anvil shape, the beacon list, the source-sync
+/// boundary, the state dirs, and the feed bridge.
+fn check_engine(eng: &EngineSection, issues: &mut Vec<String>) {
+    check_engine_anvil(&eng.anvil, issues);
+    check_engine_bounds(eng, issues);
+    if eng.loops.poll_interval_ms == 0 {
+        issues.push("engine.loops.poll_interval_ms must be > 0".into());
+    }
+    if eng.loops.chunk_size == 0 {
+        issues.push("engine.loops.chunk_size must be > 0".into());
+    }
+    if eng.loops.status_log_interval_ms == 0 {
+        issues.push("engine.loops.status_log_interval_ms must be > 0".into());
+    }
+    if eng.source_sync.interval_ms == 0 {
+        issues.push("engine.source_sync.interval_ms must be > 0".into());
+    }
+    if eng.source_sync.max_per_pass == 0 {
+        issues.push("engine.source_sync.max_per_pass must be > 0".into());
+    }
+    if eng.source_sync.error_backoff_ms == 0 {
+        issues.push("engine.source_sync.error_backoff_ms must be > 0".into());
+    }
+    if eng.source_sync.report_interval_ms == 0 {
+        issues.push("engine.source_sync.report_interval_ms must be > 0".into());
+    }
+    if eng.source_sync.request_timeout_secs == 0 {
+        issues.push("engine.source_sync.request_timeout_secs must be > 0".into());
+    }
+    if eng.beacon.request_timeout_secs == 0 {
+        issues.push("engine.beacon.request_timeout_secs must be > 0".into());
+    }
+    for (i, url) in eng.beacon.urls.iter().enumerate() {
+        check_http_url(&format!("engine.beacon.urls[{i}]"), url, issues);
+    }
+    if let Some(url) = &eng.source_sync.engine_url {
+        check_http_url("engine.source_sync.engine_url", url, issues);
+    }
+    if let Some(path) = &eng.source_sync.jwt_path {
+        if looks_like_secret(&path.to_string_lossy()) {
+            issues.push(
+                "engine.source_sync.jwt_path must be a file path, \
+                 not the secret itself"
+                    .into(),
+            );
+        }
+    }
+    require_path(&eng.state_dir, "engine.state_dir", issues);
+    require_path(&eng.journal.dir, "engine.journal.dir", issues);
+    check_feed_bridge(&eng.feed_bridge, issues);
+}
+
+/// The feed bridge: a cadence, and unique feed names (an empty list is a
+/// chain whose feeds are not bridged).
+fn check_feed_bridge(fb: &FeedBridgeSection, issues: &mut Vec<String>) {
+    if fb.poll_interval_ms == 0 {
+        issues.push("engine.feed_bridge.poll_interval_ms must be > 0".into());
+    }
+    let mut names = HashSet::new();
+    for (i, feed) in fb.feeds.iter().enumerate() {
+        if feed.name.is_empty() {
+            issues.push(format!(
+                "engine.feed_bridge.feeds[{i}].name must not be empty"
+            ));
+        }
+        if !names.insert(feed.name.clone()) {
+            issues.push(format!(
+                "engine.feed_bridge.feeds[{i}].name `{}` is duplicated",
+                feed.name
+            ));
+        }
+    }
+}
+

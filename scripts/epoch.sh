@@ -27,7 +27,7 @@
 #      shadow registry, journal and drift log; the simulator's sim.json,
 #      feed.json and scenario-journal.json; the bridge's cctp.json. The fork
 #      RPC caches and any parked or backup file are left alone;
-#   3. writes the pins into the specialization files (`fork_pin`);
+#   3. writes the pins into the chains' host files (`fork_pin`);
 #   4. builds the images the manifests name (tagged with the commit of their
 #      sources, written back into the manifests);
 #   5. applies the three instances and waits for the rollouts;
@@ -60,9 +60,10 @@ COLD_READ_MAX_SECS="${COLD_READ_MAX_SECS:-10}"
 T_NS=diorama-mainnet
 V_NS=diorama-venue
 C_NS=diorama-cctp
-T_SPEC=config/instances/$T_NS/specialization.toml
-V_SPEC=config/instances/$V_NS/specialization.toml
-C_SPEC=config/instances/$C_NS/specialization.toml
+# Each chain's host file: where its pin is written (the epoch's identity).
+T_SPEC=config/units/ethereum/host.toml
+V_SPEC=config/units/hyperevm/host.toml
+C_SPEC=config/units/cctp/host.toml
 
 T_PIN="${1:-}"
 V_PIN="${2:-}"
@@ -83,30 +84,19 @@ expect() { # expect <name> <measured> <test...>: the test decides ok/FAIL
 
 # ---- the files' own facts ---------------------------------------------------
 
-# The first quoted value of `key` inside `[section]` of a TOML file.
-# A live specialization is merged over its tracked template (the loader's rule):
-# a key the live file does not set is the template's.
-template_of() { printf '%s' "${1%.toml}.example.toml"; }
-toml_value() { # toml_value <file> <section> <key>: the live file's value, else the template's
-  local f v
-  for f in "$1" "$(template_of "$1")"; do
-    v=$(awk -v sec="[$2]" -v key="$3" '
-      $0 == sec { f = 1; next }
-      /^\[/ { f = 0 }
-      f && $0 ~ "^" key "[[:space:]]*=" { if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } }
-    ' "$f")
-    [ -n "$v" ] && { printf '%s\n' "$v"; return; }
-  done
+# One value of a unit, read by the loader itself (its three layers merged and
+# checked): a list prints one element per line.
+cfg_get() { # cfg_get <unit> <dotted path>
+  cargo run -q -p diorama-config -- get "config/units/$1/unit.toml" "$2"
 }
 spec_pin() { sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' "$1" | head -n1 | tr -d '_'; }
-# The wire id an instance's anvil answers (`evm_chain_id` in its instance.toml,
-# the mirror rule's 900_000_000 + the forked chain): the same line the anvil
-# pod reads for `--chain-id`.
-evm_chain_id() { sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' "config/instances/$1/instance.toml" | head -n1 | tr -d '_'; }
-T_EVM_CHAIN_ID=$(evm_chain_id "$T_NS")
-V_EVM_CHAIN_ID=$(evm_chain_id "$V_NS")
-[ -n "$T_EVM_CHAIN_ID" ] || die "config/instances/$T_NS/instance.toml names no evm_chain_id"
-[ -n "$V_EVM_CHAIN_ID" ] || die "config/instances/$V_NS/instance.toml names no evm_chain_id"
+# The wire id each fork answers (its `[chains]` row's `evm_chain_id`, the
+# mirror rule's 900_000_000 + the forked chain): the value the anvil pod's
+# `anvil-env` hands it for `--chain-id`.
+T_EVM_CHAIN_ID=$(cfg_get ethereum chains.ethereum.evm_chain_id)
+V_EVM_CHAIN_ID=$(cfg_get hyperevm chains.hyperevm.evm_chain_id)
+[ -n "$T_EVM_CHAIN_ID" ] || die "the ethereum unit names no evm_chain_id"
+[ -n "$V_EVM_CHAIN_ID" ] || die "the hyperevm unit names no evm_chain_id"
 
 rpc() { # rpc <url> <method> <params-json> -> .result (raw), or empty
   curl -s -m 20 -H 'content-type: application/json' \
@@ -120,18 +110,18 @@ for tool in "$KUBECTL" jq curl git awk sed; do
   command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 for f in "$T_SPEC" "$V_SPEC" "$C_SPEC"; do
-  [ -f "$f" ] || die "$f is missing (copy its specialization.example.toml and fill it in)"
+  [ -f "$f" ] || die "$f is missing (copy its host.example.toml and fill it in)"
 done
 [[ "$T_PIN" =~ ^[0-9]+$ ]] || die "usage: make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]"
 [ -z "$V_PIN" ] || [[ "$V_PIN" =~ ^[0-9]+$ ]] || die "V_PIN must be a block number"
 
-T_SOURCE=$(toml_value "$T_SPEC" endpoints.evm http)
-V_SOURCE=$(toml_value "$V_SPEC" chains.venue fork_url)
-[ -n "$T_SOURCE" ] || die "$T_SPEC names no [endpoints.evm] http"
-[ -n "$V_SOURCE" ] || die "$V_SPEC names no [chains.venue] fork_url"
-TRANSMITTER=$(sed -n 's/^message_transmitter[[:space:]]*=[[:space:]]*"\(0x[0-9a-fA-F]*\)".*/\1/p' "$C_SPEC" "$(template_of "$C_SPEC")" | sort -u)
+T_SOURCE=$(cfg_get ethereum chain.source | head -n1)
+V_SOURCE=$(cfg_get hyperevm chain.fork | head -n1)
+[ -n "$T_SOURCE" ] || die "the ethereum unit names no chain.source"
+[ -n "$V_SOURCE" ] || die "the hyperevm unit names no chain.fork"
+TRANSMITTER=$(sed -n 's/^message_transmitter[[:space:]]*=[[:space:]]*"\(0x[0-9a-fA-F]*\)".*/\1/p' config/units/cctp/unit.toml | sort -u)
 [ "$(echo "$TRANSMITTER" | wc -l)" = 1 ] && [ -n "$TRANSMITTER" ] \
-  || die "$C_SPEC must name one message_transmitter for both chains"
+  || die "config/units/cctp/unit.toml must name one message_transmitter for both chains"
 
 step "inputs"
 [ "$(rpc "$T_SOURCE" eth_chainId '[]')" = 0x1 ] || die "the chain-1 source does not answer chain id 1"
@@ -160,8 +150,7 @@ V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
 
 # Every fork source the venue names beside the primary must be there too: a
 # fallback that is gone is found here, not on the day the primary fails.
-fallbacks() { awk '/^fork_fallback_urls[[:space:]]*=/{f=1} f{print} f && /\]/{exit}' "$1" | grep -oE '"https?://[^"]*"' | tr -d '"' || true; }
-V_FALLBACKS=$(fallbacks "$V_SPEC"); [ -n "$V_FALLBACKS" ] || V_FALLBACKS=$(fallbacks "$(template_of "$V_SPEC")")
+V_FALLBACKS=$(cfg_get hyperevm chain.fork | tail -n +2)
 for url in $V_FALLBACKS; do
   host=$(echo "$url" | sed -E 's#^https?://([^/?\#]*@)?([^/?\#]+).*#\2#')
   [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
@@ -269,8 +258,8 @@ write_pin() { # write_pin <file> <section> <pin> <note>
 
 step "write the pins"
 STAMP=$(now)
-write_pin "$T_SPEC" chains.l1 "$T_PIN" "chain-1 pin written $STAMP, hash $T_PIN_HASH (given; the source's finalized block was $T_FINAL)"
-write_pin "$V_SPEC" chains.venue "$V_PIN" "chain-999 pin written $STAMP, hash $V_PIN_HASH ($V_PIN_HOW)"
+write_pin "$T_SPEC" chain "$T_PIN" "chain-1 pin written $STAMP, hash $T_PIN_HASH (given; the source's finalized block was $T_FINAL)"
+write_pin "$V_SPEC" chain "$V_PIN" "chain-999 pin written $STAMP, hash $V_PIN_HASH ($V_PIN_HOW)"
 echo "$T_SPEC: fork_pin = $(spec_pin "$T_SPEC")"
 echo "$V_SPEC: fork_pin = $(spec_pin "$V_SPEC")"
 
@@ -328,7 +317,7 @@ at_most() { [ "$1" -le "$2" ]; }
 
 step "assertions (applied at $APPLIED_AT)"
 
-# The anvils answer their wire ids (instance.toml `evm_chain_id`), never the
+# The anvils answer their wire ids (their rows' `evm_chain_id`), never the
 # chains they fork: the sources were asserted as 1 and 999 above.
 got=$(t_cast chain-id); expect "anvil-t chain id" "$got" is "$got" "$T_EVM_CHAIN_ID"
 got=$(v_cast chain-id); expect "anvil-v chain id" "$got" is "$got" "$V_EVM_CHAIN_ID"
@@ -337,7 +326,7 @@ got=$(v_cast chain-id); expect "anvil-v chain id" "$got" is "$got" "$V_EVM_CHAIN
 # volume's pin file, and the block the anvil says it forked at.
 pin_homes() { # pin_homes <ns> <anvil deployment> <cast fn> <host spec>
   local mounted file fork
-  mounted=$($KUBECTL -n "$1" exec "deploy/$2" -c anvil -- sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/specialization.toml | head -n1 | tr -d '_')
+  mounted=$($KUBECTL -n "$1" exec "deploy/$2" -c anvil -- sed -n 's/^FORK_PIN=\([0-9]*\)$/\1/p' /run/anvil/anvil.env | head -n1)
   file=$($KUBECTL -n "$1" exec "deploy/$2" -c anvil -- cat /state/pin | tr -d '[:space:]')
   fork=$("$3" rpc anvil_nodeInfo | jq -r '.forkConfig.forkBlockNumber')
   echo "host=$(spec_pin "$4") mounted=$mounted /state/pin=$file forkBlockNumber=$fork"

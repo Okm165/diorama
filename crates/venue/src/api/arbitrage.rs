@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// lacks.
 fn arbitrageurs(state: &ApiState) -> Result<&Arc<Arbitrageurs>> {
     state.arbitrage.as_ref().ok_or(Error::NotConfigured {
-        what: "the arbitrageur (services.venue_sim.scenario: the scenario table's pools)",
+        what: "the arbitrageur ([pools] scenario: the scenario table's pools)",
     })
 }
 

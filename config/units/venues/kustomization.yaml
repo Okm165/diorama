@@ -1,0 +1,14 @@
+# The venues unit's files, mounted at /etc/mirror by every pod of the unit: the
+# tracked unit.toml and this host's gitignored host.toml (its endpoints, keys
+# and pins; the tracked host.example.toml is the template it starts from). The
+# generator FAILS the build when host.toml is absent: a fresh clone must name
+# its host's facts before it deploys. It is a Secret because host.toml carries
+# keys; the hash suffix rolls the unit's pods when either file changes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+secretGenerator:
+  - name: venues-unit
+    files:
+      - unit.toml=unit.toml
+      - host.toml=host.toml

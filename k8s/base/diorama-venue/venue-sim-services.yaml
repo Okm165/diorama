@@ -6,20 +6,42 @@
 # landed in the cluster's default namespace). A file that mixes a safe object
 # with an unsafe one invites exactly that; the Service set now stands alone.
 ---
+# One Service per listener, named after what it serves: each venue's API by
+# its `[venue.<name>]` row's name, and the process's control API. The client
+# export (`make endpoints`) derives each URL from the same names.
 apiVersion: v1
 kind: Service
 metadata:
-  name: venue-sim
+  name: hyperliquid
   labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
 spec:
   selector: { app.kubernetes.io/name: venue-sim }
   ports:
-    - { name: info, port: 8090, targetPort: 8090 }
+    - { name: api, port: 8090, targetPort: 8090 }
+---
+# Lighter's REST surface: ClusterIP, reaching the host only through the
+# harness's loopback forward.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lighter
+  labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
+spec:
+  selector: { app.kubernetes.io/name: venue-sim }
+  ports:
+    - { name: api, port: 8092, targetPort: 8092 }
+---
+# The control API (deal, crash, price, epoch, the pool routes): ClusterIP
+# only, never a node address (it mints funds and wipes the venues).
+apiVersion: v1
+kind: Service
+metadata:
+  name: venues
+  labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
+spec:
+  selector: { app.kubernetes.io/name: venue-sim }
+  ports:
     - { name: control, port: 8091, targetPort: 8091 }
-    # Lighter's REST surface (`[services.venue_sim.lighter].api`): its order
-    # path signs nothing on the mirror, so it stays ClusterIP and reaches the
-    # host only through the harness's loopback forward.
-    - { name: lighter, port: 8092, targetPort: 8092 }
 ---
 # The public order path on a stable NodePort (31090 — the port the harness docs
 # already name) so the Funnel ingress and any host-side proxy point at the node,
@@ -31,13 +53,13 @@ spec:
 # the venue, so a NodePort publishes a mint to anyone who can reach the node —
 # including every external tester on the same tailnet (measured 2026-11-24:
 # `POST :31091/control/deal` answered from the node). Drills reach it through
-# `kubectl port-forward svc/venue-sim 8091:8091`, which is a session-scoped door
-# by design; the drill harnesses open it per run. `venue-sim` itself (ClusterIP,
-# both ports) stays the in-cluster address for the services that need 8091.
+# `kubectl port-forward svc/venues 8091:8091`, which is a session-scoped door
+# by design; the drill harnesses open it per run. `venues` (ClusterIP) stays the
+# in-cluster address for the services that need 8091.
 apiVersion: v1
 kind: Service
 metadata:
-  name: venue-sim-nodeport
+  name: hyperliquid-nodeport
   labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
 spec:
   type: NodePort

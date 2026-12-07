@@ -37,9 +37,9 @@ spec:
         - name: venue-sim
           image: localhost/diorama-venue-sim:c312dc4
           imagePullPolicy: IfNotPresent
-          args: ["run", "--config", "/etc/mirror/instance.toml"]
+          args: ["run", "--config", "/etc/mirror/unit.toml"]
           # No env: the configuration is the mounted specialization file
-          # (/etc/mirror/specialization.toml beside the instance file). The
+          # (/etc/mirror/host.toml beside the unit file). The
           # keyed market-REST mirror lives in the specialization's
           # [endpoints.hyperliquid_info] - gitignored, so the key never
           # enters a cluster Secret.
@@ -51,7 +51,7 @@ spec:
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
             # The scenario table (config/scenario.toml): every chain's pools
             # this pod's arbitrageur keeps, and the account and stock it
-            # trades them with (`services.venue_sim.scenario.file`).
+            # trades them with (`[pools] scenario`).
             - { name: scenario, mountPath: /etc/scenario, readOnly: true }
             - { name: state, mountPath: /state }
           # /readyz is the market-plane freshness gate (meta present + every
@@ -104,7 +104,7 @@ spec:
             limits: { memory: 1Gi }
       volumes:
         - name: instance
-          secret: { secretName: venue-instance, defaultMode: 288 }
+          secret: { secretName: venues-unit, defaultMode: 288 }
         - name: scenario
           configMap: { name: venue-scenario }
         - name: state

@@ -73,7 +73,7 @@ struct Cli {
 enum Cmd {
     /// Run the bridge: watchers, relayer, Iris API and control API.
     Run {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
         /// Validate and print the topology, then exit without any RPC call.
         #[arg(long)]
@@ -81,7 +81,7 @@ enum Cmd {
     },
     /// Validate and print the topology without booting or touching a chain.
     Check {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
     },
 }
@@ -91,12 +91,12 @@ pub async fn main_entry(args: Vec<String>) -> crate::Result<()> {
     let cli: Cli = boot::parse_cli("diorama-cctp-bridge", args);
     match cli.cmd {
         Cmd::Run { config, dry_run } => {
-            let (section, policy, endpoint_specs) = load_wiring(&config)?;
+            let (section, policy, rows) = load_wiring(&config)?;
             if dry_run {
-                print_topology(&section, policy, &endpoint_specs)?;
+                print_topology(&section, policy, &rows)?;
                 return Ok(());
             }
-            let (bridge, min_fees) = boot_bridge(section, policy, endpoint_specs).await?;
+            let (bridge, min_fees) = boot_bridge(section, policy, rows).await?;
 
             bridge.spawn_watchers()?;
             let relayer = bridge.spawn_relayer();
@@ -110,8 +110,8 @@ pub async fn main_entry(args: Vec<String>) -> crate::Result<()> {
             Ok(())
         }
         Cmd::Check { config } => {
-            let (section, policy, endpoint_specs) = load_wiring(&config)?;
-            print_topology(&section, policy, &endpoint_specs)
+            let (section, policy, rows) = load_wiring(&config)?;
+            print_topology(&section, policy, &rows)
         }
     }
 }
@@ -122,14 +122,9 @@ pub async fn main_entry(args: Vec<String>) -> crate::Result<()> {
 fn print_topology(
     section: &CctpSection,
     policy: diorama_anvil::PoolPolicy,
-    endpoint_specs: &BTreeMap<String, Vec<diorama_anvil::EndpointSpec>>,
+    rows: &BTreeMap<String, diorama_config::ChainRow>,
 ) -> crate::Result<()> {
-    let chains = build_chains(
-        section,
-        Duration::from_secs(section.rpc_timeout_secs),
-        policy,
-        endpoint_specs,
-    )?;
+    let chains = build_chains(section, Duration::from_secs(section.rpc_timeout_secs), policy, rows)?;
     let lanes = build_lanes(section, &chains)?;
     println!(
         "bridge: {} ({} chain(s), {} lane(s))",
@@ -159,60 +154,34 @@ fn print_topology(
     Ok(())
 }
 
-/// Load the instance and require this pod's wiring: one instance file, many
-/// readers — the bridge reads only `[services.cctp_bridge]`, so the venue engine's /
-/// simulator's `${VAR}` wiring is not this pod's to provide (`inspect` reports
-/// unresolved references instead of failing on them; the cctp section's own
-/// wiring is then required here, by name).
+/// Load the unit and require this pod's wiring: the state root, the relay
+/// key and the attester seed, and every chain the bridge names resolved to
+/// its `[chains]` row.
 fn load_wiring(
     config: &std::path::Path,
 ) -> crate::Result<(
     CctpSection,
     diorama_anvil::PoolPolicy,
-    BTreeMap<String, Vec<diorama_anvil::EndpointSpec>>,
+    BTreeMap<String, diorama_config::ChainRow>,
 )> {
-    let (mut cfg, unresolved) = diorama_config::Instance::inspect(config)?;
-    // The bridge is a first-class instance: it reads the same shared endpoint
-    // policy as both mirrors, not a crate default. Capture it before the
-    // section is taken out of the instance.
+    let (mut cfg, unresolved) = diorama_config::Unit::inspect(config)?;
+    // The bridge reads the same shared endpoint policy as every unit, not a
+    // crate default.
     let policy = cfg.endpoint_policy();
-    // Preserve each chain's endpoint attribution (roles, chain id, weight) for
-    // its pool; the URL-only constructor would silently drop them.
-    let endpoint_specs: BTreeMap<String, Vec<diorama_anvil::EndpointSpec>> = cfg
-        .services
-        .cctp_bridge
-        .as_ref()
-        .map(|section| {
-            section
-                .chains
-                .iter()
-                .map(|chain| {
-                    (
-                        chain.id.clone(),
-                        cfg.endpoint_specs(chain.rpc_urls.as_slice()),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let section = cfg.take_cctp()?;
+    let section = cfg.take_bridge()?;
+    let rows = section
+        .chains
+        .iter()
+        .map(|chain| Ok((chain.chain.clone(), cfg.chain_row(&chain.chain)?.clone())))
+        .collect::<std::result::Result<BTreeMap<_, _>, diorama_config::ConfigError>>()?;
     let state_dir = section.state_dir.to_string_lossy().to_string();
-    let mut values: Vec<&str> = vec![
+    let values: Vec<&str> = vec![
         &state_dir,
         &section.signer.relay_key,
         &section.signer.attester_seed,
     ];
-    if let Some(t_url) = &section.legacy.t_url {
-        values.push(t_url);
-    }
-    if let Some(v_url) = &section.legacy.v_url {
-        values.push(v_url);
-    }
-    for chain in &section.chains {
-        values.extend(chain.rpc_urls.iter());
-    }
     diorama_config::require_resolved_logged("cctp wiring", &values, &unresolved)?;
-    Ok((section, policy, endpoint_specs))
+    Ok((section, policy, rows))
 }
 
 /// Boot the bridge's boundary: wait (bounded) for each chain — the same boot
@@ -225,16 +194,11 @@ fn load_wiring(
 async fn boot_bridge(
     section: CctpSection,
     policy: diorama_anvil::PoolPolicy,
-    endpoint_specs: BTreeMap<String, Vec<diorama_anvil::EndpointSpec>>,
+    rows: BTreeMap<String, diorama_config::ChainRow>,
 ) -> crate::Result<(Bridge, BTreeMap<(Domain, Domain), Option<U256>>)> {
     let receipt_timeout = Duration::from_secs(section.receipt_timeout_secs);
     let receipt_poll = Duration::from_millis(section.receipt_poll_ms);
-    let chains = build_chains(
-        &section,
-        Duration::from_secs(section.rpc_timeout_secs),
-        policy,
-        &endpoint_specs,
-    )?;
+    let chains = build_chains(&section, Duration::from_secs(section.rpc_timeout_secs), policy, &rows)?;
     wait_for_chains(&chains, Duration::from_secs(section.boot_timeout_secs)).await?;
     let lanes = build_lanes(&section, &chains)?;
     let min_fees = verify_wiring(&chains, &lanes).await?;
@@ -442,54 +406,24 @@ impl Bridge {
     }
 }
 
-/// The bridge's chains: the composable list when present, else the legacy
-/// T/V pair. A configured chain carries its own id/domain/contracts; nothing
-/// here assumes Ethereum or HyperEVM.
+/// The bridge's chains, each with its `[chains]` row (its wire id and its
+/// fork's address). Nothing here assumes which chains they are.
 fn build_chains(
     section: &CctpSection,
     timeout: Duration,
     policy: diorama_anvil::PoolPolicy,
-    endpoint_specs: &BTreeMap<String, Vec<diorama_anvil::EndpointSpec>>,
+    rows: &BTreeMap<String, diorama_config::ChainRow>,
 ) -> crate::Result<Vec<Chain>> {
-    if !section.chains.is_empty() {
-        return section
-            .chains
-            .iter()
-            .map(|chain| {
-                Chain::from_config(
-                    chain,
-                    timeout,
-                    policy,
-                    endpoint_specs.get(&chain.id).cloned().unwrap_or_default(),
-                )
-            })
-            .collect();
-    }
-    let t_url = section
-        .legacy
-        .t_url
-        .as_deref()
-        .ok_or_else(|| crate::Error::Wiring {
-            chain: "ethereum",
-            what: "t_url",
-            got: "absent".into(),
-            want: "a legacy two-chain URL".into(),
-        })?;
-    let v_url = section
-        .legacy
-        .v_url
-        .as_deref()
-        .ok_or_else(|| crate::Error::Wiring {
-            chain: "hyper_evm",
-            what: "v_url",
-            got: "absent".into(),
-            want: "a legacy two-chain URL".into(),
-        })?;
-    let mut t = Chain::ethereum(t_url, timeout, policy)?;
-    t.start_block = section.start.t_start_block;
-    let mut v = Chain::hyper_evm(v_url, timeout, policy)?;
-    v.start_block = section.start.v_start_block;
-    Ok(vec![t, v])
+    section
+        .chains
+        .iter()
+        .map(|chain| {
+            let row = rows.get(&chain.chain).ok_or_else(|| crate::Error::UnknownChain {
+                id: chain.chain.clone(),
+            })?;
+            Chain::from_config(chain, row, timeout, policy)
+        })
+        .collect()
 }
 
 /// The directed lanes: explicit when configured, otherwise the legacy
@@ -503,14 +437,14 @@ fn build_lanes(section: &CctpSection, chains: &[Chain]) -> crate::Result<Vec<Lan
                 let source = section
                     .chains
                     .iter()
-                    .find(|chain| chain.id == lane.source)
+                    .find(|chain| chain.chain == lane.source)
                     .ok_or_else(|| crate::Error::UnknownChain {
                         id: lane.source.clone(),
                     })?;
                 let destination = section
                     .chains
                     .iter()
-                    .find(|chain| chain.id == lane.destination)
+                    .find(|chain| chain.chain == lane.destination)
                     .ok_or_else(|| crate::Error::UnknownChain {
                         id: lane.destination.clone(),
                     })?;
@@ -540,7 +474,7 @@ fn build_lanes(section: &CctpSection, chains: &[Chain]) -> crate::Result<Vec<Lan
         chain: "cctp",
         what: "lanes",
         got: "absent".into(),
-        want: "at least one [[services.cctp_bridge.lanes]] entry for a multi-chain topology".into(),
+        want: "at least one [[bridge.lanes]] entry for a multi-chain topology".into(),
     })
 }
 

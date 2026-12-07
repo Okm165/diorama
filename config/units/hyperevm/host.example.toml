@@ -1,0 +1,75 @@
+# The HyperEVM unit's host facts: what differs between hosts running the same
+# product, and nothing else (the loader refuses a key `unit.toml` or the
+# defaults already set). The live `host.toml` beside this template is
+# gitignored; a fresh clone loads this template instead. No `${VAR}` reference.
+
+# Endpoint capability claims are verified endpoint-by-endpoint at boot (the
+# capability audit, `crates/devnet/src/source.rs::audit_capabilities`); the
+# wire facts behind them are measured with `scripts/probe-endpoint.sh`, which
+# is also the re-probe for provider drift - a claim lives exactly as long as
+# the provider's behavior does.
+
+# The HyperEVM read pool — one nested declaration per endpoint, each carrying
+# the capabilities it is *measured* to serve (`scripts/probe-endpoint.sh` is
+# the acceptance test; run it 3× before claiming `historical`, the keyless
+# pools are load balancers whose composition moves). The pool admits by
+# capability, round-robins, cools failures down and fails over; `max_log_range`
+# and `weight` ride the entry, the group-level values are the fallback.
+# ENV override for the whole flat list remains `DIORAMA__ENDPOINTS__*`.
+[endpoints.evm]
+chain_id = 999
+# The public HyperEVM source pool's measured free-plan cap: wider eth_getLogs
+# ranges stall or are refused. The client splits scans at this bound.
+max_log_range = 900
+
+[[endpoints.evm.entries]]
+url = "https://rpc.hyperliquid.xyz/evm"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://rpc.hypurrscan.io"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid-json-rpc.stakely.io"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid-rpc.publicnode.com"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid.rpc.blxrbdn.com"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid.api.pocket.network"
+capabilities = ["system_txs", "batch"]
+
+# The fork sources the fork reads through its `fork-source` forwarder, in
+# preference order: archive-deep, each serving pinned state (a read by block
+# hash far below its head returns that block's value; measure it with two
+# reads of a moving slot, by hash, at the pin and well below, before listing
+# one: a latest-only endpoint answers the same calls and poisons a fork
+# silently). The first is a keyless public archive; a keyed archive (e.g.
+# ZAN's .../node/v1/hyperliquid/mainnet/<KEY>/evm) is a host's own choice.
+# Ordered entries; one the read pool also lists carries the same capability
+# claims there (one URL, one set of attributes).
+[[endpoints.fork.entries]]
+url = "https://rpc.hyperlend.finance/archive"
+capabilities = []
+
+[[endpoints.fork.entries]]
+url = "https://hyperliquid-rpc.publicnode.com"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.fork.entries]]
+url = "https://rpc.sentio.xyz/hyperevm"
+capabilities = []
+
+# The explicit fork base — the epoch's identity. `make epoch` writes this line
+# (`V_PIN=<block>`, or the fork source's head minus a small offset resolved
+# once and recorded); it is not edited by hand. It needs an archive-deep fork
+# source above — the official endpoint serves `latest` only.
+[chain]
+# fork_pin = 51273700

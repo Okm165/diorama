@@ -99,7 +99,7 @@ pub enum Error {
 
     // ---- the feed bridge --------------------------------------
     /// A feed-bridge admin call arrived while the bridge is not configured.
-    #[error("the feed bridge is not configured ([services.engine.feed_bridge])")]
+    #[error("the feed bridge bridges no feed ([engine.feed_bridge] feeds is empty)")]
     FeedBridgeUnconfigured,
 
     /// One feed could not be prepared at boot: the cause is named with it.

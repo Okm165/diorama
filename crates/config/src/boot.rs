@@ -55,12 +55,24 @@ pub(crate) fn report_error(error: &dyn StdError) {
     }
 }
 
-/// The default instance path every service boots from when `--config` is not
+/// The default unit path every service boots from when `--config` is not
 /// given.
-pub const DEFAULT_INSTANCE_PATH: &str = "/etc/mirror/instance.toml";
+pub const DEFAULT_UNIT_PATH: &str = "/etc/mirror/unit.toml";
+
+/// Write a chain unit's anvil start values (`EVM_CHAIN_ID`, `FORK_OFFSET`,
+/// `FORK_PIN` when the host sets one) to `out`, one `KEY=VALUE` line each:
+/// the anvil pod sources the file instead of parsing TOML in a shell.
+pub fn write_anvil_env(config: &std::path::Path, out: &std::path::Path) -> Result<(), crate::ConfigError> {
+    let (unit, _) = crate::Unit::inspect(config)?;
+    let lines = unit.anvil_env()?;
+    std::fs::write(out, lines.join("\n") + "\n").map_err(|source| crate::ConfigError::Read {
+        path: out.to_path_buf(),
+        source,
+    })
+}
 
 /// The shared service CLI: `run [--config <path>]`. Every service binary has
-/// exactly one mode today and the instance file is its one flag, so the shape
+/// exactly one mode today and the unit file is its one flag, so the shape
 /// is parsed here — one definition, and the four bins cannot drift apart in
 /// usage. (The two engines' richer CLIs — `run` / `selftest`, plus the
 /// mainnet's `rewind` — keep their own clap subcommands on top of the same
@@ -71,7 +83,7 @@ pub(crate) fn service_config(args: &[String]) -> Result<std::path::PathBuf, Stri
         Some("run") => {}
         other => return Err(format!("usage: run [--config <path>] (got {other:?})")),
     }
-    let mut config = std::path::PathBuf::from(DEFAULT_INSTANCE_PATH);
+    let mut config = std::path::PathBuf::from(DEFAULT_UNIT_PATH);
     while let Some(arg) = rest.next() {
         match arg {
             "--config" => match rest.next() {

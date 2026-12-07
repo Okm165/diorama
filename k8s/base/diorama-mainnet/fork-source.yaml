@@ -45,7 +45,7 @@ spec:
         - name: fork-source
           image: localhost/diorama-mainnet-engine:f9e3b6a
           imagePullPolicy: IfNotPresent
-          args: ["fork-source", "--config", "/etc/mirror/instance.toml"]
+          args: ["fork-source", "--config", "/etc/mirror/unit.toml"]
           ports:
             - { name: rpc, containerPort: 8544 }
           volumeMounts:
@@ -64,7 +64,7 @@ spec:
             limits: { memory: 128Mi }
       volumes:
         - name: instance
-          secret: { secretName: mainnet-instance, defaultMode: 288 }
+          secret: { secretName: ethereum-unit, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service

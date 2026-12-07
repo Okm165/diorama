@@ -14,14 +14,15 @@ run on, and the CCTP bridge between them:
 What a consumer may rely on, and every place the mirror differs from the real
 chains, venues and bridge: `docs/INTEGRATION.md`, "What a consumer may rely on".
 
-Every deployment value lives in one gitignored file per instance — the
-specialization — hardcoded, mounted into the pods as a file; everything
-tracked is a template that boots unchanged on another machine, with two
-cluster facts named in one file each (the StorageClass and the image
-registry — see "Porting to another host"). The three instances are
-structurally identical — the same Makefile surface, the same overlay shape —
-and a second deployment on another host is a clone plus one edited
-specialization; **moving this stack**, data and all, is the runbook under
+Configuration is a set of units (`config/units/<unit>`: `ethereum`,
+`hyperevm`, `venues`, `cctp`), each of one kind (a chain, the venues, a
+bridge) and loaded from three files: `config/defaults.toml`, its tracked
+`unit.toml`, and this host's gitignored `host.toml` (endpoints, keys, the
+epoch pin). Every key has one home, every unit of a kind has one shape, and
+everything tracked boots unchanged on another machine, with two cluster facts
+named in one file each (the StorageClass and the image registry — see
+"Porting to another host"). A second deployment on another host is a clone
+plus its host files; **moving this stack**, data and all, is the runbook under
 "Moving the stack to another cluster".
 
 ## Boot a stack (from a fresh clone)
@@ -29,12 +30,12 @@ specialization; **moving this stack**, data and all, is the runbook under
 ```sh
 make up INSTANCE=diorama-venue    # the venue mirror (engine, anvil-v, venue-sim)
 make up INSTANCE=diorama-mainnet  # the Ethereum mirror (reth, lighthouse, anvil-t, engine)
-make up INSTANCE=diorama-cctp     # the bridge (its relay key goes in the specialization first)
+make up INSTANCE=diorama-cctp     # the bridge (its relay key goes in config/units/cctp/host.toml first)
 ```
 
-`make up` requires exactly one deployment input — the specialization file
-(it names the remedy if it is missing: copy the tracked template, hardcode
-the values) — then images (`build`: the repo's binaries are built fresh, the
+`make up` requires exactly one deployment input per unit — its host file
+(it names the remedy if it is missing: copy the tracked `host.example.toml`,
+state this host's values) — then images (`build`: the repo's binaries are built fresh, the
 pinned third-party set imported) → secrets (the reth↔lighthouse JWT) → chain
 state (`snapshot`: the venue re-forks from its source; the mainnet's reth
 downloads its snapshot — the one step measured in hours, resumable) →
@@ -64,19 +65,19 @@ hand-written:
 
 ```sh
 make port-forward INSTANCE=diorama-venue &   # the forwards chosen in harness.env
-make endpoints INSTANCE=diorama-venue        # CHAIN_999_* / VENUE_* / HL_INFO_API_URL (in-cluster DNS)
-make endpoints INSTANCE=diorama-mainnet      # CHAIN_1_* / DIORAMA_ADMIN_URL
+make endpoints INSTANCE=diorama-venue        # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUES_CONTROL_URL (in-cluster DNS)
+make endpoints INSTANCE=diorama-mainnet      # CHAIN_1_*
 ```
 
-`make endpoints` renders `diorama-config export-env --section client`: service
-DNS and chain ids derived from the merged instance config, under the exact key
-names the consumer harness sources. The loopback ports live in `harness.env`
+`make endpoints` renders `diorama-config export-env --section client` for each
+of the overlay's units: a chain's `CHAIN_<id>_*` keys from its `[chains]` row,
+each venue's API by its row's name, the bridge's Iris base. The loopback ports live in `harness.env`
 (see "Deployment data"); a port collision on another machine is a harness
 edit, not a manifest one.
 
 ### Place orders in the simulated venue (testers)
 
-The venue simulator is the trading surface. The `venue-sim-nodeport` Service
+The venue simulator is the trading surface. The `hyperliquid-nodeport` Service
 publishes the **info listener** (`/info`, `/exchange`, `/ws`) on node port
 **31090**, so a tester does not need a port-forward. From another machine the
 same API is published on the tailnet Funnel:
@@ -91,7 +92,7 @@ export VENUE_INFO_URL=https://venue.<tailnet>.ts.net
 Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`:
 the account is the one the signature names (its own key, or an API wallet
 it approved), as on the venue. A deployment that sets
-`services.venue_sim.verify_signatures = false` also takes the keyless
+`verify_signatures = false` on the venue's `[venue.<name>]` row also takes the keyless
 envelope below, `user` named and nothing verified; nothing a real client
 does may depend on it. Spot is served symmetrically: `spotMeta` /
 `spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
@@ -99,8 +100,8 @@ does may depend on it. Spot is served symmetrically: `spotMeta` /
 `PURR/USDC` = `10000`, `@142` = `10142`). Spot fills settle tokens in
 `spotClearinghouseState` — no funding, no leverage.
 
-The in-cluster name (`http://venue-sim.diorama-venue.svc.cluster.local:8090`)
-and a loopback forward (`kubectl -n diorama-venue port-forward svc/venue-sim
+The in-cluster name (`http://hyperliquid.diorama-venue.svc.cluster.local:8090`)
+and a loopback forward (`kubectl -n diorama-venue port-forward svc/hyperliquid
 18100:8090`) still work.
 
 ```sh
@@ -146,28 +147,30 @@ curl -s -X POST localhost:18100/exchange -d '{
 
 | file | what it carries |
 | --- | --- |
-| `config/instances/<instance>/specialization.toml` | the TOML mounted at `/etc/mirror`: every per-deployment value, hardcoded — endpoint groups (keyed ones included), fork source and pin, state roots, the JWT path, the relay key, watch scope, fixtures, markets |
+| `config/units/<unit>/host.toml` | this host's facts for one unit, mounted at `/etc/mirror` beside `unit.toml`: its endpoint groups (keyed ones included), the epoch pin, the relay key — and nothing a unit or the defaults already set |
 | `k8s/overlays/<instance>/harness.env` | the host harness surface: the loopback port-forwards (no pod reads it; `make port-forward` bootstraps it from the template) |
 
-The specialization is the ONLY per-deployment source of truth. It carries no
-`${VAR}` references — env indirection would make it specific to one cluster's
-wiring — and it is gitignored, which is what makes it a safe home for
-credentials (a keyed ZAN URL, the bridge's relay wallet): the values never
-enter git and never enter a cluster Secret or ConfigMap. The pods read it as
-a file. `make secrets` generates only the reth↔lighthouse JWT.
+A host file carries no `${VAR}` references — env indirection would make it
+specific to one cluster's wiring — and it is gitignored, which is what makes
+it a safe home for credentials (a keyed ZAN URL, the bridge's relay wallet):
+the values never enter git. The pods read it as a file (the unit's Secret,
+generated from the two files). `make secrets` generates only the
+reth↔lighthouse JWT.
 
 ## The config layering
 
-`config/defaults.toml` → `specialization.toml` →
-`config/instances/<instance>/instance.toml` (deep merge, arrays replace,
-unknown keys are errors at every level). `defaults.toml` carries the workspace
-conventions every deployment shares — the service ports, the journal's home,
-the engine's `@anvil` target, the endpoint-pool policy and cadences — so
-`instance.toml` states only what makes one deployment different (identity,
-chain endpoint references, the measured deltas; a fresh instance's file is a
-dozen lines) and `specialization.toml` hardcodes the per-deployment facts the
-instance only names by reference (`@evm`, `@anvil`, `@engine_api`).
-Validate the result without a cluster:
+`config/defaults.toml` → `config/units/<unit>/unit.toml` → `host.toml` (tables
+merge, arrays replace, unknown keys are errors at every level, and a key set in
+two of the three files is refused). `defaults.toml` carries each kind's shared
+values — the service ports, the journal's home, the endpoint-pool policy and
+cadences — and the `[chains]` table every unit reaches a chain through (its
+real id, the id its fork answers on the wire, its fork's and its engine's
+in-cluster addresses). `unit.toml` is the unit's specialization: a chain's
+follow and fork choices, watch-list, fixtures, feeds and probes; each venue's
+row (`protocol`, `gateway` chain, upstream, markets, its protocol's
+`adapter` parameters); the bridge's chains and lanes. Every unit of a kind
+carries the same keys (`diorama-config shape`): the two chains differ in
+values, never in keys or sections. Validate without a cluster:
 
 ```sh
 make config-check
@@ -175,60 +178,42 @@ make config-check
 
 `scripts/config-lint.sh` also gates the model: no `${VAR}` reference in any
 TOML layer, no config env or Secret in the manifests (configuration is the
-mounted file; the only Secret is the generated `reth-jwt`, file-mounted), the
-kustomize build fails loudly when a specialization file is absent, the two
-mirrors stay structurally and TOML-shape symmetric, no machine literal
-survives in a tracked manifest, the audit
-(`scripts/cluster-config-audit.txt`) records every key the live pods resolve
-— live-read keys must exist in the merged config, live-dead keys must not
-grow back — and the two facts a move changes are single-valued: every rendered
-claim names the one StorageClass object the build ships (no second literal, no
-class the tree does not create) and every repo image is mapped in the one
-registry component.
+mounted files; the only Secrets are the generated `reth-jwt` and each unit's
+own), every overlay builds and fails loudly when a unit's host file is absent,
+a host file carries host facts only, no machine literal survives in a tracked
+manifest, the audit (`scripts/cluster-config-audit.txt`) records every key the
+live pods resolve, the two facts a move changes are single-valued, and no code
+names a concrete chain or venue outside the adapter that speaks its wire
+(`scripts/code-names.py`, its allow file shrinking as the restructure lands).
 
 ## Porting to another host (a new deployment)
 
 ```sh
 git clone <this repo> && cd Diorama
-cp config/instances/diorama-venue/specialization.example.toml \
-   config/instances/diorama-venue/specialization.toml
-# hardcode the deployment's values in the specialization, then:
+for u in config/units/*/; do cp "$u/host.example.toml" "$u/host.toml"; done
+# state this host's values in each host.toml, then:
 make up INSTANCE=diorama-venue
 ```
 
-The values a porting operator replaces are all in the specialization (each
+The values a porting operator replaces are all in the host files (each
 documented in its template):
 
-- `endpoints.evm` / `endpoints.hyperliquid_*` — the venue's source and market
-  planes (keyed URLs go straight into the file; it is gitignored);
-- `chains.venue.fork_url` — the venue's fork source (keyless default; a keyed
-  archive goes here, never into a cluster Secret);
-- `chains.l1.fork_pin` — **the epoch's identity, written by `make epoch`.** The
+- `endpoints.*` — each unit's sources: the chains' read pools and fork sources
+  (`[endpoints.evm]`, `[endpoints.fork]`), the venues' market planes (keyed URLs
+  go straight into the file; it is gitignored);
+- `chain.fork_pin` — **the epoch's identity, written by `make epoch`.** The
   template leaves it commented out: a pin is only valid while it is final on
   the source and inside the source's state window (past that, every unwritten
   read fails with `pruned history unavailable`) and inside the engine's replay
   bound (10 064 blocks; past that the engine pauses for good). A host starts
   its epoch with `make epoch T_PIN=<a finalized source block>`.
-  `chains.venue.fork_pin` is omitted
-  from the template for the mirror-image reason: the keyless public fork source
-  serves `latest` only, and a pin the fresh node's state does not agree with
-  trips the engine's epoch-rollback guard.
   **Measured 2026-11-19:** the pin was 12 045 blocks old — 1 981 past the
-  10 064-block window. The anvil fell back to the public archive in
-  `endpoints.evm_archive`, whose free tier returned HTTP 429 on every uncached
-  slot; the applier stalled, the mirror head timestamp fell five hours behind
-  wall time, and the feed bridge/heartbeat gates refused chain-1 prices. The
-  engine's `POST /admin/time` offset restored a current clock (and made the
-  feed repair stick), but that is a compensating control: a pin outside the
-  state window still needs a re-pin plus the full protocol redeploy, not a
-  public archive on the read path;
-- `endpoints.*` and `services.engine.state_dir` / `source_sync.jwt_path` —
-  the mainnet's in-cluster wiring;
-- the bridge's `endpoints.*`, `state_dir` and `relay_key` (the relay key is
-  delivered as a Secret and rotated per `docs/relayer-key-rotation.md`; it is
-  never put in a ConfigMap generation).
+  10 064-block window; the applier stalled and the mirror head fell five hours
+  behind wall time. A pin outside the state window needs a re-pin plus the full
+  protocol redeploy, not a public archive on the read path;
+- the bridge's `relay_key` (rotated per `docs/relayer-key-rotation.md`).
 
-Two cluster facts are deliberately NOT in the specialization — they are
+Two cluster facts are deliberately NOT in the host files — they are
 Kubernetes objects, and both are create-time facts on an empty cluster:
 
 - **the storage class** — `k8s/base/shared/storageclass.yaml`'s
@@ -256,7 +241,7 @@ is in `OPERATIONS`, "sync stuck"). The Makefile's machine plumbing
 of the Makefile) overrides the k3s defaults. What a clone cannot carry, and
 where the Makefile owns it instead: images (`make build`), chain state
 (`make snapshot`), keys (`make secrets` — the JWT is generated; the relay
-wallet is the specialization's).
+wallet is the bridge unit's host file's).
 
 ## Moving the stack to another cluster
 
@@ -312,17 +297,16 @@ carried or redeployed by its own procedure (step 9).
    cluster-scoped StorageClass. On a cluster that forbids creating a class,
    point `k8s/components/storage` at the operator's existing class (it is one
    value in one file) instead of shipping one.
-1. **Read the source's deployment data.** The three
-   `config/instances/*/specialization.toml` and the three `harness.env` are
-   gitignored: copy them by hand (they carry the keyed endpoints, the relay
-   key, the fork sources). Verify the pins now — the anvil state and the
-   specialization must agree, or the copied dump is loaded onto a different
-   base: `kubectl -n <ns> exec deploy/anvil-t -c anvil -- cat /state/pin`
-   (measured: T 26437369, V 51273700, equal to both files' `fork_pin`). If the
+1. **Read the source's deployment data.** The units'
+   `config/units/*/host.toml` and the three `harness.env` are gitignored:
+   copy them by hand (they carry the keyed endpoints, the relay key, the fork
+   sources). Verify the pins now — the anvil state and the host file must
+   agree, or the copied dump is loaded onto a different base:
+   `kubectl -n <ns> exec deploy/anvil-t -c anvil -- cat /state/pin`. If the
    target renames a namespace or uses a non-`cluster.local` DNS domain, the
-   edits are in the specializations (the bridge reaches T as
-   `http://anvil-t.diorama-mainnet.svc.cluster.local:8545`) and in the
-   harness's loopback ports — never in the manifests.
+   edit is the `[chains]` table in `config/defaults.toml` (every unit reaches a
+   chain through its row) and the harness's loopback ports — never the
+   manifests.
 2. **Gate the target's tree before touching anything:**
    `make config-check` (all three `ok`, empty environment), `make config-lint`
    (builds every overlay; the single class and single registry point, the
@@ -441,16 +425,15 @@ make ast-scope   # fn/struct size and nesting analysis
 
 `scripts/config-lint.sh` (part of `make fitness`) keeps the model honest: no
 `${VAR}` reference in any TOML, no config env or Secret in the manifests, the
-specialization build fails loudly when absent, the two mirrors stay
-structurally symmetric, no machine-specific literal survives in a tracked
-manifest, the live audit gates the merged shape, the move's two cluster
+build fails loudly when a host file is absent, host files carry host facts
+only, no machine-specific literal survives in a tracked manifest, the live audit gates the merged shape, the move's two cluster
 facts stay single-valued (one StorageClass object fanned out to every claim,
 one registry component for the four repo images), and the tracked tree names
 no consumer outside `docs/archive/`.
 
 **The gates run on a fresh clone.** `make config-check` and `make config-lint`
 both fall back to the tracked `*.example` templates for the files a host owns
-(`specialization.toml`, `harness.env`) and warn when they do; a checkout that
+(`host.toml`, `harness.env`) and warn when they do; a checkout that
 has them validates the live files instead. That is what makes `make fitness`
 usable in CI, where the gitignored deployment data does not exist — and it is
 the property to keep: a gate that needs a file the repository deliberately does
@@ -538,8 +521,8 @@ journal, and treat anything measured over it as a scenario's, not organic.
 | `GET /control/scenarios` | | every held price (posture, scope, since, reason, the live price under it, whether it is served `controlOwned`), scripted books, held funding, the stall, the journal |
 
 **Every chain's pools have an arbitrageur** (one per chain the table declares
-pools on: `[chain.1]`, `[chain.999]`; chain 1 reached through
-`services.venue_sim.chains.1`). A v3 pool on V or T is the fork pin's
+pools on: `[chain.1]`, `[chain.999]`; each chain reached through its
+`[chains]` row). A v3 pool on V or T is the fork pin's
 state plus the devnet's own swaps — the follow does not mirror a pool's storage —
 while the venue's price follows the live venue. With nobody trading the
 difference a pool walks out of its own fee band, which a real pool's

@@ -1,0 +1,19 @@
+# The paths allowed to name a concrete chain or venue in code
+# (scripts/code-names.py). One path prefix per line, `|`, the reason.
+
+[adapter]
+# The adapters: the one place each protocol's wire is spoken.
+crates/lighter/ | Lighter's wire, rules, listing, signatures and its gateway on its chain
+crates/config/src/adapters.rs | the closed protocol selector and each protocol's parameter shape
+
+[pending]
+# Paths the restructure has not reached yet, each with the step that clears it.
+# This section only shrinks; a line that names nothing any more fails the check.
+crates/venue/ | step 2: Hyperliquid's adapter to crates/hyperliquid, the process to crates/venues; step 4: the HyperEVM follower to crates/chain
+crates/market/src/signer.rs | step 2: Hyperliquid's nonce rule moves to its adapter
+crates/mainnet/ | step 4: one chain follower (crates/chain), its choices as rows
+bins/diorama-mainnet-engine/ | step 4: one chain binary
+bins/diorama-ast-scope/ | step 4: the two followers' symmetry readings go with the second follower
+crates/cctp/src/chains.rs | step 4: the CCTP domains and contracts as rows only
+crates/config/src/chain_id.rs | step 4: the real chain ids as the [chains] rows' only home
+crates/config/src/lib.rs | step 4: the chain-id constants' re-export goes with them

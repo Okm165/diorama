@@ -1,29 +1,15 @@
-//! Service sections: one per service; each service reads its own.
+//! The kinds' sections: `[engine]` (a chain unit's follower), `[venues]` and
+//! `[venue.<name>]` (the venues unit), `[pools]` (the pool keeper's rows) and
+//! `[bridge]` (attest and relay). Each process reads its own kind's.
 //!
 //! Values live here only as *shapes*; the numbers live in
-//! `config/defaults.toml` (shared) or the instance file (deployment-specific).
-//! Fields carry no serde defaults: a key missing from both layers is a load
-//! error naming it.
+//! `config/defaults.toml` (a kind's shared values) or the unit's file. Fields
+//! carry no serde defaults: a key missing from every layer is a load error
+//! naming it.
 use crate::endpoints::{Endpoints, WsEndpoints};
 use alloy_primitives::{Address, Bytes, U256};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-/// `[services]`: one section per service; each service reads its own.
-/// The engine's key is the same for both profiles — what differs is the
-/// profile's shape (`[services.engine.anvil]` carries the devnet chain's
-/// URL, T's or V's, and the coherence check requires exactly the profile's
-/// fields). The venue's
-/// simulator is `[services.venue_sim]`; `[services.cctp_bridge]` is element 3,
-/// optional under either profile (the bridge spans both mirrors, §15).
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Services {
-    pub engine: Option<EngineSection>,
-    pub venue_sim: Option<VenueSimSection>,
-    pub cctp_bridge: Option<CctpSection>,
-}
 
 /// Who drives relays: the relayer's own tick (`auto`) or only the control
 /// trigger (`manual`) — the deterministic mode for expiry/reattest tests.
@@ -34,25 +20,17 @@ pub enum RelayerMode {
     Manual,
 }
 
-/// `[services.cctp_bridge]`: the CCTP bridge: Iris-compatible API (8095)
-/// + control API (8096), one watcher per chain and one relayer.
+/// `[bridge]`: attest and relay (CCTP V2): the Iris-compatible API (8095) and
+/// the control API (8096), one watcher per lane and one relayer.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CctpSection {
     /// Bridge state root (`cctp.json`: watched messages + lifecycle).
     pub state_dir: PathBuf,
-    /// The legacy two-chain spelling: T's RPC (Ethereum, CCTP domain 0) and
-    /// V's RPC (HyperEVM, CCTP domain 19). Absent when
-    /// `[[services.cctp_bridge.chains]]` carries the topology.
-    #[serde(flatten)]
-    pub legacy: CctpLegacy,
-    /// The composable topology: one entry per chain the bridge speaks to.
-    /// Empty falls back to the legacy `t_url`/`v_url` pair.
-    #[serde(default)]
+    /// One entry per chain the bridge speaks to, each a row of `[chains]`.
     pub chains: Vec<CctpChain>,
     /// The directed lanes. One watcher per lane; the relayer serves all of
-    /// them. Empty with a two-chain topology means the legacy pair in both
-    /// directions (the old per-chain watcher behaviour).
+    /// them. Empty with two chains means both directions.
     #[serde(default)]
     pub lanes: Vec<CctpLane>,
     /// The client-facing Iris API (8095) and the fast-burn allowance it serves.
@@ -95,20 +73,6 @@ pub struct CctpSection {
     /// Gas alerts (the deployment defaults: 0.1 ETH low / 0.01 ETH critical, wei).
     #[serde(flatten)]
     pub gas: CctpGas,
-    /// First block the watcher scans on T / V. Absent = 0 (genesis: correct
-    /// but thousands of chunked calls on a deep fork — pin the deployment
-    /// block). The composable form puts the start block on each chain.
-    #[serde(flatten)]
-    pub start: CctpStart,
-}
-
-/// The legacy two-chain spelling of the bridge's endpoints.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
-pub struct CctpLegacy {
-    #[serde(default)]
-    pub t_url: Option<String>,
-    #[serde(default)]
-    pub v_url: Option<String>,
 }
 
 /// The Iris plane: its HTTP section and the fast-burn allowance.
@@ -142,35 +106,18 @@ pub struct CctpGas {
     pub balance_critical_wei: U256,
 }
 
-/// The legacy first-block pins for T and V.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
-pub struct CctpStart {
-    #[serde(default)]
-    pub t_start_block: Option<u64>,
-    #[serde(default)]
-    pub v_start_block: Option<u64>,
-}
-
-/// One chain the CCTP bridge serves. The chain id, domain and contract
-/// addresses are **deployment facts** here (not code constants): a second
-/// venue, a fourth mainnet or a non-Circle provider is a config entry, not a
-/// fork of the bridge. The protocol constants that are genuinely invariant
-/// (message version, finality thresholds) stay in the crate.
+/// One chain the bridge serves: a row of `[chains]` by name (its wire id and
+/// its fork's address are that row's), and the CCTP domain and contract
+/// addresses there. A further chain is a row and an entry, not a fork of the
+/// bridge; the protocol constants that are genuinely invariant (message
+/// version, finality thresholds) stay in the crate.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CctpChain {
-    /// Stable name used by the lanes (`ethereum`, `hyperevm`, `arbitrum`, …).
-    pub id: String,
-    /// The chain family (`ethereum`, `hyperliquid`, or any project string).
-    /// The bridge treats it as a label; the wiring asserts the numeric facts.
-    pub family: String,
-    pub chain_id: u64,
+    /// The chain's row in `[chains]`; the lanes name it too.
+    pub chain: String,
     /// The Circle CCTP domain this chain serves.
     pub domain: u32,
-    /// The chain's RPC endpoints, in preference order. A single string and a
-    /// list are both accepted; `@name` expands from `[endpoints]`.
-    #[serde(alias = "rpc")]
-    pub rpc_urls: Endpoints,
     /// The burn/mint token on this domain (USDC for the Circle provider).
     pub usdc: Address,
     pub token_messenger: Address,
@@ -207,229 +154,103 @@ pub struct LaneFee {
     pub minimum_fee: u64,
 }
 
-/// `[services.venue_sim]`: the venue simulator (info + control API).
+/// `[venues]`: the process every venue row runs in — the state root, the
+/// shared engines' tick, memory bound and timeouts, and the control API. The
+/// rows themselves are `[venue.<name>]` ([`VenueRow`]).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct VenueSimSection {
-    /// Simulator state root: accounts + market overrides (`sim.json`).
+pub struct VenuesSection {
+    /// The state root: each venue's engine, plane and boundary files.
     pub state_dir: PathBuf,
-    /// The `orderStatus` history's bound: how many terminal (filled/canceled)
-    /// orders the sim keeps. A declared deployment policy, not a protocol
-    /// constant: the venue does not publish its own history window, so a
-    /// deployment pins the memory it is willing to spend.
-    pub terminal_orders: usize,
-    /// The Core↔EVM bridge's scan cadence (one pass per interval).
-    pub bridge_poll_interval_ms: u64,
-    /// The devnet gas stipend written to the Core↔EVM system address when it
-    /// has no native balance (the real chain's system txs pay no gas; the
-    /// fork's do). A deployment fact, in wei.
-    pub system_gas_stipend_wei: U256,
-    /// Hyperliquid's upstream, `[services.venue_sim.source]`: its `/info`
-    /// pool and websocket (ZAN first on the mirror), the REST cadence (WS
-    /// pushes are the primary freshness source; the budget meter gates the
-    /// poller), the timeout of the `/info` lane (snapshots and the
-    /// untouched-account passthrough), and the markets followed.
-    pub source: VenueSource,
-    /// The account plane's self-advance tick (funding, liquidations, persist).
+    /// Every engine's self-advance tick (funding, liquidations, persist).
     pub tick_interval_ms: u64,
+    /// The `orderStatus` history's bound: how many terminal orders an engine
+    /// keeps. A declared deployment policy: no venue publishes its window.
+    pub terminal_orders: usize,
     /// The market-plane heartbeat log cadence.
     pub heartbeat_interval_secs: u64,
-    /// HTTP timeout for the simulator's own RPC reads (the Core<->EVM bridge).
+    /// HTTP timeout for the gateways' chain reads.
     pub rpc_timeout_secs: u64,
-    /// HTTP timeout for the engine's admin call (`/admin/epoch`).
+    /// HTTP timeout for an engine admin call (`/admin/epoch`, `/admin/feed`).
     pub admin_timeout_secs: u64,
-    /// The client-facing info API (8090).
-    pub info: HttpSection,
     /// The control API (8091).
     pub control: HttpSection,
-    /// The venue engine's admin base (`/admin/epoch`), called by
-    /// `/control/epoch_new`; absent means epoch_new refuses.
-    pub engine_admin_url: Option<String>,
-    /// Anvil V (the devnet chain): the bridge watches its blocks for the
-    /// Core↔EVM boundary (system-address transfers, CoreWriter actions).
-    /// Absent disables the bridge (the sim still serves reads).
-    pub anvil_url: Option<String>,
-    /// The on-chain print sync: keep each mirrored spot feed's answer in step
-    /// with this sim's own oracle, inside the consuming indexer's two
-    /// ingestion bounds (a single round may not diverge >1500 bps from the
-    /// venue oracle nor move >2000 bps from the previous served answer).
-    /// Absent disables the sync (the prints then hold their seeded value while
-    /// the sim walks — the measured 2026-11-21 drift).
-    #[serde(default)]
-    pub print_sync: Option<PrintSyncSection>,
-    /// The scenario table and the chains its pools are on. Absent = no
-    /// arbitrageur and no pool route on the control API (a simulator run
-    /// without a devnet chain's pools).
-    #[serde(default)]
-    pub scenario: Option<ScenarioWiring>,
-    /// Whether `/exchange` acts only for the account an action's signature
-    /// names, as Hyperliquid does: the keyless envelope (`user`) is not an
-    /// authority and a `vaultAddress` must be the signer's. On unless a
-    /// deployment turns it off for a keyless harness: off, the mirror accepts
-    /// what the venue refuses.
-    #[serde(default = "on")]
-    pub verify_signatures: bool,
-    /// A Lighter venue on the same market core, in the same process
-    /// (`diorama-lighter`). Absent = Hyperliquid alone.
-    #[serde(default)]
-    pub lighter: Option<LighterSection>,
 }
 
-/// `[services.venue_sim.lighter]`: the Lighter venue beside Hyperliquid —
-/// its live source, its served API, and its Ethereum gateway. Its state
-/// files live in the simulator's `state_dir` (`lighter.json`,
-/// `lighter-sim.json`, `lighter-feed.json`).
+/// `[venue.<name>]`: one order-book venue. Every venue has this shape; the
+/// `protocol` names the adapter that speaks its wire and reads its `adapter`
+/// table ([`crate::adapters`]), and the `gateway` names the chain (a row of
+/// `[chains]`) its cash enters and leaves through.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct LighterSection {
-    /// Lighter's upstream, `[services.venue_sim.lighter.source]`: its public
-    /// REST base (`https://mainnet.zklighter.elliot.ai`; the follow polls,
-    /// so no websocket), one pass of `orderBookDetails` and the followed
-    /// books per `poll_interval_ms`, and the perp markets followed (the only
-    /// ones traded here).
-    pub source: VenueSource,
-    /// Resting orders asked per book side (`orderBookOrders` `limit`, at
-    /// most 250).
-    pub book_depth: u32,
-    /// The notional the funding premium's impact prices are taken at, in
-    /// USD (Lighter's docs do not give theirs: a deployment value).
-    pub impact_notional_usd: u64,
-    /// The served API (Lighter's REST paths and shapes).
-    pub api: HttpSection,
-    /// The Ethereum fork the gateway watches and writes (absent: no
-    /// deposits, no withdrawals).
-    #[serde(default)]
-    pub ethereum_url: Option<String>,
-    /// The `ZkLighter` proxy on Ethereum.
-    pub zklighter: Address,
-    /// How long a secure withdrawal waits for its L1 batch before it is
-    /// claimable (minutes on the mirror; hours on mainnet).
-    pub batch_interval_secs: u64,
-    /// The gateway's scan cadence.
+pub struct VenueRow {
+    pub protocol: crate::adapters::Protocol,
+    /// The gateway chain's row in `[chains]`.
+    pub gateway: String,
+    /// The gateway's scan cadence (one pass per interval).
     pub gateway_poll_interval_ms: u64,
-    /// The LLP's account index (mainnet: 281474976710654, "Lighter
-    /// Liquidity Provider (LLP)"; account 1 is the insurance fund's operator).
-    pub llp_account_index: u64,
-    /// The collateral the LLP is seeded with the first time the venue runs,
-    /// in USDC: it takes positions over only while it keeps its initial
-    /// margin, so an empty LLP would refuse every takeover.
-    pub llp_collateral_usd: u64,
-    /// How an empty book side is seeded around each followed market's mark.
-    /// A deployment's values, not per market: every market seeds from its own
-    /// mark.
-    #[serde(default)]
-    pub book_seed: BookSeedSection,
-    /// Whether `sendTx` verifies each transaction's signature against the
-    /// key its account registered (and a registration's L1 signature against
-    /// the owner), and the private reads require a valid auth token, as
-    /// Lighter does. On unless a deployment turns it off for a keyless
-    /// harness: off, the mirror accepts what the venue refuses.
-    #[serde(default = "on")]
+    /// Whether the venue verifies what it verifies on the real one (each
+    /// action's or transaction's signature, the private reads' token). On
+    /// unless a keyless harness turns it off: off, the mirror accepts what
+    /// the venue refuses.
     pub verify_signatures: bool,
-    /// The chain id transactions are signed for (Lighter mainnet: 304).
-    #[serde(default = "lighter_mainnet")]
-    pub chain_id: u32,
+    /// The client-facing API (the venue's own paths and shapes).
+    pub api: HttpSection,
+    /// The upstream the venue's markets follow.
+    pub source: VenueSource,
+    /// The protocol's own parameters, read by its adapter.
+    pub adapter: toml::Table,
 }
 
-/// A switch that is on unless a deployment names it off.
-fn on() -> bool {
-    true
+impl VenueRow {
+    /// The protocol's parameters, typed as its adapter reads them (an unknown
+    /// or missing key is a load error naming the row).
+    pub fn adapter<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T, String> {
+        toml::Value::Table(self.adapter.clone())
+            .try_into()
+            .map_err(|e| format!("venue.{name}.adapter ({:?}): {e}", self.protocol))
+    }
 }
 
-/// Lighter mainnet's chain id.
-fn lighter_mainnet() -> u32 {
-    304
-}
-
-/// One simulated venue's upstream, the same shape for every venue
-/// (`[services.venue_sim.source]` for Hyperliquid,
-/// `[services.venue_sim.lighter.source]` for Lighter): adding a venue is one
-/// more of these. A provider whose key rides in its URL (ZAN's) keeps the
-/// URL in the host's `specialization.toml`; neither upstream takes an
-/// authorization header.
+/// One venue's upstream, the same shape for every venue
+/// (`[venue.<name>.source]`). A provider whose key rides in its URL (ZAN's)
+/// keeps the URL in the host's file; no upstream takes an authorization
+/// header.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VenueSource {
     /// The REST base(s), in failover order: URLs, or `@<group>` naming an
     /// `[endpoints.<group>]` row.
     pub rest: Endpoints,
-    /// The websocket stream(s), when the venue's follow subscribes (absent:
-    /// it polls).
-    #[serde(default)]
-    pub ws: Option<WsEndpoints>,
+    /// The websocket stream(s) the follow subscribes to; empty when it polls.
+    pub ws: WsEndpoints,
     /// The REST poll's cadence.
     pub poll_interval_ms: u64,
     /// The REST reads' timeout.
     pub timeout_secs: u64,
     /// The perp markets followed (their books cached, their contexts
     /// tracked; the account plane prices positions from these).
-    #[serde(default)]
     pub markets: Vec<String>,
-    /// The spot pairs followed (`PURR/USDC`, `@1`, ...: books kept warm,
-    /// marks gating readiness). Not the list of what can be traded: every
-    /// pair the venue lists is, its book read on demand.
-    #[serde(default)]
+    /// The spot pairs followed (books kept warm, marks gating readiness);
+    /// empty for a venue that lists none. Not the list of what can be traded:
+    /// every pair the venue lists is, its book read on demand.
     pub spot_markets: Vec<String>,
 }
 
-/// `[services.venue_sim.scenario]`: the scenario table (`config/scenario.toml`,
-/// mounted) — every chain's pools, the venue market each is held to, the
-/// arbitrageur that keeps them there — and how the simulator reaches each
-/// chain those pools are on.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+/// `[pools]`: the pool keeper — the scenario table (`config/scenario.toml`,
+/// mounted) naming every chain's pools, the venue market each is held to and
+/// the account that trades them, and the chain feeds kept at a venue's
+/// oracle. Each chain is reached through its `[chains]` row.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct ScenarioWiring {
-    /// The mounted table.
-    pub file: PathBuf,
-    /// The chains other than V the table declares pools on, by chain id
-    /// (`1`: the Ethereum mirror). Chain 999 is the section's `anvil_url` and
-    /// `engine_admin_url`.
-    #[serde(default)]
-    pub chains: BTreeMap<String, ChainWiring>,
+pub struct PoolsSection {
+    /// The mounted scenario table.
+    pub scenario: PathBuf,
+    /// The chain feeds kept at a venue's oracle.
+    pub print_sync: PrintSyncSection,
 }
 
-/// `[services.venue_sim.scenario.chains.<id>]`: how the simulator reaches a
-/// chain the scenario table declares pools on.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ChainWiring {
-    /// The chain's anvil (reads, the arbitrageur's swaps, its gas).
-    pub rpc_url: String,
-    /// The chain's engine admin, whose `/admin/deal` sets the arbitrageur's
-    /// token balance to its declared stock.
-    pub engine_admin_url: String,
-}
-
-/// `[services.venue_sim.lighter.book_seed]`: the two-sided book the venue
-/// serves when the source sends one side (or none). The best level sits
-/// `best_bps` from the mark, each next one `step_bps` further, `levels` a
-/// side, each `size_usd / px`. Every followed market uses its own mark, so
-/// one rule covers them all.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BookSeedSection {
-    /// The best seeded level's distance from the mark, in basis points.
-    pub best_bps: u32,
-    /// The distance between consecutive seeded levels, in basis points.
-    pub step_bps: u32,
-    /// The seeded levels per side.
-    pub levels: u32,
-    /// Each seeded level's notional, in USD.
-    pub size_usd: u64,
-}
-
-impl Default for BookSeedSection {
-    fn default() -> Self {
-        Self {
-            best_bps: 5,
-            step_bps: 5,
-            levels: 10,
-            size_usd: 250_000,
-        }
-    }
-}
-
-/// `[services.venue_sim.print_sync]`: the mirror's on-chain print follow.
+/// `[pools.print_sync]`: chain feeds kept at a venue's oracle.
 ///
 /// A venue-sim mirror seeds each `MirrorPriceFeed` once at deploy; only a
 /// scenario moves it. A long-running sim walks its own oracle, so the seeded
@@ -441,6 +262,10 @@ impl Default for BookSeedSection {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PrintSyncSection {
+    /// The chain the feeds are on (a row of `[chains]`).
+    pub chain: String,
+    /// The venue whose oracle the feeds follow (a `[venue.<name>]` row).
+    pub venue: String,
     /// One pass per interval.
     pub interval_ms: u64,
     /// Do not write while the drift is at or below this (keeps a quiet feed quiet).
@@ -454,26 +279,21 @@ pub struct PrintSyncSection {
     /// only writer. Absent = no heartbeat (a quiet print ages).
     #[serde(default)]
     pub heartbeat_secs: Option<u64>,
-    /// The feeds to follow: the sim coin and the mirror aggregator address.
-    pub feeds: Vec<PrintSyncFeed>,
 }
 
-/// One followed feed: `coin` is the sim's market (`xyz:SOXL`), `feed` the
-/// mirror aggregator whose answer is kept in step with it.
+/// One print the chain names: a `MirrorPriceFeed` aggregator kept at the
+/// venue market of the same name (`xyz:SOXL`) by the pool keeper, written
+/// through the engine's `/admin/feed`, listed and held by name.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct PrintSyncFeed {
-    pub coin: String,
-    /// `0x`-prefixed 20-byte address; parsed by the consumer (the config crate
-    /// stays address-crate-free so every profile reads this section).
-    pub feed: String,
+pub struct PrintFeed {
+    pub name: String,
+    pub feed: Address,
 }
 
-/// `[services.engine]`: the mirror engine — one section for both profiles.
-/// What differs by profile is which sub-sections the
-/// profile's code reads; `loops`/`journal`/`verifier` are the shared homes —
-/// the venue's cadence, write chunk and journal ring are the same knobs under
-/// the same keys.
+/// `[engine]`: a chain unit's fork follower. Every chain unit carries every
+/// key; the chains differ in values (an empty feed list, an empty closure
+/// set), never in keys.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSection {
@@ -494,33 +314,33 @@ pub struct EngineSection {
     pub journal: JournalSection,
     pub beacon: BeaconSection,
     pub http: HttpSection,
-    /// Optional: the feed bridge (absent = the devnet's own price writers own
-    /// the mocks, the pre-mirror arrangement).
-    pub feed_bridge: Option<FeedBridgeSection>,
+    /// The source chain's aggregators bridged onto the fork (an empty list:
+    /// none).
+    pub feed_bridge: FeedBridgeSection,
     /// How often an engine restates a feed's scripted answer while a scenario
     /// holds it (`/admin/feed/override`): the scripted round's own heartbeat,
     /// one number for both engines, inside every consumer's staleness bound.
     pub scripted_feed_heartbeat_secs: u64,
-    /// The venue profile's mirrored oracle words, named: the feeds
-    /// `/admin/feed` lists beside the simulator's prints. Empty = none.
-    #[serde(default)]
+    /// The mirrored oracle words, named: feeds `/admin/feed` lists and holds
+    /// by name. Empty = none.
     pub oracle_words: Vec<OracleWord>,
-    /// The `fork-source` forwarder the instance's anvil forks through.
+    /// The prints the chain names: aggregators the pool keeper keeps at a
+    /// venue's oracle. Empty = none.
+    pub prints: Vec<PrintFeed>,
+    /// The `fork-source` forwarder the unit's anvil forks through.
     pub fork_source: ForkSourceSection,
     /// Canonical addresses the devnet's fixture deploy replaces via
     /// `anvil_setCode` (the consumer's mock tokens and seeded aTokens): whole-account
     /// owned, so the parent diffs never clobber them. The list is
     /// exactly what the deploy mutates — only watched addresses can be
     /// clobbered, and these are the watched ones it replaces.
-    #[serde(default)]
     pub fixture_addresses: Vec<Address>,
-    /// The venue profile's declared watch closures (the composer's key
+    /// The declared watch closures (the synthesizing composer's key
     /// derivation). Empty = watchlist account fields only.
-    #[serde(default)]
     pub closures: ClosuresSection,
 }
 
-/// `[services.engine.fork_source]`: the forwarder between an anvil and its
+/// `[engine.fork_source]`: the forwarder between an anvil and its
 /// fork source (the engine binary's `fork-source` subcommand, its own
 /// Deployment). anvil waits `--timeout` for a fork request and never retries
 /// a timeout, so one request the source does not answer becomes an internal
@@ -554,7 +374,7 @@ pub struct OracleWord {
     pub feed: Address,
 }
 
-/// `[services.engine.feed_bridge]`: the parent chain's feed rounds → the
+/// `[engine.feed_bridge]`: the parent chain's feed rounds → the
 /// devnet's mirror aggregators. The bridge installs its targets and writes
 /// them silently, so the section names no writer account and no confirmation
 /// window: there is no transaction to sign or to wait for.
@@ -579,11 +399,7 @@ pub struct FeedSection {
     pub source: Address,
 }
 
-/// `[services.engine.anvil]`: the profile's target Anvil — T (the devnet
-/// chain) for the mainnet profile, V (the fork) for the venue's. One field for
-/// both profiles: with a single Anvil per mirror, the endpoint is a fact of
-/// the deployment, not of the profile. The deployment wiring names it
-/// `ANVIL_{T,V}_URL`.
+/// `[engine.anvil]`: the fork the engine drives.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineAnvil {
@@ -592,10 +408,7 @@ pub struct EngineAnvil {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-/// `[services.engine.source]`: the follow source's request budget. The name
-/// is the plane, not a client brand: the section is read by both profiles and
-/// the mainnet's local node and the venue's public pool are interchangeable
-/// implementations of the same source plane.
+/// `[engine.source]`: the follow source's request budget.
 pub struct EngineSource {
     pub request_timeout_secs: u64,
 }
@@ -608,7 +421,7 @@ pub struct LoopsSection {
     /// Max JSON-RPC batch size for raw-tx submissions and cheatcode writes.
     pub chunk_size: usize,
     /// Prepend rounds: devnet txs mined in their own block before the
-    /// parent's diffs land. `0` disables prepending (the venue's mode).
+    /// parent's diffs land. `0` disables prepending.
     pub prepend_rounds: u8,
     /// Follow-status log cadence (the mirror's heartbeat).
     pub status_log_interval_ms: u64,
@@ -644,11 +457,10 @@ pub struct VerifierSection {
     /// our application of it.
     #[serde(default)]
     pub sweep: Sweep,
-    /// State probes: re-run against T after every apply (the mainnet profile), and at
-    /// the pin against the fork source (venue) — devnet-owned targets are
-    /// skipped and counted (COW means that state is the devnet's, not the
-    /// fork base's). Empty is the generic mirror; a project specialization
-    /// supplies its own.
+    /// State probes: re-run after every apply, or at the pin against the fork
+    /// source — devnet-owned targets are skipped and counted (COW means that
+    /// state is the devnet's, not the fork base's). Empty is a unit without
+    /// probes.
     #[serde(default)]
     pub probes: Vec<Probe>,
 }
@@ -683,20 +495,18 @@ pub struct SourceSyncSection {
     pub jwt_path: Option<PathBuf>,
 }
 
-/// `[services.engine.closures]`: the venue profile's declared watch closures —
+/// `[engine.closures]`: the declared watch closures —
 /// what turns a poll window's touched set into concrete keys. Absent/empty
 /// means the watchlist's account fields only: the poll still follows, and the
 /// composer's audit counts the emitters no closure covers (never silent).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClosuresSection {
-    /// Whole-contract slot sets: `[[services.engine.closures.fixed]]` with
+    /// Whole-contract slot sets: `[[engine.closures.fixed]]` with
     /// `contract` and `slots`.
-    #[serde(default)]
     pub fixed: Vec<FixedSlotsSpec>,
     /// Mapping slots derived from one indexed log topic
-    /// (`[[services.engine.closures.mappings]]`).
-    #[serde(default)]
+    /// (`[[engine.closures.mappings]]`).
     pub mappings: Vec<MappingSpec>,
 }
 
@@ -726,7 +536,7 @@ pub struct JournalSection {
     pub blocks: u64,
 }
 
-/// `[services.engine.beacon]`: the consensus client's REST base URLs, tried
+/// `[engine.beacon]`: the consensus client's REST base URLs, tried
 /// in order (local Lighthouse first). The top-up loop is the only reader
 /// (EIP-8379 choreography); empty = no beacon sources.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

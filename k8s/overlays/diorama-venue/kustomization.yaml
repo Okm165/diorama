@@ -10,7 +10,7 @@
 # a venue can run without a bridge and a bridge can run without this venue.
 #
 # No wiring ConfigMap: the configuration is the specialization file, mounted
-# into every pod at /etc/mirror/specialization.toml by the instance unit
+# into every pod at /etc/mirror (unit.toml and host.toml) by the config unit
 # below. There are no config envs and no config Secrets on the k8s side.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -31,14 +31,15 @@ configMapGenerator:
 resources:
   - namespace.yaml
   - ../../base/diorama-venue
-  # This instance's unit (config/instances/diorama-venue): the files every
-  # pod of this instance mounts at /etc/mirror, and their generator. The
-  # generator FAILS the build when the specialization is absent.
-  - ../../../config/instances/diorama-venue
+  # Two units share this namespace until each has its own: the HyperEVM chain
+  # unit (config/units/hyperevm: the anvil, engine and fork-source pods) and
+  # the venues unit (config/units/venues: venue-sim). Each generator FAILS the
+  # build when its host.toml is absent.
+  - ../../../config/units/hyperevm
+  - ../../../config/units/venues
   # The scenario table (config/scenario.toml), mounted into venue-sim at
-  # /etc/scenario: the chain-999 pools and the arbitrageur that keeps them at
-  # the venue's price. The mainnet overlay has no counterpart: chain 1 names
-  # no pool (its pools are the source's, mirrored).
+  # /etc/scenario: every chain's pools and the account that keeps them at the
+  # venues' prices.
   - ../../../config
 
 # The cluster facts every claim and every repo image derives from: the one

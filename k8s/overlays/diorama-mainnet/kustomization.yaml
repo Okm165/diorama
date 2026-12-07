@@ -8,7 +8,7 @@
 # or it is a bug in whichever came first.
 #
 # No wiring ConfigMap: the configuration is the specialization file, mounted
-# into every pod at /etc/mirror/specialization.toml by the instance unit
+# into every pod at /etc/mirror (unit.toml and host.toml) by the config unit
 # below. There are no config envs and no config Secrets on the k8s side — the
 # specialization is the only per-deployment source of truth.
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -31,11 +31,10 @@ configMapGenerator:
 resources:
   - namespace.yaml
   - ../../base/diorama-mainnet
-  # This instance's unit (config/instances/diorama-mainnet): the files every
-  # pod of this instance mounts at /etc/mirror (instance.toml and the
-  # gitignored specialization.toml), and their generator. The generator FAILS
-  # the build when the specialization is absent - the no-silent-gap behavior.
-  - ../../../config/instances/diorama-mainnet
+  # The Ethereum chain unit's files (config/units/ethereum): unit.toml and the
+  # gitignored host.toml, mounted at /etc/mirror. The generator FAILS the build
+  # when host.toml is absent - the no-silent-gap behavior.
+  - ../../../config/units/ethereum
 
 # The cluster facts every claim and every repo image derives from: the one
 # storage-class substitution point and the one registry point (components/

@@ -40,9 +40,9 @@ spec:
         - name: engine
           image: localhost/diorama-mainnet-engine:f9e3b6a
           imagePullPolicy: IfNotPresent
-          args: ["run", "--config", "/etc/mirror/instance.toml"]
+          args: ["run", "--config", "/etc/mirror/unit.toml"]
           # No env: the configuration is the mounted specialization file
-          # (/etc/mirror/specialization.toml beside the instance file). The
+          # (/etc/mirror/host.toml beside the unit file). The
           # specialization is the only per-deployment source of truth.
           ports:
             - { name: http, containerPort: 8080 }
@@ -120,7 +120,7 @@ spec:
             limits: { memory: 2Gi }
       volumes:
         - name: instance
-          secret: { secretName: mainnet-instance, defaultMode: 288 }
+          secret: { secretName: ethereum-unit, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: engine-state }
 ---

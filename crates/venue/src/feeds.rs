@@ -182,12 +182,9 @@ pub(crate) struct NamedFeeds {
 }
 
 impl NamedFeeds {
-    /// The table: the engine's own oracle words, then the simulator's prints
-    /// (`[services.venue_sim.print_sync]`, named by their coin).
-    pub(crate) fn new(
-        engine: &diorama_config::EngineSection,
-        prints: Vec<(String, Address)>,
-    ) -> Self {
+    /// The table: the chain's oracle words, then its prints (each named by
+    /// the venue market it is kept at).
+    pub(crate) fn new(engine: &diorama_config::EngineSection) -> Self {
         let words = engine.oracle_words.iter().map(|w| {
             Feed::new(
                 w.name.clone(),
@@ -198,9 +195,14 @@ impl NamedFeeds {
                 },
             )
         });
-        let prints = prints
-            .into_iter()
-            .map(|(name, aggregator)| Feed::new(name, Kind::Print { aggregator }));
+        let prints = engine.prints.iter().map(|print| {
+            Feed::new(
+                print.name.clone(),
+                Kind::Print {
+                    aggregator: print.feed,
+                },
+            )
+        });
         Self {
             feeds: words.chain(prints).collect(),
             heartbeat_secs: engine.scripted_feed_heartbeat_secs,
@@ -231,6 +233,10 @@ impl NamedFeeds {
         for feed in &self.feeds {
             let served = served_round(ctx, feed.kind).await;
             let hold = feed.hold();
+            let kind = match feed.kind {
+                Kind::Word { .. } => diorama_devnet::named_feeds::FeedKind::Word,
+                Kind::Print { .. } => diorama_devnet::named_feeds::FeedKind::Print,
+            };
             let (target, source) = match feed.kind {
                 Kind::Word {
                     adapter,
@@ -242,13 +248,14 @@ impl NamedFeeds {
                 ),
                 Kind::Print { aggregator } => (
                     format!("{aggregator:?}").to_lowercase(),
-                    format!("venue-sim oracle {}", feed.name),
+                    format!("a venue's oracle for {}", feed.name),
                 ),
             };
             let read_error = served.as_ref().err().map(ToString::to_string);
             let round = served.ok().flatten();
             rows.push(FeedStatus {
                 name: feed.name.clone(),
+                kind,
                 target,
                 source,
                 owner: hold.owner(),

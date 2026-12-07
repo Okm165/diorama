@@ -272,7 +272,7 @@ pub fn build_clients(
 /// policy. One constructor for both mirrors: the roles/chain ids/cooldowns are
 /// the config's, never a per-profile default.
 pub fn source_pool(
-    cfg: &diorama_config::Instance,
+    cfg: &diorama_config::Unit,
     urls: &Endpoints,
 ) -> diorama_anvil::Result<diorama_anvil::EndpointPool> {
     diorama_anvil::EndpointPool::from_specs(
@@ -473,7 +473,7 @@ pub trait EngineService: Engine {
     /// (`wiring_label`). The profiles implement the two hooks, not this
     /// method.
     fn require_wiring(
-        cfg: &diorama_config::Instance,
+        cfg: &diorama_config::Unit,
         unresolved: &[String],
         source_urls: &Endpoints,
         target_url: &str,
@@ -499,15 +499,15 @@ pub trait EngineService: Engine {
     /// dir (the journal's ring, the CL sources, the engine API's URL and
     /// JWT). Empty by default — a profile with no extra boundaries implements
     /// only the label.
-    fn wiring_extra(cfg: &diorama_config::Instance) -> Vec<String> {
+    fn wiring_extra(cfg: &diorama_config::Unit) -> Vec<String> {
         let _ = cfg;
         Vec::new()
     }
     /// The instance's endpoints for this engine (source pool, target).
-    fn urls(cfg: &diorama_config::Instance) -> Result<(Endpoints, String), Self::Error>;
+    fn urls(cfg: &diorama_config::Unit) -> Result<(Endpoints, String), Self::Error>;
     /// The context assembly.
     fn context(
-        cfg: diorama_config::Instance,
+        cfg: diorama_config::Unit,
         source_urls: &Endpoints,
         target_url: &str,
     ) -> Result<Self, Self::Error>;
@@ -527,7 +527,7 @@ pub trait EngineService: Engine {
 /// references instead of failing on them; this engine's own sections are then
 /// required by name (via the profile's [`EngineService::require_wiring`]).
 pub async fn run_engine<S: EngineService>(config: std::path::PathBuf) -> Result<(), S::Error> {
-    let (cfg, unresolved) = diorama_config::Instance::inspect(&config)?;
+    let (cfg, unresolved) = diorama_config::Unit::inspect(&config)?;
     let (source_urls, target_url) = S::urls(&cfg)?;
     S::require_wiring(&cfg, &unresolved, &source_urls, &target_url)?;
     let ctx = Arc::new(S::context(cfg, &source_urls, &target_url)?);
@@ -544,10 +544,10 @@ pub async fn run_engine<S: EngineService>(config: std::path::PathBuf) -> Result<
 pub async fn selftest_entry<E, C, F>(config: &std::path::Path, check: C, run: F) -> Result<(), E>
 where
     E: From<diorama_config::ConfigError>,
-    C: FnOnce(&diorama_config::Instance, &[String]) -> Result<(), E>,
-    F: FnOnce(diorama_config::Instance) -> BoxFuture<'static, Result<Verdict, E>>,
+    C: FnOnce(&diorama_config::Unit, &[String]) -> Result<(), E>,
+    F: FnOnce(diorama_config::Unit) -> BoxFuture<'static, Result<Verdict, E>>,
 {
-    let (cfg, unresolved) = diorama_config::Instance::inspect(config)?;
+    let (cfg, unresolved) = diorama_config::Unit::inspect(config)?;
     check(&cfg, &unresolved)?;
     let verdict = run(cfg).await?;
     // The exit-code boundary (the runner's own currency); the decision itself
@@ -560,13 +560,13 @@ where
 /// state dir, and `extra` (the boundaries only that profile builds).
 /// `Ok(())` when the instance has no engine section (nothing to check).
 pub fn require_engine_wiring(
-    cfg: &diorama_config::Instance,
+    cfg: &diorama_config::Unit,
     unresolved: &[String],
     what: &'static str,
     endpoints: &[&str],
     extra: &[&str],
 ) -> Result<(), diorama_config::ConfigError> {
-    let Some(engine) = cfg.services.engine.as_ref() else {
+    let Some(engine) = cfg.engine.as_ref() else {
         return Ok(());
     };
     let state_dir = engine.state_dir.to_string_lossy().into_owned();

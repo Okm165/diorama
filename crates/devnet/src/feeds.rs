@@ -108,7 +108,7 @@ async fn read_answer(rpc: &Rpc, feed: Address) -> Result<Option<i128>> {
 ///
 /// Exposed for the venue profile's **print sync**: a long-running sim walks its
 /// own oracle, and the mirror's on-chain print must follow it inside the
-/// indexer's two ingestion bounds (see `[services.venue_sim.print_sync]`). The
+/// indexer's two ingestion bounds (see `[pools.print_sync]`). The
 /// caller decides the step; this is only the read.
 pub async fn read_feed_answer(rpc: &Rpc, feed: Address) -> Result<Option<i128>> {
     read_answer(rpc, feed).await

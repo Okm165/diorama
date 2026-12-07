@@ -96,8 +96,8 @@ venue). What is missing is a declaration and a trigger.
 
 ### 1. The declaration
 
-`[services.engine] source_owned = ["0x…", …]` in the mainnet instance's
-specialization, next to `fixture_addresses`. The loader refuses:
+`[engine] source_owned = ["0x…", …]` in the ethereum unit's file, next to
+`fixture_addresses`. The loader refuses:
 
 - an address that is also a fixture address (one account cannot have both
   owners);

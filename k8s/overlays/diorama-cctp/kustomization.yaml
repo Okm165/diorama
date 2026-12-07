@@ -6,7 +6,7 @@
 # services; the shared spine is the code, not the Kubernetes objects.
 #
 # No wiring ConfigMap: the configuration is the specialization file, mounted
-# into the pod at /etc/mirror/specialization.toml by the instance unit below.
+# into the pod at /etc/mirror (unit.toml and host.toml) by the config unit below.
 # There are no config envs and no config Secrets on the k8s side.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -27,7 +27,7 @@ configMapGenerator:
 resources:
   - namespace.yaml
   - ../../base/diorama-cctp
-  - ../../../config/instances/diorama-cctp
+  - ../../../config/units/cctp
 
 # The cluster facts every claim and every repo image derives from: the one
 # storage-class substitution point and the one registry point (components/

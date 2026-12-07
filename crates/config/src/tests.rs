@@ -1,0 +1,351 @@
+//! The loader's laws: three layers with one home per key, one shape per kind,
+//! the shared chains table, venue rows chosen by protocol, and the exports
+//! derived from rows.
+use super::*;
+
+fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// The loader's pipeline over in-memory files: layers, merge, endpoint
+/// resolution (the check is the caller's).
+fn load_with(unit: &str, host: Option<&str>, env: &[(String, String)]) -> Result<(Unit, Vec<String>), ConfigError> {
+    let unit_value: toml::Value = toml::from_str(unit).unwrap();
+    let host = host.map(|h| ("host.toml".to_string(), toml::from_str(h).unwrap()));
+    let (mut loaded, unresolved) = Layers::new(unit_value, "unit.toml".into(), host)?.merge(env)?;
+    loaded.resolve_endpoints()?;
+    Ok((loaded, unresolved))
+}
+
+fn load(unit: &str, host: Option<&str>) -> Result<Unit, ConfigError> {
+    load_with(unit, host, &[]).map(|(unit, _)| unit)
+}
+
+/// The tracked unit at `config/units/<name>`.
+fn tracked(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../config/units/{name}/unit.toml"))
+}
+
+/// A tracked unit with its tracked host template (never a live host file).
+fn tracked_with_template(name: &str) -> Unit {
+    let dir = tracked(name).parent().unwrap().to_path_buf();
+    let unit = std::fs::read_to_string(dir.join("unit.toml")).unwrap();
+    let host = std::fs::read_to_string(dir.join("host.example.toml")).unwrap();
+    let loaded = load(&unit, Some(&host)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    loaded.check().unwrap_or_else(|e| panic!("{name}: {e}"));
+    loaded
+}
+
+const CHAIN: &str = r#"
+[unit]
+name = "ethereum"
+kind = "chain"
+namespace = "t"
+
+[chain]
+source = "http://reth:8545"
+fork = "http://reth:8545"
+follow = "latest"
+follow_margin_blocks = 2
+fork_offset = 128
+
+[engine]
+boot_timeout_secs = 900
+fixture_addresses = []
+oracle_words = []
+prints = []
+
+[engine.feed_bridge]
+poll_interval_ms = 5000
+feeds = []
+
+[engine.loops]
+poll_interval_ms = 1000
+max_gap_blocks = 300
+prepend_rounds = 3
+
+[engine.closures]
+fixed = []
+mappings = []
+
+[engine.verifier]
+probes = []
+
+[endpoints.anvil]
+http = ["http://anvil-t:8545"]
+"#;
+
+const VENUES: &str = r#"
+[unit]
+name = "venues"
+kind = "venues"
+namespace = "v"
+
+[venue.alpha]
+protocol = "hyperliquid"
+gateway = "hyperevm"
+gateway_poll_interval_ms = 1000
+verify_signatures = true
+api = { addr = "0.0.0.0", port = 8090 }
+[venue.alpha.source]
+rest = "https://alpha.example"
+ws = "wss://alpha.example/ws"
+poll_interval_ms = 8000
+timeout_secs = 10
+markets = ["BTC"]
+spot_markets = []
+[venue.alpha.adapter]
+system_gas_stipend_wei = "1"
+
+[venue.beta]
+protocol = "lighter"
+gateway = "ethereum"
+gateway_poll_interval_ms = 2000
+verify_signatures = true
+api = { addr = "0.0.0.0", port = 8092 }
+[venue.beta.source]
+rest = "https://beta.example"
+ws = []
+poll_interval_ms = 2000
+timeout_secs = 10
+markets = ["ETH"]
+spot_markets = []
+[venue.beta.adapter]
+chain_id = 304
+book_depth = 50
+impact_notional_usd = 10000
+zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
+batch_interval_secs = 300
+llp_account_index = 1
+llp_collateral_usd = 1
+book_seed = { best_bps = 5, step_bps = 5, levels = 10, size_usd = 250000 }
+"#;
+
+/// Every tracked unit loads over its host template, checks, and moves its
+/// own kind's sections out for its run path.
+#[test]
+fn every_tracked_unit_loads_checks_and_takes_its_sections() {
+    for name in ["ethereum", "hyperevm"] {
+        let mut unit = tracked_with_template(name);
+        let own = unit.take_chain().unwrap();
+        assert_eq!(own.row.evm_chain_id, MIRROR_CHAIN_ID_OFFSET + own.row.id, "{name}");
+        assert!(!own.chain.fork.is_empty(), "{name}");
+    }
+    let mut venues = tracked_with_template("venues");
+    let taken = venues.take_venues().unwrap();
+    let protocols: Vec<Protocol> = taken.rows.values().map(|row| row.protocol).collect();
+    assert_eq!(protocols, vec![Protocol::Hyperliquid, Protocol::Lighter]);
+    assert!(taken.pools.is_some(), "the pool keeper's rows ride the venues unit for now");
+    let mut bridge = tracked_with_template("cctp");
+    let chains: Vec<String> = bridge.take_bridge().unwrap().chains.into_iter().map(|c| c.chain).collect();
+    assert_eq!(chains, ["ethereum", "hyperevm"]);
+}
+
+/// The tracked units of each kind have one shape: the two chains carry the
+/// same keys (their differences are values), and a unit that adds a key the
+/// other lacks is refused by name.
+#[test]
+fn the_tracked_chain_units_have_one_shape_and_a_missing_key_is_named() {
+    let units = ["ethereum", "hyperevm", "venues", "cctp"].map(tracked);
+    shape::check_units(&units).expect("one shape per kind");
+
+    let dir = std::env::temp_dir().join(format!("diorama-shape-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    std::fs::write(dir.join("a/unit.toml"), CHAIN).unwrap();
+    let without = CHAIN.replace("prepend_rounds = 3\n", "");
+    std::fs::write(dir.join("b/unit.toml"), without.replace("name = \"ethereum\"", "name = \"hyperevm\"")).unwrap();
+    let err = shape::check_units(&[dir.join("a/unit.toml"), dir.join("b/unit.toml")]).unwrap_err().to_string();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(err.contains("engine.loops.prepend_rounds"), "{err}");
+}
+
+/// Every venue row has one shape: each key is required of every row, so a row
+/// missing one (here Lighter's empty `spot_markets`) does not load; only the
+/// `adapter` table is the protocol's own.
+#[test]
+fn every_venue_row_has_one_shape_but_its_adapter_table() {
+    let unit = load(VENUES, None).unwrap();
+    let keys = |name: &str| -> Vec<String> {
+        let value = toml::Value::try_from(&unit.venue[name]).unwrap();
+        value.as_table().unwrap().keys().cloned().collect()
+    };
+    assert_eq!(keys("alpha"), keys("beta"));
+    let short = VENUES.replacen("spot_markets = []\n[venue.beta.adapter]", "[venue.beta.adapter]", 1);
+    assert_ne!(short, VENUES);
+    let err = load(&short, None).unwrap_err();
+    assert!(format!("{err:?}").contains("spot_markets"), "{err:?}");
+}
+
+/// A key has one home: the same key in the unit's file and the defaults, or
+/// in the host's file and the unit's, is refused naming both files.
+#[test]
+fn a_key_set_in_two_layers_is_refused() {
+    let doubled = CHAIN.replace("[engine.loops]\n", "[engine.loops]\nchunk_size = 500\n");
+    let err = load(&doubled, None).unwrap_err().to_string();
+    assert!(err.contains("engine.loops.chunk_size") && err.contains("config/defaults.toml"), "{err}");
+
+    let host = "[chain]\nfork_offset = 64\n";
+    let err = load(CHAIN, Some(host)).unwrap_err().to_string();
+    assert!(err.contains("chain.fork_offset") && err.contains("host.toml"), "{err}");
+
+    let pinned = load(CHAIN, Some("[chain]\nfork_pin = 26491516\n")).unwrap();
+    assert_eq!(pinned.chain.unwrap().fork_pin, Some(26_491_516), "a host key beside the unit's");
+}
+
+/// A unit carries exactly its kind's sections; the defaults' other kinds are
+/// dropped for it, never inherited.
+#[test]
+fn a_unit_carries_exactly_its_kinds_sections() {
+    let unit = load(CHAIN, None).unwrap();
+    unit.check().unwrap();
+    assert!(unit.venues.is_none() && unit.bridge.is_none(), "the defaults' other kinds are pruned");
+
+    let foreign = format!("{CHAIN}\n[pools]\nscenario = \"/s\"\n[pools.print_sync]\nchain = \"ethereum\"\nvenue = \"alpha\"\ninterval_ms = 1\ndeadband_bps = 1\nmax_step_bps = 1\n");
+    let err = load(&foreign, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("a chain unit must not carry [pools]"), "{err}");
+
+    let empty = "[unit]\nname = \"venues\"\nkind = \"venues\"\nnamespace = \"v\"\n";
+    let err = load(empty, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("a venues unit requires [venue]"), "{err}");
+}
+
+/// The chains table is checked for every unit: a wire id off the mirror rule
+/// is refused by row name, and a chain unit must be a row.
+#[test]
+fn the_chains_table_holds_the_mirror_rule() {
+    let off = format!("{CHAIN}\n[chains.ethereum]\nid = 1\nevm_chain_id = 1\nrpc = \"http://a:1\"\nadmin = \"http://a:2\"\n");
+    // The row is the defaults': a unit restating it is a key in two homes.
+    assert!(load(&off, None).is_err());
+
+    let mut unit = load(CHAIN, None).unwrap();
+    unit.chains.get_mut("ethereum").unwrap().evm_chain_id = 1;
+    let err = unit.check().unwrap_err().to_string();
+    assert!(err.contains("chains.ethereum.evm_chain_id 1") && err.contains("900000001"), "{err}");
+
+    let stray = CHAIN.replace("name = \"ethereum\"", "name = \"arbitrum\"");
+    let err = load(&stray, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("`arbitrum`") && err.contains("not a row of [chains]"), "{err}");
+}
+
+/// A venue row's protocol reads its adapter table: an unknown key, a gateway
+/// that is not a chain, and two listeners on one port are refused by row.
+#[test]
+fn a_venue_row_is_checked_by_its_protocol_and_its_gateway() {
+    let unit = load(VENUES, None).unwrap();
+    unit.check().unwrap();
+    let params: adapters::LighterParams = unit.venue["beta"].adapter("beta").unwrap();
+    assert_eq!(params.chain_id, 304);
+
+    let unknown = VENUES.replace("system_gas_stipend_wei = \"1\"", "system_gas_stipend_wei = \"1\"\nbook_depth = 5");
+    let err = load(&unknown, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("venue.alpha.adapter") && err.contains("book_depth"), "{err}");
+
+    let gateway = VENUES.replace("gateway = \"ethereum\"", "gateway = \"solana\"");
+    let err = load(&gateway, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("venue.beta.gateway `solana`"), "{err}");
+
+    let clash = VENUES.replace("port = 8092", "port = 8091");
+    let err = load(&clash, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("venue.beta.api.port 8091 is also venues.control's"), "{err}");
+}
+
+/// The fork's endpoint group takes its chain id from the chain's row; a group
+/// that states another id is refused, never silently overridden.
+#[test]
+fn the_forks_endpoint_group_takes_its_chain_id_from_the_row() {
+    let unit = load(CHAIN, None).unwrap();
+    assert_eq!(unit.endpoints["anvil"].chain_id, Some(900_000_001));
+    let specs = unit.endpoint_specs(&["http://anvil-t:8545".to_string()]);
+    assert_eq!(specs[0].chain_id, Some(900_000_001));
+
+    let err = load(&format!("{CHAIN}chain_id = 1\n"), None).unwrap_err().to_string();
+    assert!(err.contains("endpoints.anvil.chain_id 1"), "{err}");
+}
+
+/// The exports are derived from rows: a chain's keys from its real id, each
+/// venue's API from its row's name, and the anvil pod's start values.
+#[test]
+fn the_exports_are_derived_from_rows() {
+    let chain = load(CHAIN, Some("[chain]\nfork_pin = 7\n")).unwrap();
+    let row = &chain.chains["ethereum"];
+    assert_eq!(
+        chain.export_env("client").unwrap(),
+        vec![
+            "CHAIN_1_CHAIN_ID=1".to_string(),
+            "CHAIN_1_EVM_CHAIN_ID=900000001".into(),
+            format!("CHAIN_1_RPC_URL={}", row.rpc),
+            format!("CHAIN_1_WS_URL={}", row.rpc.replacen("http", "ws", 1)),
+            format!("CHAIN_1_ADMIN_URL={}", row.admin),
+        ]
+    );
+    assert_eq!(chain.export_env("anvil").unwrap(), ["EVM_CHAIN_ID=900000001", "FORK_OFFSET=128", "FORK_PIN=7"]);
+
+    let venues = load(VENUES, None).unwrap();
+    assert_eq!(
+        venues.export_env("client").unwrap(),
+        [
+            "VENUE_ALPHA_API_URL=http://alpha.v.svc.cluster.local:8090",
+            "VENUE_BETA_API_URL=http://beta.v.svc.cluster.local:8092",
+            "VENUES_CONTROL_URL=http://venues.v.svc.cluster.local:8091",
+        ]
+    );
+    assert!(venues.export_env("anvil").is_err(), "only a chain has a fork");
+
+    let extra = format!("{VENUES}\n[client.env]\nVENUES_CONTROL_URL = \"http://elsewhere\"\n");
+    let err = load(&extra, None).unwrap().export_env("client").unwrap_err().to_string();
+    assert!(err.contains("duplicates"), "{err}");
+}
+
+/// Tables merge and arrays replace; a `DIORAMA__*` override sets a path and an
+/// unknown one fails; an unresolved `${VAR}` is reported, not substituted.
+#[test]
+fn the_merge_rules_and_the_override_layer_hold() {
+    let unit = load(CHAIN, None).unwrap();
+    let engine = unit.engine.as_ref().unwrap();
+    assert_eq!(engine.loops.chunk_size, 500, "from the defaults");
+    assert_eq!(engine.loops.poll_interval_ms, 1000, "from the unit");
+    assert_eq!(engine.loops.poll(), std::time::Duration::from_millis(1000));
+    assert_eq!(engine.fork_source.point_read_timeouts_ms, [4000, 5000, 6000]);
+
+    let replaced = load(CHAIN, Some("[engine.fork_source]\nother_timeouts_ms = [1]\n"));
+    assert!(replaced.is_err(), "a defaults key restated by the host has two homes");
+
+    let env = vars(&[("DIORAMA__ENGINE__LOOPS__MAX_GAP_BLOCKS", "77")]);
+    let (unit, _) = load_with(CHAIN, None, &env).unwrap();
+    assert_eq!(unit.engine.unwrap().loops.max_gap_blocks, 77);
+    let bad = vars(&[("DIORAMA__ENGINE__NOPE__X", "1")]);
+    assert!(load_with(CHAIN, None, &bad).is_err());
+
+    let wired = CHAIN.replace("source = \"http://reth:8545\"", "source = \"${SOURCE_URL}\"");
+    let (_, unresolved) = load_with(&wired, None, &[]).unwrap();
+    assert_eq!(unresolved, ["SOURCE_URL"]);
+}
+
+/// The bridge names its chains by their rows: a chain that is not one, and a
+/// one-chain bridge, are refused.
+#[test]
+fn the_bridges_chains_are_rows() {
+    let unit = tracked_with_template("cctp");
+    let mut bridge = unit.clone();
+    bridge.bridge.as_mut().unwrap().chains[1].chain = "solana".into();
+    let err = bridge.check().unwrap_err().to_string();
+    assert!(err.contains("bridge.chains[1].chain `solana`"), "{err}");
+
+    let mut single = unit;
+    single.bridge.as_mut().unwrap().chains.truncate(1);
+    single.bridge.as_mut().unwrap().lanes.clear();
+    let err = single.check().unwrap_err().to_string();
+    assert!(err.contains("at least two chains"), "{err}");
+}
+
+#[cfg(test)]
+mod design_assertions {
+    fn is_normal<T: Send + Sync + Sized + Unpin>() {}
+
+    #[test]
+    fn public_types_are_normal() {
+        is_normal::<crate::Unit>();
+        is_normal::<crate::ConfigError>();
+    }
+}

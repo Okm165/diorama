@@ -6,11 +6,10 @@
 *.tar
 *.log
 
-# Per-deployment project specialization. The tracked template is
-# `config/instances/*/specialization.example.toml`; the live file is deployment data
-# - the ONLY per-deployment config source (hardcoded values, gitignored so
-# keyed endpoints and wallet keys never enter git).
-config/instances/*/specialization.toml
+# A unit's host facts (its endpoints, keys and pins). The tracked template is
+# `config/units/*/host.example.toml`; the live file is deployment data,
+# gitignored so keyed endpoints and wallet keys never enter git.
+config/units/*/host.toml
 # The faucet host specialization carries only the kube-proxy base; the tracked
 # template is `config/faucet.local.example.toml`.
 config/faucet.local.toml

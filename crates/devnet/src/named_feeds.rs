@@ -27,10 +27,23 @@ pub enum FeedOwner {
     Scenario,
 }
 
+/// What a named feed is, and so who writes it unscripted: an aggregator
+/// copied from the source chain's (the engine's feed bridge), a word of a
+/// multi-feed adapter the follow mirrors, or a print kept at a venue's oracle
+/// (the pool keeper, through `POST /admin/feed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedKind {
+    Bridged,
+    Word,
+    Print,
+}
+
 /// One row of `GET /admin/feed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FeedStatus {
     pub name: String,
+    pub kind: FeedKind,
     /// Where the answer is served on the devnet chain (the address a consumer
     /// reads; for an adapter word, the adapter and its slot).
     pub target: String,

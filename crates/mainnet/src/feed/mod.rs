@@ -132,11 +132,10 @@ impl FeedBridge {
     /// (an unreachable source feed is a boot fault naming it — a silently
     /// mis-scaled price would poison every scenario).
     pub async fn new(ctx: &Ctx) -> Result<Self> {
-        let section = ctx
-            .engine
-            .feed_bridge
-            .as_ref()
-            .ok_or(Error::FeedBridgeUnconfigured)?;
+        let section = &ctx.engine.feed_bridge;
+        if section.feeds.is_empty() {
+            return Err(Error::FeedBridgeUnconfigured);
+        }
         let mut feeds = Vec::with_capacity(section.feeds.len());
         for feed in &section.feeds {
             let decimals = read_decimals(&ctx.source_rpc, feed.source)
@@ -374,6 +373,7 @@ impl FeedBridge {
                 let written = f.written();
                 let hold = f.hold();
                 FeedStatus {
+                    kind: diorama_devnet::named_feeds::FeedKind::Bridged,
                     name: f.section.name.clone(),
                     target: format!("{:?}", f.section.target).to_lowercase(),
                     source: format!("{:?}", f.section.source).to_lowercase(),

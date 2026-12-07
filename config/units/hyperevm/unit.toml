@@ -1,0 +1,220 @@
+# The HyperEVM chain unit: its fork, the engine following it, and the fork's
+# source forwarder. Every chain unit has this file's shape (`config/units/
+# ethereum/unit.toml` is the other); the chains differ in values only. The
+# chain's identity and in-cluster addresses are its row in
+# `config/defaults.toml` (`[chains.hyperevm]`); this host's source and fork
+# endpoints and epoch pin are `host.toml` beside this file.
+[unit]
+name = "hyperevm"
+kind = "chain"
+namespace = "diorama-venue"
+
+[chain]
+# The read pool (`[endpoints.evm]`, the host's): the engine fans out over it.
+source = "@evm"
+# The pool the fork reads through its `fork-source` forwarder
+# (`[endpoints.fork]`, the host's): archive-deep sources, deliberately not the
+# read pool (the measured archive plane refuses the pool's batched calls).
+fork = "@fork"
+# The source serves `latest` at archive depth: the follow reads it, no margin.
+follow = "latest"
+follow_margin_blocks = 0
+# No pin set: the anvil pod forks at the source's head.
+fork_offset = 0
+
+[engine]
+# The boot wait for the fork: this is the *anvil's* budget, not the engine's.
+# A fork-mode anvil loads its state dump and materializes source state on
+# demand, and a rate-limited archive source has been measured past 5 minutes
+# (2026-11-17: 120 s here exited the engine while the fork was still forking,
+# 35 restarts in 42 h). 1200 s is the same 20-minute budget as the anvil's
+# startupProbe (240 x 5 s); keep the two equal.
+boot_timeout_secs = 1200
+# The addresses the devnet's fixture deploy replaces (`anvil_setCode`): owned
+# whole, so the source's writes never clobber them.
+fixture_addresses = ["0xb88339CB7199b77E23DB6E890353E22632Ba630f", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", "0x6B175474E89094C44Da98b954EedeAC495271d0F", "0x5555555555555555555555555555555555555555", "0x94e8396e0869c9F2200760aF0621aFd240E1CF38"]
+# The adapter's words by name: feeds `/admin/feed` lists beside the prints
+# below, and `/admin/feed/override`, `/pause` and `/resume` hold by name (the
+# same routes and shapes every chain unit's engine serves). `feed` is the
+# aggregator a consumer reads the word through. Every word is one of the fixed
+# closure's slots below: the follow is its writer until a scenario holds it.
+oracle_words = [
+  { name = "WHYPE/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1", feed = "0xb60224122830FD6cF5119f548477a190310D2c94" },
+  { name = "USDC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0", feed = "0xEdC6287D3D41b322AF600317628D7E226DD3add4" },
+  { name = "USDT/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61", feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6" },
+]
+
+# The prints this chain names: `MirrorPriceFeed` aggregators the pool keeper
+# keeps at the venue market of the same name (`[pools.print_sync]` of the
+# venues unit), written through this engine's `/admin/feed` and listed and held
+# there by name.
+prints = [
+  { name = "xyz:AAPL", feed = "0x00000000000000000000000000000000000e210a" },
+  { name = "xyz:AMD", feed = "0x00000000000000000000000000000000000e2110" },
+  { name = "xyz:AMZN", feed = "0x00000000000000000000000000000000000e210f" },
+  { name = "xyz:ANT", feed = "0x00000000000000000000000000000000000e2129" },
+  { name = "xyz:ARM", feed = "0x00000000000000000000000000000000000e211c" },
+  { name = "xyz:ASML", feed = "0x00000000000000000000000000000000000e211d" },
+  { name = "xyz:BABA", feed = "0x00000000000000000000000000000000000e2120" },
+  { name = "xyz:BRENTOIL", feed = "0x00000000000000000000000000000000000e2107" },
+  { name = "xyz:CL", feed = "0x00000000000000000000000000000000000e2108" },
+  { name = "xyz:COIN", feed = "0x00000000000000000000000000000000000e2112" },
+  { name = "xyz:COPPER", feed = "0x00000000000000000000000000000000000e2106" },
+  { name = "xyz:COST", feed = "0x00000000000000000000000000000000000e2118" },
+  { name = "xyz:EUR", feed = "0x00000000000000000000000000000000000e2113" },
+  { name = "xyz:GME", feed = "0x00000000000000000000000000000000000e2121" },
+  { name = "xyz:GOLD", feed = "0x00000000000000000000000000000000000e2101" },
+  { name = "xyz:GOOGL", feed = "0x00000000000000000000000000000000000e210c" },
+  { name = "xyz:HOOD", feed = "0x00000000000000000000000000000000000e211e" },
+  { name = "xyz:INTC", feed = "0x00000000000000000000000000000000000e211b" },
+  { name = "xyz:JPY", feed = "0x00000000000000000000000000000000000e2127" },
+  { name = "xyz:KR200", feed = "0x00000000000000000000000000000000000e2128" },
+  { name = "xyz:LLY", feed = "0x00000000000000000000000000000000000e2119" },
+  { name = "xyz:META", feed = "0x00000000000000000000000000000000000e210d" },
+  { name = "xyz:MSFT", feed = "0x00000000000000000000000000000000000e210e" },
+  { name = "xyz:MSTR", feed = "0x00000000000000000000000000000000000e211f" },
+  { name = "xyz:MU", feed = "0x00000000000000000000000000000000000e2111" },
+  { name = "xyz:NATGAS", feed = "0x00000000000000000000000000000000000e2109" },
+  { name = "xyz:NFLX", feed = "0x00000000000000000000000000000000000e2117" },
+  { name = "xyz:NVDA", feed = "0x00000000000000000000000000000000000e2103" },
+  { name = "xyz:ORCL", feed = "0x00000000000000000000000000000000000e2116" },
+  { name = "xyz:PALLADIUM", feed = "0x00000000000000000000000000000000000e2123" },
+  { name = "xyz:PLATINUM", feed = "0x00000000000000000000000000000000000e2122" },
+  { name = "xyz:PLTR", feed = "0x00000000000000000000000000000000000e2115" },
+  { name = "xyz:SILVER", feed = "0x00000000000000000000000000000000000e2102" },
+  { name = "xyz:SOXL", feed = "0x00000000000000000000000000000000000e2114" },
+  { name = "xyz:SP500", feed = "0x00000000000000000000000000000000000e2104" },
+  { name = "xyz:TLT", feed = "0x00000000000000000000000000000000000e2126" },
+  { name = "xyz:TSLA", feed = "0x00000000000000000000000000000000000e210b" },
+  { name = "xyz:TSM", feed = "0x00000000000000000000000000000000000e211a" },
+  { name = "xyz:URNM", feed = "0x00000000000000000000000000000000000e2124" },
+  { name = "xyz:XLE", feed = "0x00000000000000000000000000000000000e2125" },
+  { name = "xyz:XYZ100", feed = "0x00000000000000000000000000000000000e2105" },
+]
+
+# No feed is bridged from a source aggregator: the adapter's words above are
+# followed by the fixed closure below and named, not copied.
+[engine.feed_bridge]
+poll_interval_ms = 5000
+feeds = []
+
+# The follow's cadence and window against the public source. The window is
+# the catch-up width: a 100-block window advances slower than the source's
+# ~60 blocks/min, so a 35k-block gap never closes. 900 blocks per pass is the
+# live catch-up width that closed the measured 35k gap; the composer halves an
+# `eth_getLogs` chunk on a response-size refusal, so the wider window still
+# respects the endpoint's request budget.
+[engine.loops]
+poll_interval_ms = 2000
+max_gap_blocks = 900
+# No prepend rounds: mining drains the pool every pass.
+prepend_rounds = 0
+
+[engine.verifier]
+probes = [
+  { name = "usdc_total_supply", to = "0xb88339CB7199b77E23DB6E890353E22632Ba630f", data = "0x18160ddd" },
+  # Non-devnet-owned CCTP contracts: these give the venue mirror a real at-pin
+  # parity signal even while the USDC probe is skipped (devnet-owned).
+  { name = "cctp_message_transmitter_domain", to = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64", data = "0x8d3638f4" },
+  { name = "cctp_token_minter_messenger", to = "0xfd78EE919681417d192449715b2594ab58f5D002", data = "0x770fc1f0" },
+]
+
+[engine.closures]
+
+[[engine.closures.mappings]]
+contract = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+base_slot = "0x9"
+topic_index = 1
+
+[[engine.closures.mappings]]
+contract = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+base_slot = "0x9"
+topic_index = 2
+
+[[engine.closures.mappings]]
+contract = "0x5555555555555555555555555555555555555555"
+base_slot = "0x3"
+topic_index = 1
+
+[[engine.closures.mappings]]
+contract = "0x5555555555555555555555555555555555555555"
+base_slot = "0x3"
+topic_index = 2
+
+[[engine.closures.fixed]]
+contract = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+# The RedStone multi-feed adapter's price words, mirrored from the source by
+# the follow. Each word packs the value with the relayer's own data and block
+# timestamps, so V serves the source's round under the source's stamp and the
+# follow is these feeds' only writer. Measured on the source 2026-11-25 (all
+# four words moving): the first slot is the original closure; the other three
+# are the feeds a consumer reads through the adapter — HYPE/USD, USDC/USD and
+# USDT/USD (`keccak256(abi.encode(feedId, base))`).
+slots = [
+  "0x3e54e5ae16d7bdb0bade122edbe34ab784fcd78c6d535e29aff3bc7d357e7586",
+  "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1",
+  "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0",
+  "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61",
+]
+
+# What an entry means on this chain: the follow reads the account's balance,
+# nonce and code every window and nothing of its storage. The source cannot
+# enumerate a contract's changed slots, so storage is followed only where a
+# closure above declares it (fixed slots, or a mapping keyed by a log topic).
+# A v3 pool is therefore not followed by listing it here: its ticks, bitmap
+# and observations are not declarable, its token balances live in fixture
+# tokens the devnet owns whole, and every slot a devnet swap writes becomes
+# the devnet's (COW). The pools a consumer sells through on this chain are the
+# fork pin's state plus the devnet's own swaps, so they have a writer of their
+# own: `config/scenario.toml` names each pool, the venue market it is held to
+# and the arbitrageur that trades it back whenever it leaves its own fee band
+# (the pool keeper, `config/scenario.toml`). Before it,
+# nothing moved a pool between scenarios (measured 2026-11-25 19:39Z:
+# WHYPE/USDC 0.3 % at 57.07 where a price-reset left it at 14:48Z, the
+# source's pool at 61.55, the venue at 61.35).
+[[watchlist]]
+address = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+note = "USDC (999): the CCTP burn/mint token and the at-pin probe's contract"
+
+[[watchlist]]
+address = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
+note = "CCTP V2 TokenMessenger (999): the bridge's burn/mint door"
+
+[[watchlist]]
+address = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
+note = "CCTP V2 MessageTransmitter (999)"
+
+[[watchlist]]
+address = "0xfd78EE919681417d192449715b2594ab58f5D002"
+note = "CCTP V2 TokenMinter (999)"
+
+[[watchlist]]
+address = "0xec546b6B005471ECf012e5aF77FBeC07e0FD8f78"
+note = "CCTP V2 Message (999)"
+
+[[watchlist]]
+address = "0x3333333333333333333333333333333333333333"
+note = "CoreWriter: the Core's door into the EVM (the bridge's other side)"
+
+[[watchlist]]
+address = "0x5555555555555555555555555555555555555555"
+note = "WHYPE: the wrapped gas token"
+
+[[watchlist]]
+address = "0x94e8396e0869c9F2200760aF0621aFd240E1CF38"
+note = "wstHYPE: the staked gas token"
+
+[[watchlist]]
+address = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+note = "RedStone multi-feed adapter: the HYPE/wstHYPE price words (see the fixed closure above)"
+
+# The fork the engine drives (in-namespace service DNS).
+[endpoints.anvil]
+http = ["http://anvil-v:8545"]
+# No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
+# `[chains]` (the knob is its single home); the pool asserts it per endpoint.
+
+# Extra client-facing env values rendered by
+# `diorama-config export-env --section client`. The generated endpoint block
+# stays authoritative; these are additive and duplicate keys are refused.
+[client.env]

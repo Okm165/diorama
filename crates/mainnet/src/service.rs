@@ -8,7 +8,7 @@ use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::{driver, feed, http, selftest};
 use clap::{Parser, Subcommand};
-use diorama_config::Instance;
+use diorama_config::Unit;
 use diorama_devnet::engine::Engine as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,14 +26,21 @@ struct Cli {
 enum Cmd {
     /// Run the engine loops and the HTTP API.
     Run {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
     },
     /// Run the forwarder anvil T forks through (bounded attempts, failover
     /// between the instance's fork sources).
     ForkSource {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
+    },
+    /// Write the unit's anvil start values to a file the anvil pod sources.
+    AnvilEnv {
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
+        config: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
     },
     /// End-to-end self test against a public RPC + one scratch Anvil fork.
     Selftest {
@@ -41,7 +48,7 @@ enum Cmd {
         rpc: String,
         #[arg(long)]
         anvil_t: String,
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
         /// Number of consecutive blocks to test starting at the anvil pin + 1.
         #[arg(long, default_value_t = 3)]
@@ -53,7 +60,7 @@ enum Cmd {
     },
     /// Rewind the last N applied parent blocks on T (journal-based).
     Rewind {
-        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
         #[arg(long)]
         blocks: u64,
@@ -79,6 +86,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     match cli.cmd {
         Cmd::Run { config } => run(config).await,
         Cmd::ForkSource { config } => diorama_devnet::fork_source::run(&config).await,
+        Cmd::AnvilEnv { config, out } => Ok(diorama_config::boot::write_anvil_env(&config, &out)?),
         Cmd::Selftest {
             rpc,
             anvil_t,
@@ -115,12 +123,11 @@ async fn selftest_cmd(
         move |mut cfg| {
             Box::pin(async move {
                 // The CLI's request timeout wins for the scratch run.
-                cfg.services
-                    .engine
+                cfg.engine
                     .as_mut()
                     .ok_or_else(|| {
                         Error::Config(diorama_config::ConfigError::Invalid {
-                            issues: vec!["profile \"mainnet\" requires [services.engine]".into()],
+                            issues: vec!["a chain unit requires [engine]".into()],
                         })
                     })?
                     .source
@@ -134,8 +141,8 @@ async fn selftest_cmd(
 
 /// The `rewind` subcommand: undo the last N applied parent blocks on T.
 async fn rewind_cmd(config: std::path::PathBuf, blocks: u64) -> Result<()> {
-    let (cfg, unresolved) = Instance::inspect(&config)?;
-    let (source_urls, target_url) = cfg.mainnet_urls()?;
+    let (cfg, unresolved) = Unit::inspect(&config)?;
+    let (source_urls, target_url) = cfg.chain_urls()?;
     let mut endpoints: Vec<&str> = source_urls.iter().collect();
     endpoints.push(&target_url);
     require_wiring(&cfg, &unresolved, "mainnet engine wiring", &endpoints)?;
@@ -159,16 +166,16 @@ impl diorama_devnet::engine::EngineService for Ctx {
         "mainnet engine wiring"
     }
 
-    fn wiring_extra(cfg: &Instance) -> Vec<String> {
+    fn wiring_extra(cfg: &Unit) -> Vec<String> {
         self::wiring_extra(cfg)
     }
 
-    fn urls(cfg: &Instance) -> Result<(diorama_config::Endpoints, String)> {
-        Ok(cfg.mainnet_urls()?)
+    fn urls(cfg: &Unit) -> Result<(diorama_config::Endpoints, String)> {
+        Ok(cfg.chain_urls()?)
     }
 
     fn context(
-        cfg: Instance,
+        cfg: Unit,
         source_urls: &diorama_config::Endpoints,
         target_url: &str,
     ) -> Result<Self> {
@@ -216,7 +223,7 @@ impl diorama_devnet::engine::EngineService for Ctx {
 /// this profile builds (`wiring_extra`). Unresolved here is a boot error
 /// naming the variable, never a literal used as an endpoint.
 fn require_wiring(
-    cfg: &Instance,
+    cfg: &Unit,
     unresolved: &[String],
     what: &'static str,
     endpoints: &[&str],
@@ -229,9 +236,9 @@ fn require_wiring(
 /// The profile-only boundary values this instance must resolve: the journal's
 /// ring, the beacon sources, the engine API's URL and JWT — the endpoints and
 /// the state dir are the spine's to check.
-fn wiring_extra(cfg: &Instance) -> Vec<String> {
+fn wiring_extra(cfg: &Unit) -> Vec<String> {
     let mut extra: Vec<String> = Vec::new();
-    let Some(engine) = cfg.services.engine.as_ref() else {
+    let Some(engine) = cfg.engine.as_ref() else {
         return extra;
     };
     extra.push(engine.journal.dir.to_string_lossy().into_owned());
@@ -248,7 +255,7 @@ fn wiring_extra(cfg: &Instance) -> Vec<String> {
 /// The feed bridge, when configured. Built before any loop serves: a fault
 /// here is fatal (a mis-scaled price would poison every scenario).
 async fn build_bridge(ctx: &Arc<Ctx>) -> Result<Option<Arc<feed::FeedBridge>>> {
-    if ctx.engine.feed_bridge.is_none() {
+    if ctx.engine.feed_bridge.feeds.is_empty() {
         return Ok(None);
     }
     let bridge = Arc::new(feed::FeedBridge::new(ctx).await?);

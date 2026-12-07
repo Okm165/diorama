@@ -124,7 +124,7 @@ else
 fi
 
 echo "== venue market plane =="
-sim_ready=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -o /dev/null -w '%{http_code}' -m 5 http://venue-sim:8090/readyz 2>/dev/null | tr -d '\r')
+sim_ready=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -o /dev/null -w '%{http_code}' -m 5 http://hyperliquid:8090/readyz 2>/dev/null | tr -d '\r')
 if [ "$sim_ready" = "200" ]; then
   ok "venue-sim /readyz 200 (market plane fresh)"
 else
@@ -260,10 +260,10 @@ for row in doc.get("pools", []):
     case "$1" in
       @*|*/*)
         "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
-          -d '{"type":"allMids"}' http://venue-sim:8090/info 2>/dev/null </dev/null | json "d.get('$1')" ;;
+          -d '{"type":"allMids"}' http://hyperliquid:8090/info 2>/dev/null </dev/null | json "d.get('$1')" ;;
       *)
         "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
-          -d '{"type":"metaAndAssetCtxs"}' http://venue-sim:8090/info 2>/dev/null </dev/null \
+          -d '{"type":"metaAndAssetCtxs"}' http://hyperliquid:8090/info 2>/dev/null </dev/null \
           | json "next((ctx['oraclePx'] for market, ctx in zip(d[0]['universe'], d[1]) if market['name'] == '$1'), None)" ;;
     esac
   }

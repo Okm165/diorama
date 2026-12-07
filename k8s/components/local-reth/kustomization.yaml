@@ -14,7 +14,7 @@
 # then, once only:
 #     kubectl apply -f k8s/components/local-reth/pvcs.yaml
 #     make snapshot INSTANCE=diorama-mainnet      # reth download, ~266 GB, resumable
-#     # after reth serves: point specialization.toml [endpoints.evm] at
+#     # after reth serves: point the ethereum unit's host.toml [endpoints.evm] at
 #     # http://reth:8545 and `make deploy-engine`
 #
 # Not included by default on purpose: reth is a 400 Gi claim and a multi-hour

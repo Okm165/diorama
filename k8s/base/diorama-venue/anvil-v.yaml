@@ -40,6 +40,18 @@ spec:
       # mid-write on 2026-11-22 (measured), and the torn file parked.
       terminationGracePeriodSeconds: 600
       initContainers:
+        # The unit's start values, read by the chain's own loader (the engine
+        # image's `anvil-env`) into a file the containers below source.
+        - name: anvil-env
+          image: localhost/diorama-venue-engine:c312dc4
+          imagePullPolicy: IfNotPresent
+          args: ["anvil-env", "--config", "/etc/mirror/unit.toml", "--out", "/run/anvil/anvil.env"]
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            - { name: anvil-env, mountPath: /run/anvil }
         # Resolve a *fresh* pin on every start, like T: the source serves
         # `latest` at archive depth, so a restart re-forks at a current block
         # and the driver reconciles it as an epoch on its next pass.
@@ -49,7 +61,7 @@ spec:
           args:
             - |
               set -eu
-              # The fork source is the specialization's [chains.venue]
+              # The fork sources are the unit's [chain] fork
               # fork_url — a read of the mounted file, never an env. It is
               # deliberately not a member of the read pool (the measured
               # archive plane refuses the pool's batched calls).
@@ -63,8 +75,12 @@ spec:
               # 50,042,205 -> 50,086,498 and cleared 1,974 slots / 109 accounts).
               # A deployment that must keep its writes pins the block in the
               # specialization TOML; the instance file is the fallback.
-              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
-                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
+              FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"
                 echo "$PIN" > /state/pin
@@ -98,6 +114,7 @@ spec:
           volumeMounts:
             - { name: state, mountPath: /state }
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
           # The init is a short `wget`/shell loop. Without an explicit request, a
           # limit (live: 24Gi) defaults the request to the same value and is the
           # node-overcommit driver. Keep it tiny and bounded.
@@ -112,25 +129,28 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - |
-              # The fork source is the specialization's [chains.venue]
+              # The fork sources are the unit's [chain] fork
               # fork_url — a read of the mounted file, never an env.
               # ...read through the instance's fork-source forwarder (bounded
               # attempts over fork_url and its fallbacks; fork-source.yaml says
               # why anvil must not talk to a source directly).
               EVM_FORK_URL=http://fork-source:8544
-              # The wire id (`[chains.venue] evm_chain_id`, the mirror rule's
+              # The wire id (the `[chains]` row's `evm_chain_id`, the mirror rule's
               # 900000999): a read of the mounted instance file. No default: an
               # anvil that answered chain 999 would make every transaction and
               # signature on it valid on HyperEVM.
-              EVM_CHAIN_ID=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | head -n1 | tr -d '_')
-              [ -n "$EVM_CHAIN_ID" ] || { echo "ERROR: evm_chain_id missing from /etc/mirror/instance.toml [chains.venue]"; exit 1; }
+              [ -n "${EVM_CHAIN_ID:-}" ] || { echo "ERROR: EVM_CHAIN_ID missing from /run/anvil/anvil.env"; exit 1; }
               # An explicit pin keeps the epoch across a source change. Without
               # it, re-resolve on *every container start* (k8s restarts only the
               # container on OOM): a fresh base is an epoch, and the driver
               # reconciles it from the shadow registry (same base -> restore,
               # new base -> clear). `cast` is in the image.
-              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
-                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
+              FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"
               else
@@ -330,6 +350,7 @@ spec:
           volumeMounts:
             - { name: state, mountPath: /state }
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
           # The state file is loaded at startup and dumped on SIGTERM plus every
           # 300 s. The 2026-11-10 restores (08:42, 10:38) were graceful pod
           # replacements that re-forked at the pin and lost every block since it;
@@ -434,7 +455,9 @@ spec:
         - name: state
           persistentVolumeClaim: { claimName: anvil-v-state }
         - name: instance
-          secret: { secretName: venue-instance, defaultMode: 288 }
+          secret: { secretName: hyperevm-unit, defaultMode: 288 }
+        - name: anvil-env
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

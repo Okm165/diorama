@@ -74,6 +74,9 @@ PINNED_IMAGES      := $(filter-out localhost/%,$(INSTANCE_IMAGES))
 # The selected instance's Namespace manifest: the overlay owns it (instance
 # identity, not a service template) - one rule for every unit.
 NS_MANIFEST := $(OVERLAY)/namespace.yaml
+# The config units the selected overlay deploys (`config/units/<unit>`), read
+# from the overlay's own resources: one list, never a second copy here.
+INSTANCE_UNITS := $(shell sed -n 's|^ *- \.\./\.\./\.\./config/units/\([a-z0-9-]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null)
 
 .DEFAULT_GOAL := help
 
@@ -81,19 +84,20 @@ NS_MANIFEST := $(OVERLAY)/namespace.yaml
 # order-sensitive; never let a parallel make interleave it.
 .NOTPARALLEL:
 
-# The one deployment input: the gitignored specialization. `make up` does not
-# create it (its values are this deployment's facts, not boilerplate); a
-# missing file is named here - with the remedy - before the kustomize build
-# refuses it loudly.
+# The one deployment input per unit: its gitignored host file. `make up` does
+# not create it (its values are this host's facts, not boilerplate); a missing
+# file is named here - with the remedy - before the kustomize build refuses it
+# loudly.
 spec-present:
-	@if [ ! -f config/instances/$(INSTANCE)/specialization.toml ]; then \
-	  echo "config/instances/$(INSTANCE)/specialization.toml is missing." >&2; \
-	  echo "  create it with this host's facts only: the tracked specialization.example.toml" >&2; \
-	  echo "  is merged under it, so it names just what differs here (an external endpoint," >&2; \
-	  echo "  a key; \`make epoch\` writes the pin). An empty file takes every default." >&2; \
-	  echo "  - the file must carry no \$${VAR} references." >&2; \
-	  exit 1; \
-	fi
+	@for u in $(INSTANCE_UNITS); do \
+	  if [ ! -f config/units/$$u/host.toml ]; then \
+	    echo "config/units/$$u/host.toml is missing." >&2; \
+	    echo "  copy the tracked host.example.toml beside it and state this host's facts" >&2; \
+	    echo "  (its endpoints, keys; \`make epoch\` writes the pin). It may carry no key" >&2; \
+	    echo "  unit.toml or config/defaults.toml already sets, and no \$${VAR} reference." >&2; \
+	    exit 1; \
+	  fi; \
+	done
 
 # The host harness surface: the gitignored copy of harness.example.env. It is
 # not configuration (no pod reads it; the operator's loopback forwards do), so
@@ -106,7 +110,7 @@ harness-env:
 
 ##@ Deploy (any instance)
 
-# The one command from a fresh clone: specialization (the operator's one
+# The one command from a fresh clone: host files (the operator's one
 # file) -> images (built + imported) -> secrets (the reth JWT) -> snapshot (a
 # mirror needs chain state; the first one takes hours) -> apply. `build` runs
 # `deps` itself, so the pinned third-party set is imported without a second
@@ -286,8 +290,8 @@ deploy-engine: build apply ## Build at the sources' commit, apply (the new tag r
 # The only k8s-native credentials left: the reth<->lighthouse JWT (a random
 # shared secret between two of this repo's own pods, useless outside the
 # cluster) and the namespace itself. Every configuration value - keyed
-# endpoints, the relay wallet - lives in the gitignored specialization file,
-# which is mounted into the pods as a file.
+# endpoints, the relay wallet - lives in a unit's gitignored host file, which
+# is mounted into the pods as a file.
 secrets: ## Create the namespace + the reth JWT (idempotent; an existing JWT is never rotated)
 	@$(KUBECTL) apply -f $(NS_MANIFEST) >/dev/null
 	@if [ "$(INSTANCE)" = "diorama-mainnet" ]; then \
@@ -366,9 +370,11 @@ port-forward: harness-env ## Open the instance's loopback port-forwards (FORWARD
 endpoints: spec-present harness-env ## Render the consumer harness env for the selected instance (in-cluster DNS)
 	@# The block `make port-forward` complements: every chain id and service
 	@# name derived from the merged instance config, never repeated in a
-	@# manifest. The specialization is self-sustained - every value resolves
+	@# manifest. The unit files are self-sustained - every value resolves
 	@# from the files alone, with no pod environment at all.
-	@cargo run -q -p diorama-config -- export-env config/instances/$(INSTANCE)/instance.toml --section client
+	@for u in $(INSTANCE_UNITS); do \
+	  cargo run -q -p diorama-config -- export-env config/units/$$u/unit.toml --section client || exit 1; \
+	done
 
 ##@ Operate (any instance)
 
@@ -481,10 +487,11 @@ prune-blobs: ## Reclaim backfilled blob storage (needs the CL stopped; safe for 
 test-engine: ## Run workspace unit tests on the host (cargo)
 	cargo test --workspace
 
-config-check: ## Validate every instance file through the layered loader (a live specialization, or the tracked template for a fresh clone), and the scenario table
-	@for f in config/instances/*/instance.toml; do \
+config-check: ## Validate every unit through the layered loader (its live host file, or the tracked template on a fresh clone), every kind's one shape, and the scenario table
+	@for f in config/units/*/unit.toml; do \
 	  cargo run -q -p diorama-config -- check "$$f" || exit 1; \
 	done
+	@cargo run -q -p diorama-config -- shape config/units/*/unit.toml
 	@cargo run -q -p diorama-config -- scenario config/scenario.toml
 
 config-lint: ## Structural gates over the tracked tree (wiring keys, templates, image pins)

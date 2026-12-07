@@ -9,7 +9,7 @@
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::follow;
-use diorama_config::{ConfigError, Endpoints, Instance};
+use diorama_config::{ConfigError, Endpoints, Unit};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ pub use diorama_devnet::engine::ScratchTargets as Targets;
 use diorama_devnet::engine::Verdict;
 
 pub async fn run(
-    cfg: Instance,
+    cfg: Unit,
     targets: Targets,
     windows: u64,
     move_wait: Duration,

@@ -111,10 +111,10 @@ if [[ "$SIDE" = "mainnet" ]]; then
     bad "engine /metrics unreachable"
   fi
 else
-  # V answers its wire id (instance.toml `evm_chain_id`, the mirror rule's
-  # 900000999), never the chain it forks.
-  want_chain=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
-    "$(dirname "${BASH_SOURCE[0]}")/../config/instances/diorama-venue/instance.toml" | head -n1 | tr -d '_')
+  # V answers its wire id (its `[chains]` row's `evm_chain_id`, the mirror
+  # rule's 900000999), never the chain it forks.
+  want_chain=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." \
+    && cargo run -q -p diorama-config -- get config/units/hyperevm/unit.toml chains.hyperevm.evm_chain_id)
   echo "-- anvil V (the fork-mode devnet chain, chain-id ${want_chain:-?})"
   v_head=""; v_pin=""
   if head_hex=$(rpc http://anvil-v:8545 eth_blockNumber | jq -r .result) && [ -n "$head_hex" ] && [ "$head_hex" != "null" ]; then
@@ -123,7 +123,7 @@ else
     if [ -n "$want_chain" ] && [ "$(printf '%d' "$chain" 2>/dev/null)" = "$want_chain" ]; then
       ok "anvil-v: chain $want_chain, head $v_head"
     else
-      bad "anvil-v chain id $chain (want ${want_chain:-<evm_chain_id missing from instance.toml>})"
+      bad "anvil-v chain id $chain (want ${want_chain:-<evm_chain_id missing from the hyperevm row>})"
     fi
     v_pin=$(rpc http://anvil-v:8545 anvil_nodeInfo | jq -r '.result.forkConfig.forkBlockNumber // empty')
     if [ -n "$v_pin" ] && [ "$v_pin" != "null" ]; then
@@ -169,15 +169,15 @@ else
   fi
 
   echo "-- venue-sim"
-  if h=$(run curl -sf -m 10 http://venue-sim:8090/healthz); then ok "sim /healthz: $h"; else bad "sim /healthz unreachable"; fi
-  ready=$(run curl -s -o /dev/null -w '%{http_code}' -m 10 http://venue-sim:8090/readyz || true)
+  if h=$(run curl -sf -m 10 http://hyperliquid:8090/healthz); then ok "sim /healthz: $h"; else bad "sim /healthz unreachable"; fi
+  ready=$(run curl -s -o /dev/null -w '%{http_code}' -m 10 http://hyperliquid:8090/readyz || true)
   case "$ready" in
     200) ok "sim /readyz: the market plane is fresh" ;;
     503) bad "sim /readyz: market plane warming up (no fresh ctxs yet)" ;;
     *) bad "sim /readyz unreachable (HTTP $ready)" ;;
   esac
-  if c=$(run curl -sf -m 10 http://venue-sim:8091/health); then ok "sim control /health: $c"; else bad "sim control /health unreachable"; fi
-  sim_metrics=$(run curl -sf -m 10 http://venue-sim:8091/metrics || true)
+  if c=$(run curl -sf -m 10 http://venues:8091/health); then ok "sim control /health: $c"; else bad "sim control /health unreachable"; fi
+  sim_metrics=$(run curl -sf -m 10 http://venues:8091/metrics || true)
   if echo "$sim_metrics" | grep -q '^venue_sim_ws_connected'; then
     ws=$(echo "$sim_metrics" | awk '/^venue_sim_ws_connected /{print $2}')
     ok "market-plane ws connected: $ws"
@@ -194,7 +194,7 @@ else
 
   echo "-- client-facing info shape"
   if [ "$ready" = "200" ]; then
-    meta=$(run curl -sf -m 20 -X POST http://venue-sim:8090/info -H 'Content-Type: application/json' -d '{"type":"meta"}' || true)
+    meta=$(run curl -sf -m 20 -X POST http://hyperliquid:8090/info -H 'Content-Type: application/json' -d '{"type":"meta"}' || true)
     n=$(echo "$meta" | jq -r '.universe | length' 2>/dev/null || echo 0)
     if [ "${n:-0}" -gt 0 ]; then ok "sim /info meta: $n markets"; else bad "sim /info meta empty"; fi
   else

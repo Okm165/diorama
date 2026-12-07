@@ -542,8 +542,9 @@ impl From<Endpoints> for Vec<String> {
     }
 }
 
-/// The websocket spelling of [`Endpoints`]: one or more `ws(s)://` URLs, in
-/// preference order. The venue's market feed rotates over them on reconnect.
+/// The websocket spelling of [`Endpoints`]: `ws(s)://` URLs, in preference
+/// order. A venue's market feed rotates over them on reconnect; an empty list
+/// is a venue whose follow polls (it subscribes to nothing).
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct WsEndpoints(Vec<String>);
@@ -565,8 +566,12 @@ impl WsEndpoints {
         validate_entries(&self.0, is_ws_url, "a ws(s)")
     }
 
-    /// Replace `@name` entries with the group's `ws` list.
+    /// Replace `@name` entries with the group's `ws` list (an empty list stays
+    /// empty: no websocket).
     pub fn expand(&mut self, groups: &BTreeMap<String, EndpointGroup>) -> Result<(), String> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
         let mut out = Vec::new();
         for entry in std::mem::take(&mut self.0) {
             let Some(name) = entry.strip_prefix('@') else {
@@ -625,6 +630,7 @@ impl<'de> Deserialize<'de> for WsEndpoints {
         let raw = OneOrMany::deserialize(deserializer)?;
         let values = match raw {
             OneOrMany::One(value) => vec![value],
+            OneOrMany::Many(values) if values.is_empty() => return Ok(Self(Vec::new())),
             OneOrMany::Many(values) => values,
         };
         Self::parse(values).map_err(serde::de::Error::custom)

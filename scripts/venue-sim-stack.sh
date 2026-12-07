@@ -32,46 +32,36 @@ bin() {
   echo "$(repo_root)/target/debug/diorama-venue-sim"
 }
 
-write_instance() { # write_instance <path>
+write_unit() { # write_unit <path>
   cat > "$1" <<EOF
-# The order-lane proof's local instance: the real venue-sim wiring, every
-# endpoint on 127.0.0.1 (the local upstream mock).
-[instance]
-name = "venue-order-proof"
+# The order-lane proof's local venues unit: the real venue-sim wiring, every
+# upstream on 127.0.0.1 (the local upstream mock). The gateway chain's address
+# is the defaults' row; nothing answers it here, so the Core<->EVM bridge only
+# retries (the proof drives the order lane, not deposits). The state root and
+# the control listener are the defaults' keys: the launch overrides them
+# (DIORAMA__VENUES__*), never a second home in this file.
+[unit]
+name = "venues"
+kind = "venues"
 namespace = "venue-order-proof"
-profile = "venue"
 
-[endpoints.anvil]
-http = ["http://127.0.0.1:8545"]
+[venue.hyperliquid]
+protocol = "hyperliquid"
+gateway = "hyperevm"
+gateway_poll_interval_ms = 1000
+verify_signatures = false
+api = { addr = "127.0.0.1", port = $INFO_PORT }
 
-[chains.venue]
-kind = "hyperliquid"
-evm_chain_id = 900000999
-source_urls = ["http://$UPSTREAM_REST"]
-
-[services.engine]
-state_dir = "$DIR/state"
-
-[services.engine.loops]
-chunk_size = 100
-status_log_interval_ms = 60000
-
-[services.venue_sim]
-state_dir = "$DIR/state"
-
-[services.venue_sim.source]
+[venue.hyperliquid.source]
 rest = ["http://$UPSTREAM_REST"]
 ws = ["ws://$UPSTREAM_WS"]
-markets = ["ETH"]
 poll_interval_ms = 500
+timeout_secs = 10
+markets = ["ETH"]
+spot_markets = []
 
-[services.venue_sim.info]
-addr = "127.0.0.1"
-port = $INFO_PORT
-
-[services.venue_sim.control]
-addr = "127.0.0.1"
-port = $CTRL_PORT
+[venue.hyperliquid.adapter]
+system_gas_stipend_wei = "1000000000000000000"
 EOF
 }
 
@@ -79,13 +69,16 @@ up() {
   mkdir -p "$DIR/state"
   local sim_bin
   sim_bin="$(bin)"
-  write_instance "$DIR/instance.toml"
+  write_unit "$DIR/unit.toml"
 
   python3 "$(repo_root)/scripts/venue-upstream-mock.py" "$UPSTREAM_REST" "$UPSTREAM_WS" \
     > "$DIR/upstream.log" 2>&1 &
   echo $! > "$DIR/upstream.pid"
 
-  "$sim_bin" run --config "$DIR/instance.toml" > "$DIR/sim.log" 2>&1 &
+  DIORAMA__VENUES__STATE_DIR="$DIR/state" \
+  DIORAMA__VENUES__CONTROL__ADDR=127.0.0.1 \
+  DIORAMA__VENUES__CONTROL__PORT="$CTRL_PORT" \
+  "$sim_bin" run --config "$DIR/unit.toml" > "$DIR/sim.log" 2>&1 &
   echo $! > "$DIR/sim.pid"
 
   cat > "$DIR/stack.env" <<EOF

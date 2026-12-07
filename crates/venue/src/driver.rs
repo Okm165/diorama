@@ -34,7 +34,7 @@ use std::time::Duration;
 
 /// HyperEVM's chain id on mainnet (998 on testnet): the chain V forks and the
 /// source pool must serve. A code fact. V itself answers
-/// `[chains.venue] evm_chain_id` (`Ctx::evm_chain_id`).
+/// its `[chains]` row's `evm_chain_id` (`Ctx::evm_chain_id`).
 const VENUE_CHAIN_ID: u64 = diorama_config::CHAIN_ID_HYPER_EVM;
 
 /// V's name in every fault it raises (one spelling; the mainnet's is

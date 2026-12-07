@@ -4,7 +4,7 @@
 use crate::apply::step;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use diorama_config::{ConfigError, Endpoints, Instance};
+use diorama_config::{ConfigError, Endpoints, Unit};
 use diorama_devnet::engine::Verdict;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// venue selftest reads the same struct).
 pub use diorama_devnet::engine::ScratchTargets as Targets;
 
-pub async fn run(cfg: Instance, targets: Targets, blocks: u64) -> Result<Verdict> {
+pub async fn run(cfg: Unit, targets: Targets, blocks: u64) -> Result<Verdict> {
     let Targets { rpc, anvil } = targets;
     let rpc = Endpoints::parse([rpc]).map_err(|detail| ConfigError::Invalid {
         issues: vec![detail],

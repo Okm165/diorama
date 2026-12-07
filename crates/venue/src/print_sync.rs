@@ -74,33 +74,19 @@ fn scale(price: Decimal, decimals: u32) -> Option<i128> {
     price.checked_mul(Decimal::from(10u32.checked_pow(decimals)?))?.to_i128()
 }
 
-/// Start the follow loop when `[services.venue_sim.print_sync]` is configured.
-///
-/// Refuses (loudly, once) when the two endpoints it needs are absent: the
-/// engine admin to write through and anvil V to read the current answer.
-pub(crate) fn spawn(sim_section: &diorama_config::VenueSimSection, feed: &Arc<MarketFeed>, http: reqwest::Client) {
-    let Some(sync) = &sim_section.print_sync else {
-        return;
-    };
-    let (Some(admin_base), Some(anvil_url)) = (&sim_section.engine_admin_url, &sim_section.anvil_url) else {
-        tracing::warn!(
-            "print_sync is configured but engine_admin_url/anvil_url is unset — the print follow is disabled"
-        );
-        return;
-    };
-    let feeds = parse_feeds(sync);
-    if feeds.len() != sync.feeds.len() {
-        tracing::warn!(
-            configured = sync.feeds.len(),
-            parsed = feeds.len(),
-            "print_sync: an entry has an unparseable feed address and was dropped"
-        );
-    }
-    if feeds.is_empty() {
-        return;
-    }
-    let url = format!("{}/admin/feed", admin_base.trim_end_matches('/'));
-    let anvil_url = anvil_url.clone();
+/// Start the follow loop over the prints its chain names: each pass reads
+/// the chain engine's feed list (`GET /admin/feed`, the rows of kind
+/// `print`), so the chain unit is the one home of which feeds exist and the
+/// loop writes each through the same engine's `/admin/feed`.
+pub(crate) fn spawn(
+    sync: &PrintSyncSection,
+    chain: &diorama_config::ChainRow,
+    process: &diorama_config::VenuesSection,
+    feed: &Arc<MarketFeed>,
+    http: reqwest::Client,
+) {
+    let url = format!("{}/admin/feed", chain.admin.trim_end_matches('/'));
+    let rpc_url = chain.rpc.clone();
     let interval = Duration::from_millis(sync.interval_ms);
     let policy = Policy {
         deadband_bps: sync.deadband_bps,
@@ -108,21 +94,54 @@ pub(crate) fn spawn(sim_section: &diorama_config::VenueSimSection, feed: &Arc<Ma
         heartbeat_secs: sync.heartbeat_secs,
         interval_secs: sync.interval_ms.div_ceil(1_000),
     };
-    let timeout = Duration::from_secs(sim_section.rpc_timeout_secs);
+    let timeout = Duration::from_secs(process.rpc_timeout_secs);
     let feed = Arc::clone(feed);
     tokio::spawn(async move {
-        let Ok(rpc) = Rpc::new(&anvil_url, timeout) else {
-            tracing::warn!("print_sync: anvil V client build failed — the print follow is disabled");
+        let Ok(rpc) = Rpc::new(&rpc_url, timeout) else {
+            tracing::warn!("print_sync: the chain client build failed — the print follow is disabled");
             return;
         };
         let mut decimals: HashMap<Address, u32> = HashMap::new();
         loop {
-            for (coin, address) in &feeds {
-                follow_one(&rpc, &feed, &http, &url, &mut decimals, coin, *address, policy).await;
+            for (coin, address) in prints(&http, &url).await {
+                follow_one(&rpc, &feed, &http, &url, &mut decimals, &coin, address, policy).await;
             }
             tokio::time::sleep(interval).await;
         }
     });
+}
+
+/// One row of the chain engine's `GET /admin/feed`, as far as this loop
+/// reads it.
+#[derive(serde::Deserialize)]
+struct ListedFeed {
+    name: String,
+    kind: diorama_devnet::named_feeds::FeedKind,
+    target: String,
+}
+
+/// The prints the chain names, by coin, with their aggregators. An
+/// unreachable engine or an unreadable list is a pass with nothing to do
+/// (the next pass asks again).
+async fn prints(http: &reqwest::Client, url: &str) -> Vec<(String, Address)> {
+    let rows = match http.get(url).send().await {
+        Ok(response) => response.json::<Vec<ListedFeed>>().await,
+        Err(e) => {
+            tracing::warn!(error = %e.without_url(), "print_sync: the chain's feed list is unreachable");
+            return Vec::new();
+        }
+    };
+    match rows {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|row| row.kind == diorama_devnet::named_feeds::FeedKind::Print)
+            .filter_map(|row| Address::from_str(&row.target).ok().map(|a| (row.name, a)))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e.without_url(), "print_sync: the chain's feed list did not parse");
+            Vec::new()
+        }
+    }
 }
 
 /// The section's write policy (the pass's three numbers, named).
@@ -260,14 +279,6 @@ async fn installed_print(
         // Half-installed, or a layout this loop must not guess at.
         _ => None,
     }
-}
-
-fn parse_feeds(section: &PrintSyncSection) -> Vec<(String, Address)> {
-    section
-        .feeds
-        .iter()
-        .filter_map(|f| Address::from_str(&f.feed).ok().map(|a| (f.coin.clone(), a)))
-        .collect()
 }
 
 #[cfg(test)]

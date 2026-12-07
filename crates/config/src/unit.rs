@@ -1,0 +1,320 @@
+//! One unit's configuration: its identity and kind, the shared chains table,
+//! and its kind's sections. A unit is one deployable thing (a chain, the
+//! venues, the pool keeper, a bridge); every unit of a kind has the same shape
+//! and differs from the others in values only.
+use alloy_primitives::Address;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::endpoints::{EndpointGroup, Endpoints};
+use crate::sections::{CctpSection, EngineSection, PoolsSection, VenueRow, VenuesSection};
+use crate::ConfigError;
+
+/// One unit, merged from its three layers (`config/defaults.toml`, its
+/// `unit.toml`, this host's `host.toml`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Unit {
+    pub unit: UnitMeta,
+    /// Every chain any unit may reach, by name (the defaults' table).
+    pub chains: BTreeMap<String, ChainRow>,
+    /// The unit's named endpoint groups: the single home of every URL list. A
+    /// field writes `@name`; the loader expands it before validation.
+    #[serde(default)]
+    pub endpoints: BTreeMap<String, EndpointGroup>,
+    /// The shared endpoint-pool policy (rounds, cooldown, attempt budget).
+    /// Every lane — JSON-RPC, REST, WS, beacon — reads this one table.
+    #[serde(default)]
+    pub endpoint_defaults: diorama_anvil::PoolPolicy,
+    /// Extra client-facing environment values. The exporter renders these
+    /// after the generated endpoint block; a duplicate key is a config error.
+    #[serde(default)]
+    pub client: ClientSection,
+    /// Kind "chain": the watched addresses (the follow's scope).
+    #[serde(default)]
+    pub watchlist: Vec<WatchEntry>,
+    /// Kind "chain": how the fork follows its source.
+    pub chain: Option<ChainSection>,
+    /// Kind "chain": the fork follower.
+    pub engine: Option<EngineSection>,
+    /// Kind "venues": the process every venue row runs in.
+    pub venues: Option<VenuesSection>,
+    /// Kind "venues": the venues, by name.
+    #[serde(default)]
+    pub venue: BTreeMap<String, VenueRow>,
+    /// The pool keeper's rows (kind "venues" runs it until it is its own unit).
+    pub pools: Option<PoolsSection>,
+    /// Kind "bridge": attest and relay.
+    pub bridge: Option<CctpSection>,
+}
+
+/// `[unit]`: what the unit is called, what kind of thing it is, and the
+/// namespace it runs in.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnitMeta {
+    /// The unit's name; a chain unit's is its row in `[chains]`.
+    pub name: String,
+    pub kind: Kind,
+    pub namespace: String,
+}
+
+/// The kinds of unit. Each kind has one section shape; its units differ in
+/// values.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A chain's fork, its follower and the fork's source forwarder.
+    Chain,
+    /// The order-book venues over the shared market core.
+    Venues,
+    /// Attest and relay between chains.
+    Bridge,
+}
+
+impl Kind {
+    /// The kind's own top-level sections (the defaults' others are dropped
+    /// for a unit of this kind).
+    pub(crate) fn sections(self) -> &'static [&'static str] {
+        match self {
+            Kind::Chain => &["chain", "engine", "watchlist"],
+            Kind::Venues => &["venues", "venue", "pools"],
+            Kind::Bridge => &["bridge"],
+        }
+    }
+
+    /// Every kind's sections, for the pruning.
+    pub(crate) fn all_sections() -> BTreeSet<&'static str> {
+        [Kind::Chain, Kind::Venues, Kind::Bridge]
+            .iter()
+            .flat_map(|kind| kind.sections().iter().copied())
+            .collect()
+    }
+}
+
+/// `[chains.<name>]`: one chain any unit may reach.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChainRow {
+    /// The real chain's id: the protocol's name for the chain everywhere but
+    /// on the wire.
+    pub id: u64,
+    /// The id the mirror answers on the wire (`eth_chainId`, EIP-155, EIP-712
+    /// domains): 900_000_000 + `id`, so nothing signed on the mirror is valid
+    /// on the chain it mirrors. The anvil pod reads it (`anvil-env`) and
+    /// refuses to start without it.
+    pub evm_chain_id: u64,
+    /// The chain unit's fork, in-cluster.
+    pub rpc: String,
+    /// The chain unit's engine admin API, in-cluster.
+    pub admin: String,
+}
+
+/// `[chain]`: how a chain unit's fork follows its source.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChainSection {
+    /// The source's read endpoints, in preference order (`@name` of the
+    /// host's group): the engine fans out over them.
+    pub source: Endpoints,
+    /// The fork's sources, in preference order: the `fork-source` forwarder
+    /// fails over between them. Every one must serve **pinned** state.
+    pub fork: Endpoints,
+    /// The head the follow reads.
+    pub follow: FollowHead,
+    /// Blocks the follow stays behind its head.
+    pub follow_margin_blocks: u64,
+    /// Blocks between the source head and the fork base when no pin is set.
+    pub fork_offset: u64,
+    /// The explicit fork base (the host's, written by `make epoch`). `None`
+    /// resolves a fresh pin at every start; a configured pin preserves the
+    /// epoch across restarts.
+    #[serde(default)]
+    pub fork_pin: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowHead {
+    /// Justified checkpoint block: ~1 epoch behind head, reorg-immune in practice.
+    #[default]
+    Safe,
+    Latest,
+    Finalized,
+}
+
+impl FollowHead {
+    pub fn tag(self) -> &'static str {
+        match self {
+            FollowHead::Safe => "safe",
+            FollowHead::Latest => "latest",
+            FollowHead::Finalized => "finalized",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WatchEntry {
+    pub address: Address,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Once the devnet writes any of this contract's storage, the follow
+    /// leaves the whole contract to it, until a hand-back returns it. For a
+    /// contract whose slots are only consistent together (an AMM pool's
+    /// price, active liquidity and ticks): followed slot by slot after a
+    /// local swap, a pool keeps its own price and liquidity while the
+    /// source's mints and burns rewrite its ticks, and the next swap that
+    /// crosses one underflows (Uniswap v3's `LS`).
+    #[serde(default)]
+    pub own_whole: bool,
+}
+
+/// The client-facing export's extra values: a unit can add the env pairs its
+/// consumer needs without teaching the loader a new key.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ClientSection {
+    /// `KEY = "VALUE"` pairs rendered by `export-env --section client`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// A chain unit's own sections, moved out for the run path.
+#[derive(Debug, Clone)]
+pub struct OwnChain {
+    /// The chain's row in `[chains]`.
+    pub row: ChainRow,
+    pub chain: ChainSection,
+    pub engine: EngineSection,
+}
+
+/// The venues unit's sections, moved out for the run path.
+#[derive(Debug, Clone)]
+pub struct Venues {
+    pub process: VenuesSection,
+    pub rows: BTreeMap<String, VenueRow>,
+    pub pools: Option<PoolsSection>,
+}
+
+/// reth's state window: a pin deeper than this cannot be replayed (measured:
+/// the BAL/state serve window is 10,064 blocks). Public because the applier's
+/// rebased-cursor gap bound is the same measured window, not a second copy.
+pub const RETH_STATE_WINDOW_BLOCKS: u64 = 10_064;
+
+impl Unit {
+    /// The watched addresses, as the engine's COW scope.
+    pub fn watch_set(&self) -> HashSet<Address> {
+        self.watchlist.iter().map(|w| w.address).collect()
+    }
+
+    /// The watched contracts the devnet owns whole once it writes them
+    /// ([`WatchEntry::own_whole`]).
+    pub fn owned_whole_on_write(&self) -> BTreeSet<Address> {
+        self.watchlist
+            .iter()
+            .filter(|w| w.own_whole)
+            .map(|w| w.address)
+            .collect()
+    }
+
+    /// The pool policy every lane shares.
+    pub fn endpoint_policy(&self) -> diorama_anvil::PoolPolicy {
+        self.endpoint_defaults
+    }
+
+    /// A chain any unit may reach, by its row's name.
+    pub fn chain_row(&self, name: &str) -> Result<&ChainRow, ConfigError> {
+        self.chains
+            .get(name)
+            .ok_or_else(|| mismatch(&format!("no chain `{name}` in [chains]")))
+    }
+
+    /// A chain by its real id (`1`, `999`): its name and row.
+    pub fn chain_by_id(&self, id: u64) -> Option<(&str, &ChainRow)> {
+        self.chains
+            .iter()
+            .find(|(_, row)| row.id == id)
+            .map(|(name, row)| (name.as_str(), row))
+    }
+
+    /// The id a chain unit's fork answers on the wire. `None` for every other
+    /// kind.
+    pub fn evm_chain_id(&self) -> Option<u64> {
+        (self.unit.kind == Kind::Chain)
+            .then(|| self.chains.get(&self.unit.name).map(|row| row.evm_chain_id))
+            .flatten()
+    }
+
+    /// The fork sources the chain unit's anvil reads through its `fork-source`
+    /// forwarder, in preference order. Empty for every other kind.
+    pub fn fork_upstreams(&self) -> Vec<String> {
+        self.chain
+            .as_ref()
+            .map(|chain| chain.fork.as_slice().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// A chain unit's sections, moved out for the run path.
+    pub fn take_chain(&mut self) -> Result<OwnChain, ConfigError> {
+        let row = self.chain_row(&self.unit.name)?.clone();
+        let chain = required(self.chain.take(), "a chain unit requires [chain]")?;
+        let engine = required(self.engine.take(), "a chain unit requires [engine]")?;
+        Ok(OwnChain { row, chain, engine })
+    }
+
+    /// A chain unit's pre-context reads: its source and its fork's URL.
+    pub fn chain_urls(&self) -> Result<(Endpoints, String), ConfigError> {
+        let chain = required(self.chain.as_ref(), "a chain unit requires [chain]")?;
+        let engine = required(self.engine.as_ref(), "a chain unit requires [engine]")?;
+        let target = required(
+            engine.anvil.target_url.clone(),
+            "a chain unit requires [engine.anvil].target_url",
+        )?;
+        Ok((chain.source.clone(), target))
+    }
+
+    /// The venues unit's sections, moved out for the run path.
+    pub fn take_venues(&mut self) -> Result<Venues, ConfigError> {
+        Ok(Venues {
+            process: required(self.venues.take(), "a venues unit requires [venues]")?,
+            rows: std::mem::take(&mut self.venue),
+            pools: self.pools.take(),
+        })
+    }
+
+    /// The bridge unit's section, moved out for the run path.
+    pub fn take_bridge(&mut self) -> Result<CctpSection, ConfigError> {
+        required(self.bridge.take(), "a bridge unit requires [bridge]")
+    }
+
+    /// The unit as a TOML value (the shape the loader produced).
+    pub fn to_value(&self) -> Result<toml::Value, ConfigError> {
+        toml::Value::try_from(self).map_err(|e| ConfigError::Invalid {
+            issues: vec![format!("serializing the unit: {e}")],
+        })
+    }
+
+    /// One value by dotted path (`chain.fork_offset`), for scripts.
+    pub fn get(&self, path: &str) -> Result<toml::Value, ConfigError> {
+        let value = self.to_value()?;
+        let mut cursor = &value;
+        for segment in path.split('.') {
+            cursor = cursor.get(segment).ok_or_else(|| ConfigError::Invalid {
+                issues: vec![format!("no such key `{path}`")],
+            })?;
+        }
+        Ok(cursor.clone())
+    }
+}
+
+/// Take a required section, naming the need when it is absent.
+pub(crate) fn required<T>(section: Option<T>, what: &str) -> Result<T, ConfigError> {
+    section.ok_or_else(|| mismatch(what))
+}
+
+pub(crate) fn mismatch(what: &str) -> ConfigError {
+    ConfigError::Invalid {
+        issues: vec![what.to_string()],
+    }
+}

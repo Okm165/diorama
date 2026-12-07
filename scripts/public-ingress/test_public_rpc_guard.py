@@ -38,7 +38,7 @@ class SpecUpstreamTest(unittest.TestCase):
             pathlib.Path(handle.name).unlink()
 
     def test_the_tracked_template_names_its_placeholder(self):
-        template = pathlib.Path(__file__).resolve().parents[2] / "config/instances/diorama-mainnet/specialization.example.toml"
+        template = pathlib.Path(__file__).resolve().parents[2] / "config/units/ethereum/host.example.toml"
         self.assertIn("SOURCE_RPC_HOST", guard.spec_upstream(str(template)))
 
 

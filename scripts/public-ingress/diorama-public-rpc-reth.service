@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/diorama/public-ingress.env
-ExecStart=/usr/bin/python3 -I ${DIORAMA_ROOT}/scripts/public-rpc-guard.py --listen 127.0.0.1:31557 --upstream-spec ${DIORAMA_ROOT}/config/instances/diorama-mainnet/specialization.toml --allow-chain-id 1
+ExecStart=/usr/bin/python3 -I ${DIORAMA_ROOT}/scripts/public-rpc-guard.py --listen 127.0.0.1:31557 --upstream-spec ${DIORAMA_ROOT}/config/units/ethereum/host.toml --allow-chain-id 1
 Restart=always
 RestartSec=3
 

@@ -159,32 +159,24 @@ impl Chain {
         })
     }
 
-    /// One chain from the composable `[[services.cctp_bridge.chains]]` entry.
-    /// The RPC list is a pool: a slow or wrong-chain provider fails over at
-    /// boot (the wiring assert) instead of stalling the watcher. The pool's
-    /// round/cooldown budget is the instance's `[endpoint_defaults]`, the same
-    /// one both mirrors use.
+    /// One chain from its `[[bridge.chains]]` entry and its `[chains]` row:
+    /// the fork's address, asserted to answer the row's wire id before any
+    /// read or write.
     pub fn from_config(
         chain: &diorama_config::CctpChain,
+        row: &diorama_config::ChainRow,
         timeout: Duration,
         policy: PoolPolicy,
-        specs: Vec<EndpointSpec>,
     ) -> Result<Self> {
-        // The endpoint group carries roles/chain id/weight; preserve them when
-        // the loader recovered the attribution, and fall back to a plain URL
-        // pool for an inline one-URL deployment.
-        let pool = if specs.is_empty() {
-            EndpointPool::new(chain.rpc_urls.as_slice(), Scheme::Http, policy)?
-        } else {
-            EndpointPool::from_specs(specs, Scheme::Http, policy)?
-        };
-        let writer_url = pool.primary().to_string();
+        let mut spec = EndpointSpec::url(row.rpc.clone());
+        spec.chain_id = Some(row.evm_chain_id);
+        let pool = EndpointPool::from_specs([spec], Scheme::Http, policy)?;
         Ok(Self {
-            name: Box::leak(chain.id.clone().into_boxed_str()),
+            name: Box::leak(chain.chain.clone().into_boxed_str()),
             domain: Domain(chain.domain),
-            chain_id: ChainId::from_id(chain.chain_id),
+            chain_id: ChainId::from_id(row.evm_chain_id),
             rpc: Rpc::with_pool(pool, timeout)?,
-            write_rpc: Rpc::new(&writer_url, timeout)?,
+            write_rpc: Rpc::new(&row.rpc, timeout)?,
             usdc: chain.usdc,
             token_messenger: chain.token_messenger,
             message_transmitter: chain.message_transmitter,

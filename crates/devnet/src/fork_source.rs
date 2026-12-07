@@ -169,7 +169,7 @@ async fn forward(State(forwarder): State<Arc<Forwarder>>, body: Bytes) -> Respon
 }
 
 /// The instance's fork sources, each with the host its log lines may carry.
-fn upstreams_of(instance: &diorama_config::Instance) -> Vec<Upstream> {
+fn upstreams_of(instance: &diorama_config::Unit) -> Vec<Upstream> {
     instance
         .fork_upstreams()
         .into_iter()
@@ -199,7 +199,7 @@ pub async fn run<E>(config: &std::path::Path) -> Result<(), E>
 where
     E: From<ShellFault> + From<diorama_config::ConfigError>,
 {
-    let (instance, _unresolved) = diorama_config::Instance::inspect(config)?;
+    let (instance, _unresolved) = diorama_config::Unit::inspect(config)?;
     let fault = |what: &'static str, detail: String| {
         E::from(ShellFault::Io {
             what,
@@ -208,14 +208,13 @@ where
         })
     };
     let section = instance
-        .services
         .engine
         .as_ref()
         .map(|engine| engine.fork_source.clone())
-        .ok_or_else(|| fault("fork source", "the instance has no [services.engine]".to_owned()))?;
+        .ok_or_else(|| fault("fork source", "the unit has no [engine]".to_owned()))?;
     let upstreams = upstreams_of(&instance);
     if upstreams.is_empty() {
-        return Err(fault("fork source", "the instance names no fork source".to_owned()));
+        return Err(fault("fork source", "the unit names no fork source ([chain] fork)".to_owned()));
     }
     let client = client().map_err(|e| fault("fork source http client", e.to_string()))?;
     let addr = format!("{}:{}", section.addr, section.port);

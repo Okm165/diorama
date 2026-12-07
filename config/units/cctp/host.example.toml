@@ -1,0 +1,9 @@
+# The bridge unit's host facts: the relay wallet's key, and nothing else (the
+# loader refuses a key `unit.toml` or the defaults already set). The live
+# `host.toml` beside this template is gitignored; a fresh clone loads this
+# template instead. No `${VAR}` reference.
+
+[bridge]
+# The funded relay wallet's hex key (0x + 64 hex chars): signs `receiveMessage`
+# and the control transfers, and pays gas on every chain. Replace this one.
+relay_key = "0x5959595959595959595959595959595959595959595959595959595959595959"

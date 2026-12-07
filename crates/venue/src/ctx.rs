@@ -27,10 +27,10 @@ use std::time::Duration;
 
 pub struct Ctx {
     /// The engine's section (cadence, chunk size, probes, http) — the same
-    /// `[services.engine]` section the mainnet engine carries, read for this
+    /// `[engine]` section every chain unit carries, read for this
     /// profile's fields.
     pub(crate) engine: EngineSection,
-    /// The id V answers on the wire (`[chains.venue] evm_chain_id`, the mirror
+    /// The id V answers on the wire (its `[chains]` row's `evm_chain_id`, the mirror
     /// rule's 900000999): the boot and post-reset chain asserts pin it. The
     /// source V forks is still chain 999.
     pub(crate) evm_chain_id: u64,
@@ -81,27 +81,13 @@ impl Ctx {
     /// correct is fallible here (clients, state files): a missing boundary is
     /// a boot error naming it, never a degraded start.
     pub fn new(
-        mut cfg: diorama_config::Instance,
+        mut cfg: diorama_config::Unit,
         source_urls: &Endpoints,
         v_url: &str,
     ) -> Result<Self> {
-        // The simulator's prints, by coin: the same file names them for the
-        // simulator's follow loop, and this engine's feed routes hold them.
-        let prints: Vec<(String, alloy_primitives::Address)> = cfg
-            .services
-            .venue_sim
-            .as_ref()
-            .and_then(|sim| sim.print_sync.as_ref())
-            .map(|sync| {
-                sync.feeds
-                    .iter()
-                    .filter_map(|f| f.feed.parse().ok().map(|a| (f.coin.clone(), a)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (chain, engine) = cfg.take_venue()?;
-        let evm_chain_id = chain.evm_chain_id;
-        let feeds = crate::feeds::NamedFeeds::new(&engine, prints);
+        let own = cfg.take_chain()?;
+        let (evm_chain_id, engine) = (own.row.evm_chain_id, own.engine);
+        let feeds = crate::feeds::NamedFeeds::new(&engine);
         let plane = Plane::from_engine(&engine)?;
         plane.own_whole(cfg.owned_whole_on_write())?;
         let drift = Drift::from_engine(&engine)?;

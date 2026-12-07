@@ -8,7 +8,7 @@
 # no block in either window (crates/devnet/src/fork_source.rs has the detail).
 #
 # This forwarder gives each request several bounded attempts over
-# `[chains.venue] fork_url` and its `fork_fallback_urls` (three archive sources here, so its attempts fail over),
+# the unit's `[chain] fork` sources (three archive sources here, so its attempts fail over),
 # and answers 503 - which anvil does retry - when none answered.
 #
 # It is the engine binary's `fork-source` subcommand: no state, no volume,
@@ -45,7 +45,7 @@ spec:
         - name: fork-source
           image: localhost/diorama-venue-engine:c312dc4
           imagePullPolicy: IfNotPresent
-          args: ["fork-source", "--config", "/etc/mirror/instance.toml"]
+          args: ["fork-source", "--config", "/etc/mirror/unit.toml"]
           ports:
             - { name: rpc, containerPort: 8544 }
           volumeMounts:
@@ -64,7 +64,7 @@ spec:
             limits: { memory: 128Mi }
       volumes:
         - name: instance
-          secret: { secretName: venue-instance, defaultMode: 288 }
+          secret: { secretName: hyperevm-unit, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service

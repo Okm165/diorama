@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::metrics::MainnetMetrics;
 use crate::source_sync::beacon::BeaconClient;
 use diorama_anvil::Rpc;
-use diorama_config::{ChainL1, Endpoints, EngineSection, Instance};
+use diorama_config::{ChainSection, Endpoints, EngineSection, Unit};
 use diorama_devnet::drift::Drift;
 use diorama_devnet::engine::{Engine, EngineCore};
 use diorama_devnet::metrics::Registry as _;
@@ -26,8 +26,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Ctx {
-    /// The ethereum chain's section (the source, follow policy, fork offset).
-    pub(crate) l1: ChainL1,
+    /// The chain's section (the source, follow policy, fork offset).
+    pub(crate) chain: ChainSection,
+    /// The id the fork answers on the wire (the chain's row).
+    pub(crate) evm_chain_id: u64,
     /// The engine's section (the run path moved it out of the instance: the
     /// context carries exactly the sections it reads).
     pub(crate) engine: EngineSection,
@@ -66,11 +68,12 @@ impl Ctx {
     /// Build the context. Every boundary that must exist for the engine to be
     /// correct is fallible here (clients, state files, the drift log): a
     /// missing boundary is a boot error naming it, never a degraded start.
-    pub fn new(mut cfg: Instance, source_urls: &Endpoints, target_url: &str) -> Result<Self> {
+    pub fn new(mut cfg: Unit, source_urls: &Endpoints, target_url: &str) -> Result<Self> {
         // Capture the shared endpoint policy before the sections are taken out
         // of the instance; the beacon lane uses the same budget as the source.
         let endpoint_policy = cfg.endpoint_policy();
-        let (l1, engine) = cfg.take_mainnet()?;
+        let own = cfg.take_chain()?;
+        let (chain, engine, evm_chain_id) = (own.chain, own.engine, own.row.evm_chain_id);
         let plane = Plane::from_engine(&engine)?;
         plane.own_whole(cfg.owned_whole_on_write())?;
         let drift = Drift::from_engine(&engine)?;
@@ -98,7 +101,8 @@ impl Ctx {
         )?;
         let engine_api = build_engine_api(&engine)?;
         Ok(Self {
-            l1,
+            chain,
+            evm_chain_id,
             engine,
             target_rpc,
             source_rpc,
@@ -116,7 +120,7 @@ impl Ctx {
 
     /// The source's follow head (safe/latest/finalized per config).
     pub async fn follow_head(&self) -> Result<Option<u64>> {
-        let tag = self.l1.follow.tag();
+        let tag = self.chain.follow.tag();
         let block = self
             .source_rpc
             .block_by_tag(tag, diorama_anvil::Txs::Hashes)
@@ -127,7 +131,7 @@ impl Ctx {
     /// The source's follow tag (safe/latest/finalized per config) — the config's own
     /// mapping, never a second copy.
     pub fn follow_tag(&self) -> &'static str {
-        self.l1.follow.tag()
+        self.chain.follow.tag()
     }
 }
 

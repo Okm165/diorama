@@ -1,0 +1,154 @@
+# The venues unit: the order-book venues, one process over the shared market
+# core. Every venue is one `[venue.<name>]` row of the same shape: the
+# `protocol` names the adapter that speaks the venue's wire (`hyperliquid`,
+# `lighter`), the `gateway` names the chain (a row of `[chains]`) its cash
+# enters and leaves through, and `adapter` holds the protocol's own
+# parameters. No venue is the default or a part of another. The process's
+# shared values (state root, tick, control API) are `[venues]` in
+# `config/defaults.toml`; this host's upstream endpoints are `host.toml`.
+[unit]
+name = "venues"
+kind = "venues"
+namespace = "diorama-venue"
+
+[venue.hyperliquid]
+protocol = "hyperliquid"
+# HyperCore's cash enters and leaves through HyperEVM: the system-address
+# transfers and CoreWriter actions on the fork.
+gateway = "hyperevm"
+gateway_poll_interval_ms = 1000
+# `/exchange` acts for the account an action's signature names, as the venue
+# does: the keyless envelope (`user`) is no authority and a `vaultAddress` must
+# be the signer's. Off only for a keyless harness; nothing may rely on it.
+verify_signatures = true
+# The client-facing API (`/info`, `/exchange`, `/ws`).
+api = { addr = "0.0.0.0", port = 8090 }
+
+# The upstream: the `/info` pool and the websocket (the host's endpoint
+# groups), the REST cadence and timeout, and the markets followed. The REST
+# poller backfills meta and books under the rate budget meter (1200 weight/min:
+# metaAndAssetCtxs = 20, spotMeta = 20, l2Book/allMids = 2); the 45-market set
+# spends 132 per pass, so 5 s passes were 1584/min, over the venue's own cap
+# (measured 2026-11-21: budget_skips_total 11768, pinned at cap). 8 s keeps the
+# full pass under the cap (~990/min) with headroom for passthrough reads.
+[venue.hyperliquid.source]
+rest = "@hyperliquid_info"
+ws = "@hyperliquid_ws"
+poll_interval_ms = 8000
+timeout_secs = 10
+# The market list the sim quotes and prices accounts from: the core perps plus
+# every HIP-3 builder-dex market the deployment needs. A `dex:coin` name makes
+# the poller fetch that dex's own meta (`metaAndAssetCtxs` with a `dex`
+# parameter) and fold it into the account-plane view — a market missing from
+# the served meta is unpriceable, so a listed market must exist upstream.
+# The mirrored spot plane: PURR/USDC (pair index 0) plus the USDC-quoted pairs
+# by live 24 h notional volume (venue spotMetaAndAssetCtxs, 2026-11-26): HYPE
+# @107, UBTC @142, UETH @151, UZEC @272, USOL @156, UPUMP @188, USDT0 @166, and
+# the 2026-11-26 additions XAUT0 @182 ($1.7M/day) and USDE @150 ($0.2M/day).
+# TREAD @719 ($0.25M/day) and its builder-dex perp para:TREAD are the
+# consumer's OD-26-3 listing: a position or balance in a coin that is not in
+# these lists has no tracked context to be priced from.
+spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150", "@719"]
+markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "LIT", "LTC", "NEAR", "PUMP", "SOL", "SUI", "TAO", "UNI", "VVV", "XMR", "XRP", "ZEC", "ZRO", "para:TREAD", "xyz:AAPL", "xyz:AMD", "xyz:AMZN", "xyz:ANT", "xyz:ARM", "xyz:ASML", "xyz:BABA", "xyz:BRENTOIL", "xyz:CL", "xyz:COIN", "xyz:COPPER", "xyz:COST", "xyz:CRCL", "xyz:CXMT", "xyz:DRAM", "xyz:EUR", "xyz:EWY", "xyz:EWZ", "xyz:GME", "xyz:GOLD", "xyz:GOOGL", "xyz:HOOD", "xyz:INTC", "xyz:JPY", "xyz:KIOXIA", "xyz:KORU", "xyz:KR200", "xyz:LLY", "xyz:META", "xyz:MSFT", "xyz:MSTR", "xyz:MU", "xyz:NATGAS", "xyz:NBIS", "xyz:NFLX", "xyz:NVDA", "xyz:ORCL", "xyz:PALLADIUM", "xyz:PLATINUM", "xyz:PLTR", "xyz:RKLB", "xyz:SILVER", "xyz:SKHX", "xyz:SKHY", "xyz:SMSN", "xyz:SNDK", "xyz:SNXX", "xyz:SOXL", "xyz:SOXS", "xyz:SP500", "xyz:SPCX", "xyz:TLT", "xyz:TSLA", "xyz:TSM", "xyz:UNITREE", "xyz:URNM", "xyz:XLE", "xyz:XYZ100", "xyz:ZHIPU", "0G", "2Z", "ACE", "AIXBT", "ALGO", "ALT", "ANIME", "APEX", "AR", "ASTER", "ATOM", "AVAX", "AVNT", "AXS", "AZTEC", "BABY", "BANANA", "BERA", "BIGTIME", "BLUR", "BRETT", "BSV", "CAKE", "CASHCAT", "CC", "CELO", "CHIP", "CRV", "DASH", "DOT", "DYDX", "DYM", "EIGEN", "ETC", "FARTCOIN", "FET", "FIL", "FOGO", "GAS", "GMT", "GOAT", "GRASS", "HBAR", "HEMI", "HMSTR", "HYPER", "ICP", "IMX", "INIT", "INJ", "IO", "IOTA", "KAITO", "KAS", "kBONK", "kNEIRO", "kPEPE", "LAYER", "LDO", "LINEA", "MANTA", "ME", "MEGA", "MEME", "MET", "MINA", "MON", "MOODENG", "MOVE", "NOT", "NXPC", "ONDO", "OP", "ORDI", "PAXG", "PENDLE", "PENGU", "PEOPLE", "PNUT", "POL", "POLYX", "PONS", "POPCAT", "PROVE", "PURR", "PYTH", "RESOLV", "REZ", "SAGA", "SAND", "SKR", "SKY", "SOPH", "STABLE", "STBL", "STRK", "SUPER", "SUSHI", "SYRUP", "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS", "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM", "XPL", "XTEN", "xyz:AAOI", "xyz:BB", "xyz:BE", "xyz:BIRD", "xyz:BX", "xyz:CAMBRICON", "xyz:CBRS", "xyz:CRWD", "xyz:CRWV", "xyz:CVX", "xyz:DELL", "xyz:DKNG", "xyz:EWJ", "xyz:EWT", "xyz:GBP", "xyz:GEV", "xyz:HIMS", "xyz:HO", "xyz:HYUNDAI", "xyz:ICE", "xyz:JIO", "xyz:KSTR", "xyz:LITE", "xyz:LRCX", "xyz:NET", "xyz:NIFTY", "xyz:NOK", "xyz:OURA", "xyz:PANW", "xyz:PURRDAT", "xyz:QCOM", "xyz:QNT", "xyz:RDDT", "xyz:RIVN", "xyz:SHEIN", "xyz:SMH", "xyz:SOFTBANK", "xyz:TQQQ", "xyz:TWST", "xyz:USAR", "xyz:WDC", "xyz:XBI", "xyz:ZM", "YGG", "ZETA", "ZK", "ZORA"]
+
+[venue.hyperliquid.adapter]
+# The devnet gas stipend written to the Core<->EVM system address when it has
+# no native balance (the fork's system txs pay gas; the real chain's do not).
+system_gas_stipend_wei = "1000000000000000000"
+
+# Lighter: it follows Lighter's public REST market data for the listed
+# markets, serves Lighter's REST API on its own port, and credits
+# `ZkLighter.deposit` on its Ethereum gateway, making a secure withdrawal
+# claimable through `withdrawPendingBalance` after `batch_interval_secs`.
+[venue.lighter]
+protocol = "lighter"
+gateway = "ethereum"
+gateway_poll_interval_ms = 2000
+# Signatures are verified as Lighter verifies them: a transaction's against the
+# key its account registered (Schnorr on mainnet, ECDSA on testnet), a key
+# registration's L1 signature against the account's owner, and the private
+# reads' auth token. Off only for a keyless harness; nothing may rely on it.
+verify_signatures = true
+# Lighter's REST API. ClusterIP only: the harness forwards it to the host.
+api = { addr = "0.0.0.0", port = 8092 }
+
+# The upstream: Lighter's public REST API, polled (no websocket), and the
+# perps followed.
+[venue.lighter.source]
+rest = "@lighter_rest"
+ws = []
+poll_interval_ms = 2000
+timeout_secs = 10
+markets = ["ETH", "BTC"]
+spot_markets = []
+
+[venue.lighter.adapter]
+# The chain id transactions are signed for (Lighter mainnet: 304).
+chain_id = 304
+# Resting orders asked per book side (`orderBookOrders` `limit`, at most 250).
+book_depth = 50
+# The notional the funding premium's impact prices are taken at, in USD
+# (Lighter's funding docs do not give theirs: a deployment value).
+impact_notional_usd = 10000
+# The `ZkLighter` proxy on the gateway chain.
+zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
+# How long a secure withdrawal waits for its L1 batch before it is claimable
+# (minutes on the mirror; hours on mainnet).
+batch_interval_secs = 300
+# The LLP is mainnet's account (its index), seeded once with
+# `llp_collateral_usd` (mainnet holds $74M there): it takes positions over only
+# while it keeps its initial margin, so an empty LLP would refuse every
+# takeover.
+llp_account_index = 281474976710654
+llp_collateral_usd = 10000000
+
+# The served book is two-sided for every followed market: a side the source did
+# not send is seeded around that market's own mark through the same book the
+# engine trades against. The best level sits `best_bps` from the mark, each
+# next one `step_bps` further, `levels` a side, each `size_usd / px`.
+[venue.lighter.adapter.book_seed]
+best_bps = 5
+step_bps = 5
+levels = 10
+size_usd = 250000
+
+# The pool keeper's rows, run by this process until it is its own unit: the
+# scenario table (`config/scenario.toml`, mounted) names every chain's pools,
+# the venue market each is held to and the account that trades them; each
+# chain is reached through its `[chains]` row.
+[pools]
+scenario = "/etc/scenario/scenario.toml"
+
+# Keep the mirror's on-chain spot prints in step with the sim's own oracle.
+# A long-running sim walks its oracle; a print seeded once at deploy drifts out
+# of the consuming indexer's two ingestion bounds (a round may not diverge
+# >1500 bps from the venue oracle nor move >2000 bps from the previous served
+# answer) and the asset becomes unpricable. Measured 2026-11-21: the x-* set
+# sat 4–12 % high after a day and xSOXL 29 % — refused every round.
+# The feeds are the prints the chain names (`[engine] prints` of its unit:
+# each a `MirrorPriceFeed` aggregator and the venue market of the same name);
+# the loop reads them off the chain's engine (`GET /admin/feed`) and writes
+# through its journaled `/admin/feed` control, so an operator's scenario move
+# is followed, not fought. `max_step_bps` must stay
+# under the consumer's 2000 bps bound with margin.
+# This loop is each feed's only writer: the deadband is the deviation
+# threshold and `heartbeat_secs` the heartbeat — an unmoved print is restated
+# once its round is that old, and only while the sim's oracle for the coin is
+# live, so a stalled market plane lets the print age into the consumer's
+# staleness rule. Nothing else may re-stamp these feeds.
+[pools.print_sync]
+# The chain the feeds are on, and the venue whose oracle they follow.
+chain = "hyperevm"
+venue = "hyperliquid"
+interval_ms = 15000
+deadband_bps = 100
+max_step_bps = 1500
+heartbeat_secs = 300
+
+# Extra client-facing env values rendered by
+# `diorama-config export-env --section client`. The generated endpoint block
+# stays authoritative; these are additive and duplicate keys are refused.
+# Feed shapes are product data, not URLs:
+# VENUE_ACCOUNT_FEEDS = '[{"venue":"hyperliquid","accounts":["0x..."]}]'
+# VENUE_BOOK_FEEDS = '[{"venue":"hyperliquid","coins":["BTC","ETH"]}]'
+[client.env]

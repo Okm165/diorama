@@ -1,16 +1,18 @@
-# Global defaults for every mirror instance and service.
+# The workspace defaults: one of the three layers every unit is loaded from.
 #
-# A value lives here iff every deployment of that service carries the same
-# number (workspace conventions: cadences, ring sizes). Values that describe
-# one deployment (topology, chain sources, pins, watchlists, budgets, batch
-# and log-range chunk sizes, the Iris fast-burn allowance) live in
-# config/instances/<name>/instance.toml. Protocol facts and measured
-# conventions are code constants, not configuration.
+#   config/defaults.toml              (this file; embedded in every image)
+#   config/units/<unit>/unit.toml     (the unit's specialization, tracked)
+#   config/units/<unit>/host.toml     (this host's endpoints, keys and pins;
+#                                      gitignored; host.example.toml beside it
+#                                      is the tracked template a fresh clone uses)
 #
-# Merge semantics: deep merge, defaults <- specialization <- instance; arrays
-# replace, never concatenate; unknown keys are errors at every level. The
-# specialization (gitignored, file-mounted) is the only per-deployment source
-# of truth: no `${VAR}` reference may appear in any layer.
+# A value lives here iff every unit of a kind carries the same one (workspace
+# conventions: cadences, ports, ring sizes, the in-cluster addresses below).
+# A value units of one kind differ on lives in each unit's file, never here
+# and there: the loader refuses a key set in two layers. Arrays replace,
+# tables merge, unknown keys are errors at every level, and no `${VAR}`
+# reference may appear in any layer. Each kind's sections are kept only for a
+# unit of that kind.
 
 # The shared endpoint pool policy: every lane (JSON-RPC, REST, WS, beacon)
 # reads this table. A failed endpoint cools for an exponentially growing
@@ -25,19 +27,30 @@ jitter_ms = 250
 emergency_probe = true
 emergency_probe_ms = 1000
 
-[chains.l1]
-# Replay this many blocks behind the follow head. Blob sidecars for the
-# newest block are not in the beacon yet (measured: >15 s of retries on
-# ~every blob block), so the applier would hold T and retry on every blob
-# block. A 2-block margin costs ~24 s of lag and removes the stall.
-follow_margin_blocks = 2
+# The chains every unit may reach, one row each: the real chain id, the id the
+# mirror answers on the wire (900_000_000 + the real id, checked by the loader:
+# nothing signed on a mirror is valid on the chain it mirrors), and the
+# in-cluster addresses of the chain unit's fork (`rpc`) and its engine's admin
+# API (`admin`). A chain unit is the row of its own name; every other unit
+# names a chain by its row's name (a venue's gateway, a bridge's chains, the
+# pool keeper's pools) and reaches it here, never by a second spelling.
+[chains.ethereum]
+id = 1
+evm_chain_id = 900000001
+rpc = "http://anvil-t.diorama-mainnet.svc.cluster.local:8545"
+admin = "http://engine.diorama-mainnet.svc.cluster.local:8080"
 
-[services.engine]
-# The boot wait for the devnet chain (reth unwinding and an anvil re-forking
-# both take minutes on a bad source day; a crash-loop is worse than a slow
-# boot). The venue instance pins its own, measured budget (the fork-mode
-# anvil's wait).
-boot_timeout_secs = 900
+[chains.hyperevm]
+id = 999
+evm_chain_id = 900000999
+rpc = "http://anvil-v.diorama-venue.svc.cluster.local:8545"
+admin = "http://engine.diorama-venue.svc.cluster.local:8080"
+
+# ---- kind "chain": the fork follower -----------------------------------------
+[engine]
+# The deployment's state root: the engine pod's own PVC mount path (a
+# workspace convention, as the journal's path below is).
+state_dir = "/state"
 # The drift log's rotation threshold (one retained generation beside the live
 # file). A deployment's forensic-retention policy, not a protocol constant.
 drift_rotate_bytes = 16777216
@@ -49,7 +62,7 @@ drift_rotate_bytes = 16777216
 # paused feed is never restated - that is the outage.
 scripted_feed_heartbeat_secs = 300
 
-[services.engine.fork_source]
+[engine.fork_source]
 # The forwarder each anvil forks through (`fork-source`, its own Deployment in
 # the instance's namespace). Measured 2026-11-25: one fork request the public
 # source did not answer cost anvil its full 45 s --timeout, was not retried
@@ -66,34 +79,23 @@ point_read_timeouts_ms = [4000, 5000, 6000]
 # Anything else (a log range, a trace, a batch) may be slow and right.
 other_timeouts_ms = [9000, 9000]
 
-[services.engine.anvil]
-# The devnet chain the engine drives: the `anvil` endpoint group every mirror
-# specialization declares (the primary URL is the fork/re-pin target). A
-# deployment that names its group differently overrides this here.
+[engine.anvil]
+# The fork the engine drives: the `anvil` endpoint group every chain unit
+# declares (the primary URL is the fork/re-pin target).
 target_url = "@anvil"
 
-[services.engine.source]
+[engine.source]
 request_timeout_secs = 30
 
-[services.engine.loops]
-poll_interval_ms = 1000
-# Refuse to catch up when the follow head is further than this ahead of the
-# cursor: the plan's ops rule ("> 300 -> pause and re-sync"). A *rebased*
-# cursor (a fresh pin after a restart or a T re-fork) is exempt and may
-# replay its whole pin window, bounded by reth's 10,064-block state window -
-# otherwise a T restart could never warm up.
-max_gap_blocks = 300
-# `chunk_size` (JSON-RPC batch items) is a deployment's endpoint contract, not
-# a global default: it lives in each instance's `[services.engine.loops]`.
-# Prepend rounds: devnet txs mined in their own block before the parent's
-# diffs land. Only the mainnet profile reads this; the venue profile forces
-# prepending off in code (`crates/venue/src/profile.rs`), so a venue instance
-# never states it.
-prepend_rounds = 3
+[engine.loops]
+# The cadence, the catch-up bound and the prepend rounds are each chain's
+# (its unit's `[engine.loops]`). JSON-RPC batch items for source reads and
+# cheatcode writes: both chains' endpoint contract.
+chunk_size = 500
 # The follow-status heartbeat (one line per interval).
 status_log_interval_ms = 60000
 
-[services.engine.verifier]
+[engine.verifier]
 # Each applied block is verified against the source: the BAL carries the
 # source's authoritative post-state (reth rejects a block whose BAL mismatches
 # execution), and the applier re-checks its own application — `sweep =
@@ -103,7 +105,7 @@ status_log_interval_ms = 60000
 drift_sample_keys = 8
 sweep = "sampled"
 
-[services.engine.source_sync]
+[engine.source_sync]
 # The sync runs when the instance supplies both the engine API endpoint and
 # the JWT path below (presence is the switch; the section without them is
 # inert).
@@ -117,7 +119,7 @@ report_interval_ms = 5000
 # The Engine API request budget (one `newPayload` executes a block).
 request_timeout_secs = 180
 
-[services.engine.journal]
+[engine.journal]
 blocks = 1024
 # The journal lives on the engine's own state root: one ring per deployment.
 # `/state` is the manifests' PVC mount path (a workspace convention); a
@@ -125,7 +127,7 @@ blocks = 1024
 # together in its specialization.
 dir = "/state/journal"
 
-[services.engine.beacon]
+[engine.beacon]
 # Beacon-API base URLs, tried in order. The top-up loop is the only reader
 # (EIP-8379); the mainnet instance supplies the local CL's group, a profile
 # without a consensus client leaves this empty (no beacon sources).
@@ -133,75 +135,43 @@ urls = []
 # The beacon REST request budget.
 request_timeout_secs = 30
 
-[services.engine.http]
+[engine.http]
 addr = "0.0.0.0"
 # The engine's admin/status API. A workspace convention (the manifests' and
 # the harness's derived URLs are built from it): an instance overrides only
 # to avoid a collision on one machine.
 port = 8080
 
-# ---- the venue profile ----------------------------------------------------
-# The venue engine is the same `[services.engine]` section: its
-# driver reads the shared `loops`/`journal`/`verifier` sub-sections, so the
-# cadence, write chunk and journal ring live here once for both profiles.
-
-# ---- the venue simulator (profile "venue") -------------------------------
-# The market plane's REST cache cadence. WS pushes (allMids, activeAssetCtx)
-# are the primary freshness source; the REST poller backfills meta/books and
-# is gated by the rate budget meter (1200 weight/min: metaAndAssetCtxs = 20,
-# spotMeta = 20, l2Book/allMids = 2). 5 s gave ~600 weight/min for the
-# default four-market set (20+20+4x2+2 = 50 per pass, 12 passes/min); the
-# 45-market mirror spends 132 per pass, and 12 passes of that is 1584/min —
-# over the venue's own cap, so the meter skipped reads every pass (measured
-# 2026-11-21: budget_skips_total 11768 and pinned at cap). 8 s keeps the full
-# pass under the cap (≈990/min) with headroom for passthrough reads.
-[services.venue_sim]
-# The account plane's self-advance tick (funding, liquidations, persist).
+# ---- kind "venues": the order-book venues ------------------------------------
+# The process every venue row (`[venue.<name>]`, the unit's) runs in: its state
+# root, the shared engines' tick, memory bound and timeouts, and the control API.
+[venues]
+# The state root: the venues pod's own PVC mount path.
+state_dir = "/state"
+# Every engine's self-advance tick (funding, liquidations, persist).
 tick_interval_ms = 1000
 # The `orderStatus` terminal-history bound (a deployment memory policy).
 terminal_orders = 1024
-# The Core↔EVM bridge's scan cadence (one pass per interval).
-bridge_poll_interval_ms = 1000
-# The devnet gas stipend written to the Core↔EVM system address when it has
-# no native balance (the fork's system txs pay gas; the real chain's do not).
-system_gas_stipend_wei = "1000000000000000000"
 # The market-plane heartbeat log cadence.
 heartbeat_interval_secs = 60
-# HTTP timeouts: the simulator's RPC reads and the engine's admin call.
+# HTTP timeouts: the gateways' chain reads and the engine admin calls.
 rpc_timeout_secs = 30
 admin_timeout_secs = 45
 
-# Hyperliquid's upstream (every venue's upstream is this one shape:
-# `rest`, `ws`, `poll_interval_ms`, `timeout_secs`, `markets`,
-# `spot_markets`). The cadence and timeout default here; the instance names
-# the endpoints and the specialization the markets.
-[services.venue_sim.source]
-poll_interval_ms = 8000
-timeout_secs = 10
-
-[services.venue_sim.info]
+[venues.control]
 addr = "0.0.0.0"
-# The client-facing info API; the harness's `HL_INFO_API_URL` derives from it.
-port = 8090
-
-[services.venue_sim.control]
-addr = "0.0.0.0"
-# The venue's control API (admin drills); the harness's control URL derives
-# from it.
+# The control API (admin drills, scenario prices); the harness's control URL
+# derives from it.
 port = 8091
 
-# ---- the CCTP bridge (optional; either profile) ----------------------------
-# The bridge spans both mirrors: T (Ethereum, domain 0) and V (HyperEVM,
-# domain 19) over the real CCTP V2 contracts. Its stub is kept only when an
-# instance declares [services.cctp_bridge] (the deployment that runs it); the
-# chain endpoints, the relay key and the attester seed are deployment facts
-# and live in the instance file.
-
-[services.cctp_bridge]
-# `fast_burn_allowance` (Iris, USDC) and `scan_chunk_blocks` (the watcher's
-# endpoint contract) are deployment values: they live in the CCTP instance
-# file, not here. Circle publishes a rolling allowance, so there is no safe
-# generic number to fall back to.
+# ---- kind "bridge": attest and relay ------------------------------------------
+# The bridge spans the chains its unit names (`[[bridge.chains]]`, each a row of
+# `[chains]`) over the real CCTP V2 contracts. The relay key and the attester
+# seed are the unit's; the fast-burn allowance and the scan chunk too (Circle
+# publishes a rolling allowance: there is no generic number to fall back to).
+[bridge]
+# The state root on the bridge pod's own PVC.
+state_dir = "/state"
 # One watcher pass per second on each chain: new MessageSent logs + due
 # attestations.
 poll_interval_ms = 1000
@@ -225,19 +195,16 @@ receipt_poll_ms = 500
 max_send_attempts = 5
 # Bridge status log cadence (the store's counts).
 status_log_interval_ms = 60000
-# Who drives relays: `auto` (the relayer's tick) or `manual` (only
-# `POST /control/relay` — deterministic expiry/reattest tests).
-relayer = "auto"
 # Gas alerts, the deployment defaults: warn below 0.1 ETH, error below 0.01 ETH.
 balance_low_wei = "100000000000000000"
 balance_critical_wei = "10000000000000000"
 
-[services.cctp_bridge.iris]
+[bridge.iris]
 addr = "0.0.0.0"
 # The Iris-compatible API the consumer relay points at.
 port = 8095
 
-[services.cctp_bridge.control]
+[bridge.control]
 addr = "0.0.0.0"
 # The bridge's control API: it can spend the relay wallet, so the harness
 # forwards it on loopback only, never a NodePort.

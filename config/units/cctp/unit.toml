@@ -1,0 +1,76 @@
+# The bridge unit: attest and relay, between the chains it names. Each chain
+# is a row of `[chains]` (`config/defaults.toml`), named the way every unit
+# names it; the CCTP domain and contracts are this unit's. The relay key is
+# this host's (`host.toml` beside this file).
+[unit]
+name = "cctp"
+kind = "bridge"
+namespace = "diorama-cctp"
+
+[bridge]
+# The devnet attester's deterministic seed. The relay wallet's key is this
+# host's (`host.toml`: secret material, gitignored).
+attester_seed = "diorama-cctp-devnet-attester"
+# The bridge attests and never mints on its own, as Circle's service does: a
+# client relays its own burns (a mint is the destination caller's, or
+# anyone's). With "auto" the bridge minted plain burns with its own key, so a
+# client's relay path was never exercised (it dropped every burn, 2026-11-25)
+# and the two would race. `POST /control/relay` still drives a relay by hand.
+relayer = "manual"
+# Circle's live fast-burn allowance is a rolling figure (measured 2026-10-31:
+# 56,854,459.08 USDC). This deployment pins the measured value; there is no
+# safe generic fallback.
+fast_burn_allowance = 56854459.08
+# The watcher scans the mirror anvils. The 2,000 figure is a RESULT cap
+# (re-measured 2026-11-17), not a block-range cap: a filtered scan over a
+# 2,000-block window works because its result count stays under the cap,
+# while an unfiltered scan hits the cap long before 2,000 blocks. The client
+# still clamps any chunk to the endpoint's `max_log_range`.
+scan_chunk_blocks = 2000
+
+[[bridge.chains]]
+# The chain's row in `[chains]`: its wire id and its fork's address.
+chain = "ethereum"
+domain = 0
+usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+# The messenger/transmitter addresses are deployment facts: Circle's V2 pair is
+# a shared CREATE2 constant, so a fork whose base carries the production stack
+# serves the **real contracts** there (verified: ERC-1967 proxies, per-chain
+# implementations) and the mirror's only mutation is its attester — the
+# authority (`attesterManager()`) is impersonated, the signature verification
+# stays real (crates/cctp/attester.rs). On a base **without** the production
+# stack, the impersonation installer (crates/cctp/impersonation, `install.sh`)
+# writes a faithful surface at these same addresses. The minter key names the
+# deployment's minter; absent, the bridge skips the localMinter assertion.
+token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
+message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
+token_minter = "0xfd78EE919681417d192449715b2594ab58f5D002"
+
+[[bridge.chains]]
+chain = "hyperevm"
+domain = 19
+usdc = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
+message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
+token_minter = "0xfd78EE919681417d192449715b2594ab58f5D002"
+
+[[bridge.lanes]]
+source = "ethereum"
+destination = "hyperevm"
+# The measured Iris table for this lane: fast burns cost 1 unit at
+# threshold 1000; standard is free.
+fees = [
+  { finalityThreshold = 1000, minimumFee = 1 },
+  { finalityThreshold = 2000, minimumFee = 0 },
+]
+
+[[bridge.lanes]]
+source = "hyperevm"
+destination = "ethereum"
+# HyperEVM has no fast lane; both thresholds are free (measured).
+fees = [
+  { finalityThreshold = 1000, minimumFee = 0 },
+  { finalityThreshold = 2000, minimumFee = 0 },
+]
+
+[client.env]

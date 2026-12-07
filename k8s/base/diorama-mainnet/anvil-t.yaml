@@ -37,6 +37,18 @@ spec:
       # figure and the two anvils keep the same one.
       terminationGracePeriodSeconds: 600
       initContainers:
+        # The unit's start values, read by the chain's own loader (the engine
+        # image's `anvil-env`) into a file the containers below source.
+        - name: anvil-env
+          image: localhost/diorama-mainnet-engine:f9e3b6a
+          imagePullPolicy: IfNotPresent
+          args: ["anvil-env", "--config", "/etc/mirror/unit.toml", "--out", "/run/anvil/anvil.env"]
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            - { name: anvil-env, mountPath: /run/anvil }
         # Resolve a *fresh* fork pin on every start. That bounds the
         # post-restart re-fork to FORK_OFFSET (~128 blocks, minutes) instead
         # of the whole pin age - and a fresh pin is a *new epoch*: the base
@@ -79,8 +91,12 @@ spec:
               # project addresses returned 0x after the 07:40Z re-fork).
               # A deployment that must keep its writes pins the block in the
               # specialization TOML; the instance file is the fallback.
-              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
-                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
+              FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"
                 echo "$PIN" > /state/pin
@@ -91,8 +107,7 @@ spec:
               fi
               # The offset's single home is the instance TOML:
               # this is a read of the mounted file, not a second definition.
-              FORK_OFFSET=$(sed -n 's/^fork_offset[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | tr -d '_')
-              [ -n "$FORK_OFFSET" ] || { echo "ERROR: fork_offset missing from /etc/mirror/instance.toml"; exit 1; }
+              [ -n "${FORK_OFFSET:-}" ] || { echo "ERROR: FORK_OFFSET missing from /run/anvil/anvil.env"; exit 1; }
               echo "resolving pin: $EVM_URL head - $FORK_OFFSET"
               PIN=$((HEAD - FORK_OFFSET))
               echo "$PIN" > /state/pin
@@ -115,6 +130,7 @@ spec:
           volumeMounts:
             - { name: state, mountPath: /state }
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
       containers:
         - name: anvil
           image: ghcr.io/foundry-rs/foundry:v1.8.6@sha256:4a16a86f41d30418fbdca47ce2868121bbb0aeaa0a34bde2dd1e2911c4be2464
@@ -142,16 +158,18 @@ spec:
               # address codeless for exactly this reason.
               # The offset's single home is the instance TOML:
               # this is a read of the mounted file, not a second definition.
-              FORK_OFFSET=$(sed -n 's/^fork_offset[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | tr -d '_')
-              [ -n "$FORK_OFFSET" ] || { echo "ERROR: fork_offset missing from /etc/mirror/instance.toml"; exit 1; }
-              # The wire id (`[chains.l1] evm_chain_id`, the mirror rule's
+              [ -n "${FORK_OFFSET:-}" ] || { echo "ERROR: FORK_OFFSET missing from /run/anvil/anvil.env"; exit 1; }
+              # The wire id (the `[chains]` row's `evm_chain_id`, the mirror rule's
               # 900000001): a read of the mounted file, like fork_offset. No
               # default: an anvil that answered chain 1 would make every
               # transaction and signature on it valid on Ethereum.
-              EVM_CHAIN_ID=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | head -n1 | tr -d '_')
-              [ -n "$EVM_CHAIN_ID" ] || { echo "ERROR: evm_chain_id missing from /etc/mirror/instance.toml [chains.l1]"; exit 1; }
-              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
-                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              [ -n "${EVM_CHAIN_ID:-}" ] || { echo "ERROR: EVM_CHAIN_ID missing from /run/anvil/anvil.env"; exit 1; }
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
+              FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"
               else
@@ -292,6 +310,7 @@ spec:
           volumeMounts:
             - { name: state, mountPath: /state }
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
           # A restarted anvil re-forks before it can serve: gate
           # readiness/liveness behind a startup probe so k8s does not flap them
           # during the catch-up (measured: "Readiness probe failed: connection
@@ -362,7 +381,9 @@ spec:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }
         - name: instance
-          secret: { secretName: mainnet-instance, defaultMode: 288 }
+          secret: { secretName: ethereum-unit, defaultMode: 288 }
+        - name: anvil-env
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
