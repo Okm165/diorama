@@ -19,6 +19,7 @@
 //! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
 //! - `POST /api/v1/sendTx` (form: `tx_type`, `tx_info`, `price_protection`)
 //! - `GET  /api/v1/withdrawalDelay`
+//! - `GET  /` (the status document: `status`, `network_id`, `timestamp`)
 use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_AUTH, INVALID_PARAM, TX_NOT_FOUND};
 use crate::signature::{ApiKey, Token};
 use crate::listing::MarketDetail;
@@ -49,6 +50,7 @@ const MAX_CLIENT_INDEXES: usize = 20;
 /// The router over `venue`.
 pub fn router(venue: Arc<Venue>) -> Router {
     Router::new()
+        .route("/", get(status))
         .route("/api/v1/orderBookDetails", get(order_book_details))
         .route("/api/v1/orderBookOrders", get(order_book_orders))
         .route("/api/v1/account", get(account))
@@ -436,6 +438,20 @@ async fn send_tx(State(venue): State<Arc<Venue>>, Form(form): Form<BTreeMap<Stri
 }
 
 /// The secure withdrawal's delay: the L1 batch interval.
+/// Lighter mainnet's network id, as its status document names it.
+const NETWORK_ID: u32 = 1;
+
+/// `GET /`: the status document Lighter mainnet answers at its root
+/// (measured 2026-12-07: `{"status":200,"network_id":1,"timestamp":<unix
+/// seconds>}`), the clock a client reads Lighter's time from.
+async fn status() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": 200,
+        "network_id": NETWORK_ID,
+        "timestamp": crate::now_ms() / 1000,
+    }))
+}
+
 async fn withdrawal_delay(State(venue): State<Arc<Venue>>) -> Json<RespWithdrawalDelay> {
     Json(RespWithdrawalDelay {
         seconds: i64::try_from(venue.settings.batch_interval_ms / 1000).unwrap_or(i64::MAX),

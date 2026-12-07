@@ -571,3 +571,21 @@ async fn lighter_mainnets_schnorr_keys_sign_and_are_verified() {
     let (status, orders) = call(&venue, request).await;
     assert_eq!((status, orders["orders"][0]["status"].clone()), (StatusCode::OK, json!("filled")), "{orders}");
 }
+
+/// The root answers Lighter mainnet's status document: `status` 200, its
+/// `network_id`, and the venue's clock as unix seconds, the shape a client
+/// reads Lighter's time from (it was 404, and a client confirming against
+/// the venue's clock failed every step).
+#[tokio::test]
+async fn the_root_answers_lighters_status_document() {
+    let venue = Arc::new(venue());
+    let before = crate::now_ms() / 1000;
+    let (status, body) = get(&venue, "/").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["status"].clone(), body["network_id"].clone()), (json!(200), json!(1)));
+    let timestamp = body["timestamp"].as_u64().expect("unix seconds");
+    assert!(timestamp >= before && timestamp <= crate::now_ms() / 1000, "{body}");
+    let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["network_id", "status", "timestamp"]);
+}
+

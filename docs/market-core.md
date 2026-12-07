@@ -308,6 +308,7 @@ market's decimals.
 | `GET /api/v1/nextNonce?account_index=&api_key_index=` | `{code, nonce}` |
 | `POST /api/v1/sendTx` (form `tx_type`, `tx_info`) | `{code, tx_hash, predicted_execution_time_ms}` |
 | `GET /api/v1/withdrawalDelay` | `{seconds}`: the batch interval |
+| `GET /` | `{status, network_id, timestamp}`: Lighter mainnet's status document (network 1, the clock in unix seconds) |
 
 `Order` is `{order_index, client_order_index, order_id, client_order_id,
 market_index, owner_account_index, initial_base_amount, price, nonce,
