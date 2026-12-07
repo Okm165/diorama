@@ -87,12 +87,12 @@ mod design_assertions {
         is_normal::<crate::cow::Scope>();
         is_normal::<crate::cow::FilterStats>();
         is_normal::<crate::drift::Drift>();
-        is_normal::<crate::engine::JournalScope>();
+        is_normal::<diorama_config::bundle::JournalScope>();
         is_normal::<crate::engine::SharedStatus>();
         is_normal::<crate::spine::ResetSignal>();
-        is_normal::<crate::spine::ClockPolicy>();
-        is_normal::<crate::spine::MinePolicy>();
-        is_normal::<crate::spine::ProbeSchedule>();
+        is_normal::<diorama_config::bundle::ClockPolicy>();
+        is_normal::<diorama_config::bundle::MinePolicy>();
+        is_normal::<diorama_config::bundle::ProbeSchedule>();
         is_normal::<crate::spine::Policies>();
         is_normal::<crate::source::Capabilities>();
         is_normal::<crate::source::RawSource>();

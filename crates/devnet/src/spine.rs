@@ -10,14 +10,19 @@
 //! 5. block production ([`MinePolicy`]);
 //! 6. probe cadence ([`ProbeSchedule`]).
 //!
+//! The policies' values are a chain unit's rows (`[engine.bundle]`,
+//! `diorama_config::bundle`): the profiles fill the bundle from them.
+//!
 //! [`Mirror`] bundles them: one object per mirror, implemented in that
 //! mirror's own folder (`crates/mainnet`, `crates/venue`), holding the
 //! profile's wiring and reading its label, sources, reset detector, policies
 //! and scope. COW ([`crate::cow`]) and everything after are shared.
 use crate::cow::Scope;
+use diorama_config::bundle::{ClockPolicy, JournalScope, MinePolicy, ProbeSchedule};
 use crate::error::Result;
 use crate::source::Source;
 use diorama_anvil::Rpc;
+use diorama_config::EngineSection;
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 
@@ -36,7 +41,8 @@ pub struct ProfileDeps {
 /// everything profile-specific through. The implementations live in the
 /// mirror folders; this crate never names one.
 pub trait Mirror: Send + Sync {
-    /// The chain tag facts and drift entries carry ("t" | "v").
+    /// The chain tag facts and drift entries carry (the unit's
+    /// `[engine.bundle] label`).
     fn label(&self) -> &'static str;
     /// The truth for state reads (re-sync/hand-back): reth at a block | the
     /// fork source at the pin.
@@ -53,8 +59,8 @@ pub trait Mirror: Send + Sync {
     /// The profile's decisions, as data.
     fn policies(&self) -> Policies;
     /// What this deployment's journal holds — the rewind's semantics, data
-    /// (see [`crate::engine::JournalScope`]).
-    fn journal_scope(&self) -> crate::engine::JournalScope;
+    /// (see [`JournalScope`]).
+    fn journal_scope(&self) -> JournalScope;
     /// What the mirror keeps fresh: the watch set and declared closures the
     /// composer plans from and the COW filter keeps.
     fn scope(&self) -> &Scope;
@@ -74,8 +80,31 @@ pub struct Bundle {
     pub follow_source: Arc<dyn Source>,
     pub reset: Arc<dyn ResetDetector>,
     pub policies: Policies,
-    pub journal_scope: crate::engine::JournalScope,
+    pub journal_scope: JournalScope,
     pub scope: Scope,
+}
+
+impl Bundle {
+    /// A unit's bundle: its label and journal scope from its rows
+    /// (`[engine.bundle]`), its policies ([`Policies::of`]), and the profile's
+    /// own wiring (the truth and follow sources, the reset detector, the
+    /// scope). The label is read once at boot and lives for the process.
+    pub fn of(
+        engine: &EngineSection,
+        (source, follow_source): (Arc<dyn Source>, Arc<dyn Source>),
+        reset: Arc<dyn ResetDetector>,
+        scope: Scope,
+    ) -> Self {
+        Self {
+            label: Box::leak(engine.bundle.label.clone().into_boxed_str()),
+            source,
+            follow_source,
+            reset,
+            policies: Policies::of(engine),
+            journal_scope: engine.bundle.journal,
+            scope,
+        }
+    }
 }
 
 impl Mirror for Bundle {
@@ -99,7 +128,7 @@ impl Mirror for Bundle {
         self.policies
     }
 
-    fn journal_scope(&self) -> crate::engine::JournalScope {
+    fn journal_scope(&self) -> JournalScope {
         self.journal_scope
     }
 
@@ -203,39 +232,6 @@ impl ResetDetector for NoReset {
     }
 }
 
-/// The clock rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClockPolicy {
-    /// The applied block's context is the source's: timestamp + the plane's
-    /// live offset, clamped to last+1 so a deliberate jump can never go
-    /// non-monotonic. (The offset is runtime state — `/admin/time` — so it is
-    /// read from the plane, not declared here.)
-    AlignToSource,
-    /// The target's own clock (the venue; nothing re-aligns it).
-    Native,
-}
-
-/// Who produces blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MinePolicy {
-    /// One target block per applied source block (T: the parent stream is the
-    /// devnet's block cadence).
-    PerAppliedBlock,
-    /// Mine only when the devnet's own pool is non-empty (V: an idle chain
-    /// stays static; the harness's mines are extra empty blocks).
-    PoolDrain,
-}
-
-/// When probes run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeSchedule {
-    /// After every apply (T: reth can serve the applied block).
-    PerBlock,
-    /// After every composed window, against the composed BAL (V live: the
-    /// values the composition expected are the expected side).
-    LiveParity,
-}
-
 /// The profile's decisions, as data — the only per-profile behavior.
 #[derive(Debug, Clone, Copy)]
 pub struct Policies {
@@ -249,6 +245,27 @@ pub struct Policies {
     pub prepend_rounds: Option<u8>,
     /// Pause when the follow head runs this far ahead; `None` = no guard.
     pub gap: Option<u64>,
+}
+
+impl Policies {
+    /// A unit's policies: its clock, mining and probe rows
+    /// (`[engine.bundle]`), its prepend round budget (`[engine.loops]
+    /// prepend_rounds`: a tx arriving mid-apply would be mined against a
+    /// state its gas was never estimated on, measured ~5 % short and
+    /// reverted, so the pool is drained first, bounded so a steady stream
+    /// cannot starve the parent block; 0 = never) and its gap guard
+    /// (`max_gap_blocks`; a rebased cursor gets the 10,064-block replay bound
+    /// instead, the caller's branch).
+    pub fn of(engine: &EngineSection) -> Self {
+        let (bundle, loops) = (&engine.bundle, &engine.loops);
+        Self {
+            clock: bundle.clock,
+            mine: bundle.mine,
+            probes: bundle.probes,
+            prepend_rounds: (loops.prepend_rounds > 0).then_some(loops.prepend_rounds),
+            gap: Some(loops.max_gap_blocks),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -279,7 +296,7 @@ mod tests {
                 prepend_rounds: Some(3),
                 gap: Some(32),
             },
-            journal_scope: crate::engine::JournalScope::ParentBeforeValues,
+            journal_scope: JournalScope::ParentBeforeValues,
             scope: Scope::new(WatchSet::new(HashSet::new()), Vec::new()),
         };
         assert_eq!(bundle.label(), "t");
@@ -287,7 +304,32 @@ mod tests {
         assert_eq!(bundle.policies().gap, Some(32));
         assert_eq!(
             bundle.journal_scope(),
-            crate::engine::JournalScope::ParentBeforeValues
+            JournalScope::ParentBeforeValues
         );
+    }
+
+    /// The divergence table as the tracked units' rows: each chain's bundle
+    /// is its file's values (the label, the clock, mining, probes, prepend
+    /// and the journal), and the same keys on both.
+    #[test]
+    fn the_tracked_units_rows_are_their_bundles() {
+        let engine = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../config/units/{name}/unit.toml"));
+            let (mut unit, _) = diorama_config::Unit::inspect(&path).unwrap();
+            unit.take_chain().unwrap().engine
+        };
+        let rpc = Arc::new(Rpc::new("http://127.0.0.1:1", std::time::Duration::from_secs(1)).unwrap());
+        let source: Arc<dyn Source> = Arc::new(RawSource::target(rpc));
+        let scope = || Scope::new(WatchSet::new(HashSet::new()), Vec::new());
+        let parent = Bundle::of(&engine("ethereum"), (Arc::clone(&source), Arc::clone(&source)), Arc::new(NoReset), scope());
+        let p = parent.policies();
+        assert_eq!((parent.label(), p.clock, p.mine, p.probes), ("t", ClockPolicy::AlignToSource, MinePolicy::PerAppliedBlock, ProbeSchedule::PerBlock));
+        assert!(p.prepend_rounds.is_some());
+        assert_eq!(parent.journal_scope(), JournalScope::ParentBeforeValues);
+        let window = Bundle::of(&engine("hyperevm"), (Arc::clone(&source), source), Arc::new(NoReset), scope());
+        let p = window.policies();
+        assert_eq!((window.label(), p.clock, p.mine, p.probes), ("v", ClockPolicy::Native, MinePolicy::PoolDrain, ProbeSchedule::LiveParity));
+        assert_eq!(p.prepend_rounds, None, "a zero round budget never prepends");
+        assert_eq!(window.journal_scope(), JournalScope::OwnWrites);
     }
 }

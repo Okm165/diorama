@@ -259,7 +259,7 @@ impl Plane {
         target: &'a Rpc,
         source: &'a dyn Source,
         chunk_size: usize,
-        journal_scope: crate::engine::JournalScope,
+        journal_scope: diorama_config::bundle::JournalScope,
     ) -> AdminSurface<'a> {
         AdminSurface {
             plane: self,

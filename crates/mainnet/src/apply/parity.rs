@@ -6,7 +6,7 @@ use crate::error::Result;
 use diorama_anvil::{Key, Write};
 use diorama_devnet::metrics::Registry as _;
 use diorama_devnet::probes::ProbeRunner;
-use diorama_devnet::spine::ProbeSchedule;
+use diorama_config::bundle::ProbeSchedule;
 use std::sync::atomic::Ordering;
 
 /// The apply's parity step: the drift lens (sampled storage keys vs reth at

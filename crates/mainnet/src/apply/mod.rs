@@ -22,7 +22,7 @@ use diorama_devnet::journal::JournalEntry;
 use diorama_devnet::metrics::Registry as _;
 use diorama_devnet::plane::Plane;
 use diorama_devnet::plane::ReapplyRange;
-use diorama_devnet::spine::{ClockPolicy, MinePolicy};
+use diorama_config::bundle::{ClockPolicy, MinePolicy};
 use parity::parity_step;
 use prepend::{prepend_and_mark, scan_own_blocks};
 use std::sync::atomic::Ordering;

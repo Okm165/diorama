@@ -1,75 +1,20 @@
-//! The venue mirror's [`Bundle`] — its divergence choices, filled and
-//! documented in its own folder.
+//! The poll-window follower's wiring: the [`Bundle`] filled from the unit's
+//! rows (`Bundle::of`: the label, clock, mining, probes and journal of
+//! `[engine.bundle]`, the gap guard of `[engine.loops]`) with what this
+//! follower builds itself — two views of the public source (the pin-exact
+//! truth and the forward-reading follow: the pin guard would refuse the
+//! follow's reads), the pin canary, the declared scope.
 //!
-//! The spine ([`diorama_devnet::spine`]) declares the [`Mirror`] interface and
-//! never names a mirror; this file is where the venue profile's choices are
-//! made and documented, next to the mainnet profile's `crates/mainnet/src/profile.rs`:
-//!
-//! | decision | venue (here) | mainnet (`crates/mainnet/src/profile.rs`) |
-//! |---|---|---|
-//! | label | `"v"` | `"t"` |
-//! | source | HL public API (latest reads, never from an older head) | reth (local full node) |
-//! | BAL rung | synthesized (envelopes → closures → reads) | native (`eth_getBlockAccessList`), trace fallback |
-//! | reset | chain-instance canary | cursor hash / below base |
-//! | clock | native | align to the parent block + live offset |
-//! | mining | pool drain | one T block per applied parent block |
-//! | probes | live parity against the composed BAL | per applied block |
-//! | prepend | none — mining drains the pool every pass | 3 rounds (a steady stream must not starve the parent) |
-//!
-//! Both mirrors therefore do the same things — follow their parent chain,
-//! compose its changes as a BAL, COW it against the devnet's own writes, and
-//! measure the result — while the decisions above are the only places the
-//! implementations diverge. The composer itself is generic
-//! (`diorama_devnet::bal::compose`).
+//! The composer itself is generic (`diorama_devnet::bal::compose`): it
+//! synthesizes the window's BAL from its envelopes, the declared closures and
+//! reads.
 use crate::reset::PinCanary;
-use diorama_config::{EngineSection, LoopsSection};
+use diorama_config::EngineSection;
 use diorama_devnet::cow::Scope;
-use diorama_devnet::engine::JournalScope;
 use diorama_devnet::source::Source;
-use diorama_devnet::spine::{
-    Bundle, ClockPolicy, MinePolicy, Mirror, Policies, ProbeSchedule, ResetDetector,
-};
+use diorama_devnet::spine::{Bundle, Mirror, ResetDetector};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-
-/// The venue mirror's bundle: the HL public API as the truth (two views —
-/// the pin-exact hand-back source and the forward-reading follow source; the
-/// pin guard would refuse the follow's reads, so the roles are two objects
-/// over one handle), the pin canary, the declared scope, and the policies the
-/// driver reads.
-pub fn bundle(
-    engine: &EngineSection,
-    source: Arc<dyn Source>,
-    follow: Arc<dyn Source>,
-    reset: Arc<dyn ResetDetector>,
-    scope: Scope,
-) -> Arc<dyn Mirror> {
-    Arc::new(Bundle {
-        label: "v",
-        source,
-        follow_source: follow,
-        reset,
-        policies: policies(&engine.loops),
-        // V's journal holds the engine's *own* writes (the deal faucet's
-        // silent storage writes), keyed by the scan cursor.
-        journal_scope: JournalScope::OwnWrites,
-        scope,
-    })
-}
-
-/// The profile's decisions: the clock is V's own, mining drains the pool (an
-/// idle chain stays static), probes compare against the composed BAL, and the
-/// gap guard pauses the poll when the source head runs too far ahead (a wide
-/// window is a re-pin decision, never a silent partial poll).
-pub fn policies(loops: &LoopsSection) -> Policies {
-    Policies {
-        clock: ClockPolicy::Native,
-        mine: MinePolicy::PoolDrain,
-        probes: ProbeSchedule::LiveParity,
-        prepend_rounds: None,
-        gap: Some(loops.max_gap_blocks),
-    }
-}
 
 /// The engine's build step (the profile's wiring, kept beside the bundle so
 /// `ctx.rs` reads as assembly).
@@ -99,89 +44,10 @@ pub fn build(engine: &EngineSection, deps: Deps) -> Wiring {
     let reset: Arc<dyn ResetDetector> = Arc::new(PinCanary::new(state));
     let scope = Scope::from_config(watch, &engine.closures);
     let target: Arc<dyn Source> = diorama_devnet::source::target(target_rpc);
-    let mirror = bundle(engine, source, follow, reset, scope);
+    let mirror: Arc<dyn Mirror> = Arc::new(Bundle::of(engine, (source, follow), reset, scope));
     Wiring {
         mirror,
         pin,
         target,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The divergence table above as a test: the venue's decisions pinned, so
-    /// a doc row and the code cannot drift apart (the mainnet's mirror test
-    /// pins its own column).
-    #[test]
-    fn the_policies_pin_the_divergence_table() {
-        let loops = LoopsSection {
-            poll_interval_ms: 1000,
-            max_gap_blocks: 32,
-            chunk_size: 100,
-            prepend_rounds: 0,
-            status_log_interval_ms: 60_000,
-        };
-        let p = policies(&loops);
-        assert_eq!(p.clock, ClockPolicy::Native);
-        assert_eq!(p.mine, MinePolicy::PoolDrain);
-        assert_eq!(p.probes, ProbeSchedule::LiveParity);
-        assert_eq!(p.prepend_rounds, None);
-        assert_eq!(p.gap, Some(32));
-    }
-
-    /// The bundle's own divergences, pinned: the label, the journal scope
-    /// (V's *own* writes — the rewind's semantics), and the two-source split
-    /// (the truth source is the pin-guarded one, the follow reads raw). The
-    /// engine section is the deployed instance's (the mainnet's test pins its
-    /// column the same way).
-    #[test]
-    fn the_bundle_pins_the_venue_divergences() {
-        let path = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../config/units/hyperevm/unit.toml"
-        ));
-        let (mut inst, _) = diorama_config::Unit::inspect(path).unwrap();
-        let engine = inst.take_chain().unwrap().engine;
-        let rpc = Arc::new(
-            diorama_anvil::Rpc::new("http://127.0.0.1:1", std::time::Duration::from_secs(1))
-                .unwrap(),
-        );
-        let source: Arc<dyn Source> = crate::source::pinned(
-            rpc.clone(),
-            Arc::new(std::sync::atomic::AtomicU64::new(
-                diorama_devnet::pin::PIN_UNRESOLVED,
-            )),
-        );
-        // An absent cursor file: the follow source only needs the handle.
-        let state = diorama_devnet::Shared::new(
-            "cursor state",
-            diorama_devnet::state::StateFile::open(
-                std::env::temp_dir().join("diorama-venue-profile-test-absent/cursor.json"),
-            )
-            .unwrap(),
-        );
-        let follow: Arc<dyn Source> = crate::source::follow(rpc, state);
-        let watched = alloy_primitives::Address::repeat_byte(0xaa);
-        let scope =
-            Scope::from_config(std::collections::HashSet::from([watched]), &engine.closures);
-        let mirror = bundle(
-            &engine,
-            source,
-            follow,
-            Arc::new(diorama_devnet::spine::NoReset),
-            scope,
-        );
-        assert_eq!(mirror.label(), "v");
-        assert_eq!(
-            mirror.journal_scope(),
-            diorama_devnet::engine::JournalScope::OwnWrites
-        );
-        assert!(
-            !Arc::ptr_eq(mirror.source(), mirror.follow_source()),
-            "the truth and follow sources are distinct objects"
-        );
-        assert!(mirror.scope().watch().accounts.contains(&watched));
     }
 }

@@ -81,6 +81,18 @@ feeds = [
   { name = "BTC/USD (Aave)", source = "0xb41E773f507F7a7EA890b1afB7d2b660c30C8B0A", target = "0xb41E773f507F7a7EA890b1afB7d2b660c30C8B0A" },
 ]
 
+# The follower's choices (`[engine.bundle]`, the same keys on every chain): the
+# chain tag its facts carry; its clock is the applied parent block's (with the
+# live offset); one block per applied parent block; probes after every apply
+# (the source serves the applied block); the journal holds the parent's
+# before-values (a rewind restores them and the applier re-derives).
+[engine.bundle]
+label = "t"
+clock = "align_to_source"
+mine = "per_applied_block"
+probes = "per_block"
+journal = "parent_before_values"
+
 [engine.loops]
 poll_interval_ms = 1000
 # Chain-1 catch-up: the live gap is ~3.3k blocks; 10k stays below the

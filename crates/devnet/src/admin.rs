@@ -30,10 +30,10 @@ pub struct AdminSurface<'a> {
     /// The unshadow re-sync source (reth at the cursor / fork source at the pin).
     pub source: &'a dyn Source,
     pub chunk_size: usize,
-    /// What this deployment's journal holds (see [`crate::engine::JournalScope`]):
+    /// What this deployment's journal holds (see [`diorama_config::bundle::JournalScope`]):
     /// only `OwnWrites` journals the engine's own writes (the deal), so
     /// `/admin/rewind` can undo them.
-    pub journal_scope: crate::engine::JournalScope,
+    pub journal_scope: diorama_config::bundle::JournalScope,
 }
 
 impl AdminSurface<'_> {
@@ -110,7 +110,7 @@ impl AdminSurface<'_> {
     /// inside the range `/admin/rewind` walks (a head-anchored key could land
     /// *above* the cursor and be missed by the range).
     async fn journal_sink(&self) -> Result<Option<JournalSink<'_>>> {
-        if self.journal_scope != crate::engine::JournalScope::OwnWrites {
+        if self.journal_scope != diorama_config::bundle::JournalScope::OwnWrites {
             return Ok(None);
         }
         let cursor = self.plane.state.cursor()?.as_ref().map(|c| c.block);

@@ -104,6 +104,18 @@ feeds = []
 # live catch-up width that closed the measured 35k gap; the composer halves an
 # `eth_getLogs` chunk on a response-size refusal, so the wider window still
 # respects the endpoint's request budget.
+# The follower's choices (`[engine.bundle]`, the same keys on every chain): the
+# chain tag its facts carry; its own clock (nothing re-aligns it); mining only
+# drains the devnet's pool (an idle chain stays static); probes after every
+# composed window against the composed BAL; the journal holds the engine's own
+# writes (a rewind undoes the deal faucet's).
+[engine.bundle]
+label = "v"
+clock = "native"
+mine = "pool_drain"
+probes = "live_parity"
+journal = "own_writes"
+
 [engine.loops]
 poll_interval_ms = 2000
 max_gap_blocks = 900

@@ -21,6 +21,7 @@
 
 pub mod adapters;
 pub mod boot;
+pub mod bundle;
 mod chain_id;
 mod checks;
 mod endpoints;

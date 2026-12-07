@@ -59,6 +59,13 @@ prints = []
 poll_interval_ms = 5000
 feeds = []
 
+[engine.bundle]
+label = "t"
+clock = "align_to_source"
+mine = "per_applied_block"
+probes = "per_block"
+journal = "parent_before_values"
+
 [engine.loops]
 poll_interval_ms = 1000
 max_gap_blocks = 300

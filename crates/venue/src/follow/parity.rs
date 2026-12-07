@@ -7,7 +7,7 @@
 //! are the expected side).
 use crate::ctx::Ctx;
 use crate::error::Result;
-use diorama_devnet::spine::ProbeSchedule;
+use diorama_config::bundle::ProbeSchedule;
 
 /// The window's parity step: `(sampled, sampled_ok)` for the composed BAL —
 /// zero when the profile's schedule is not `LiveParity` (the schedule is the

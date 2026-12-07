@@ -137,21 +137,6 @@ pub trait Engine: Send + Sync + Sized + 'static {
     }
 }
 
-/// What a deployment's journal holds — the rewind's semantics, per profile
-/// (a named type, not a bool: the meaning is the trait's contract, and both
-/// mirrors read it here).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalScope {
-    /// The engine's *own* writes (the venue: the deal faucet's silent storage
-    /// writes), keyed by the devnet's coordinate — `/admin/rewind` undoes
-    /// them.
-    OwnWrites,
-    /// The applier's parent before-values (the mainnet): a rewind restores
-    /// the parent's pre-state and the applier re-derives; mixing the engine's
-    /// own writes in would change what a rewind means.
-    ParentBeforeValues,
-}
-
 /// The shared shell faults: the boundaries the spine's own helpers cross —
 /// the listener's bind, the HTTP api's IO, the chain-identity refusal. The
 /// *fields* live here once (the spine constructs them); each shell maps them

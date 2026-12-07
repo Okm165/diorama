@@ -611,7 +611,7 @@ mod tests {
                 target: &self.rpc,
                 source: &self.source,
                 chunk_size: 100,
-                journal_scope: crate::engine::JournalScope::OwnWrites,
+                journal_scope: diorama_config::bundle::JournalScope::OwnWrites,
             }
         }
 

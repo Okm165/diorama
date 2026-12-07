@@ -318,6 +318,8 @@ pub struct EngineSection {
     /// beside the live file. A declared deployment policy, not a protocol
     /// constant.
     pub drift_rotate_bytes: u64,
+    /// The follower's choices as row values (the spine's bundle).
+    pub bundle: crate::bundle::BundleSection,
     pub anvil: EngineAnvil,
     pub source: EngineSource,
     pub loops: LoopsSection,
