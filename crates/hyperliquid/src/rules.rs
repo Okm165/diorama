@@ -48,7 +48,11 @@ pub(crate) fn rules() -> Rules {
         admission: Admission::NONE,
         // The 100 highest nonces per signer, two days back, one day ahead
         // (docs, Nonces and API wallets).
-        nonces: diorama_market::signer::NonceRule::HYPERLIQUID,
+        nonces: diorama_market::signer::NonceRule::Window {
+            kept: 100,
+            past_ms: 2 * 24 * 60 * 60 * 1_000,
+            future_ms: 24 * 60 * 60 * 1_000,
+        },
     }
 }
 

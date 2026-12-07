@@ -11,6 +11,11 @@ name = "venues"
 kind = "venues"
 namespace = "diorama-venue"
 
+# The venue a price control without a venue named reaches first, and whose
+# mark a percentage move takes.
+[venues]
+primary = "hyperliquid"
+
 [venue.hyperliquid]
 protocol = "hyperliquid"
 # HyperCore's cash enters and leaves through HyperEVM: the system-address

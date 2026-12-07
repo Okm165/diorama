@@ -24,7 +24,7 @@ const REAL: &str = include_str!("fixtures/real_liquidation.json");
 /// The captured meta read through Hyperliquid's margin schedule.
 fn margining(registry: &Registry) -> Margining<'_> {
     Margining {
-        schedule: &crate::hyperliquid::MARGIN,
+        schedule: &crate::rules::MARGIN,
         meta: Some(registry),
     }
 }

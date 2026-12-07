@@ -81,6 +81,9 @@ name = "venues"
 kind = "venues"
 namespace = "v"
 
+[venues]
+primary = "alpha"
+
 [venue.alpha]
 protocol = "hyperliquid"
 gateway = "hyperevm"
@@ -205,7 +208,7 @@ fn a_unit_carries_exactly_its_kinds_sections() {
     let err = load(&foreign, None).unwrap().check().unwrap_err().to_string();
     assert!(err.contains("a chain unit must not carry [pools]"), "{err}");
 
-    let empty = "[unit]\nname = \"venues\"\nkind = \"venues\"\nnamespace = \"v\"\n";
+    let empty = "[unit]\nname = \"venues\"\nkind = \"venues\"\nnamespace = \"v\"\n[venues]\nprimary = \"alpha\"\n";
     let err = load(empty, None).unwrap().check().unwrap_err().to_string();
     assert!(err.contains("a venues unit requires [venue]"), "{err}");
 }

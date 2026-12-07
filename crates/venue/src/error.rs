@@ -1,4 +1,4 @@
-//! The venue boundary's error taxonomy (boundary-discipline).
+//! The HyperEVM follower's error taxonomy (boundary-discipline).
 //!
 //! The sub-boundaries keep their own vocabularies with their modules —
 //! `diorama_anvil::Error` (the JSON-RPC boundary), `diorama_devnet::Error` (the
@@ -41,112 +41,19 @@ pub enum Error {
         want: u64,
     },
 
-    // ---- the venue's public API boundary (market plane, passthrough) ------
+    /// The engine admin's HTTP transport (a feed hold's read of the source).
     /// Built only by the `From` below, which drops the request URL from
-    /// reqwest's own message: the venue's API upstream can be a keyed URL.
-    #[error("the venue api transport failed")]
+    /// reqwest's own message.
+    #[error("http transport failed")]
     Http(#[source] reqwest::Error),
 
-    /// The venue refused the call (non-2xx); its body carries the reason.
-    #[error("the venue api answered {status}: {body}")]
-    ApiStatus { status: u16, body: String },
-
-    /// The venue understood the request and refused it (a method-level 4xx).
-    /// Every endpoint would answer the same way, so this is the venue's
-    /// answer, never an endpoint fault to fail over.
-    #[error("the venue refused the request ({status}): {body}")]
-    ApiMethodRefusal { status: u16, body: String },
-
-    /// Every venue API endpoint refused across every round. The last fault
-    /// is kept as text so the error stays small; a throttled/gateway body is
-    /// never surfaced as a successful read.
-    #[error("all {attempts} venue api endpoint attempt(s) failed; last: {last}")]
-    ApiExhausted { attempts: u32, last: String },
-
-    /// Every venue API endpoint is cooling. A retry-later signal, distinct
-    /// from an exhaustion so the caller can honour the delay.
-    #[error("every venue api endpoint is cooling; retry in {retry_after_ms} ms")]
-    ApiCooling { retry_after_ms: u64 },
-
-    #[error("decoding a venue api response as {what}")]
-    Decode {
-        what: &'static str,
-        #[source]
-        source: serde_json::Error,
-    },
-
-    /// A read that needs a coin's live prices and the market plane has none
-    /// (and no override owns it): a named fault, never a zero price.
-    #[error("no live market context for `{coin}`")]
-    NoMarket { coin: String },
-
-    // ---- request refusals (the sim maps them to 4xx) ----------------------
-    /// A refusal of the caller's request. The reason carries its own surface
-    /// context ("invalid info request: …" from the info boundary; the venue's
-    /// own string from the order lane), so no prefix is added here — the
-    /// control plane and `/info` both serve exactly what their reason says.
+    /// A refusal of the caller's request, its reason served verbatim.
     #[error("{reason}")]
     BadRequest { reason: String },
 
-    /// A control route that needs wiring the deployment did not provide.
-    #[error("{what} is not configured for this deployment")]
-    NotConfigured { what: &'static str },
-
-    /// A money mutation would leave the decimal range: refused cleanly.
-    /// rust_decimal panics on overflow, and a panic under the state lock
-    /// poisons the whole account plane — so every arithmetic step that an
-    /// input can reach is checked (measured: `Decimal::MAX` + 1 in `deal`
-    /// bricked every account path until a restart).
-    #[error("amount overflow: {what}")]
-    Overflow { what: &'static str },
-
-    /// A division by zero: refused cleanly (rust_decimal's `/` panics on it,
-    /// the same measured hazard as the overflow above — a panic under the
-    /// state lock poisons every account path).
-    #[error("division by zero: {what}")]
-    DivideByZero { what: &'static str },
-
-    /// A market read before the first venue poll landed (or an untouched
-    /// account the venue cannot answer for): warming up, 503.
-    #[error("the market plane is warming up (no venue data yet)")]
-    Warming,
-
-    /// The arbitrageur could not move a pool: its inventory, the pool's
-    /// liquidity, a silent venue (`crate::arbitrage::Fault` names which).
-    #[error(transparent)]
-    Arbitrage(Box<crate::arbitrage::Fault>),
-
-    /// A read (or an order) for a target the sim does not have (a coin with
-    /// no book, a margin table id the meta lacks, an order on a coin the
-    /// meta does not carry): named, 404 at the API.
+    /// A read for a target the engine does not have (a feed name): 404.
     #[error("not found: {what}")]
     NotFound { what: String },
-
-    /// A fault the venue's own adapter reported through the market core
-    /// (its store, its source).
-    #[error("{reason}")]
-    MarketFault { reason: String },
-}
-
-/// The market core's faults, one to one onto this taxonomy's own variants:
-/// an arithmetic fault or a missing rule reads exactly as it did when the
-/// venue computed it itself.
-impl From<diorama_market::Error> for Error {
-    fn from(fault: diorama_market::Error) -> Self {
-        match fault {
-            diorama_market::Error::Overflow { what } => Self::Overflow { what },
-            diorama_market::Error::DivideByZero { what } => Self::DivideByZero { what },
-            diorama_market::Error::NotConfigured { what } => Self::NotConfigured { what },
-            diorama_market::Error::NotFound { what } => Self::NotFound { what },
-            diorama_market::Error::Venue { reason } => Self::MarketFault { reason },
-            diorama_market::Error::BadRequest { reason, .. } => Self::BadRequest { reason },
-            diorama_market::Error::NoMarket { coin } => Self::NoMarket { coin },
-            diorama_market::Error::Warming => Self::Warming,
-            diorama_market::Error::Poisoned { what } => {
-                Self::Devnet(diorama_devnet::Error::Poisoned { what })
-            }
-        }
-    }
 }
 
 impl From<reqwest::Error> for Error {

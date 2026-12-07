@@ -244,7 +244,11 @@ impl Unit {
         let mut ports: BTreeMap<u16, String> = BTreeMap::new();
         if let Some(venues) = &self.venues {
             ports.insert(venues.control.port, "venues.control".into());
+            if !self.venue.contains_key(&venues.primary) {
+                issues.push(format!("venues.primary `{}` is not a [venue.<name>] row", venues.primary));
+            }
         }
+        let mut protocols = std::collections::HashSet::new();
         for (name, row) in &self.venue {
             let key = format!("venue.{name}");
             if !self.chains.contains_key(&row.gateway) {
@@ -255,6 +259,11 @@ impl Unit {
             }
             if let Err(why) = row.protocol.check(row, name) {
                 issues.push(why);
+            }
+            // One row per protocol: an adapter's state files are named for
+            // its protocol in the process's state root.
+            if !protocols.insert(row.protocol) {
+                issues.push(format!("{key}: a second {:?} row (one row per protocol)", row.protocol));
             }
             check_source(&format!("{key}.source"), &row.source, issues);
             if let Some(other) = ports.insert(row.api.port, format!("{key}.api")) {

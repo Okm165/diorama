@@ -1,0 +1,14 @@
+[package]
+name = "diorama-venues-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The venues service: every venue row of the unit, each by its protocol's adapter, over the shared market core"
+
+[dependencies]
+diorama-config = { path = "../../crates/config" }
+diorama-venues = { path = "../../crates/venues" }
+
+[lints]
+workspace = true

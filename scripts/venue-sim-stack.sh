@@ -5,7 +5,7 @@
 #   scripts/venue-sim-stack.sh up <dir>   # boot; writes <dir>/stack.env
 #   scripts/venue-sim-stack.sh down <dir> # stop; removes the dir
 #
-# The stack is the real `diorama-venue-sim` bin (its poller, WS client,
+# The stack is the real `diorama-venues-service` bin (its poller, WS client,
 # freshness gates, order lane and both API surfaces) pointed at a local
 # Hyperliquid-shaped upstream (scripts/venue-upstream-mock.py) — no egress
 # off the host. `up` waits for /readyz before it returns.
@@ -28,8 +28,8 @@ bin() {
     echo "$DIORAMA_VENUE_SIM_BIN"
     return
   fi
-  (cd "$(repo_root)" && cargo build -q -p diorama-venue-sim)
-  echo "$(repo_root)/target/debug/diorama-venue-sim"
+  (cd "$(repo_root)" && cargo build -q -p diorama-venues-service)
+  echo "$(repo_root)/target/debug/diorama-venues-service"
 }
 
 write_unit() { # write_unit <path>
@@ -44,6 +44,9 @@ write_unit() { # write_unit <path>
 name = "venues"
 kind = "venues"
 namespace = "venue-order-proof"
+
+[venues]
+primary = "hyperliquid"
 
 [venue.hyperliquid]
 protocol = "hyperliquid"

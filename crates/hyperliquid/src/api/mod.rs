@@ -125,17 +125,11 @@ impl ApiState {
         self
     }
 
-    /// Another venue in this process: the price controls reach it after this
-    /// feed (`None`: Hyperliquid alone).
+    /// The process's price authority over every venue it runs (`new`'s is
+    /// this venue's alone): the price controls reach each venue it holds.
     #[must_use]
-    pub fn with_venue(self, holder: Option<Arc<dyn diorama_market::authority::PriceHolder>>) -> Self {
-        let Some(holder) = holder else {
-            return self;
-        };
-        Self {
-            prices: self.prices.with(holder),
-            ..self
-        }
+    pub fn with_prices(self, prices: diorama_market::authority::PriceAuthority) -> Self {
+        Self { prices, ..self }
     }
 
     /// Attach the market websocket lane's pool so `/metrics` can expose its

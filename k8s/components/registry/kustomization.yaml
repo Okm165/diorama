@@ -19,7 +19,7 @@ images:
     newName: localhost/diorama-mainnet-engine
   - name: localhost/diorama-venue-engine
     newName: localhost/diorama-venue-engine
-  - name: localhost/diorama-venue-sim
-    newName: localhost/diorama-venue-sim
+  - name: localhost/diorama-venues-service
+    newName: localhost/diorama-venues-service
   - name: localhost/diorama-cctp-bridge
     newName: localhost/diorama-cctp-bridge

@@ -74,7 +74,7 @@ pub(crate) fn load(
 /// path builds one).
 #[cfg(test)]
 pub(crate) fn memory() -> Sim {
-    memory_with(crate::hyperliquid::rules())
+    memory_with(crate::rules::rules())
 }
 
 /// An in-memory engine under `rules` (tests only).
@@ -113,7 +113,7 @@ use crate::feed::MarketFeed;
 /// Hyperliquid's rules: the tests' venue.
 #[cfg(test)]
 pub(crate) fn hl() -> rules::Rules {
-    crate::hyperliquid::rules()
+    crate::rules::rules()
 }
 
 /// The sim tests' feed fixture: one market per triple with a rate-free ctx
@@ -979,7 +979,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sim.json");
         let a = Address::repeat_byte(0xaa);
-        let sim = crate::sim::load(path.clone(), 1024, crate::hyperliquid::rules()).unwrap().sim;
+        let sim = crate::sim::load(path.clone(), 1024, crate::rules::rules()).unwrap().sim;
         sim.credit_spot(
             a,
             TokenRef {
@@ -990,7 +990,7 @@ mod tests {
         )
         .unwrap();
         sim.save().unwrap();
-        let reloaded = crate::sim::load(path, 1024, crate::hyperliquid::rules()).unwrap().sim;
+        let reloaded = crate::sim::load(path, 1024, crate::rules::rules()).unwrap().sim;
         let total = reloaded
             .account(a)
             .unwrap()

@@ -2,7 +2,7 @@
 #
 # One Dockerfile, one binary per image: `--build-arg BIN=<package>` selects
 # which workspace binary to build (diorama-mainnet-engine,
-# diorama-venue-engine, diorama-venue-sim and diorama-cctp-bridge). The runtime
+# diorama-venue-engine, diorama-venues-service and diorama-cctp-bridge). The runtime
 # entrypoint is a symlink to it. `diorama-ast-scope` (the AST gate) ships no image, but its manifest is still copied: cargo resolves
 # the whole workspace before building one package.
 #
@@ -25,19 +25,21 @@ COPY crates/anvil/Cargo.toml crates/anvil/
 COPY crates/cctp/Cargo.toml crates/cctp/
 COPY crates/config/Cargo.toml crates/config/
 COPY crates/devnet/Cargo.toml crates/devnet/
+COPY crates/hyperliquid/Cargo.toml crates/hyperliquid/
 COPY crates/lighter/Cargo.toml crates/lighter/
 COPY crates/mainnet/Cargo.toml crates/mainnet/
 COPY crates/market/Cargo.toml crates/market/
 COPY crates/venue/Cargo.toml crates/venue/
+COPY crates/venues/Cargo.toml crates/venues/
 COPY bins/diorama-ast-scope/Cargo.toml bins/diorama-ast-scope/
 COPY bins/diorama-cctp-bridge/Cargo.toml bins/diorama-cctp-bridge/
 COPY bins/diorama-mainnet-engine/Cargo.toml bins/diorama-mainnet-engine/
 COPY bins/diorama-venue-engine/Cargo.toml bins/diorama-venue-engine/
-COPY bins/diorama-venue-sim/Cargo.toml bins/diorama-venue-sim/
-RUN for d in crates/anvil crates/cctp crates/config crates/devnet crates/lighter crates/mainnet crates/market crates/venue; do \
+COPY bins/diorama-venues-service/Cargo.toml bins/diorama-venues-service/
+RUN for d in crates/anvil crates/cctp crates/config crates/devnet crates/hyperliquid crates/lighter crates/mainnet crates/market crates/venue crates/venues; do \
       mkdir -p "$d/src" && : > "$d/src/lib.rs"; \
     done \
-    && for d in bins/diorama-ast-scope bins/diorama-cctp-bridge bins/diorama-mainnet-engine bins/diorama-venue-engine bins/diorama-venue-sim; do \
+    && for d in bins/diorama-ast-scope bins/diorama-cctp-bridge bins/diorama-mainnet-engine bins/diorama-venue-engine bins/diorama-venues-service; do \
       mkdir -p "$d/src" && echo 'fn main() {}' > "$d/src/main.rs"; \
     done \
     && cargo build --release --locked -p ${BIN} \

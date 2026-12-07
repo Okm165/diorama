@@ -160,6 +160,10 @@ pub struct LaneFee {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VenuesSection {
+    /// The venue a price control without a venue named reaches first, and
+    /// whose mark a percentage move takes (a `[venue.<name>]` row): the price
+    /// authority's order is this row, then the others.
+    pub primary: String,
     /// The state root: each venue's engine, plane and boundary files.
     pub state_dir: PathBuf,
     /// Every engine's self-advance tick (funding, liquidations, persist).

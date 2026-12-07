@@ -68,22 +68,12 @@ pub(crate) async fn status_doc(ctx: &Ctx) -> Result<StatusResponse> {
     })
 }
 
-// The HTTP mapping of the error taxonomy (the engine and the simulator
-// share it): request refusals are 4xx, a warming/poisoned state is 503, the
-// venue's own refusals are 502, everything else is a server-side fault.
+// The HTTP mapping of the error taxonomy: request refusals are 4xx, the
+// upstream boundaries a bad gateway, everything else a server-side fault.
 diorama_devnet::http_status_map!(Error, "request failed" {
     Error::BadRequest { .. } => StatusCode::BAD_REQUEST,
-    Error::NotFound { .. } | Error::NoMarket { .. } => StatusCode::NOT_FOUND,
-    Error::NotConfigured { .. } => StatusCode::CONFLICT,
-    // A pool move the arbitrageur could not make: the request was understood
-    // and the chain's (or the inventory's) state refuses it.
-    Error::Arbitrage(_) => StatusCode::CONFLICT,
-    // The upstream boundaries (anvil, the venue API): a transport fault is a
-    // bad gateway, not this service's fault.
-    Error::Rpc(_) | Error::ApiStatus { .. } | Error::ApiExhausted { .. } | Error::Http(_) => StatusCode::BAD_GATEWAY,
-    // A method-level venue refusal is the caller's request, not the upstream's.
-    Error::ApiMethodRefusal { status, .. } => StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST),
-    Error::Warming => StatusCode::SERVICE_UNAVAILABLE,
+    Error::NotFound { .. } => StatusCode::NOT_FOUND,
+    Error::Rpc(_) | Error::Http(_) => StatusCode::BAD_GATEWAY,
 });
 
 /// The engine's control surface: the shared route table, this profile's own
@@ -147,15 +137,10 @@ mod tests {
     use axum::response::IntoResponse;
 
     /// The shared taxonomy, pinned per service (the same test name lives in
-    /// the mainnet engine and the CCTP bridge): a request refusal is 400, a
-    /// transport fault at a boundary (anvil, the venue API) is 502, an
-    /// unavailable/warming state is 503, a named absence/conflict keeps its
-    /// 4xx. The sim serves the same mapping (this crate's `Error`).
+    /// the Ethereum engine, the CCTP bridge and the Hyperliquid adapter): a
+    /// request refusal is 400, a transport fault at a boundary is 502, an
+    /// unavailable state is 503, a named absence keeps its 404.
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the status-mapping table: one row per error variant, all in one place"
-    )]
     fn the_http_status_mapping_follows_the_shared_convention() {
         let status = |e: Error| e.into_response().status();
         let anvil = || diorama_anvil::Error::Status {
@@ -164,53 +149,13 @@ mod tests {
             status: 503,
             body: String::new(),
         };
-        assert_eq!(
-            status(Error::Devnet(diorama_devnet::Error::NoCursor)),
-            StatusCode::BAD_REQUEST
-        );
+        assert_eq!(status(Error::Devnet(diorama_devnet::Error::NoCursor)), StatusCode::BAD_REQUEST);
         assert_eq!(status(Error::bad_request("no")), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            status(Error::NotFound {
-                what: "coin".into()
-            }),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            status(Error::NoMarket { coin: "BTC".into() }),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            status(Error::NotConfigured { what: "sim" }),
-            StatusCode::CONFLICT
-        );
+        assert_eq!(status(Error::NotFound { what: "feed".into() }), StatusCode::NOT_FOUND);
         assert_eq!(status(Error::Rpc(anvil())), StatusCode::BAD_GATEWAY);
         assert_eq!(
-            status(Error::ApiStatus {
-                status: 429,
-                body: "slow down".into()
-            }),
-            StatusCode::BAD_GATEWAY
-        );
-        assert_eq!(status(Error::Warming), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            status(Error::Devnet(diorama_devnet::Error::Poisoned {
-                what: "shadow registry"
-            })),
+            status(Error::Devnet(diorama_devnet::Error::Poisoned { what: "shadow registry" })),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(
-            status(Error::Decode {
-                what: "meta",
-                source: serde_json::from_str::<i32>("nope").unwrap_err()
-            }),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        // A pool move the arbitrageur could not make is the state's refusal,
-        // with the fault's own words as the body.
-        let silent = crate::arbitrage::Fault::NoReference {
-            asset: "WHYPE".into(),
-            market: "HYPE".into(),
-        };
-        assert_eq!(status(silent.into()), StatusCode::CONFLICT);
     }
 }

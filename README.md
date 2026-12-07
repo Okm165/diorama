@@ -407,7 +407,7 @@ applies there. It is the *source* host's cleanup if it keeps running:
    scale the bridge to 0, delete the claim (760Ki of cursors; the volume stays
    `Retain`), re-apply — or leave it bound and accept one Invalid object on the
    next `make apply INSTANCE=diorama-cctp`.
-3. **NodePorts.** `venue-sim-nodeport` (31090) is the one intentional NodePort:
+3. **NodePorts.** `hyperliquid-nodeport` (31090) is the one intentional NodePort:
    the trading surface has to be reachable without a port-forward. The rest of
    the venue services are ClusterIP by design (the harness uses loopback
    forwards). The old generic `-nodeport` twins (`anvil-t-nodeport`,

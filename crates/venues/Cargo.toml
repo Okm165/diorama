@@ -1,0 +1,22 @@
+[package]
+name = "diorama-venues"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The venues process: every [venue.<name>] row started by its protocol's adapter over one price authority"
+
+[dependencies]
+diorama-config = { path = "../config" }
+diorama-market = { path = "../market" }
+diorama-hyperliquid = { path = "../hyperliquid" }
+diorama-lighter = { path = "../lighter" }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+rust_decimal = { workspace = true }
+
+[lints]
+workspace = true

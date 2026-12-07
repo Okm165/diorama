@@ -167,13 +167,6 @@ impl<'de> Deserialize<'de> for NonceBook {
 }
 
 impl NonceRule {
-    /// Hyperliquid's: the 100 highest, two days back, one day ahead.
-    pub const HYPERLIQUID: NonceRule = NonceRule::Window {
-        kept: 100,
-        past_ms: 2 * 24 * 60 * 60 * 1_000,
-        future_ms: 24 * 60 * 60 * 1_000,
-    };
-
     /// Whether `nonce` may be spent next from `book` at `now_ms`.
     pub fn check(self, book: &NonceBook, nonce: u64, now_ms: u64) -> Result<(), NonceRefusal> {
         match self {
@@ -228,12 +221,16 @@ mod tests {
 
     const NOW: u64 = 10 * 24 * 60 * 60 * 1_000;
 
-    /// Hyperliquid's window: a spent nonce is used; one at or below the
-    /// smallest of the 100 kept is too low; one two days back or a day ahead
-    /// is outside; the window keeps the 100 highest.
+    /// A window of the 100 highest, two days back and one day ahead: a spent
+    /// nonce is used; one at or below the smallest of the 100 kept is too
+    /// low; one two days back or a day ahead is outside.
     #[test]
     fn the_window_keeps_the_highest_and_bounds_the_time() {
-        let rule = NonceRule::HYPERLIQUID;
+        let rule = NonceRule::Window {
+            kept: 100,
+            past_ms: 2 * 24 * 60 * 60 * 1_000,
+            future_ms: 24 * 60 * 60 * 1_000,
+        };
         let mut book = NonceBook::default();
         for nonce in NOW - 200..NOW - 50 {
             assert_eq!(rule.check(&book, nonce, NOW), Ok(()));

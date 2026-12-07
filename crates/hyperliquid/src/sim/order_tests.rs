@@ -2134,23 +2134,23 @@ fn a_builder_dex_fee_follows_the_deployers_scale_and_growth_mode() {
     let registry = crate::instruments::registry(&meta);
     let m = Some(&registry);
     assert_eq!(
-        dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:X"),
+        dex_fee_multiplier(&crate::rules::rules().fees.deployer, m, "a:X"),
         dec("2")
     );
     assert_eq!(
-        dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:G"),
+        dex_fee_multiplier(&crate::rules::rules().fees.deployer, m, "a:G"),
         dec("0.2")
     );
     assert_eq!(
-        dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "a:LOW"),
+        dex_fee_multiplier(&crate::rules::rules().fees.deployer, m, "a:LOW"),
         dec("1.5")
     );
     assert_eq!(
-        dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, m, "BASE"),
+        dex_fee_multiplier(&crate::rules::rules().fees.deployer, m, "BASE"),
         dec("1")
     );
     assert_eq!(
-        dex_fee_multiplier(&crate::hyperliquid::rules().fees.deployer, None, "a:X"),
+        dex_fee_multiplier(&crate::rules::rules().fees.deployer, None, "a:X"),
         dec("1")
     );
 }

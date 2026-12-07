@@ -4,18 +4,18 @@
 # paid — delete the row), or if any violation is not listed here.
 # file	name	metric	measured	limit	owner
 crates/cctp/src/metrics.rs	CctpMetrics.render_counters	lines	61	60	cctp
-crates/venue/src/api/control.rs	order	lines	61	60	venue
-crates/venue/src/api/exchange.rs	user_action	lines	88	60	venue
-crates/venue/src/api/info.rs	info	lines	80	60	venue
-crates/venue/src/api/mod.rs	ApiState.readiness	lines	85	60	venue
-crates/venue/src/api/ws.rs	admit	lines	125	60	venue
-crates/venue/src/api/ws.rs	push_frame	lines	67	60	venue
-crates/venue/src/api/ws.rs	pushes	lines	105	60	venue
-crates/venue/src/api/ws.rs	request_reply	lines	61	60	venue
-crates/venue/src/api/ws.rs	session	lines	64	60	venue
-crates/venue/src/bridge/mod.rs	Bridge.send_asset	lines	85	60	venue
-crates/venue/src/feed/ws.rs	WsClient.session	lines	87	60	venue
-crates/venue/src/feed/ws.rs	WsClient.sync_frames	lines	61	60	venue
+crates/hyperliquid/src/api/control.rs	order	lines	61	60	venue
+crates/hyperliquid/src/api/exchange.rs	user_action	lines	88	60	venue
+crates/hyperliquid/src/api/info.rs	info	lines	80	60	venue
+crates/hyperliquid/src/api/mod.rs	ApiState.readiness	lines	85	60	venue
+crates/hyperliquid/src/api/ws.rs	admit	lines	125	60	venue
+crates/hyperliquid/src/api/ws.rs	push_frame	lines	67	60	venue
+crates/hyperliquid/src/api/ws.rs	pushes	lines	105	60	venue
+crates/hyperliquid/src/api/ws.rs	request_reply	lines	61	60	venue
+crates/hyperliquid/src/api/ws.rs	session	lines	64	60	venue
+crates/hyperliquid/src/bridge/mod.rs	Bridge.send_asset	lines	85	60	venue
+crates/hyperliquid/src/feed/ws.rs	WsClient.session	lines	87	60	venue
+crates/hyperliquid/src/feed/ws.rs	WsClient.sync_frames	lines	61	60	venue
 crates/market/src/engine/account.rs	apply_fill	lines	64	60	market
 crates/market/src/engine/account.rs	assemble	lines	90	60	market
 crates/market/src/engine/account.rs	pool_after_maintenance	lines	95	60	market
@@ -25,6 +25,6 @@ crates/market/src/engine/order.rs	Sim.cancel_with	depth	6	5	market
 crates/market/src/engine/order.rs	Sim.place_spot	lines	222	60	market
 crates/market/src/engine/order.rs	Sim.place_with_builder	lines	89	60	market
 crates/market/src/engine/order.rs	Sim.settle_spot_makers	lines	93	60	market
-crates/venue/src/sim/seed.rs	AccountSeed.apply_to	lines	67	60	venue
+crates/hyperliquid/src/sim/seed.rs	AccountSeed.apply_to	lines	67	60	venue
 crates/market/src/engine/tick.rs	Sim.passive_fills	lines	71	60	market
-crates/venue/src/wire.rs	InfoRequest	variants	42	25	venue
+crates/hyperliquid/src/wire.rs	InfoRequest	variants	42	25	venue

@@ -42,7 +42,8 @@ pub trait PriceHolder: Send + Sync {
     fn instrument_owned(&self, instrument: &str) -> bool;
 }
 
-/// Every venue's holder, the primary first.
+/// Every venue's holder, the primary first. A clone holds the same venues.
+#[derive(Clone)]
 pub struct PriceAuthority {
     holders: Vec<Arc<dyn PriceHolder>>,
 }

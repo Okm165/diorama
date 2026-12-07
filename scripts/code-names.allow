@@ -3,14 +3,15 @@
 
 [adapter]
 # The adapters: the one place each protocol's wire is spoken.
+crates/hyperliquid/ | Hyperliquid's wire, rules, listing, live source and its boundary on its chain
 crates/lighter/ | Lighter's wire, rules, listing, signatures and its gateway on its chain
 crates/config/src/adapters.rs | the closed protocol selector and each protocol's parameter shape
+crates/venues/src/adapters.rs | the closed protocol selector's one dispatch to its adapters
 
 [pending]
 # Paths the restructure has not reached yet, each with the step that clears it.
 # This section only shrinks; a line that names nothing any more fails the check.
-crates/venue/ | step 2: Hyperliquid's adapter to crates/hyperliquid, the process to crates/venues; step 4: the HyperEVM follower to crates/chain
-crates/market/src/signer.rs | step 2: Hyperliquid's nonce rule moves to its adapter
+crates/venue/ | step 4: the HyperEVM follower to crates/chain
 crates/mainnet/ | step 4: one chain follower (crates/chain), its choices as rows
 bins/diorama-mainnet-engine/ | step 4: one chain binary
 bins/diorama-ast-scope/ | step 4: the two followers' symmetry readings go with the second follower

@@ -789,7 +789,7 @@ fn a_gap_through_the_backstop_threshold_goes_to_the_vault() {
     assert_eq!(tag.mark_px, gap);
     let vault = rig
         .sim
-        .user_fills(crate::hyperliquid::BACKSTOP)
+        .user_fills(crate::rules::BACKSTOP)
         .unwrap()
         .pop()
         .unwrap();

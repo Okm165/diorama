@@ -274,7 +274,7 @@ fn a_builder_dex_liquidation_does_not_touch_the_default_dex() {
     assert_eq!(account.perp_balance(""), dec("1000"), "its ledger too");
 
     let vault = sim
-        .account(crate::hyperliquid::BACKSTOP)
+        .account(crate::rules::BACKSTOP)
         .unwrap()
         .expect("the vault is touched");
     assert_eq!(vault.positions["flx:TSLA"].szi, Decimal::ONE);

@@ -4,7 +4,7 @@
 The venue simulator's market plane reads the venue's public API (REST /info
 + the WS subscription protocol). Off-host egress is not a proof's business,
 so the stack boots this mock on 127.0.0.1 and points the real
-`diorama-venue-sim` bin at it: the simulator exercises its *own* poller, WS
+`diorama-venues-service` bin at it: the simulator exercises its *own* poller, WS
 client, freshness gates and order lane against a live market plane — only
 the market data itself is scripted.
 

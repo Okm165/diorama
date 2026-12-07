@@ -166,7 +166,7 @@ HTTP_METHODS = "GET, POST, OPTIONS"
 # preflight is answered with when the page names none.
 DEFAULT_ALLOWED_HEADERS = "content-type"
 # How long a browser may reuse one preflight answer (seconds). The same day the
-# venue's info port grants (`crates/venue/src/api/cors.rs`), so one page sees
+# venue's info port grants (`crates/hyperliquid/src/api/cors.rs`), so one page sees
 # one policy across the mirror; a browser applies its own lower ceiling.
 PREFLIGHT_MAX_AGE_S = 86_400
 # `Access-Control-Request-Headers` is a comma-separated list of header names

@@ -6,7 +6,7 @@ use crate::sim::account;
 use diorama_market::rules::{Action, BookClose, Partial};
 use crate::feed::MarketFeed;
 use alloy_primitives::Address;
-use crate::hyperliquid::BACKSTOP;
+use crate::rules::BACKSTOP;
 
 /// Hyperliquid's book close partial rule (the first rung's).
 fn hl_partial() -> Partial {

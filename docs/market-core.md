@@ -1,8 +1,8 @@
 # One market core, a thin adapter per venue
 
 The mirror simulates two perp venues from one engine: Hyperliquid's
-HyperCore (`crates/venue`) and Lighter (`crates/lighter`), in one process
-(the venue simulator). What differs between them is data and a thin adapter.
+HyperCore (`crates/hyperliquid`) and Lighter (`crates/lighter`), peers in one
+process (`crates/venues`, each started by its row's `protocol`). What differs between them is data and a thin adapter.
 This note names the concepts the code is made of, gives each one owner,
 draws the seam between the venue-agnostic core (`crates/market`) and a
 venue's adapter, records the moves that got there, and says exactly what of
@@ -14,7 +14,8 @@ silent.
 | Crate | Holds | Does IO |
 |---|---|---|
 | `crates/market` (`diorama-market`) | the engine and every concept below | no: time is handed in, persistence is the adapter's `Saver`; a test holds its manifest to pure dependencies |
-| `crates/venue` (`diorama-venue`) | Hyperliquid: its rules (`hyperliquid.rs`), its listing (`instruments.rs`), its live source (`feed/`), its API (`api/`, `wire.rs`, `render.rs`), its chain boundary (`bridge/`), its verbs over the engine (`sim/`); and the simulator's process (`service.rs`) | yes |
+| `crates/hyperliquid` (`diorama-hyperliquid`) | Hyperliquid: its rules (`rules.rs`), its listing (`instruments.rs`), its live source (`feed/`), its API (`api/`, `wire.rs`, `render.rs`), its chain boundary (`bridge/`), its verbs over the engine (`sim/`); its start (`service.rs`: `open`, then `serve` over the process's price authority) | yes |
+| `crates/venues` (`diorama-venues`) | the process: every `[venue.<name>]` row started by its protocol's adapter (`adapters.rs`, the one dispatch), one price authority over them, `[venues] primary` first | no (its adapters do) |
 | `crates/lighter` (`diorama-lighter`) | Lighter: its rules, listing, market, live source, API and Ethereum gateway | yes |
 
 ## The concepts, one owner each
@@ -99,7 +100,7 @@ rung whose action closes something ends the walk. The actions:
   first and unrealized pnl breaking ties), closed against the underwater
   account at the previous mark or at the underwater position's zero price.
 
-| | Hyperliquid (`crates/venue/src/hyperliquid.rs`) | Lighter (`crates/lighter/src/rules.rs`) |
+| | Hyperliquid (`crates/hyperliquid/src/rules.rs`) | Lighter (`crates/lighter/src/rules.rs`) |
 |---|---|---|
 | margin | `Tiered { maintenance: 1/2 }` | `Fractions` (per market, from `orderBookDetails`) |
 | transfer | `InitialOrNotional { 0.1 }` | `Initial` |
@@ -371,7 +372,7 @@ nonces, transactions, orders, withdrawals, the credited deposit logs),
 `lighter-sim.json` (the engine, with the gateway's cursor saved in the
 same write) and `lighter-feed.json` (the owned prices and the journal),
 the last two in the shape every venue shares
-(`diorama_devnet::venue_store`). The venue-sim Service exposes it as `lighter` (8092, ClusterIP); the
+(`diorama_devnet::venue_store`). The `lighter` Service exposes it (8092, ClusterIP); the
 harness forwards it to the host on 31092.
 
 ## What resisted

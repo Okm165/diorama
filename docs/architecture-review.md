@@ -162,8 +162,8 @@ consumer (`3bd2cde`).
 ```
 
 A venue is: one `Rules` value, one listing reader, one live source, one wire
-adapter and one chain boundary. The process (`venue/service.rs`) hosts every
-venue over one price authority, so one price control moves an asset on every
+adapter and one chain boundary. The process (`crates/venues`, since the
+restructure) hosts every venue over one price authority, so one price control moves an asset on every
 venue that lists it.
 
 ## 6. The moves, in order

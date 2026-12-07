@@ -646,7 +646,7 @@ fn the_unified_perp_summary_carries_a_cross_margin_too() {
 #[test]
 fn maintenance_requires_the_live_meta() {
     let err = Margining {
-        schedule: &crate::hyperliquid::MARGIN,
+        schedule: &crate::rules::MARGIN,
         meta: None,
     }
     .tiers("BTC")
@@ -654,7 +654,7 @@ fn maintenance_requires_the_live_meta() {
     assert!(matches!(err, Error::Warming), "{err}");
     let meta = meta_with("ETH", 10);
     let err = Margining {
-        schedule: &crate::hyperliquid::MARGIN,
+        schedule: &crate::rules::MARGIN,
         meta: Some(&crate::instruments::registry(&meta)),
     }
     .tiers("BTC")
@@ -662,7 +662,7 @@ fn maintenance_requires_the_live_meta() {
     assert!(matches!(err, Error::NotFound { .. }), "{err}");
     let zero = meta_with("BTC", 0);
     let err = Margining {
-        schedule: &crate::hyperliquid::MARGIN,
+        schedule: &crate::rules::MARGIN,
         meta: Some(&crate::instruments::registry(&zero)),
     }
     .tiers("BTC")
@@ -671,7 +671,7 @@ fn maintenance_requires_the_live_meta() {
     let meta = meta_with("BTC", 10);
     assert_eq!(
         Margining {
-            schedule: &crate::hyperliquid::MARGIN,
+            schedule: &crate::rules::MARGIN,
             meta: Some(&crate::instruments::registry(&meta))
         }
         .tiers("BTC")

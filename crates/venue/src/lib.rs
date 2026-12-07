@@ -1,14 +1,14 @@
-//! `diorama-venue` — the Venue Mirror's engine: the fork driver over
-//! anvil V.
+//! `diorama-venue` — the HyperEVM chain unit's engine: the fork follower over
+//! anvil V (until the two followers are one crate, `crates/chain`).
 //!
 //! V is a fork-mode anvil of HyperEVM (chain id 999): it starts as the source's
-//! state at the pin, and the driver **follows** the HL public API from there —
+//! state at the pin, and the driver **follows** the public source from there —
 //! the generic composer synthesizes a BAL from the window's envelopes (txs,
 //! receipts, system txs), the declared closures turn it into concrete keys, and
-//! the changed keys land on V under the same COW filter the mainnet mirror
-//! uses (devnet-owned keys are never clobbered). What the mainnet profile
+//! the changed keys land on V under the same COW filter the Ethereum follower
+//! uses (devnet-owned keys are never clobbered). What the Ethereum follower
 //! supplies as a parent stream (one block per applied parent block, aligned
-//! clocks), the venue supplies as poll windows; the spine's seams make the two
+//! clocks), this one supplies as poll windows; the spine's seams make the two
 //! the same pipeline.
 //!
 //! The substrate's half is delivered by the shared crates:
@@ -21,54 +21,31 @@
 //! - the driver (this crate): boot asserts, reset detection, the epoch rule,
 //!   probes-at-pin, the steady-state scan, and the source follow.
 //!
-//! The simulator (market/account planes), the consumer-facing API and the
-//! bridges are the venue's own half and land on top of this driver; the
-//! mainnet project is never compiled here (the closure matrix enforces it).
-//! Clocks: `block` = the **V height** (HyperEVM blocks; the venue profile has
-//! no second chain); `pin` = V's fork base (a block number, not a clock — the
-//! epoch key); `head` = the devnet chain's own head (V's height; the bridge
-//! anchors and scans it); `source_head` = the follow source's head (the live
-//! HyperEVM height the follow compares against — never V's cursor); the
-//! simulator's clock is its served `time` (ms, self-advancing), never a block
-//! label; `age_ms` = the served book's staleness age (wall ms since the last
-//! live context update — the freshness gate's figure, not a clock).
-mod api;
-mod arbitrage;
-mod bridge;
+//! The venues on top of this chain are another unit (`diorama-venues`), and
+//! reach it only through its `[chains]` row. Clocks: `block` = the **V
+//! height**; `pin` = V's fork base (a block number, not a clock — the epoch
+//! key); `head` = the devnet chain's own head; `source_head` = the follow
+//! source's head (the live HyperEVM height the follow compares against —
+//! never V's cursor).
 mod ctx;
 mod driver;
 mod error;
-mod feed;
 mod feeds;
 mod follow;
 mod http;
-mod hyperliquid;
-mod instruments;
 mod metrics;
-mod print_sync;
 mod profile;
-mod render;
 mod reset;
 mod selftest;
 mod service;
-mod sim;
 mod source;
-mod wire;
 
 pub use error::{Error, Result};
 /// The `/status` document's typed shape (the shared fields flattened beside
 /// this profile's own).
 pub use http::StatusResponse;
-pub use service::{main_entry, sim_entry};
+pub use service::main_entry;
 
-/// Wall-clock milliseconds (the wire's `time` fields and the sim clock's
-/// base) — the shared definition lives in `diorama-config`'s boot module; this
-/// crate-root binding keeps `crate::now_ms()` the one spelling at the call
-/// sites. Not re-exported: the entry points are this crate's public surface.
-use diorama_config::boot::now_ms;
-
-#[cfg(test)]
-mod cross_venue_tests;
 
 #[cfg(test)]
 mod design_assertions {
@@ -84,32 +61,6 @@ mod design_assertions {
         is_normal::<crate::selftest::Targets>();
         is_normal::<crate::ctx::Ctx>();
         is_normal::<crate::metrics::VenueMetrics>();
-        is_normal::<crate::feed::MarketFeed>();
-        is_normal::<crate::feed::Overrides>();
-        is_normal::<crate::feed::PriceOverride>();
-        is_normal::<crate::feed::budget::Budget>();
-        is_normal::<crate::feed::metrics::FeedMetrics>();
-        is_normal::<crate::feed::rest::RestClient>();
-        is_normal::<crate::feed::ws::WsClient>();
-        is_normal::<crate::sim::Sim>();
-        is_normal::<crate::sim::SimState>();
-        is_normal::<crate::sim::metrics::SimMetrics>();
-        is_normal::<crate::sim::DealClass>();
-        is_normal::<crate::sim::AdvanceOutcome>();
-        is_normal::<crate::sim::account::Account>();
-        is_normal::<crate::sim::seed::AccountSeed>();
-        is_normal::<crate::sim::account::Position>();
-        is_normal::<crate::sim::account::Liquidation>();
-        is_normal::<crate::api::ApiState>();
-        is_normal::<crate::arbitrage::Arbitrageur>();
-        is_normal::<crate::arbitrage::Fault>();
-        is_normal::<crate::bridge::Bridge>();
-        is_normal::<crate::bridge::metrics::BridgeMetrics>();
-        is_normal::<crate::wire::InfoRequest>();
-        is_normal::<crate::wire::ClearinghouseState>();
-        is_normal::<crate::wire::MetaAndAssetCtxs>();
-        is_normal::<crate::wire::L2Book>();
-        is_normal::<crate::wire::SpotMeta>();
         is_normal::<crate::http::StatusResponse>();
     }
 }
