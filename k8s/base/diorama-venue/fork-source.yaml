@@ -12,8 +12,10 @@
 # and answers 503 - which anvil does retry - when none answered.
 #
 # It is the engine binary's `fork-source` subcommand: no state, no volume,
-# two replicas behind the Service and a rolling update, so an image roll or a
-# crashed replica never leaves anvil-v without a fork source.
+# one replica behind the Service (the mirror runs minimal, 2026-12-07) and a
+# rolling update that starts the new one before the old one stops, so an image
+# roll never leaves anvil-v without a fork source. A crash leaves it without one
+# for the seconds of the restart: anvil's read fails, the caller retries.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -23,7 +25,7 @@ metadata:
     app.kubernetes.io/name: fork-source
     app.kubernetes.io/part-of: diorama-venue
 spec:
-  replicas: 2
+  replicas: 1
   strategy:
     type: RollingUpdate
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
