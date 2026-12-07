@@ -27,7 +27,7 @@ const MAX_FIELDS: usize = 20;
 const MAX_VARIANTS: usize = 25;
 /// The `registry!` sets' budget: the macro's generated structs are flat
 /// declaration lists (no branches to audit), but a set is still a scope —
-/// this bound is well past any measured profile (venue 26, mainnet 22).
+/// this bound is well past any measured profile (window 26, parent 22).
 const MAX_GENERATED: usize = 40;
 /// How many offenders each report section lists.
 const REPORT_TOP: usize = 12;
@@ -1155,7 +1155,7 @@ fn similar_records(prod: &[&Item]) {
 }
 
 /// The file pairing (the STRUCTURE doc's trees table): each row is a
-/// (mainnet suffix, venue suffix) pair. The one-sided folders
+/// (parent suffix, window suffix) pair. The one-sided folders
 /// (`source_sync/` vs `bridge/`+`api/`+`sim/`+`wire.rs`) are documented
 /// there, not paired here.
 const PAIRS: &[(&str, &str)] = &[
@@ -1179,7 +1179,7 @@ const PAIRS: &[(&str, &str)] = &[
 
 /// The structure map: for every paired file, the items both sides share and
 /// the items only one side carries — the symmetrization's worklist. The
-/// role pairs (the mainnet's prepend vs the venue's audit) read as one-sided
+/// role pairs (the parent's prepend vs the window's audit) read as one-sided
 /// here by construction: their names differ on purpose.
 /// The pairing key: a trait method pairs by `Trait.method` — the shared
 /// shape across two types — everything else by its own name.
@@ -1209,8 +1209,8 @@ fn structure_map(items: &[Item]) {
                 .filter(|i| !i.is_test() && i.file == path)
                 .collect()
         };
-        let m = side("crates/mainnet/src/", mn);
-        let v = side("crates/venue/src/", vn);
+        let m = side("crates/chain/src/parent/", mn);
+        let v = side("crates/chain/src/window/", vn);
         let m_names: HashSet<String> = m.iter().map(|i| pair_key(i)).collect();
         let v_names: HashSet<String> = v.iter().map(|i| pair_key(i)).collect();
         let mut paired: Vec<&str> = m_names.intersection(&v_names).map(String::as_str).collect();
@@ -1235,10 +1235,10 @@ fn structure_map(items: &[Item]) {
             paired.len()
         );
         if !m_only.is_empty() {
-            println!("      mainnet-only: {}", m_only.join(", "));
+            println!("      parent-only: {}", m_only.join(", "));
         }
         if !v_only.is_empty() {
-            println!("      venue-only:   {}", v_only.join(", "));
+            println!("      window-only:  {}", v_only.join(", "));
         }
         pair_tests(items, mn, vn);
     }
@@ -1254,13 +1254,13 @@ fn pair_tests(items: &[Item], mn: &str, vn: &str) {
             .filter(|i| i.is_test() && i.file == path)
             .collect()
     };
-    let mainnet_tests = side("crates/mainnet/src/", mn);
-    let venue_tests = side("crates/venue/src/", vn);
-    if mainnet_tests.is_empty() && venue_tests.is_empty() {
+    let parent_tests = side("crates/chain/src/parent/", mn);
+    let window_tests = side("crates/chain/src/window/", vn);
+    if parent_tests.is_empty() && window_tests.is_empty() {
         return;
     }
-    let m_names: HashSet<&str> = mainnet_tests.iter().map(|i| i.name.as_str()).collect();
-    let v_names: HashSet<&str> = venue_tests.iter().map(|i| i.name.as_str()).collect();
+    let m_names: HashSet<&str> = parent_tests.iter().map(|i| i.name.as_str()).collect();
+    let v_names: HashSet<&str> = window_tests.iter().map(|i| i.name.as_str()).collect();
     let mut shared: Vec<&str> = m_names.intersection(&v_names).copied().collect();
     let mut m_only: Vec<&str> = m_names.difference(&v_names).copied().collect();
     let mut v_only: Vec<&str> = v_names.difference(&m_names).copied().collect();
@@ -1268,7 +1268,7 @@ fn pair_tests(items: &[Item], mn: &str, vn: &str) {
     m_only.sort_unstable();
     v_only.sort_unstable();
     println!(
-        "      tests: {} shared, {} mainnet-only, {} venue-only",
+        "      tests: {} shared, {} parent-only, {} window-only",
         shared.len(),
         m_only.len(),
         v_only.len()
@@ -1277,10 +1277,10 @@ fn pair_tests(items: &[Item], mn: &str, vn: &str) {
         println!("        shared:       {}", shared.join(", "));
     }
     if !m_only.is_empty() {
-        println!("        mainnet-only: {}", m_only.join(", "));
+        println!("        parent-only: {}", m_only.join(", "));
     }
     if !v_only.is_empty() {
-        println!("        venue-only:   {}", v_only.join(", "));
+        println!("        window-only:  {}", v_only.join(", "));
     }
 }
 
@@ -1293,8 +1293,8 @@ fn unpaired_files(items: &[Item]) {
         .iter()
         .flat_map(|(m, v)| {
             [
-                format!("crates/mainnet/src/{m}"),
-                format!("crates/venue/src/{v}"),
+                format!("crates/chain/src/parent/{m}"),
+                format!("crates/chain/src/window/{v}"),
             ]
         })
         .collect();
@@ -1302,7 +1302,7 @@ fn unpaired_files(items: &[Item]) {
         .iter()
         .map(|i| i.file.as_str())
         .filter(|f| {
-            (f.starts_with("crates/mainnet/src/") || f.starts_with("crates/venue/src/"))
+            (f.starts_with("crates/chain/src/parent/") || f.starts_with("crates/chain/src/window/"))
                 && !paired.contains(*f)
         })
         .collect();
@@ -1362,11 +1362,11 @@ fn twin_shapes(prod: &[&Item]) {
             .filter(|i| i.kind == "fn" && i.file.starts_with(prefix))
             .collect()
     };
-    let mainnet = side("crates/mainnet/");
-    let venue = side("crates/venue/");
+    let parent = side("crates/chain/src/parent/");
+    let window = side("crates/chain/src/window/");
     let mut rows: Vec<(f64, &Item, &Item)> = Vec::new();
-    for m in &mainnet {
-        for v in &venue {
+    for m in &parent {
+        for v in &window {
             if m.name == v.name {
                 rows.push((gram_overlap(&m.ops, &v.ops), m, v));
             }
@@ -1420,8 +1420,8 @@ fn trait_impls(prod: &[&Item]) {
                 .any(|p| key.starts_with(p))
         })
         .filter(|(_, v)| {
-            v.iter().any(|i| i.file.starts_with("crates/mainnet/"))
-                && v.iter().any(|i| i.file.starts_with("crates/venue/"))
+            v.iter().any(|i| i.file.starts_with("crates/chain/src/parent/"))
+                && v.iter().any(|i| i.file.starts_with("crates/chain/src/window/"))
         })
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1436,8 +1436,8 @@ fn trait_impls(prod: &[&Item]) {
             .map(|i| {
                 let f = i
                     .file
-                    .replace("crates/mainnet/src/", "m/")
-                    .replace("crates/venue/src/", "v/");
+                    .replace("crates/chain/src/parent/", "m/")
+                    .replace("crates/chain/src/window/", "v/");
                 format!("{f}:{}", i.name)
             })
             .collect();

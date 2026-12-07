@@ -15,10 +15,8 @@ apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 
 images:
-  - name: localhost/diorama-mainnet-engine
-    newName: localhost/diorama-mainnet-engine
-  - name: localhost/diorama-venue-engine
-    newName: localhost/diorama-venue-engine
+  - name: localhost/diorama-chain-engine
+    newName: localhost/diorama-chain-engine
   - name: localhost/diorama-venue-service
     newName: localhost/diorama-venue-service
   - name: localhost/diorama-pool-keeper

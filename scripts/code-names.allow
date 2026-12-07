@@ -11,10 +11,6 @@ crates/venues/src/adapters.rs | the closed protocol selector's one dispatch to i
 [pending]
 # Paths the restructure has not reached yet, each with the step that clears it.
 # This section only shrinks; a line that names nothing any more fails the check.
-crates/venue/ | step 4: the HyperEVM follower to crates/chain
-crates/mainnet/ | step 4: one chain follower (crates/chain), its choices as rows
-bins/diorama-mainnet-engine/ | step 4: one chain binary
-bins/diorama-ast-scope/ | step 4: the two followers' symmetry readings go with the second follower
 crates/cctp/src/chains.rs | step 4: the CCTP domains and contracts as rows only
 crates/config/src/chain_id.rs | step 4: the real chain ids as the [chains] rows' only home
 crates/config/src/lib.rs | step 4: the chain-id constants' re-export goes with them

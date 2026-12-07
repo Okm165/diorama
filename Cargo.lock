@@ -1575,6 +1575,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "diorama-chain"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips",
+ "alloy-json-rpc",
+ "alloy-network-primitives",
+ "alloy-primitives",
+ "alloy-rpc-types-beacon",
+ "alloy-rpc-types-engine",
+ "alloy-rpc-types-eth",
+ "alloy-sol-types",
+ "axum",
+ "clap",
+ "diorama-anvil",
+ "diorama-config",
+ "diorama-devnet",
+ "futures-util",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "diorama-chain-engine"
+version = "0.1.0"
+dependencies = [
+ "diorama-chain",
+ "diorama-config",
+]
+
+[[package]]
 name = "diorama-config"
 version = "0.1.0"
 dependencies = [
@@ -1669,41 +1704,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diorama-mainnet"
-version = "0.1.0"
-dependencies = [
- "alloy-eips",
- "alloy-json-rpc",
- "alloy-network-primitives",
- "alloy-primitives",
- "alloy-rpc-types-beacon",
- "alloy-rpc-types-engine",
- "alloy-rpc-types-eth",
- "alloy-sol-types",
- "axum",
- "clap",
- "diorama-anvil",
- "diorama-config",
- "diorama-devnet",
- "futures-util",
- "jsonwebtoken",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "diorama-mainnet-engine"
-version = "0.1.0"
-dependencies = [
- "diorama-config",
- "diorama-mainnet",
-]
-
-[[package]]
 name = "diorama-market"
 version = "0.1.0"
 dependencies = [
@@ -1743,44 +1743,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "diorama-venue"
-version = "0.1.0"
-dependencies = [
- "alloy-consensus",
- "alloy-primitives",
- "alloy-rpc-types-eth",
- "alloy-rpc-types-trace",
- "alloy-sol-types",
- "axum",
- "base64 0.22.1",
- "clap",
- "diorama-anvil",
- "diorama-config",
- "diorama-devnet",
- "diorama-lighter",
- "diorama-market",
- "flate2",
- "futures-util",
- "k256",
- "reqwest",
- "rust_decimal",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
-]
-
-[[package]]
-name = "diorama-venue-engine"
-version = "0.1.0"
-dependencies = [
- "diorama-config",
- "diorama-venue",
 ]
 
 [[package]]

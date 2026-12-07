@@ -1,0 +1,33 @@
+[package]
+name = "diorama-chain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A chain unit's fork follower: the fork kept fresh from its source by the driver its unit names (a full node's parent blocks, or a public source's poll windows)"
+
+[dependencies]
+diorama-config = { path = "../config" }
+diorama-anvil = { path = "../anvil" }
+diorama-devnet = { path = "../devnet" }
+alloy-eips = { workspace = true }
+alloy-json-rpc = { workspace = true }
+alloy-network-primitives = { workspace = true }
+alloy-primitives = { workspace = true, features = ["k256"] }
+alloy-rpc-types-beacon = { workspace = true }
+alloy-rpc-types-engine = { workspace = true }
+alloy-rpc-types-eth = { workspace = true }
+alloy-sol-types = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+jsonwebtoken = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

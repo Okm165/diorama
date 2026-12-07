@@ -82,12 +82,14 @@ feeds = [
 ]
 
 # The follower's choices (`[engine.bundle]`, the same keys on every chain): the
-# chain tag its facts carry; its clock is the applied parent block's (with the
-# live offset); one block per applied parent block; probes after every apply
-# (the source serves the applied block); the journal holds the parent's
-# before-values (a rewind restores them and the applier re-derives).
+# chain tag its facts carry; its driver (a full node's parent blocks); its
+# clock is the applied parent block's (with the live offset); one block per
+# applied parent block; probes after every apply (the source serves the applied
+# block); the journal holds the parent's before-values (a rewind restores them
+# and the applier re-derives).
 [engine.bundle]
 label = "t"
+driver = "parent"
 clock = "align_to_source"
 mine = "per_applied_block"
 probes = "per_block"

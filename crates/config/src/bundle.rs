@@ -14,10 +14,30 @@ use serde::{Deserialize, Serialize};
 pub struct BundleSection {
     /// The chain tag facts and drift entries carry (`t`, `v`).
     pub label: String,
+    /// How the fork follows its source: the follower the engine runs.
+    pub driver: FollowDriver,
     pub clock: ClockPolicy,
     pub mine: MinePolicy,
     pub probes: ProbeSchedule,
     pub journal: JournalScope,
+}
+
+/// How the fork follows its source. The driver builds what only it can (its
+/// sources, its reset detector, its loops); the policies are the unit's other
+/// rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowDriver {
+    /// A full node's parent blocks, one at a time: its native block access
+    /// lists (the trace rung for a block that carries none) applied at the
+    /// parent's height, the cursor a parent block (its reset detector the
+    /// cursor's hash), the node topped up from its consensus client.
+    Parent,
+    /// A public source's poll windows: each window's changes composed as a
+    /// BAL from its envelopes, the declared closures and reads, the fork's
+    /// own blocks mined only to drain its pool (its reset detector the chain
+    /// instance's canary).
+    Window,
 }
 
 /// The clock rule.

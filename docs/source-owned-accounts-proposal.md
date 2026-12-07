@@ -109,7 +109,7 @@ venue). What is missing is a declaration and a trigger.
 ### 2. The trigger
 
 In the applier, after the scan of the mirror's own blocks
-(`scan_own_blocks`, `crates/mainnet/src/apply/prepend.rs`) and before the next
+(`scan_own_blocks`, `crates/chain/src/parent/apply/prepend.rs`) and before the next
 source block is applied: for each source-owned account that the scan just
 marked keys of, hand back exactly those keys. The scan already knows them,
 per account and per slot.
