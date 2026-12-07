@@ -11,6 +11,15 @@ What restarts: in all three namespaces, every pod whose template changed (both c
 fork-source; cctp-bridge). The pins do not change: `anvil-env` writes the units' pins (`FORK_PIN` 26534106 on
 chain 1, 52722956 on chain 999, checked against the live pods), and each anvil restores its state file.
 
+**Restart an anvil only through its Deployment** (`kubectl -n <ns> rollout restart deploy/anvil-t`):
+its strategy is Recreate, so the old pod finishes its state dump and exits before the new one starts. Never
+delete the pod: the ReplicaSet starts the replacement at once on the same volume, and its boot check reads
+the dump while the old pod is still writing it (2026-12-07: a complete dump was judged torn and set aside
+as `.corrupt-…`, recovered by hand).
+
+**Memory:** every pod names its limit and each namespace has a `memory-ceiling` quota (`k8s/base/*/limits.yaml`:
+12Gi, 8Gi, 1Gi); the rendered totals leave room for one Recreate's new pod and a claim-copy helper.
+
 ## 0. Before
 
 ```sh
@@ -37,6 +46,8 @@ EOF
 kubectl -n $V exec deploy/venue-sim -- curl -s localhost:8090/info -H 'content-type: application/json' \
   -d '{"type":"clearinghouseState","user":"<address>"}' > $B/hl-balance.json
 kubectl -n $V exec deploy/venue-sim -- curl -s 'localhost:8092/api/v1/account?by=index&value=281474976710654' > $B/lighter-balance.json
+# a dump set aside as `.corrupt-…` stays until its anvil is verified at its head; then it goes
+kubectl -n $T exec deploy/anvil-t -c anvil -- ls -la /state
 ```
 
 ## 1. Images
@@ -59,7 +70,7 @@ kubectl -n $V delete pod state-copy
 ## 3. Hand the volume to Hyperliquid, give Lighter its files
 
 ```sh
-# From here until step 4's DALOC change, DALOC's indexer and keeper cannot reach either venue.
+# From here until the consumer's URLs change (after step 4), its readers cannot reach either venue.
 kubectl -n $V delete deploy/venue-sim svc/venue-sim svc/venue-sim-nodeport   # frees NodePort 31090
 kubectl -n $V delete pvc venue-sim-state                                      # the PV is Retain: it stays
 kubectl patch pv $PV --type json -p '[{"op":"replace","path":"/spec/claimRef","value":{"namespace":"diorama-venue","name":"hyperliquid-state"}}]'
@@ -82,9 +93,9 @@ for d in anvil-v engine fork-source hyperliquid pool-keeper; do kubectl -n $V ro
 kubectl -n $C rollout status deploy/cctp-bridge
 ```
 
-Then DALOC's `.mirror/k8s/indexer.toml` and `keeper.toml` take the new names (Hyperliquid
+Then the consumer's in-cluster configuration takes the new names (Hyperliquid
 `http://hyperliquid.diorama-venue.svc.cluster.local:8090/info`, Lighter
-`http://lighter.diorama-mainnet.svc.cluster.local:8090`) and DALOC's processes roll.
+`http://lighter.diorama-mainnet.svc.cluster.local:8090`) and its processes roll: its owner does that.
 
 ## 5. Verify
 
@@ -118,5 +129,5 @@ cd <595b613 worktree> && make apply INSTANCE=diorama-mainnet && make apply INSTA
 kubectl -n $V exec -i deploy/venue-sim -- tar xf - -C /state < $B/lighter-after.tar && kubectl -n $V rollout restart deploy/venue-sim
 ```
 
-DALOC's two files go back to `venue-sim.diorama-venue…:8090` / `:8092`. The `lighter-state` claim and its
+The consumer's URLs go back to `venue-sim.diorama-venue…:8090` / `:8092`. The `lighter-state` claim and its
 volume stay (Retain) until deleted by hand.
