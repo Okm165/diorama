@@ -50,7 +50,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let authority = authority(&venues.process.primary, holders)?;
     let mut serving = Vec::new();
     for started in waiting {
-        serving.extend(started.serve(&cfg, &authority, &venues)?);
+        serving.extend(started.serve(&authority, &venues)?);
     }
     tracing::info!(venues = %venues.rows.keys().cloned().collect::<Vec<_>>().join(" "), "venues running");
     boot::shutdown_signal().await;

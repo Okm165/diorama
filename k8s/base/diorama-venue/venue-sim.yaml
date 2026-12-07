@@ -49,10 +49,6 @@ spec:
             - { name: lighter, containerPort: 8092 }
           volumeMounts:
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
-            # The scenario table (config/scenario.toml): every chain's pools
-            # this pod's arbitrageur keeps, and the account and stock it
-            # trades them with (`[pools] scenario`).
-            - { name: scenario, mountPath: /etc/scenario, readOnly: true }
             - { name: state, mountPath: /state }
           # /readyz is the market-plane freshness gate (meta present + every
           # configured market fresher than the staleness window); it answers
@@ -105,8 +101,6 @@ spec:
       volumes:
         - name: instance
           secret: { secretName: venues-unit, defaultMode: 288 }
-        - name: scenario
-          configMap: { name: venue-scenario }
         - name: state
           persistentVolumeClaim: { claimName: venue-sim-state }
 # The Services (ClusterIP + the two stable NodePorts) live in

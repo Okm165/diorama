@@ -117,39 +117,6 @@ step_bps = 5
 levels = 10
 size_usd = 250000
 
-# The pool keeper's rows, run by this process until it is its own unit: the
-# scenario table (`config/scenario.toml`, mounted) names every chain's pools,
-# the venue market each is held to and the account that trades them; each
-# chain is reached through its `[chains]` row.
-[pools]
-scenario = "/etc/scenario/scenario.toml"
-
-# Keep the mirror's on-chain spot prints in step with the sim's own oracle.
-# A long-running sim walks its oracle; a print seeded once at deploy drifts out
-# of the consuming indexer's two ingestion bounds (a round may not diverge
-# >1500 bps from the venue oracle nor move >2000 bps from the previous served
-# answer) and the asset becomes unpricable. Measured 2026-11-21: the x-* set
-# sat 4–12 % high after a day and xSOXL 29 % — refused every round.
-# The feeds are the prints the chain names (`[engine] prints` of its unit:
-# each a `MirrorPriceFeed` aggregator and the venue market of the same name);
-# the loop reads them off the chain's engine (`GET /admin/feed`) and writes
-# through its journaled `/admin/feed` control, so an operator's scenario move
-# is followed, not fought. `max_step_bps` must stay
-# under the consumer's 2000 bps bound with margin.
-# This loop is each feed's only writer: the deadband is the deviation
-# threshold and `heartbeat_secs` the heartbeat — an unmoved print is restated
-# once its round is that old, and only while the sim's oracle for the coin is
-# live, so a stalled market plane lets the print age into the consumer's
-# staleness rule. Nothing else may re-stamp these feeds.
-[pools.print_sync]
-# The chain the feeds are on, and the venue whose oracle they follow.
-chain = "hyperevm"
-venue = "hyperliquid"
-interval_ms = 15000
-deadband_bps = 100
-max_step_bps = 1500
-heartbeat_secs = 300
-
 # Extra client-facing env values rendered by
 # `diorama-config export-env --section client`. The generated endpoint block
 # stays authoritative; these are additive and duplicate keys are refused.

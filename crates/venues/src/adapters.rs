@@ -58,12 +58,11 @@ impl Started {
     }
 
     /// Serve what is not serving yet, over the process's authority. The
-    /// control API and the pool keeper's rows ride the venue whose routes
-    /// carry them.
-    pub(crate) fn serve(self, cfg: &Unit, authority: &PriceAuthority, venues: &Venues) -> Result<Option<Serving>> {
+    /// control API rides the venue whose routes carry it.
+    pub(crate) fn serve(self, authority: &PriceAuthority, venues: &Venues) -> Result<Option<Serving>> {
         match self {
             Started::Hyperliquid(opened) => opened
-                .serve(cfg, authority.clone(), venues.pools.as_ref(), &venues.process.control)
+                .serve(authority.clone(), &venues.process.control)
                 .map(|running| Some(Serving(running)))
                 .map_err(|e| fault("hyperliquid", e)),
             Started::Lighter(_) => Ok(None),

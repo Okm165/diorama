@@ -42,6 +42,7 @@ impl Unit {
         let mut vars = match self.unit.kind {
             Kind::Chain => self.client_env_chain()?,
             Kind::Venues => self.client_env_venues()?,
+            Kind::Pools => self.client_env_pools()?,
             Kind::Bridge => self.client_env_bridge()?,
         };
         for (key, value) in &self.client.env {
@@ -86,6 +87,15 @@ impl Unit {
             cluster_url(&format!("http://venues:{}", venues.control.port), namespace)
         ));
         Ok(vars)
+    }
+
+    /// The pool keeper's block: its control API (the pool routes).
+    fn client_env_pools(&self) -> Result<Vec<String>, ConfigError> {
+        let pools = required(self.pools.as_ref(), "export-env client requires [pools]")?;
+        Ok(vec![format!(
+            "POOLS_CONTROL_URL={}",
+            cluster_url(&format!("http://pool-keeper:{}", pools.control.port), &self.unit.namespace)
+        )])
     }
 
     /// The bridge's block: the Iris base the consumer relay points at (the

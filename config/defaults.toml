@@ -164,6 +164,19 @@ addr = "0.0.0.0"
 # derives from it.
 port = 8091
 
+# ---- kind "pools": pools and prints kept at the venues' reference prices -----
+[pools]
+# HTTP timeouts: a chain's reads and swaps; an engine admin call and the
+# references read.
+rpc_timeout_secs = 30
+admin_timeout_secs = 45
+
+[pools.control]
+addr = "0.0.0.0"
+# The keeper's control API (status, step, pass, hold, release): the scenario
+# verb calls it; ClusterIP only.
+port = 8097
+
 # ---- kind "bridge": attest and relay ------------------------------------------
 # The bridge spans the chains its unit names (`[[bridge.chains]]`, each a row of
 # `[chains]`) over the real CCTP V2 contracts. The relay key and the attester

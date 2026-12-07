@@ -1,5 +1,4 @@
-//! `print_sync` — keep the mirror's on-chain spot prints in step with the sim's
-//! own oracle.
+//! `print_sync` — keep a chain's prints in step with the venues' oracle.
 //!
 //! Why this exists
 //! ---------------
@@ -12,8 +11,9 @@
 //! unpricable (measured 2026-11-21: the x-* set sat 4–12 % high after a day,
 //! xSOXL 29 % — refused every round, held at the deploy print).
 //!
-//! The loop reads the sim's oracle in-process (the same value `/info` serves),
-//! reads the feed's current answer and decimals off V, and steps the print
+//! The loop reads the venues' oracle for each print's market (`GET
+//! /control/references`), reads the feed's current answer and decimals off the
+//! chain, and steps the print
 //! toward the oracle through the engine's journaled `/admin/feed` control —
 //! clamped per pass and with a deadband, so both of the consumer's bounds hold
 //! by construction. A scenario control that moves a feed is followed, not
@@ -39,7 +39,7 @@ use diorama_config::PrintSyncSection;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::feed::MarketFeed;
+use crate::prices::Prices;
 
 /// The answer to write this pass, or `None` when the print is inside the
 /// deadband (or either side is not a positive price — a foreign feed layout,
@@ -81,8 +81,8 @@ fn scale(price: Decimal, decimals: u32) -> Option<i128> {
 pub(crate) fn spawn(
     sync: &PrintSyncSection,
     chain: &diorama_config::ChainRow,
-    process: &diorama_config::VenuesSection,
-    feed: &Arc<MarketFeed>,
+    rpc_timeout: Duration,
+    prices: &Arc<Prices>,
     http: reqwest::Client,
 ) {
     let url = format!("{}/admin/feed", chain.admin.trim_end_matches('/'));
@@ -94,17 +94,19 @@ pub(crate) fn spawn(
         heartbeat_secs: sync.heartbeat_secs,
         interval_secs: sync.interval_ms.div_ceil(1_000),
     };
-    let timeout = Duration::from_secs(process.rpc_timeout_secs);
-    let feed = Arc::clone(feed);
+    let prices = Arc::clone(prices);
     tokio::spawn(async move {
-        let Ok(rpc) = Rpc::new(&rpc_url, timeout) else {
+        let Ok(rpc) = Rpc::new(&rpc_url, rpc_timeout) else {
             tracing::warn!("print_sync: the chain client build failed — the print follow is disabled");
             return;
         };
         let mut decimals: HashMap<Address, u32> = HashMap::new();
         loop {
-            for (coin, address) in prints(&http, &url).await {
-                follow_one(&rpc, &feed, &http, &url, &mut decimals, &coin, address, policy).await;
+            let prints = prints(&http, &url).await;
+            let markets: Vec<String> = prints.iter().map(|(coin, _)| coin.clone()).collect();
+            prices.refresh(&markets).await;
+            for (coin, address) in prints {
+                follow_one(&rpc, &prices, &http, &url, &mut decimals, &coin, address, policy).await;
             }
             tokio::time::sleep(interval).await;
         }
@@ -158,8 +160,8 @@ struct Policy {
 }
 
 /// Whether an unmoved print is due its heartbeat: the round plus the loop's
-/// next tick would reach `heartbeat_secs`, **and** the sim's oracle for the coin
-/// was updated within the market plane's staleness window. A publisher that has
+/// next tick would reach `heartbeat_secs`, **and** the venue heard the coin's
+/// oracle within its staleness window (`oracle_live`). A publisher that has
 /// stopped hearing its source must not vouch for the price.
 ///
 /// The tick lead is what keeps the round inside the declared heartbeat: the
@@ -170,15 +172,14 @@ struct Policy {
 pub(crate) fn heartbeat_due(
     heartbeat_secs: Option<u64>,
     updated_at_s: u64,
-    oracle_at_ms: Option<u64>,
+    oracle_live: bool,
     now_ms: u64,
     interval_secs: u64,
 ) -> bool {
-    let (Some(heartbeat), Some(oracle_at)) = (heartbeat_secs, oracle_at_ms) else {
+    let Some(heartbeat) = heartbeat_secs else {
         return false;
     };
     let round_age_s = (now_ms / 1000).saturating_sub(updated_at_s);
-    let oracle_live = now_ms.saturating_sub(oracle_at) <= MarketFeed::MAX_STALE_MS;
     oracle_live && round_age_s.saturating_add(interval_secs) >= heartbeat
 }
 
@@ -190,7 +191,7 @@ pub(crate) fn heartbeat_due(
 #[allow(clippy::too_many_arguments)] // one pass's inputs, named; a struct would hide the call contract
 async fn follow_one(
     rpc: &Rpc,
-    feed: &MarketFeed,
+    prices: &Prices,
     http: &reqwest::Client,
     url: &str,
     decimals: &mut HashMap<Address, u32>,
@@ -199,7 +200,7 @@ async fn follow_one(
     policy: Policy,
 ) {
     // The asset's oracle: a perp-only hold (`make basis`) is not followed.
-    let Some(oracle) = feed.asset_oracle(coin) else { return };
+    let Some((oracle, oracle_live)) = prices.oracle(coin) else { return };
     let Some((current, scale_by)) = installed_print(rpc, decimals, address).await else {
         return;
     };
@@ -212,7 +213,7 @@ async fn follow_one(
         let Ok(Some(updated_at)) = diorama_devnet::feeds::read_feed_updated_at(rpc, address).await else {
             return;
         };
-        if !heartbeat_due(policy.heartbeat_secs, updated_at, feed.last_ctx_at(coin), crate::now_ms(), policy.interval_secs) {
+        if !heartbeat_due(policy.heartbeat_secs, updated_at, oracle_live, crate::now_ms(), policy.interval_secs) {
             return;
         }
         (current, true)
@@ -286,23 +287,21 @@ mod tests {
     use super::{heartbeat_due, next_print};
 
     /// The heartbeat restates a quiet print once its round is old enough, and
-    /// only while the sim still hears its own source: a stalled market plane
+    /// only while the venue still hears its own source: a stalled market plane
     /// must let the print age.
     #[test]
     fn the_heartbeat_needs_an_old_round_and_a_live_oracle() {
         let now = 10_000_000u64; // ms
         let secs = now / 1000;
-        let live = Some(now - 5_000);
         // Not configured: never.
-        assert!(!heartbeat_due(None, 0, live, now, 15));
+        assert!(!heartbeat_due(None, 0, true, now, 15));
         // The round is younger than the heartbeat: not yet.
-        assert!(!heartbeat_due(Some(300), secs - 284, live, now, 15));
+        assert!(!heartbeat_due(Some(300), secs - 284, true, now, 15));
         // Old enough, oracle live: due.
-        assert!(heartbeat_due(Some(300), secs - 285, live, now, 15));
-        // Old enough, but the oracle has not been heard inside the staleness
-        // window (or never): the print must age.
-        assert!(!heartbeat_due(Some(300), secs - 900, Some(now - 31_000), now, 15));
-        assert!(!heartbeat_due(Some(300), secs - 900, None, now, 15));
+        assert!(heartbeat_due(Some(300), secs - 285, true, now, 15));
+        // Old enough, but the venue has not heard the oracle inside its
+        // staleness window: the print must age.
+        assert!(!heartbeat_due(Some(300), secs - 900, false, now, 15));
     }
 
     /// The decision table: the deadband holds a quiet feed quiet, a real drift

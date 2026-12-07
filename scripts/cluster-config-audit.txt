@@ -41,9 +41,14 @@ venues|endpoints.hyperliquid_info.http[0]|live-read
 venues|endpoints.hyperliquid_ws.ws[0]|live-read
 venues|endpoints.lighter_rest.http[0]|live-read
 venues|venues.state_dir|live-read
-venues|pools.scenario|live-read
 venues|chains.hyperevm.admin|live-read
 venues|chains.ethereum.rpc|live-read
+#
+# pools: the scenario table and the venues' control API it reads prices from.
+pools|pools.scenario|live-read
+pools|pools.venues|live-read
+pools|chains.ethereum.rpc|live-read
+pools|chains.hyperevm.admin|live-read
 #
 # cctp: the bridge's chains (rows of [chains]), state root and relay key
 # (secret material in the gitignored host file, never a Secret env).

@@ -1,0 +1,14 @@
+[package]
+name = "diorama-pool-keeper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The pool keeper service: every chain's pools and prints kept at the venues' reference prices"
+
+[dependencies]
+diorama-config = { path = "../../crates/config" }
+diorama-pools = { path = "../../crates/pools" }
+
+[lints]
+workspace = true

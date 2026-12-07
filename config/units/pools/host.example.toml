@@ -1,0 +1,3 @@
+# The pools unit's host facts: none today (its addresses are in-cluster
+# conventions, its prices the venues'). The live `host.toml` beside this
+# template is gitignored; a fresh clone loads this template instead.

@@ -20,7 +20,7 @@
 # apart, in this order:
 #   1. the venue's markets for the asset   (venue-sim  POST /control/price)
 #   2. its feed on every chain that has one (the engines' POST /admin/feed/override)
-#   3. the pool the asset is sold into      (venue-sim  POST /control/arbitrage/step)
+#   3. the pool the asset is sold into      (pool-keeper POST /control/arbitrage/step)
 # `config/scenario.toml` names them per asset.
 #
 # A scenario is state the components hold: the simulator owns the market at
@@ -58,7 +58,7 @@
 # The basis verb moves the venue's perp market(s) for the asset alone — mark,
 # oracle and the perp's book, by BP basis points of where the perp is — and
 # leaves the venue's spot pair, the chain feeds and the pool on their sources:
-# the simulator's arbitrageur keeps the pool on the live market underneath a
+# the pool keeper keeps the pool on the live market underneath a
 # perp-only hold, so the move opens a basis instead of being arbitraged away.
 #
 # An asset is named by its row in config/scenario.toml or by its reference
@@ -114,6 +114,8 @@ http() {
 }
 sim_info() { http "$V_NS" venue-sim -d "$1" localhost:8090/info; }
 sim_control() { http "$V_NS" venue-sim -d "$2" "localhost:8091/control/$1"; }
+# The pool keeper's control API: the one sender of a pool move.
+keeper_control() { http "$V_NS" pool-keeper -d "$2" "localhost:8097/control/$1"; }
 engine_ns() { [ "$1" = 1 ] && echo "$T_NS" || echo "$V_NS"; }
 feed_list() { http "$(engine_ns "$1")" engine localhost:8080/admin/feed; }
 feed_post() { http "$(engine_ns "$1")" engine -d "$3" "localhost:8080/admin/feed/$2" >/dev/null; }
@@ -238,20 +240,20 @@ reference() {
 
 # ---- the pool -------------------------------------------------------------------
 #
-# The simulator's arbitrageur is the one sender of a pool move (its account,
+# The pool keeper is the one sender of a pool move (its account,
 # its declared stock, the pool's own quoter and router). A pool is named to it
 # by address, so this checkout's table and the pod's mounted one cannot
 # disagree about which pool a name means.
 
 pool_row() { # pool_row <pool> -> the arbitrageur's status row for it
-  http "$V_NS" venue-sim localhost:8091/control/arbitrage \
+  http "$V_NS" pool-keeper localhost:8097/control/arbitrage \
     | jq -c --arg p "$1" '.pools[] | select((.pool | ascii_downcase) == ($p | ascii_downcase))'
 }
 
 # One line: where the pool is against the venue, and who keeps it.
 pool_line() { # pool_line <pool>
   local row
-  row=$(pool_row "$1"); [ -n "$row" ] || die "the simulator's arbitrageur does not list pool $1 (its mounted config/scenario.toml differs from this checkout's: make apply INSTANCE=diorama-venue)"
+  row=$(pool_row "$1"); [ -n "$row" ] || die "the pool keeper does not list pool $1 (its mounted config/scenario.toml differs from this checkout's: make apply INSTANCE=diorama-venue)"
   echo "$row" | jq -r '
     "price \(.price // "unread")"
     + (if .gap == null then "" else "  \((.gap | tonumber) * 100 | . * 1000 | round / 1000) % from the venue (\(.reference_market) \(.reference))" end)
@@ -269,7 +271,7 @@ pool_line() { # pool_line <pool>
 # it with the target as the price limit and reads the pool back.
 pool_step() { # pool_step <pool> [price] -> what the step did, one line
   local pool="$1" price="${2:-}"
-  sim_control arbitrage/step "$(jq -cn --arg p "$pool" --arg price "$price" '{pool: $p} + (if $price == "" then {} else {price: $price} end)')" \
+  keeper_control arbitrage/step "$(jq -cn --arg p "$pool" --arg price "$price" '{pool: $p} + (if $price == "" then {} else {price: $price} end)')" \
     | jq -r 'if .swapped then "swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)" else "already at \(.price_after)" end'
 }
 
@@ -277,7 +279,7 @@ pool_step() { # pool_step <pool> [price] -> what the step did, one line
 # band of the price authority (this asset's on both forks, and every pool
 # quoted in it, WBTC/WETH after an ETH move) is traded back, one line a swap.
 pool_pass() {
-  sim_control arbitrage/pass '{}' \
+  keeper_control arbitrage/pass '{}' \
     | jq -r --arg t "$(now)" '.[] | "  \($t)  pool   \(.pool) \(.asset)  swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)"'
 }
 
@@ -475,7 +477,7 @@ release() { # release <asset>: back to the sources
     # A hold ends with the scenario, and the pool has no source of its own on
     # the fork: its market price is the venue's, so that is where it is put
     # back (and where the arbitrageur keeps it from here on).
-    if [ "$(sim_control arbitrage/release "$(jq -cn --arg p "$POOL_999" '{pool: $p}')" | jq -r .released)" = true ]; then
+    if [ "$(keeper_control arbitrage/release "$(jq -cn --arg p "$POOL_999" '{pool: $p}')" | jq -r .released)" = true ]; then
       printf '  %s  pool   999 %s  hold released\n' "$(now)" "$POOL_999"
     fi
     printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999")"
@@ -537,7 +539,7 @@ hold() { # hold <asset> <secs> <price> <pct>: keep the pool away from the venue
   [ -n "$secs" ] || die "give SECS=<seconds>: a hold always expires (make price-reset ASSET=$asset ends it sooner)"
   [ -z "$price" ] || [ -z "$pct" ] || die "give PRICE or PCT, not both"
   echo "== $(now)  $asset: the pool is held away from the venue for $secs s (the arbitrageur leaves it alone; make price-reset ASSET=$asset ends it)"
-  sim_control arbitrage/hold "$(jq -cn --arg p "$POOL_999" --argjson s "$secs" \
+  keeper_control arbitrage/hold "$(jq -cn --arg p "$POOL_999" --argjson s "$secs" \
     --arg r "make pool-hold ASSET=$asset${pct:+ PCT=$pct}${price:+ PRICE=$price}" '{pool: $p, seconds: $s, reason: $r}')" >/dev/null
   if [ -n "$price$pct" ]; then
     ref=$(reference)

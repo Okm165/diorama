@@ -60,7 +60,7 @@ pub(crate) use chain::AnvilChain;
 pub(crate) use report::{HoldStatus, Move, Statuses};
 
 use crate::error::{Error, Result};
-use crate::feed::MarketFeed;
+use crate::prices::Prices;
 use alloy_primitives::{Address, U256};
 use diorama_config::{ScenarioPool, ScenarioStock, ScenarioTable};
 use futures_util::future::BoxFuture;
@@ -374,7 +374,8 @@ pub(crate) struct Arbitrageur {
     /// The chain id (`1`, `999`).
     chain_id: String,
     chain: Arc<dyn Chain>,
-    feed: Arc<MarketFeed>,
+    /// The venues' reference prices, read before each pass.
+    prices: Arc<Prices>,
     account: Address,
     interval: Duration,
     /// How a move is cut into swaps (the chain's declared bounds).
@@ -401,7 +402,7 @@ impl Arbitrageur {
     pub(crate) fn from_table(
         table: &ScenarioTable,
         (chain_id, chain): (&str, Arc<dyn Chain>),
-        feed: Arc<MarketFeed>,
+        prices: Arc<Prices>,
     ) -> Option<Self> {
         let rows = table.pools_on(chain_id);
         let declared = table.chain.get(chain_id)?;
@@ -412,7 +413,7 @@ impl Arbitrageur {
             chain_id: chain_id.to_string(),
             quotes: table.references_on(chain_id).into_iter().collect(),
             chain,
-            feed,
+            prices,
             account: declared.arbitrageur.account,
             interval: Duration::from_millis(declared.arbitrageur.interval_ms),
             stepping: Stepping {
@@ -427,6 +428,21 @@ impl Arbitrageur {
             said: Mutex::new(HashMap::new()),
             moves: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Every market this chain's pools are held to (each row's reference and
+    /// each quote token's): what the prices are read for.
+    fn markets(&self) -> Vec<String> {
+        let mut markets: Vec<String> = self.rows.iter().map(|row| row.reference.clone()).collect();
+        markets.extend(self.quotes.values().cloned());
+        markets.sort();
+        markets.dedup();
+        markets
+    }
+
+    /// Read the reference prices of this chain's markets now.
+    pub(super) async fn read_prices(&self) {
+        self.prices.refresh(&self.markets()).await;
     }
 
     /// The pools the passes keep (`arbitrage = true`), for the boot line.
@@ -451,6 +467,7 @@ impl Arbitrageur {
     /// One pass over the kept pools. Idle pools say nothing; a swap is one
     /// line; a fault is an error, once per distinct fault.
     pub(crate) async fn pass(&self, now_ms: u64) {
+        self.read_prices().await;
         let resolved = match self.resolved().await {
             Ok(resolved) => resolved,
             Err(e) => {
@@ -502,7 +519,7 @@ impl Arbitrageur {
         if self.held(&pool.row, now_ms).is_some() {
             return Ok(Kept::Held);
         }
-        let Some(reference) = self.target(pool, now_ms) else {
+        let Some(reference) = self.target(pool) else {
             return Ok(Kept::Silent);
         };
         let price = pool.price_at(self.chain.sqrt_price(pool.row.pool).await?)?;
@@ -521,15 +538,16 @@ impl Arbitrageur {
         &self,
         selector: &str,
         price: Option<Decimal>,
-        now_ms: u64,
     ) -> Result<Move> {
         let pool = self.resolved().await?.find(selector)?;
-        let target = match price {
-            Some(price) => price,
-            None => self.target(pool, now_ms).ok_or_else(|| Fault::NoReference {
+        let target = if let Some(price) = price {
+            price
+        } else {
+            self.read_prices().await;
+            self.target(pool).ok_or_else(|| Fault::NoReference {
                 asset: pool.row.asset.clone(),
                 market: pool.row.reference.clone(),
-            })?,
+            })?
         };
         match self.settle(pool, target).await {
             Ok(moved) => {
@@ -548,11 +566,11 @@ impl Arbitrageur {
     /// quote token's when that token is a row's own (one price authority per
     /// asset: a move of ETH moves every WETH-quoted pool's target with it).
     /// `None` when either reference is silent.
-    fn target(&self, pool: &Pool, now_ms: u64) -> Option<Decimal> {
-        let base = reference(&self.feed, &pool.row.reference, now_ms)?;
+    fn target(&self, pool: &Pool) -> Option<Decimal> {
+        let base = self.prices.reference(&pool.row.reference)?;
         match &pool.quote_reference {
             None => Some(base),
-            Some(quote) => base.checked_div(reference(&self.feed, quote, now_ms)?),
+            Some(quote) => base.checked_div(self.prices.reference(quote)?),
         }
     }
 
@@ -1021,24 +1039,4 @@ impl Cause {
             ),
         }
     }
-}
-
-/// The venue's price for `market`, when the venue is speaking: a perp's
-/// oracle or a spot pair's mid no older than the market plane's staleness
-/// window, or a scenario's held price (the scenario's present, never stale).
-/// `None` is a silent venue — stalled, down, or a market it does not carry —
-/// and a pool is not traded against a price nobody is quoting.
-///
-/// A held price is followed in either posture (owned or market) when it holds
-/// the whole asset; a perp-only hold (`make basis`) is not: the pool stays on
-/// the live market underneath, which is the basis the move opens.
-pub(crate) fn reference(feed: &MarketFeed, market: &str, now_ms: u64) -> Option<Decimal> {
-    if let Some(held) = feed.asset_hold_oracle(market) {
-        return Some(held);
-    }
-    let (price, age_ms) = match feed.live_oracle(market) {
-        Some(oracle) => (oracle, feed.stale_ms(market, now_ms)?),
-        None => (feed.live_mark(market)?, feed.mids_age_ms(now_ms)?),
-    };
-    (age_ms <= MarketFeed::MAX_STALE_MS && price > Decimal::ZERO).then_some(price)
 }

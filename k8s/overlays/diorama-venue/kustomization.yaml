@@ -31,13 +31,15 @@ configMapGenerator:
 resources:
   - namespace.yaml
   - ../../base/diorama-venue
-  # Two units share this namespace until each has its own: the HyperEVM chain
-  # unit (config/units/hyperevm: the anvil, engine and fork-source pods) and
-  # the venues unit (config/units/venues: venue-sim). Each generator FAILS the
-  # build when its host.toml is absent.
+  # Three units share this namespace until each has its own: the HyperEVM
+  # chain unit (config/units/hyperevm: the anvil, engine and fork-source pods),
+  # the venues unit (config/units/venues: venue-sim) and the pools unit
+  # (config/units/pools: pool-keeper). Each generator FAILS the build when its
+  # host.toml is absent.
   - ../../../config/units/hyperevm
   - ../../../config/units/venues
-  # The scenario table (config/scenario.toml), mounted into venue-sim at
+  - ../../../config/units/pools
+  # The scenario table (config/scenario.toml), mounted into pool-keeper at
   # /etc/scenario: every chain's pools and the account that keeps them at the
   # venues' prices.
   - ../../../config

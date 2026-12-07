@@ -527,8 +527,10 @@ state plus the devnet's own swaps — the follow does not mirror a pool's storag
 while the venue's price follows the live venue. With nobody trading the
 difference a pool walks out of its own fee band, which a real pool's
 arbitrageurs never let it do (measured 2026-11-25: WHYPE/USDC 1.27 % from the
-venue's oracle within an hour of a manual reset). The venue simulator runs the
-trader a real chain has, declared per pool in `config/scenario.toml`
+venue's oracle within an hour of a manual reset). The pool keeper
+(`config/units/pools`, the `pool-keeper` Deployment) runs the trader a real
+chain has, reading the venues' reference prices from their control API
+(`GET /control/references`), declared per pool in `config/scenario.toml`
 (`arbitrage = true`, the venue market it is held to, the account and the stock
 it trades with), and it is the **one sender** of a pool move — the scenario
 verb's pool step is a call to it:
@@ -566,7 +568,10 @@ verb's pool step is a call to it:
   venue's price` — pool, price before, reference, price after, amount in),
   nothing when idle, an error for a fault.
 
-The simulator's control API (8091) serves it:
+The keeper's control API (8097, the `pool-keeper` Service) serves it; the
+reference prices it holds pools to are the venues' control API's
+(`GET /control/references?markets=ETH,@166`: each market's reference, its
+oracle, whether the oracle is live):
 
 | route | body | effect |
 |---|---|---|

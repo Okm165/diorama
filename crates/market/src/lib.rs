@@ -52,6 +52,7 @@ pub mod mode;
 pub mod money;
 pub mod plane;
 pub mod premium;
+pub mod reference;
 pub mod rules;
 pub mod scope;
 pub mod side;

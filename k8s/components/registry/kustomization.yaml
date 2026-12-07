@@ -21,5 +21,7 @@ images:
     newName: localhost/diorama-venue-engine
   - name: localhost/diorama-venues-service
     newName: localhost/diorama-venues-service
+  - name: localhost/diorama-pool-keeper
+    newName: localhost/diorama-pool-keeper
   - name: localhost/diorama-cctp-bridge
     newName: localhost/diorama-cctp-bridge

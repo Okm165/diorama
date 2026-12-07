@@ -1,10 +1,9 @@
 //! The rule, against a pool without a node: a constant-liquidity v3 pool and a
-//! faucet behind the [`Chain`] seam, and the simulator's own market feed as
-//! the venue. Every number a test starts from is one the live substrate
-//! showed on 2026-11-25.
+//! faucet behind the [`Chain`] seam, and a fixed table of the venues'
+//! reference prices. Every number a test starts from is one the live
+//! substrate showed on 2026-11-25. (How a venue's held price becomes a
+//! reference is the venue's: `diorama-hyperliquid`'s feed tests.)
 use super::*;
-use crate::feed::hold::{Hold, Posture, Scope};
-use crate::feed::PriceOverride;
 use alloy_primitives::{address, U512};
 
 const WHYPE: Address = address!("5555555555555555555555555555555555555555");
@@ -307,29 +306,27 @@ fn usdt_at(price: &str) -> U256 {
     math::sqrt_price_for(d(price), USDT_ORIENTATION).expect("a limit")
 }
 
-/// The venue: HYPE's oracle and the USDT0/USDC pair's mid, heard at `NOW`.
-fn venue(hype_oracle: &str, usdt_mid: &str) -> Arc<MarketFeed> {
-    let feed = MarketFeed::memory(vec!["HYPE".into()]);
-    feed.put_ctx("HYPE".into(), crate::wire::test_ctx(hype_oracle, hype_oracle), NOW);
-    feed.put_spot_meta(crate::wire::SpotMeta {
-        tokens: vec![],
-        universe: vec![crate::wire::SpotPair {
-            tokens: [268, 0],
-            name: "@166".into(),
-            index: 166,
-            is_canonical: false,
-        }],
-    });
-    feed.put_mids(
-        std::collections::BTreeMap::from([("@166".to_string(), d(usdt_mid))]),
-        NOW,
-    );
-    Arc::new(feed)
+/// One market's reference, as the venues serve it while they hear it.
+fn quoted(market: &str, price: &str) -> diorama_market::reference::Reference {
+    diorama_market::reference::Reference {
+        market: market.into(),
+        reference: Some(d(price)),
+        oracle: Some(d(price)),
+        oracle_live: true,
+    }
+}
+
+/// The venues' references: HYPE's oracle and the USDT0/USDC pair's mid.
+fn venue(hype_oracle: &str, usdt_mid: &str) -> Arc<Prices> {
+    let prices = Prices::default();
+    prices.set(quoted("HYPE", hype_oracle));
+    prices.set(quoted("@166", usdt_mid));
+    Arc::new(prices)
 }
 
 struct World {
     chain: Arc<FakeChain>,
-    feed: Arc<MarketFeed>,
+    feed: Arc<Prices>,
     arbitrageur: Arbitrageur,
 }
 
@@ -359,9 +356,8 @@ impl World {
         }
     }
 
-    fn hype_oracle(&self, price: &str, at_ms: u64) {
-        self.feed
-            .put_ctx("HYPE".into(), crate::wire::test_ctx(price, price), at_ms);
+    fn hype_oracle(&self, price: &str, _at_ms: u64) {
+        self.feed.set(quoted("HYPE", price));
     }
 
     async fn whype_price(&self) -> Decimal {
@@ -463,83 +459,6 @@ async fn the_stable_pool_is_held_to_the_venues_pair_not_to_parity() {
 
 // ---- scenarios ------------------------------------------------------------
 
-/// A scenario that moves the oracle is followed: `make price` owns the
-/// venue's market at a number and the pool is traded there — down as well as
-/// up, selling the asset in.
-#[tokio::test]
-async fn a_scenario_that_moves_the_oracle_is_followed() {
-    let world = World::new("61.932", "61.932");
-    let shock = PriceOverride {
-        mark: d("55.7388"),
-        oracle: d("55.7388"),
-    };
-    world.feed.own_price("HYPE", shock).expect("the scenario owns HYPE");
-    world.arbitrageur.pass(NOW).await;
-    assert_eq!(world.chain.swaps(), 1);
-    assert_eq!(world.chain.state().swaps[0].1, WHYPE, "the asset is sold in");
-    assert!(at_reference(world.whype_gap("55.7388").await));
-    // An owned price is the scenario's present: an hour on, with the live
-    // plane long silent, it is still the reference.
-    let later = NOW + 3_600_000;
-    world.chain.push(WHYPE_POOL, whype_at("57.0"));
-    world.arbitrageur.pass(later).await;
-    assert!(at_reference(world.whype_gap("55.7388").await));
-    // Handed back (`make price-reset`), the live oracle is the reference.
-    world.feed.clear_price("HYPE").expect("handed back");
-    world.hype_oracle("61.5", later);
-    world.arbitrageur.pass(later).await;
-    assert!(at_reference(world.whype_gap("61.5").await));
-}
-
-/// The controlled-test posture is followed exactly like the owned one: a
-/// market-mode `make price` moves the pool with the venue.
-#[tokio::test]
-async fn a_market_mode_scenario_is_followed_like_an_owned_one() {
-    let world = World::new("61.932", "61.932");
-    let hold = Hold {
-        posture: Posture::Market,
-        scope: Scope::Asset,
-        since_ms: NOW,
-        reason: "make price ASSET=WHYPE PCT=-10 MODE=market".into(),
-        book: false,
-    };
-    let shock = PriceOverride {
-        mark: d("55.7388"),
-        oracle: d("55.7388"),
-    };
-    world.feed.hold_price("HYPE", shock, hold).expect("held");
-    world.arbitrageur.pass(NOW).await;
-    assert_eq!(world.chain.swaps(), 1);
-    assert!(at_reference(world.whype_gap("55.7388").await));
-}
-
-/// A basis move (`make basis`) holds the venue's perp alone: the pool is not
-/// traded toward it and keeps following the live market underneath, so the
-/// perp opens a basis against the pool and the chain feed.
-#[tokio::test]
-async fn a_perp_only_basis_move_leaves_the_pool_on_the_live_market() {
-    let world = World::new("61.932", "61.932");
-    let hold = Hold {
-        posture: Posture::Market,
-        scope: Scope::Perp,
-        since_ms: NOW,
-        reason: "make basis ASSET=WHYPE BP=+80 MODE=market".into(),
-        book: false,
-    };
-    let widened = PriceOverride {
-        mark: d("62.427456"),
-        oracle: d("62.427456"),
-    };
-    world.feed.hold_price("HYPE", widened, hold).expect("held");
-    world.arbitrageur.pass(NOW).await;
-    assert_eq!(world.chain.swaps(), 0, "the pool is not traded toward the perp");
-    assert!(at_reference(world.whype_gap("61.932").await));
-    // The live market keeps being the pool's reference while the perp is held.
-    world.hype_oracle("61.0", NOW + 2_000);
-    world.arbitrageur.pass(NOW + 2_000).await;
-    assert!(at_reference(world.whype_gap("61.0").await));
-}
-
 /// A swap that moves the pool away from the venue — a liquidation's sale —
 /// is traded back, so the next sale starts from the oracle's price.
 #[tokio::test]
@@ -564,7 +483,7 @@ async fn a_held_pool_keeps_its_dislocation_until_the_hold_expires() {
     assert_eq!((hold.until_ms, hold.seconds_left), (NOW + 600_000, 600));
     let moved = world
         .arbitrageur
-        .step("WHYPE", Some(d("58.8354")), NOW)
+        .step("WHYPE", Some(d("58.8354")))
         .await
         .expect("the scenario's own step moves a held pool");
     assert!(moved.swapped);
@@ -605,22 +524,24 @@ async fn a_hold_needs_an_expiry_and_a_declared_pool() {
     let world = World::new("61.932", "61.932");
     assert!(world.arbitrageur.hold("WHYPE", 0, "forever", NOW).is_err());
     assert!(world.arbitrageur.hold("WBTC", 60, "no such pool", NOW).is_err());
-    assert!(world.arbitrageur.step("WBTC", None, NOW).await.is_err());
+    assert!(world.arbitrageur.step("WBTC", None).await.is_err());
 }
 
-/// A venue nobody is hearing is no reference: a stalled plane's last oracle
-/// ages out of the staleness window and the pool is not traded against it.
+/// A venue nobody is hearing is no reference: a market the venues serve no
+/// reference for (a stalled plane's last oracle aged out of their window, or
+/// the venues unreachable) is not traded against.
 #[tokio::test]
 async fn a_silent_venue_is_no_reference() {
     let world = World::new("60.70", "61.932");
-    let stale = NOW + MarketFeed::MAX_STALE_MS + 1;
+    let stale = NOW + 30_001;
+    world.feed.forget("HYPE");
     world.arbitrageur.pass(stale).await;
     assert_eq!(world.chain.swaps(), 0);
     let status = world.state_of("WHYPE", stale).await;
     assert_eq!(status.state, "silent");
     assert!(status.said.expect("said once").contains("no live price for HYPE"));
     assert!(matches!(
-        world.arbitrageur.step("WHYPE", None, stale).await,
+        world.arbitrageur.step("WHYPE", None).await,
         Err(Error::Arbitrage(fault)) if matches!(*fault, Fault::NoReference { .. })
     ));
     // The venue speaks again: the pool is kept again and the note is gone.
@@ -639,7 +560,7 @@ async fn a_pool_that_is_not_kept_drifts_and_the_scenario_step_still_moves_it() {
     world.arbitrageur.pass(NOW).await;
     assert_eq!(world.chain.swaps(), 0);
     assert_eq!(world.state_of("WHYPE", NOW).await.state, "off");
-    let moved = world.arbitrageur.step("WHYPE", None, NOW).await.expect("the step");
+    let moved = world.arbitrageur.step("WHYPE", None).await.expect("the step");
     assert!(moved.swapped);
     assert!(at_reference(world.whype_gap("61.932").await));
 }
@@ -649,10 +570,10 @@ async fn a_pool_that_is_not_kept_drifts_and_the_scenario_step_still_moves_it() {
 #[tokio::test]
 async fn a_step_to_a_price_is_exact_and_sends_nothing_twice() {
     let world = World::new("61.932", "61.932");
-    let first = world.arbitrageur.step("WHYPE", Some(d("52")), NOW).await.expect("moved");
+    let first = world.arbitrageur.step("WHYPE", Some(d("52"))).await.expect("moved");
     assert!(first.swapped);
     assert_eq!(world.chain.sqrt_price(WHYPE_POOL).await.expect("slot0"), whype_at("52"));
-    let again = world.arbitrageur.step("WHYPE", Some(d("52")), NOW).await.expect("a no-op");
+    let again = world.arbitrageur.step("WHYPE", Some(d("52"))).await.expect("a no-op");
     assert!(!again.swapped);
     assert_eq!(world.chain.swaps(), 1);
 }
@@ -693,7 +614,7 @@ async fn a_move_the_declared_stock_cannot_fund_is_refused_with_the_amount_needed
     let needed = FakeChain::need(&world.chain.state().pools[&WHYPE_POOL], whype_at("61.9995"));
     assert!(said.contains(&format!("needs {} of token {USDC}", report::whole(needed, 6))), "{said}");
     // The scenario's step is refused the same way, as a typed fault.
-    let refused = world.arbitrageur.step("WHYPE", None, NOW).await;
+    let refused = world.arbitrageur.step("WHYPE", None).await;
     assert!(matches!(refused, Err(Error::Arbitrage(fault)) if matches!(*fault, Fault::Inventory { .. })));
 }
 
@@ -718,7 +639,7 @@ async fn a_swap_that_falls_short_is_continued_by_a_smaller_step() {
     let quoted = FakeChain::need(&world.chain.state().pools[&WHYPE_POOL], whype_at("61.9995"));
     world.chain.state().balances.insert(USDC, quoted);
     world.chain.state().after_quote = Some(whype_at("60.0"));
-    let moved = world.arbitrageur.step("WHYPE", None, NOW).await.expect("the move completes");
+    let moved = world.arbitrageur.step("WHYPE", None).await.expect("the move completes");
     assert!(moved.complete && moved.steps >= 1, "{moved:?}");
     assert!(world.chain.swaps() >= 2, "the short swap and the steps after it");
     assert!(at_reference(world.whype_gap("61.9995").await));
@@ -734,13 +655,13 @@ async fn a_swap_that_falls_short_is_continued_by_a_smaller_step() {
 async fn a_pool_without_liquidity_to_the_price_is_moved_to_where_it_ends() {
     let world = World::new("61.932", "61.932");
     world.chain.state().pools.get_mut(&WHYPE_POOL).expect("the pool").floor = Some(whype_at("50"));
-    let moved = world.arbitrageur.step("WHYPE", Some(d("40")), NOW).await.expect("moved part of the way");
+    let moved = world.arbitrageur.step("WHYPE", Some(d("40"))).await.expect("moved part of the way");
     assert!(!moved.complete, "{moved:?}");
     let price = world.whype_price().await;
     assert!(price >= d("50") && price < d("50.1"), "at the liquidity's end: {price}");
     world.chain.push(WHYPE_POOL, whype_at("50"));
     let swaps = world.chain.swaps();
-    let refused = world.arbitrageur.step("WHYPE", Some(d("40")), NOW).await;
+    let refused = world.arbitrageur.step("WHYPE", Some(d("40"))).await;
     let Err(Error::Arbitrage(fault)) = refused else {
         panic!("expected a fault, got {refused:?}");
     };
@@ -791,25 +712,6 @@ async fn the_status_document_names_the_pools_the_holds_and_the_inventory() {
     assert_eq!(usdt["hold"]["reason"], "depeg drill");
     assert_eq!(doc["inventory"][0]["balance"], "1000000");
     assert_eq!(doc["inventory"][0]["stock"], "1000000");
-}
-
-/// A deployment without the table has no pool routes to answer.
-#[tokio::test]
-async fn a_simulator_without_the_table_refuses_the_pool_routes() {
-    let state = Arc::new(
-        crate::api::ApiState::new(
-            venue("61.932", "0.998975"),
-            Arc::new(crate::sim::memory()),
-            crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).expect("a client"),
-            None,
-            None,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .expect("the state"),
-    );
-    let refused = crate::api::arbitrage::status(axum::extract::State(state)).await;
-    assert!(matches!(refused, Err(Error::NotConfigured { .. })));
 }
 
 // ---- one price across both forks -------------------------------------------
@@ -903,10 +805,10 @@ fn mainnet_chain() -> Arc<FakeChain> {
     chain
 }
 
-/// The price authority's markets: ETH, BTC and HYPE oracles heard at `at_ms`.
-fn authority(feed: &MarketFeed, (eth, btc, hype): (&str, &str, &str), at_ms: u64) {
+/// The venues' references for ETH, BTC and HYPE.
+fn authority(feed: &Prices, (eth, btc, hype): (&str, &str, &str), _at_ms: u64) {
     for (coin, price) in [("ETH", eth), ("BTC", btc), ("HYPE", hype)] {
-        feed.put_ctx(coin.into(), crate::wire::test_ctx(price, price), at_ms);
+        feed.set(quoted(coin, price));
     }
 }
 
@@ -955,7 +857,7 @@ async fn one_step_after_a_move_keeps_every_pool_on_both_forks_inside_its_band() 
 
 /// Chain 1's arbitrageur over `chain`, the authority at ETH 1,396 and BTC
 /// 85,000 (chain 1's declared stepping: 200 bps a swap, 16 swaps a pass).
-fn mainnet_lane(chain: &Arc<FakeChain>) -> (Arbitrageur, Arc<MarketFeed>) {
+fn mainnet_lane(chain: &Arc<FakeChain>) -> (Arbitrageur, Arc<Prices>) {
     let feed = venue("62.20", "0.998975");
     authority(&feed, ("1396", "85000", "62.20"), NOW);
     let lane = Arbitrageur::from_table(&two_chain_table(), ("1", chain.clone() as Arc<dyn Chain>), feed.clone()).expect("chain 1");
@@ -1036,7 +938,7 @@ async fn a_pool_another_swap_took_to_the_target_is_done() {
     let at = math::sqrt_price_for(d("1396"), WETH_ORIENTATION).expect("a limit");
     chain.state().after_quote = Some(at);
     let (lane, _feed) = mainnet_lane(&chain);
-    let moved = lane.step("WETH", None, NOW).await.expect("done, not refused");
+    let moved = lane.step("WETH", None).await.expect("done, not refused");
     assert!(moved.complete && !moved.swapped && moved.steps == 0, "{moved:?}");
     assert_eq!(chain.state().swaps.iter().filter(|s| s.0 == WETH_POOL).count(), 0);
     assert_eq!(chain.sqrt_price(WETH_POOL).await.expect("slot0"), at);
@@ -1053,9 +955,9 @@ async fn no_step_asks_past_the_target() {
     let past = math::sqrt_price_for(d("1390"), WETH_ORIENTATION).expect("a limit");
     let (lane, _feed) = mainnet_lane(&chain);
     // One step of 2 % first; the other swap lands after the second quote.
-    lane.step("WETH", Some(d("1675")), NOW).await.expect("one step");
+    lane.step("WETH", Some(d("1675"))).await.expect("one step");
     chain.state().after_quote = Some(past);
-    let moved = lane.step("WETH", Some(d("1396")), NOW).await.expect("done");
+    let moved = lane.step("WETH", Some(d("1396"))).await.expect("done");
     assert!(moved.complete, "{moved:?}");
     assert_eq!(chain.sqrt_price(WETH_POOL).await.expect("slot0"), past, "not swapped back toward 1,396");
 }

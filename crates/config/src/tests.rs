@@ -138,7 +138,10 @@ fn every_tracked_unit_loads_checks_and_takes_its_sections() {
     let taken = venues.take_venues().unwrap();
     let protocols: Vec<Protocol> = taken.rows.values().map(|row| row.protocol).collect();
     assert_eq!(protocols, vec![Protocol::Hyperliquid, Protocol::Lighter]);
-    assert!(taken.pools.is_some(), "the pool keeper's rows ride the venues unit for now");
+    assert_eq!(taken.process.primary, "hyperliquid");
+    let mut pools = tracked_with_template("pools");
+    let keeper = pools.take_pools().unwrap();
+    assert_eq!(keeper.print_sync.chain, "hyperevm");
     let mut bridge = tracked_with_template("cctp");
     let chains: Vec<String> = bridge.take_bridge().unwrap().chains.into_iter().map(|c| c.chain).collect();
     assert_eq!(chains, ["ethereum", "hyperevm"]);
@@ -149,7 +152,7 @@ fn every_tracked_unit_loads_checks_and_takes_its_sections() {
 /// other lacks is refused by name.
 #[test]
 fn the_tracked_chain_units_have_one_shape_and_a_missing_key_is_named() {
-    let units = ["ethereum", "hyperevm", "venues", "cctp"].map(tracked);
+    let units = ["ethereum", "hyperevm", "venues", "pools", "cctp"].map(tracked);
     shape::check_units(&units).expect("one shape per kind");
 
     let dir = std::env::temp_dir().join(format!("diorama-shape-{}", std::process::id()));
@@ -204,9 +207,9 @@ fn a_unit_carries_exactly_its_kinds_sections() {
     unit.check().unwrap();
     assert!(unit.venues.is_none() && unit.bridge.is_none(), "the defaults' other kinds are pruned");
 
-    let foreign = format!("{CHAIN}\n[pools]\nscenario = \"/s\"\n[pools.print_sync]\nchain = \"ethereum\"\nvenue = \"alpha\"\ninterval_ms = 1\ndeadband_bps = 1\nmax_step_bps = 1\n");
+    let foreign = format!("{VENUES}\n[[watchlist]]\naddress = \"0x00000000000000000000000000000000000000aa\"\n");
     let err = load(&foreign, None).unwrap().check().unwrap_err().to_string();
-    assert!(err.contains("a chain unit must not carry [pools]"), "{err}");
+    assert!(err.contains("a venues unit must not carry [watchlist]"), "{err}");
 
     let empty = "[unit]\nname = \"venues\"\nkind = \"venues\"\nnamespace = \"v\"\n[venues]\nprimary = \"alpha\"\n";
     let err = load(empty, None).unwrap().check().unwrap_err().to_string();

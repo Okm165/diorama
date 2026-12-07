@@ -14,3 +14,4 @@ resources:
   - engine.yaml
   - venue-sim.yaml
   - venue-sim-services.yaml
+  - pool-keeper.yaml

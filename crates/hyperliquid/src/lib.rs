@@ -8,21 +8,18 @@
 //! - its verbs over the shared engine (`sim`);
 //! - its chain boundary on the gateway chain: system-address credits and
 //!   CoreWriter actions (`bridge`);
-//! - the pool keeper's passes and the chain prints, which read its market
-//!   plane in-process until the pool keeper is its own service (`arbitrage`,
-//!   `print_sync`).
+//! - the reference prices it serves whoever keeps pools and prints in step
+//!   with it (`GET /control/references`).
 //!
 //! The venues process (`diorama-venues`) starts it: [`service::open`] builds
 //! the planes and hands back the venue's side of the price authority,
 //! [`service::Opened::serve`] starts the tasks and the listeners over the
 //! authority every venue of the process shares.
 mod api;
-mod arbitrage;
 mod bridge;
 mod error;
 mod feed;
 mod instruments;
-mod print_sync;
 mod render;
 mod rules;
 pub mod service;
@@ -64,8 +61,6 @@ mod design_assertions {
         is_normal::<crate::sim::account::Position>();
         is_normal::<crate::sim::account::Liquidation>();
         is_normal::<crate::api::ApiState>();
-        is_normal::<crate::arbitrage::Arbitrageur>();
-        is_normal::<crate::arbitrage::Fault>();
         is_normal::<crate::bridge::Bridge>();
         is_normal::<crate::bridge::metrics::BridgeMetrics>();
         is_normal::<crate::wire::InfoRequest>();

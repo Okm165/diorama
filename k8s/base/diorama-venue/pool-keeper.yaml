@@ -1,0 +1,75 @@
+# pool-keeper - pools and prints kept at the venues' reference prices: one
+# lane per chain the scenario table declares pools on (each chain reached
+# through its `[chains]` row: its fork and its engine's admin), the chain's
+# prints stepped toward the venues' oracle, the reference prices read from the
+# venues' control API (`GET /control/references`), and its own control API
+# (8097: the pool routes the scenario verb calls). Stateless: its holds are a
+# scenario's, in memory.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pool-keeper
+  labels:
+    app.kubernetes.io/name: pool-keeper
+    app.kubernetes.io/part-of: diorama-venue
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pool-keeper
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pool-keeper
+        app.kubernetes.io/part-of: diorama-venue
+    spec:
+      # The unit's Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: pool-keeper
+          image: localhost/diorama-pool-keeper:c312dc4
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--config", "/etc/mirror/unit.toml"]
+          ports:
+            - { name: control, containerPort: 8097 }
+          volumeMounts:
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            # The scenario table (config/scenario.toml): every chain's pools,
+            # the market each is held to, the account and stock that trade
+            # them (`[pools] scenario`).
+            - { name: scenario, mountPath: /etc/scenario, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /health, port: 8097 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: 8097 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: "5m", memory: 32Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: instance
+          secret: { secretName: pools-unit, defaultMode: 288 }
+        - name: scenario
+          configMap: { name: venue-scenario }
+---
+# The keeper's control API: ClusterIP only (it swaps on every chain).
+apiVersion: v1
+kind: Service
+metadata:
+  name: pool-keeper
+  labels: { app.kubernetes.io/name: pool-keeper, app.kubernetes.io/part-of: diorama-venue }
+spec:
+  selector: { app.kubernetes.io/name: pool-keeper }
+  ports:
+    - { name: control, port: 8097, targetPort: 8097 }

@@ -1716,6 +1716,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "diorama-pool-keeper"
+version = "0.1.0"
+dependencies = [
+ "diorama-config",
+ "diorama-pools",
+]
+
+[[package]]
+name = "diorama-pools"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rpc-types-eth",
+ "alloy-sol-types",
+ "axum",
+ "diorama-anvil",
+ "diorama-config",
+ "diorama-devnet",
+ "diorama-market",
+ "futures-util",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "diorama-venue"
 version = "0.1.0"
 dependencies = [

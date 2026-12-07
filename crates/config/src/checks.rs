@@ -125,6 +125,7 @@ impl Unit {
         let required: &[&str] = match self.unit.kind {
             Kind::Chain => &["chain", "engine"],
             Kind::Venues => &["venues", "venue"],
+            Kind::Pools => &["pools"],
             Kind::Bridge => &["bridge"],
         };
         let kind = format!("{:?}", self.unit.kind).to_lowercase();
@@ -272,7 +273,8 @@ impl Unit {
         }
     }
 
-    /// The pool keeper's rows: the feeds' chain is a chain, their venue a row.
+    /// The pool keeper: the prints' chain is a chain, the venues' control API
+    /// an http URL, every cadence and timeout positive.
     fn check_pools(&self, issues: &mut Vec<String>) {
         let Some(pools) = &self.pools else {
             return;
@@ -281,10 +283,17 @@ impl Unit {
         if !self.chains.contains_key(&sync.chain) {
             issues.push(format!("pools.print_sync.chain `{}` is not a row of [chains]", sync.chain));
         }
-        if !self.venue.contains_key(&sync.venue) {
-            issues.push(format!("pools.print_sync.venue `{}` is not a [venue.<name>] row", sync.venue));
-        }
         require_path(&pools.scenario, "pools.scenario", issues);
+        check_http_url("pools.venues", &pools.venues, issues);
+        for (field, value) in [
+            ("rpc_timeout_secs", pools.rpc_timeout_secs),
+            ("admin_timeout_secs", pools.admin_timeout_secs),
+            ("print_sync.interval_ms", sync.interval_ms),
+        ] {
+            if value == 0 {
+                issues.push(format!("pools.{field} must be > 0"));
+            }
+        }
     }
 }
 

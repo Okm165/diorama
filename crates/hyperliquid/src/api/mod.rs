@@ -6,7 +6,7 @@
 //! venue for untouched ones), the control router drives scenarios. The error
 //! mapping keeps the taxonomy's meaning on the wire: control refusals are
 //! 4xx, a warming market plane is 503, a venue fault is 502.
-pub(crate) mod arbitrage;
+pub(crate) mod references;
 pub(crate) mod candles;
 pub(crate) mod control;
 pub(crate) mod cors;
@@ -52,9 +52,6 @@ pub struct ApiState {
     /// The relayed candle streams (the venue serves candles; the sim has no
     /// trade tape to build them from).
     pub candles: Arc<candles::CandleHub>,
-    /// The arbitrageur of the scenario table's chain-999 pools, when the
-    /// deployment mounts the table: the control API's pool routes are its.
-    pub(crate) arbitrage: Option<Arc<crate::arbitrage::Arbitrageurs>>,
     /// One price per asset across this process's venues (the feed first):
     /// the price control routes write through it.
     pub(crate) prices: diorama_market::authority::PriceAuthority,
@@ -97,7 +94,6 @@ impl ApiState {
             ws_pool: None,
             push_interval,
             candles: Arc::new(candles::CandleHub::default()),
-            arbitrage: None,
             last_ready: std::sync::Mutex::new(None),
             verify_signatures: true,
         })
@@ -111,17 +107,6 @@ impl ApiState {
     #[must_use]
     pub fn with_signatures(mut self, verify: bool) -> Self {
         self.verify_signatures = verify;
-        self
-    }
-
-    /// Attach the arbitrageur (the deployment's scenario table declares
-    /// chain-999 pools): the control API serves its status, step and holds.
-    #[must_use]
-    pub(crate) fn with_arbitrageur(
-        mut self,
-        arbitrageur: Option<Arc<crate::arbitrage::Arbitrageurs>>,
-    ) -> Self {
-        self.arbitrage = arbitrageur;
         self
     }
 
@@ -328,11 +313,7 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
             get(control::get_state).post(control::post_state),
         )
         .route("/control/scenarios", get(control::scenarios))
-        .route("/control/arbitrage", get(arbitrage::status))
-        .route("/control/arbitrage/step", post(arbitrage::step))
-        .route("/control/arbitrage/pass", post(arbitrage::pass))
-        .route("/control/arbitrage/hold", post(arbitrage::hold))
-        .route("/control/arbitrage/release", post(arbitrage::release))
+        .route("/control/references", get(references::references))
         .route("/control/reset", post(control::reset))
         .route("/control/epoch_new", post(control::epoch_new))
         .with_state(state)

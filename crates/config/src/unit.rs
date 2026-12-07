@@ -42,7 +42,7 @@ pub struct Unit {
     /// Kind "venues": the venues, by name.
     #[serde(default)]
     pub venue: BTreeMap<String, VenueRow>,
-    /// The pool keeper's rows (kind "venues" runs it until it is its own unit).
+    /// Kind "pools": the pool keeper.
     pub pools: Option<PoolsSection>,
     /// Kind "bridge": attest and relay.
     pub bridge: Option<CctpSection>,
@@ -68,6 +68,8 @@ pub enum Kind {
     Chain,
     /// The order-book venues over the shared market core.
     Venues,
+    /// Pools and prints kept at the venues' reference prices.
+    Pools,
     /// Attest and relay between chains.
     Bridge,
 }
@@ -78,14 +80,15 @@ impl Kind {
     pub(crate) fn sections(self) -> &'static [&'static str] {
         match self {
             Kind::Chain => &["chain", "engine", "watchlist"],
-            Kind::Venues => &["venues", "venue", "pools"],
+            Kind::Venues => &["venues", "venue"],
+            Kind::Pools => &["pools"],
             Kind::Bridge => &["bridge"],
         }
     }
 
     /// Every kind's sections, for the pruning.
     pub(crate) fn all_sections() -> BTreeSet<&'static str> {
-        [Kind::Chain, Kind::Venues, Kind::Bridge]
+        [Kind::Chain, Kind::Venues, Kind::Pools, Kind::Bridge]
             .iter()
             .flat_map(|kind| kind.sections().iter().copied())
             .collect()
@@ -194,7 +197,6 @@ pub struct OwnChain {
 pub struct Venues {
     pub process: VenuesSection,
     pub rows: BTreeMap<String, VenueRow>,
-    pub pools: Option<PoolsSection>,
 }
 
 /// reth's state window: a pin deeper than this cannot be replayed (measured:
@@ -279,8 +281,12 @@ impl Unit {
         Ok(Venues {
             process: required(self.venues.take(), "a venues unit requires [venues]")?,
             rows: std::mem::take(&mut self.venue),
-            pools: self.pools.take(),
         })
+    }
+
+    /// The pool keeper's section, moved out for the run path.
+    pub fn take_pools(&mut self) -> Result<PoolsSection, ConfigError> {
+        required(self.pools.take(), "a pools unit requires [pools]")
     }
 
     /// The bridge unit's section, moved out for the run path.

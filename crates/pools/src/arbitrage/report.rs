@@ -202,6 +202,7 @@ impl Arbitrageur {
     /// is absent and named, because the reader is the pass that asks whether
     /// the pools have a writer.
     pub(crate) async fn status(&self, now_ms: u64) -> Status {
+        self.read_prices().await;
         let (resolved, fault) = match self.resolved().await {
             Ok(resolved) => (Some(resolved), None),
             Err(e) => (None, Some(e.to_string())),
@@ -229,7 +230,7 @@ impl Arbitrageur {
     ) -> PoolStatus {
         let hold = self.held(row, now_ms).map(|hold| HoldStatus::of(&hold, now_ms));
         let standing = match pool {
-            Some(pool) => Some(self.standing(pool, now_ms).await),
+            Some(pool) => Some(self.standing(pool).await),
             None => None,
         };
         let state = match (&hold, &standing) {
@@ -261,8 +262,8 @@ impl Arbitrageur {
         }
     }
 
-    async fn standing(&self, pool: &Pool, now_ms: u64) -> Standing {
-        let reference = self.target(pool, now_ms);
+    async fn standing(&self, pool: &Pool) -> Standing {
+        let reference = self.target(pool);
         let price = match self.chain.sqrt_price(pool.row.pool).await {
             Ok(sqrt) => math::price_at(sqrt, pool.orientation),
             Err(_) => None,

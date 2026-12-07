@@ -201,9 +201,9 @@ echo "== chain-999 pools =="
 # Chain 999 mirrors no pool: the venue follow reads a watched account's
 # balance, nonce and code and the slots its closures declare, never a pool's
 # storage. A pool there is the fork pin's state plus the devnet's own swaps,
-# so it needs a writer of its own: the venue simulator's arbitrageur, declared
+# so it needs a writer of its own: the pool keeper, declared
 # per pool in config/scenario.toml (`arbitrage = true`) and reported by the
-# simulator itself (GET /control/arbitrage - the table the pod mounted, not
+# keeper itself (GET /control/arbitrage - the table the pod mounted, not
 # this checkout's). The check is measured here, not taken from that report:
 # the pool's slot0 against the venue's price for the pool's reference market,
 # within the pool's own fee - an arbitraged pool does not stay outside that
@@ -229,7 +229,7 @@ if [ -z "$pool_rows" ]; then
   info "config/scenario.toml names no chain-999 pool"
 else
   v_cast() { "$K" -n "$NS_VENUE" exec deploy/anvil-v -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
-  arbitrage=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/arbitrage 2>/dev/null </dev/null || true)
+  arbitrage=$("$K" -n "$NS_VENUE" exec deploy/pool-keeper -- curl -sf -m 15 localhost:8097/control/arbitrage 2>/dev/null </dev/null || true)
   arbitrage_row() { # arbitrage_row <pool> -> "<asset> <market> <arbitrage> <state> <interval_ms>", or nothing
     printf '%s' "$arbitrage" | python3 -I -c '
 import json, sys

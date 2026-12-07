@@ -111,11 +111,6 @@ pub enum Error {
     #[error("the market plane is warming up (no venue data yet)")]
     Warming,
 
-    /// The arbitrageur could not move a pool: its inventory, the pool's
-    /// liquidity, a silent venue (`crate::arbitrage::Fault` names which).
-    #[error(transparent)]
-    Arbitrage(Box<crate::arbitrage::Fault>),
-
     /// A read (or an order) for a target the sim does not have (a coin with
     /// no book, a margin table id the meta lacks, an order on a coin the
     /// meta does not carry): named, 404 at the API.
@@ -243,7 +238,6 @@ diorama_devnet::http_status_map!(Error, "request failed" {
     Error::BadRequest { .. } => axum::http::StatusCode::BAD_REQUEST,
     Error::NotFound { .. } | Error::NoMarket { .. } => axum::http::StatusCode::NOT_FOUND,
     Error::NotConfigured { .. } => axum::http::StatusCode::CONFLICT,
-    Error::Arbitrage(_) => axum::http::StatusCode::CONFLICT,
     Error::Rpc(_) | Error::ApiStatus { .. } | Error::ApiExhausted { .. } | Error::Http(_) => axum::http::StatusCode::BAD_GATEWAY,
     Error::ApiMethodRefusal { status, .. } => axum::http::StatusCode::from_u16(*status).unwrap_or(axum::http::StatusCode::BAD_REQUEST),
     Error::Warming => axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -314,12 +308,5 @@ mod http_status {
             }),
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        // A pool move the arbitrageur could not make is the state's refusal,
-        // with the fault's own words as the body.
-        let silent = crate::arbitrage::Fault::NoReference {
-            asset: "WHYPE".into(),
-            market: "HYPE".into(),
-        };
-        assert_eq!(status(silent.into()), StatusCode::CONFLICT);
     }
 }

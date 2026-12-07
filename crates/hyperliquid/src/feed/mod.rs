@@ -24,6 +24,8 @@ pub(crate) mod dex;
 pub(crate) use diorama_market::hold;
 #[cfg(test)]
 mod hold_tests;
+#[cfg(test)]
+mod reference_tests;
 pub(crate) mod l2;
 pub(crate) mod metrics;
 pub(crate) mod relay;
@@ -477,6 +479,37 @@ impl MarketFeed {
     /// them on the live market).
     pub(crate) fn asset_oracle(&self, coin: &str) -> Option<Decimal> {
         self.plane.asset_oracle(coin)
+    }
+
+    /// The price a pool is held to for `market`: a scenario's asset-wide held
+    /// price (the scenario's present, never stale), else the live oracle (a
+    /// perp), else the live mark (a spot pair's mid), each no older than the
+    /// staleness window. `None` is a silent venue — stalled, down, or a
+    /// market it does not carry — and a pool is not traded against a price
+    /// nobody is quoting. A perp-only hold (`make basis`) is not the asset's:
+    /// the pool stays on the live market underneath.
+    pub(crate) fn reference(&self, market: &str, now_ms: u64) -> Option<Decimal> {
+        if let Some(held) = self.asset_hold_oracle(market) {
+            return Some(held);
+        }
+        let (price, age_ms) = match self.live_oracle(market) {
+            Some(oracle) => (oracle, self.stale_ms(market, now_ms)?),
+            None => (self.live_mark(market)?, self.mids_age_ms(now_ms)?),
+        };
+        (age_ms <= Self::MAX_STALE_MS && price > Decimal::ZERO).then_some(price)
+    }
+
+    /// `market`'s row of `GET /control/references`: its reference, its
+    /// asset's oracle, and whether that oracle was heard within the window.
+    pub(crate) fn reference_row(&self, market: &str, now_ms: u64) -> diorama_market::reference::Reference {
+        diorama_market::reference::Reference {
+            market: market.to_string(),
+            reference: self.reference(market, now_ms),
+            oracle: self.asset_oracle(market),
+            oracle_live: self
+                .last_ctx_at(market)
+                .is_some_and(|at| now_ms.saturating_sub(at) <= Self::MAX_STALE_MS),
+        }
     }
 
     /// Every held price with its provenance (a price held without one reads

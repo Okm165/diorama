@@ -244,12 +244,24 @@ pub struct VenueSource {
 /// `[pools]`: the pool keeper — the scenario table (`config/scenario.toml`,
 /// mounted) naming every chain's pools, the venue market each is held to and
 /// the account that trades them, and the chain feeds kept at a venue's
-/// oracle. Each chain is reached through its `[chains]` row.
+/// oracle. Each chain is reached through its `[chains]` row; the reference
+/// prices through the venues' control API.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PoolsSection {
     /// The mounted scenario table.
     pub scenario: PathBuf,
+    /// The venues' control API, whose `GET /control/references` serves the
+    /// reference prices (in-cluster).
+    pub venues: String,
+    /// HTTP timeout for a chain's reads and the keeper's swaps.
+    pub rpc_timeout_secs: u64,
+    /// HTTP timeout for an engine admin call (`/admin/deal`, `/admin/feed`)
+    /// and the references read.
+    pub admin_timeout_secs: u64,
+    /// The keeper's control API (the pool routes: status, step, pass, hold,
+    /// release).
+    pub control: HttpSection,
     /// The chain feeds kept at a venue's oracle.
     pub print_sync: PrintSyncSection,
 }
@@ -266,10 +278,9 @@ pub struct PoolsSection {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PrintSyncSection {
-    /// The chain the feeds are on (a row of `[chains]`).
+    /// The chain the feeds are on (a row of `[chains]`); its prints are the
+    /// feeds kept.
     pub chain: String,
-    /// The venue whose oracle the feeds follow (a `[venue.<name>]` row).
-    pub venue: String,
     /// One pass per interval.
     pub interval_ms: u64,
     /// Do not write while the drift is at or below this (keeps a quiet feed quiet).

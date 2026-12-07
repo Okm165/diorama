@@ -2,9 +2,11 @@
 # harness, and who writes each chain's pools.
 #
 # Two readers. `scripts/price.sh` (make price / price-reset / feed-outage /
-# pool-hold / price-status) reads the asset rows. The venue simulator mounts
-# this file and reads the chain-999 rows: it is the one sender of every pool
-# move (the arbitrageur between scenarios, the scenario verb's own pool step),
+# pool-hold / price-status) reads the asset rows. The pool keeper
+# (`config/units/pools`) mounts this file and reads every chain's rows: it is
+# the one sender of every pool move (its passes between scenarios, the
+# scenario verb's own pool step), holding each pool to the venues' reference
+# price (`GET /control/references` of the venues' control API),
 # so a pool's standing writer is declared where the scenario that moves the
 # same pool is declared. `make config-check` validates the file; an unknown key
 # is an error.
@@ -103,7 +105,7 @@
 #     `make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]` stops the
 #     arbitrageur on that pool until the expiry (and swaps the pool to the
 #     dislocated price first, when one is given). The hold ends at its expiry,
-#     at `make price-reset`, or with the simulator process;
+#     at `make price-reset`, or with the keeper's process;
 #     `make substrate-attest` and `make price-status` print it while it lasts;
 #   * a stalled venue plane (/control/stall, or a venue outage) is no
 #     reference: nothing is traded until the venue speaks again.
@@ -168,7 +170,7 @@ gas_stipend_wei = "1000000000000000000"
 # The inventory: the only tokens the harness mints for pool moves. When a move
 # needs more of a token than the account holds, the engine's faucet
 # (POST /admin/deal) sets the account's balance of that token to the row's
-# amount, and the simulator logs the refill; a move that needs more than the
+# amount, and the keeper logs the refill; a move that needs more than the
 # row is refused loudly with the amount it needed, and nothing is sent. The
 # faucet stands in for the leg this harness does not simulate: a real
 # arbitrageur sells on the venue what it bought in the pool and brings the

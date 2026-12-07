@@ -1,12 +1,12 @@
 //! Hyperliquid's start in the venues process: [`open`] builds the market and
 //! account planes over the row's upstream and hands back the venue's side of
 //! the price authority; [`Opened::serve`] starts the market plane, the
-//! gateway boundary, the engine's tick, the pool keeper's passes and the
-//! listeners (the row's API and the process's control API) over the
-//! authority every venue of the process shares.
+//! gateway boundary, the engine's tick and the listeners (the row's API and
+//! the process's control API) over the authority every venue of the process
+//! shares.
 use crate::Result;
 use diorama_config::adapters::HyperliquidParams;
-use diorama_config::{ChainRow, HttpSection, PoolsSection, Unit, VenueRow, VenuesSection};
+use diorama_config::{ChainRow, HttpSection, Unit, VenueRow, VenuesSection};
 use diorama_market::authority::{PriceAuthority, PriceHolder};
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,15 +84,9 @@ impl Opened {
         self.feed.clone()
     }
 
-    /// Start every task and both listeners. `pools` is the pool keeper's rows
-    /// when this process runs it; `control` the process's control API.
-    pub fn serve(
-        self,
-        cfg: &Unit,
-        authority: PriceAuthority,
-        pools: Option<&PoolsSection>,
-        control: &HttpSection,
-    ) -> Result<Running> {
+    /// Start every task and both listeners; `control` is the process's
+    /// control API.
+    pub fn serve(self, authority: PriceAuthority, control: &HttpSection) -> Result<Running> {
         let process = &self.process;
         let bridge_metrics = Arc::new(crate::bridge::metrics::BridgeMetrics::default());
         let state = Arc::new(
@@ -107,7 +101,6 @@ impl Opened {
             )?
             .with_prices(authority)
             .with_ws_pool(self.ws_pool.clone())
-            .with_arbitrageur(build_arbitrageur(cfg, process, pools, &self.feed)?)
             .with_signatures(self.row.verify_signatures),
         );
         spawn_market_plane(&self.feed, self.api_client.clone(), self.ws_pool.clone(), &self.row.source);
@@ -119,11 +112,6 @@ impl Opened {
             Duration::from_secs(process.heartbeat_interval_secs),
         );
         spawn_bridge(process, &self, &bridge_metrics)?;
-        if let Some(pools) = pools {
-            let chain = cfg.chain_row(&pools.print_sync.chain)?;
-            crate::print_sync::spawn(&pools.print_sync, chain, process, &self.feed, state.http.clone());
-        }
-        spawn_arbitrageur(&state);
         spawn_tick(&self.sim, &self.feed, Duration::from_millis(process.tick_interval_ms));
         let listeners = serve(&self.row.api, control, &state);
         tracing::info!(
@@ -150,54 +138,6 @@ fn ws_pool(cfg: &diorama_config::Unit, source: &diorama_config::VenueSource) -> 
         diorama_anvil::Scheme::Ws,
         cfg.endpoint_policy(),
     )?)
-}
-
-/// The arbitrageur of the mounted scenario table's pools (`[pools]`). No
-/// table, or a table with no pool, is a process without one. A table that
-/// declares pools on a chain `[chains]` has no row for is a boot error: a
-/// declared writer that cannot write must not start as if it could.
-fn build_arbitrageur(
-    cfg: &diorama_config::Unit,
-    process: &VenuesSection,
-    pools: Option<&PoolsSection>,
-    feed: &Arc<crate::feed::MarketFeed>,
-) -> crate::Result<Option<Arc<crate::arbitrage::Arbitrageurs>>> {
-    let Some(pools) = pools else {
-        return Ok(None);
-    };
-    let table = diorama_config::ScenarioTable::load(&pools.scenario)?;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(process.admin_timeout_secs))
-        .build()?;
-    let mut lanes = Vec::new();
-    for (id, declared) in table.pool_chains() {
-        let chain = id
-            .parse()
-            .ok()
-            .and_then(|id| cfg.chain_by_id(id))
-            .map(|(_, row)| row)
-            .ok_or(crate::Error::NotConfigured {
-                what: "a [chains] row for every chain the scenario table declares pools on",
-            })?;
-        let rpc = diorama_anvil::Rpc::new(&chain.rpc, Duration::from_secs(process.rpc_timeout_secs))?;
-        let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http.clone(), &chain.admin, declared));
-        if let Some(lane) = crate::arbitrage::Arbitrageur::from_table(&table, (id, chain), feed.clone()) {
-            lanes.push(Arc::new(lane));
-        }
-    }
-    Ok(crate::arbitrage::Arbitrageurs::new(lanes).map(Arc::new))
-}
-
-/// The arbitrageur's passes, when the deployment has one.
-fn spawn_arbitrageur(state: &Arc<crate::api::ApiState>) {
-    let Some(arbitrageur) = &state.arbitrage else {
-        return;
-    };
-    tracing::info!(
-        kept = %arbitrageur.kept().join(" "),
-        "arbitrageur: keeping the scenario table's pools on every chain at the price authority's (inside each pool's own fee band)"
-    );
-    arbitrageur.spawn();
 }
 
 /// The market plane: REST snapshots + WS pushes (both write the same cache).

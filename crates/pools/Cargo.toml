@@ -1,0 +1,29 @@
+[package]
+name = "diorama-pools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The pool keeper: every chain's pools and prints kept at the venues' reference prices, written through each chain's own fork and engine"
+
+[dependencies]
+diorama-config = { path = "../config" }
+diorama-anvil = { path = "../anvil" }
+diorama-devnet = { path = "../devnet" }
+# The reference row the venues serve (one definition, read here).
+diorama-market = { path = "../market" }
+alloy-primitives = { workspace = true }
+alloy-rpc-types-eth = { workspace = true }
+alloy-sol-types = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true
