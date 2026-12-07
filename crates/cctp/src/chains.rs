@@ -1,18 +1,16 @@
-//! Chain facts: the two domains, the CCTP V2 contract addresses,
-//! the USDC addresses, the finality constants, and the boot wiring asserts.
-//!
-//! Everything here is a **protocol constant measured on the forks**, not
-//! configuration: the addresses are identical on both chains and were read
-//! live (§15.2's table), the domains and thresholds come from the contracts
-//! themselves. Configuration carries only deployment facts (URLs, keys,
-//! state dir) — never an address a typo could move value on.
+//! The chains the bridge serves: each one built from its unit's rows (its
+//! `[[bridge.chains]]` entry: the domain, the CCTP V2 contracts, the USDC
+//! address; its `[chains]` row: the fork and its wire id), the protocol's
+//! finality and fee constants, and the boot wiring asserts that pin every row
+//! against the chain before any value moves. The two chains' measured facts
+//! are the tests' (`fixtures`).
 use crate::error::{Error, Result};
 use crate::transfer::{probe_min_fee, IMessageTransmitterV2, ITokenMessengerV2, IERC20};
 // alloy's official chain-id type: a known chain by name, or a raw EIP-155 id
 // (`Chain::from_id`). Aliased to `ChainId` because this crate already has a
 // `Chain` (the served chain) — same type, unambiguous name.
 use alloy_chains::Chain as ChainId;
-use alloy_primitives::{address, Address, B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
 use diorama_anvil::{EndpointPool, EndpointSpec, PoolPolicy, Rpc, Scheme};
 use serde::{Deserialize, Serialize};
@@ -33,20 +31,6 @@ impl std::fmt::Display for Domain {
     }
 }
 
-/// Ethereum's CCTP domain (`MT.localDomain()` = 0 on T, measured).
-pub const DOMAIN_ETHEREUM: Domain = Domain(0);
-/// HyperEVM's CCTP domain (`MT.localDomain()` = 19 on V, measured).
-pub const DOMAIN_HYPER_EVM: Domain = Domain(19);
-/// T forks Ethereum mainnet (chain 1) and answers the mirror id 900000001 on
-/// the wire (the mirror rule, `diorama_config::mirror_chain_id`): the id the
-/// legacy pair's boot assert pins. The official `ChainId` wraps it at the
-/// struct boundary.
-pub(crate) const CHAIN_ID_ETHEREUM: u64 =
-    diorama_config::mirror_chain_id(diorama_config::CHAIN_ID_ETHEREUM);
-/// V forks HyperEVM (chain 999) and answers the mirror id 900000999.
-pub(crate) const CHAIN_ID_HYPER_EVM: u64 =
-    diorama_config::mirror_chain_id(diorama_config::CHAIN_ID_HYPER_EVM);
-
 /// `TOKEN_MESSENGER_MIN_FINALITY_THRESHOLD` (FinalityThresholds.sol): the
 /// messenger accepts the unfinalized path only at ≥ 500. The bridge's own lane
 /// is the finalized one; these two are the unit test's pins.
@@ -62,24 +46,6 @@ pub(crate) const MIN_FEE_MULTIPLIER: u64 = 10_000_000;
 /// The message format version both transmitters report (`MT.version()`,
 /// `TM.messageBodyVersion()`, both measured = 1).
 pub(crate) const MESSAGE_VERSION: u32 = 1;
-// The five contracts, identical on both chains (verified live, §15.1/§15.2).
-/// TokenMessengerV2 — `depositForBurn` / `handleReceive*`.
-pub(crate) const TOKEN_MESSENGER_V2: Address = address!("28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
-/// MessageTransmitterV2 — `sendMessage` / `receiveMessage` / attester admin.
-pub const MESSAGE_TRANSMITTER_V2: Address = address!("81D40F21F12A8F0E3252Bccb954D722d4c464B64");
-/// TokenMinterV2 — burns the local token, mints the remote one.
-pub(crate) const TOKEN_MINTER_V2: Address = address!("fd78EE919681417d192449715b2594ab58f5D002");
-/// MessageV2 — the message library contract (no call surface this bridge
-/// needs; the unit test pins it because §15.1 lists it).
-#[cfg(test)]
-const MESSAGE_V2: Address = address!("ec546b6B005471ECf012e5aF77FBeC07e0FD8f78");
-
-/// Ethereum USDC (the burn token on domain 0).
-pub(crate) const USDC_ETHEREUM: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
-/// HyperEVM USDC — Circle's native USDC, the CCTP local token
-/// (`getLocalToken(0, eth-USDC)` = this, §15.1). The venue's `spotMeta` link
-/// `0x6b9e…` is **not** an ERC-20 and is never used here.
-pub(crate) const USDC_HYPER_EVM: Address = address!("b88339CB7199b77E23DB6E890353E22632Ba630f");
 
 /// One served chain: its protocol identity plus the RPC the bridge talks to.
 #[derive(Clone)]
@@ -127,38 +93,6 @@ impl std::fmt::Debug for Chain {
 }
 
 impl Chain {
-    /// T — Ethereum, domain 0 (the legacy two-chain spelling).
-    pub fn ethereum(url: &str, timeout: Duration, policy: PoolPolicy) -> Result<Self> {
-        Ok(Self {
-            name: "ethereum",
-            domain: DOMAIN_ETHEREUM,
-            chain_id: ChainId::from_id(CHAIN_ID_ETHEREUM),
-            rpc: Rpc::with_urls_and_policy(&[url.to_string()], timeout, policy)?,
-            write_rpc: Rpc::new(url, timeout)?,
-            usdc: USDC_ETHEREUM,
-            token_messenger: TOKEN_MESSENGER_V2,
-            message_transmitter: MESSAGE_TRANSMITTER_V2,
-            token_minter: Some(TOKEN_MINTER_V2),
-            start_block: None,
-        })
-    }
-
-    /// V — HyperEVM, domain 19 (the legacy two-chain spelling).
-    pub fn hyper_evm(url: &str, timeout: Duration, policy: PoolPolicy) -> Result<Self> {
-        Ok(Self {
-            name: "hyper_evm",
-            domain: DOMAIN_HYPER_EVM,
-            chain_id: ChainId::from_id(CHAIN_ID_HYPER_EVM),
-            rpc: Rpc::with_urls_and_policy(&[url.to_string()], timeout, policy)?,
-            write_rpc: Rpc::new(url, timeout)?,
-            usdc: USDC_HYPER_EVM,
-            token_messenger: TOKEN_MESSENGER_V2,
-            message_transmitter: MESSAGE_TRANSMITTER_V2,
-            token_minter: Some(TOKEN_MINTER_V2),
-            start_block: None,
-        })
-    }
-
     /// One chain from its `[[bridge.chains]]` entry and its `[chains]` row:
     /// the fork's address, asserted to answer the row's wire id before any
     /// read or write.
@@ -372,7 +306,9 @@ pub(crate) fn by_domain(chains: &[Chain], domain: Domain) -> Result<&Chain> {
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::*;
     use super::*;
+    use alloy_primitives::address;
 
     #[test]
     fn domains_and_addresses_are_the_measured_ones() {
@@ -446,5 +382,84 @@ mod tests {
             matches!(err, Error::UnknownDomain { domain: Domain(7) }),
             "{err}"
         );
+    }
+}
+
+/// The two chains' measured facts, for the tests: the domains, the five
+/// contracts (identical on both chains, verified live, §15.1/§15.2), the
+/// USDC addresses, the mirror ids, and the two-chain constructors. The bridge
+/// itself reads every one of these from its unit's rows
+/// (`[[bridge.chains]]` and `[chains]`: [`Chain::from_config`]).
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use alloy_primitives::address;
+
+    /// Ethereum's CCTP domain (`MT.localDomain()` = 0 on T, measured).
+    pub(crate) const DOMAIN_ETHEREUM: Domain = Domain(0);
+    /// HyperEVM's CCTP domain (`MT.localDomain()` = 19 on V, measured).
+    pub(crate) const DOMAIN_HYPER_EVM: Domain = Domain(19);
+    /// T forks Ethereum mainnet (chain 1) and answers the mirror id 900000001 on
+    /// the wire (the mirror rule, `diorama_config::mirror_chain_id`): the id the
+    /// legacy pair's boot assert pins. The official `ChainId` wraps it at the
+    /// struct boundary.
+    pub(crate) const CHAIN_ID_ETHEREUM: u64 =
+        diorama_config::mirror_chain_id(1);
+    /// V forks HyperEVM (chain 999) and answers the mirror id 900000999.
+    pub(crate) const CHAIN_ID_HYPER_EVM: u64 =
+        diorama_config::mirror_chain_id(999);
+
+    // The five contracts, identical on both chains (verified live, §15.1/§15.2).
+    /// TokenMessengerV2 — `depositForBurn` / `handleReceive*`.
+    pub(crate) const TOKEN_MESSENGER_V2: Address = address!("28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+    /// MessageTransmitterV2 — `sendMessage` / `receiveMessage` / attester admin.
+    pub(crate) const MESSAGE_TRANSMITTER_V2: Address = address!("81D40F21F12A8F0E3252Bccb954D722d4c464B64");
+    /// TokenMinterV2 — burns the local token, mints the remote one.
+    pub(crate) const TOKEN_MINTER_V2: Address = address!("fd78EE919681417d192449715b2594ab58f5D002");
+    /// MessageV2 — the message library contract (no call surface this bridge
+    /// needs; the unit test pins it because §15.1 lists it).
+    pub(crate) const MESSAGE_V2: Address = address!("ec546b6B005471ECf012e5aF77FBeC07e0FD8f78");
+
+    /// Ethereum USDC (the burn token on domain 0).
+    pub(crate) const USDC_ETHEREUM: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    /// HyperEVM USDC — Circle's native USDC, the CCTP local token
+    /// (`getLocalToken(0, eth-USDC)` = this, §15.1). The venue's `spotMeta` link
+    /// `0x6b9e…` is **not** an ERC-20 and is never used here.
+    pub(crate) const USDC_HYPER_EVM: Address = address!("b88339CB7199b77E23DB6E890353E22632Ba630f");
+
+
+    impl Chain {
+    /// T — Ethereum, domain 0 (the legacy two-chain spelling).
+    pub(crate) fn ethereum(url: &str, timeout: Duration, policy: PoolPolicy) -> Result<Self> {
+        Ok(Self {
+            name: "ethereum",
+            domain: DOMAIN_ETHEREUM,
+            chain_id: ChainId::from_id(CHAIN_ID_ETHEREUM),
+            rpc: Rpc::with_urls_and_policy(&[url.to_string()], timeout, policy)?,
+            write_rpc: Rpc::new(url, timeout)?,
+            usdc: USDC_ETHEREUM,
+            token_messenger: TOKEN_MESSENGER_V2,
+            message_transmitter: MESSAGE_TRANSMITTER_V2,
+            token_minter: Some(TOKEN_MINTER_V2),
+            start_block: None,
+        })
+    }
+
+    /// V — HyperEVM, domain 19 (the legacy two-chain spelling).
+    pub(crate) fn hyper_evm(url: &str, timeout: Duration, policy: PoolPolicy) -> Result<Self> {
+        Ok(Self {
+            name: "hyper_evm",
+            domain: DOMAIN_HYPER_EVM,
+            chain_id: ChainId::from_id(CHAIN_ID_HYPER_EVM),
+            rpc: Rpc::with_urls_and_policy(&[url.to_string()], timeout, policy)?,
+            write_rpc: Rpc::new(url, timeout)?,
+            usdc: USDC_HYPER_EVM,
+            token_messenger: TOKEN_MESSENGER_V2,
+            message_transmitter: MESSAGE_TRANSMITTER_V2,
+            token_minter: Some(TOKEN_MINTER_V2),
+            start_block: None,
+        })
+    }
+
     }
 }

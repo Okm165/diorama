@@ -8,7 +8,8 @@
 //! does between them.
 use super::tests::watcher;
 use super::Watcher;
-use crate::chains::{Chain, Domain, USDC_ETHEREUM, USDC_HYPER_EVM};
+use crate::chains::fixtures::{USDC_ETHEREUM, USDC_HYPER_EVM};
+use crate::chains::{Chain, Domain};
 use crate::iris::{FeeEntry, IrisState, MessageQuery};
 use crate::transfer::tests_support::sample_raw_message;
 use crate::transfer::{receive_message_calldata, IMessageTransmitterV2, Message};
@@ -26,7 +27,7 @@ fn burn_log(tx: B256, message: &Message) -> Log {
     };
     Log {
         inner: alloy_primitives::Log {
-            address: crate::chains::MESSAGE_TRANSMITTER_V2,
+            address: crate::chains::fixtures::MESSAGE_TRANSMITTER_V2,
             data: event.encode_log_data(),
         },
         block_hash: None,

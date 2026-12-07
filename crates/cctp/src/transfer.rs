@@ -643,7 +643,7 @@ pub async fn wait_for_receipt(
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
-    use crate::chains::{USDC_ETHEREUM, USDC_HYPER_EVM};
+    use crate::chains::fixtures::{USDC_ETHEREUM, USDC_HYPER_EVM};
 
     /// A raw 0 → 19 message with the emitted (zeroed) attester fields.
     pub fn sample_raw_message() -> Bytes {
@@ -654,7 +654,7 @@ pub(crate) mod tests_support {
                 destination_domain: Domain(19),
                 nonce: B256::ZERO,
                 sender: Address::repeat_byte(0x11).into_word(),
-                recipient: crate::chains::TOKEN_MESSENGER_V2.into_word(),
+                recipient: crate::chains::fixtures::TOKEN_MESSENGER_V2.into_word(),
                 destination_caller: B256::ZERO,
                 min_finality_threshold: 2000,
                 finality_threshold_executed: 0,
@@ -694,7 +694,7 @@ pub(crate) mod tests_support {
 mod tests {
     use super::tests_support::{sample_raw_message, sample_reverse_message, sample_wallet};
     use super::*;
-    use crate::chains::{USDC_ETHEREUM, USDC_HYPER_EVM};
+    use crate::chains::fixtures::{USDC_ETHEREUM, USDC_HYPER_EVM};
     use alloy_sol_types::SolEvent;
 
     /// The selectors/topic measured with `cast sig` / `cast sig-event` against

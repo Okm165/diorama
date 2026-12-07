@@ -977,7 +977,7 @@ mod tests {
         };
         let log = Log {
             inner: alloy_primitives::Log {
-                address: crate::chains::MESSAGE_TRANSMITTER_V2,
+                address: crate::chains::fixtures::MESSAGE_TRANSMITTER_V2,
                 data: event.encode_log_data(),
             },
             block_hash: None,
@@ -1060,7 +1060,7 @@ mod tests {
             message: message.encode(),
         };
         let inner = alloy_primitives::Log {
-            address: crate::chains::MESSAGE_TRANSMITTER_V2,
+            address: crate::chains::fixtures::MESSAGE_TRANSMITTER_V2,
             data: event.encode_log_data(),
         };
         Log {

@@ -35,7 +35,7 @@ mod unit;
 
 pub use adapters::Protocol;
 pub use chain_id::{
-    mirror_chain_id, mirrored_chain_id, CHAIN_ID_ETHEREUM, CHAIN_ID_HYPER_EVM, MIRROR_CHAIN_ID_OFFSET,
+    mirror_chain_id, mirrored_chain_id, MIRROR_CHAIN_ID_OFFSET,
 };
 pub use endpoints::{Capability, EndpointEntry, EndpointGroup, Endpoints, WsEndpoints};
 pub use env::{require_resolved, require_resolved_logged};

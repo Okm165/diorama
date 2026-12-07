@@ -800,7 +800,7 @@ pub(crate) async fn fund_relayer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chains::DOMAIN_ETHEREUM;
+    use crate::chains::fixtures::DOMAIN_ETHEREUM;
     use crate::transfer::tests_support::sample_wallet;
 
     /// CC-07: after a top-up, the transaction that followed it on 2026-11-25
