@@ -18,7 +18,7 @@
 # The real market keeps a venue, its feeds and its pools together by
 # arbitrage, so one invocation moves all of them to one number, seconds
 # apart, in this order:
-#   1. the venue's markets for the asset   (venue-sim  POST /control/price)
+#   1. the venues' markets for the asset   (each venue POST /control/price)
 #   2. its feed on every chain that has one (the engines' POST /admin/feed/override)
 #   3. the pool the asset is sold into      (pool-keeper POST /control/arbitrage/step)
 # `config/scenario.toml` names them per asset.
@@ -91,13 +91,16 @@ done
 
 # ---- the table ---------------------------------------------------------------
 
-conf() { # conf <section> <key> -> the quoted value, or nothing
-  awk -v sec="[$1]" -v key="$2" '
+conf_in() { # conf_in <file> <section> <key> -> the quoted value, or nothing
+  awk -v sec="[$2]" -v key="$3" '
     $0 == sec { f = 1; next }
     /^\[/ { f = 0 }
     f && $0 ~ "^" key "[[:space:]]*=" { if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } }
-  ' "$CONF"
+  ' "$1"
 }
+conf() { conf_in "$CONF" "$@"; }
+# The venue the pool keeper follows the prints on (its unit's print_sync).
+PRINTS_VENUE=$(conf_in config/units/pools/unit.toml pools.print_sync venue)
 assets() { sed -n 's/^\[asset\.\(.*\)\]$/\1/p' "$CONF"; }
 
 # ---- the components' own doors -------------------------------------------------
@@ -112,8 +115,47 @@ http() {
   [ "${code:0:1}" = 2 ] || die "$deploy refused (HTTP $code): ${out%$'\n'*}"
   printf '%s\n' "${out%$'\n'*}"
 }
-sim_info() { http "$V_NS" venue-sim -d "$1" localhost:8090/info; }
-sim_control() { http "$V_NS" venue-sim -d "$2" "localhost:8091/control/$1"; }
+# The row's venue's info API (its prices as the venue serves them).
+sim_info() {
+  [ -n "$HOME_VENUE" ] || die "the asset names no venue (its row's \`venue\`)"
+  http "$V_NS" "$HOME_VENUE" -d "$1" localhost:8090/info
+}
+# The venue pods (the `venue` kind): each serves its own control API, and a
+# move across venues is this script's - one request to each.
+venues() { $KUBECTL -n "$V_NS" get deploy -l app.kubernetes.io/component=venue -o jsonpath='{.items[*].metadata.name}'; }
+# venue_control <venue> <route> <body>: the venue's answer; a venue that does
+# not list the asset answers 404 and is skipped (nothing printed).
+venue_control() {
+  local venue="$1" out code
+  out=$($KUBECTL -n "$V_NS" exec "deploy/$venue" -- curl -sS -m 60 -H 'content-type: application/json' \
+    -w '\n%{http_code}' -d "$3" "localhost:8091/control/$2") || die "$venue in $V_NS did not answer"
+  code=${out##*$'\n'}
+  case "$code" in
+    2*) printf '%s\n' "${out%$'\n'*}" ;;
+    404) ;;
+    *) die "$venue refused (HTTP $code): ${out%$'\n'*}" ;;
+  esac
+}
+# The price route on every venue that lists the asset (an asset-wide move) or
+# on the row's venue alone (a perp-only one): "<venue> <answer>" per venue
+# that took it.
+venues_price() { # venues_price <scope> <body>
+  local venue answer list
+  if [ "$1" = perp ]; then
+    [ -n "$HOME_VENUE" ] || die "a perp-only move needs the asset's row to name its venue"
+    list="$HOME_VENUE"
+  else
+    list=$(venues)
+  fi
+  for venue in $list; do
+    answer=$(venue_control "$venue" price "$2")
+    [ -z "$answer" ] || printf '%s %s\n' "$venue" "$answer"
+  done
+}
+# Hand a market back to the live source on every venue that holds it.
+hand_back() { # hand_back <coin>
+  venues_price asset "$(jq -cn --arg c "$1" '{coin: $c}')" >/dev/null
+}
 # The pool keeper's control API: the one sender of a pool move.
 keeper_control() { http "$V_NS" pool-keeper -d "$2" "localhost:8097/control/$1"; }
 engine_ns() { [ "$1" = 1 ] && echo "$T_NS" || echo "$V_NS"; }
@@ -125,11 +167,11 @@ py() { python3 -I -c "$@"; }
 
 # ---- an asset's planes --------------------------------------------------------
 
-VENUE=""; FEED_1=""; FEED_999=""; POOL_999=""
+MARKETS=""; HOME_VENUE=""; FEED_1=""; FEED_999=""; POOL_999=""
 row_of_market() { # row_of_market <venue market> -> the row whose reference market it is
   local row
   for row in $(assets); do
-    [ "$(conf "asset.$row" venue | awk '{print $1}')" = "$1" ] && { echo "$row"; return 0; }
+    [ "$(conf "asset.$row" markets | awk '{print $1}')" = "$1" ] && { echo "$row"; return 0; }
   done
   return 0
 }
@@ -139,11 +181,13 @@ resolve() { # resolve <asset>: fills the plane variables
   row=$(row_of_market "$asset")
   if ! assets | grep -qxF "$asset" && [ -n "$row" ]; then asset="$row"; fi
   if assets | grep -qxF "$asset"; then
-    VENUE=$(conf "asset.$asset" venue); FEED_1=$(conf "asset.$asset" feed_1)
+    MARKETS=$(conf "asset.$asset" markets); HOME_VENUE=$(conf "asset.$asset" venue)
+    FEED_1=$(conf "asset.$asset" feed_1)
     FEED_999=$(conf "asset.$asset" feed_999); POOL_999=$(conf "asset.$asset" pool_999)
   elif [ -n "$(feed_row 999 "$asset")" ]; then
-    # A simulator print: its market and its chain-999 feed share the name.
-    VENUE="$asset"; FEED_1=""; FEED_999="$asset"; POOL_999=""
+    # A print: its market and its chain-999 feed share the name, on the venue
+    # the pool keeper follows prints on.
+    MARKETS="$asset"; HOME_VENUE="$PRINTS_VENUE"; FEED_1=""; FEED_999="$asset"; POOL_999=""
   else
     die "unknown asset '$asset': not in $CONF and not a chain-999 feed name"
   fi
@@ -195,27 +239,31 @@ venue_price() { # venue_price <coin> -> "<oracle-or-mid> <mark-or-mid> <owned>"
 }
 
 is_spot() { case "$1" in @*|*/*) return 0 ;; *) return 1 ;; esac; }
-perps() { local coin; for coin in $VENUE; do is_spot "$coin" || echo "$coin"; done; }
+perps() { local coin; for coin in $MARKETS; do is_spot "$coin" || echo "$coin"; done; }
 
-# The simulator's scenario record (GET /control/scenarios): every held price
-# with its posture and scope, and the journal. An image older than market mode
-# does not serve it: the default move still works there, market mode and the
-# basis verb refuse.
+# The venues' scenario records (each venue's GET /control/scenarios), merged:
+# every held price with its venue, posture and scope, and the journals. An
+# image older than market mode does not serve it: the default move still works
+# there, market mode and the basis verb refuse.
 SCENARIOS=""
 scenarios() {
-  local out code
-  out=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -sS -m 30 -w '\n%{http_code}' localhost:8091/control/scenarios) \
-    || die "venue-sim in $V_NS did not answer"
-  code=${out##*$'\n'}
-  if [ "$code" = 200 ]; then SCENARIOS=${out%$'\n'*}; else SCENARIOS=""; fi
+  local venue out code records=""
+  for venue in $(venues); do
+    out=$($KUBECTL -n "$V_NS" exec "deploy/$venue" -- curl -sS -m 30 -w '\n%{http_code}' localhost:8091/control/scenarios) \
+      || die "$venue in $V_NS did not answer"
+    code=${out##*$'\n'}
+    [ "$code" = 200 ] || { SCENARIOS=""; return 0; }
+    records="$records$(echo "${out%$'\n'*}" | jq -c --arg v "$venue" '.held |= map(. + {venue: $v}) | .journal |= map(. + {venue: $v})')"$'\n'
+  done
+  SCENARIOS=$(printf '%s' "$records" | jq -cs '{held: map(.held[]), journal: map(.journal[]), scripted_books: map(.scripted_books[]), funding: map(.funding[]), stalled_until_ms: (map(.stalled_until_ms) | max // 0)}')
 }
-held_row() { # held_row <coin> -> the scenario record's held entry for it
+held_row() { # held_row <coin> -> the scenario record's held entry for it (the row's venue's)
   [ -n "$SCENARIOS" ] || return 0
-  echo "$SCENARIOS" | jq -c --arg c "$1" '.held[] | select(.coin == $c)'
+  echo "$SCENARIOS" | jq -c --arg c "$1" --arg v "$HOME_VENUE" '[.held[] | select(.coin == $c)] | (map(select(.venue == $v)) + .)[0] // empty'
 }
 need_scenarios() { # need_scenarios <what>
   scenarios
-  [ -n "$SCENARIOS" ] || die "$1 needs a venue-sim that serves GET /control/scenarios (the image predates it: roll the venue images first)"
+  [ -n "$SCENARIOS" ] || die "$1 needs venues that serve GET /control/scenarios (an image predates it: roll the venue images first)"
 }
 check_mode() {
   case "$1" in owned|market) ;; *) die "MODE is owned (the default) or market, not '$1'" ;; esac
@@ -225,8 +273,8 @@ check_mode() {
 # asset with no market) its first feed's answer.
 reference() {
   local first chain row
-  if [ -n "$VENUE" ]; then
-    first=${VENUE%% *}
+  if [ -n "$MARKETS" ]; then
+    first=${MARKETS%% *}
     set -- $(venue_price "$first")
     [ "$1" != "?" ] || die "the venue serves no price for $first"
     echo "$1"
@@ -276,7 +324,7 @@ pool_step() { # pool_step <pool> [price] -> what the step did, one line
 }
 
 # One pass of the arbitrageur on every chain, now: every pool outside its fee
-# band of the price authority (this asset's on both forks, and every pool
+# band of its venue's reference (this asset's on both forks, and every pool
 # quoted in it, WBTC/WETH after an ETH move) is traded back, one line a swap.
 pool_pass() {
   keeper_control arbitrage/pass '{}' \
@@ -311,7 +359,7 @@ feed_px() { # feed_px <chain> <name> -> "<answer> <decimals>", or nothing
 basis_line() {
   local perp spot="" coin
   perp=$(perps | head -1); [ -n "$perp" ] || return 0
-  for coin in $VENUE; do if is_spot "$coin"; then spot="$coin"; break; fi; done
+  for coin in $MARKETS; do if is_spot "$coin"; then spot="$coin"; break; fi; done
   [ -n "$spot$FEED_1$FEED_999" ] || return 0
   set -- $(venue_price "$perp")
   py '
@@ -333,7 +381,7 @@ status_asset() { # one line per plane
   local asset="$1" coin row
   resolve "$asset"
   [ -n "$SCENARIOS" ] || scenarios
-  for coin in $VENUE; do
+  for coin in $MARKETS; do
     set -- $(venue_price "$coin")
     printf '  venue  %-22s oracle %-14s mark %-14s %s\n' "$coin" "$1" "$2" "$(held_line "$coin" "$3")"
   done
@@ -362,13 +410,18 @@ venue_hold() { # venue_hold <coin> <price> <mode> <scope> <reason>
     body=$(jq -cn --arg c "$1" --arg p "$2" --arg m "$3" --arg s "$4" --arg r "$5" \
       '{coin: $c, price: $p, mode: $m, scope: $s, reason: $r}')
   fi
-  sim_control price "$body" | jq -r 'if .served_control_owned == false then "held at \(.mark) (market mode: served without controlOwned)"
-    elif .mark != null then "owned at \(.mark)" else "owned" end'
+  local venue answer said=""
+  while read -r venue answer; do
+    said="${said:+$said; }$venue $(echo "$answer" | jq -r 'if .served_control_owned == false then "held at \(.mark) (market mode: served without controlOwned)"
+      elif .mark != null then "owned at \(.mark)" else "owned" end')"
+  done < <(venues_price "$4" "$body")
+  [ -n "$said" ] || die "no venue lists $1"
+  echo "$said"
 }
 
 apply_price() { # apply_price <asset> <price> <mode> <reason>: every plane to one number
   local asset="$1" price="$2" mode="${3:-owned}" reason="${4:-}" coin chain name row answer
-  for coin in $VENUE; do
+  for coin in $MARKETS; do
     printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "$price" "$mode" asset "$reason")"
   done
   while read -r chain name; do
@@ -428,7 +481,7 @@ basis() { # basis <asset> <bp> <steps> <step_secs> <mode>: the venue's perp alon
   check_mode "$mode"
   resolve "$asset"
   [ -n "$bp" ] || die "give BP=<signed basis points> (the perp's move from where it is)"
-  list=$(perps); [ -n "$list" ] || die "$asset has no venue perp in $CONF (venue = \"$VENUE\")"
+  list=$(perps); [ -n "$list" ] || die "$asset has no venue perp in $CONF (markets = \"$MARKETS\")"
   need_scenarios "make basis"
   reason="make basis ASSET=$1 BP=$bp STEPS=$steps MODE=$mode"
   set -- $(venue_price "$(echo "$list" | head -1)")
@@ -445,7 +498,7 @@ for i in range(1, steps + 1):
     print(format((ref + (target - ref) * i / steps).quantize(Decimal("0.00000001")).normalize(), "f"))
 ' "$ref" "$bp" "$steps") || die "$targets"
   echo "== $(now)  $asset: the venue perp alone, from $ref to $(echo "$targets" | tail -1) ($bp bp) in $steps step(s), MODE=$mode"
-  left="$(for coin in $VENUE; do if is_spot "$coin"; then printf 'venue %s, ' "$coin"; fi; done)${FEED_1:+feed 1 $FEED_1, }${FEED_999:+feed 999 $FEED_999, }${POOL_999:+pool 999 $POOL_999 (the arbitrageur keeps it on the live market), }"
+  left="$(for coin in $MARKETS; do if is_spot "$coin"; then printf 'venue %s, ' "$coin"; fi; done)${FEED_1:+feed 1 $FEED_1, }${FEED_999:+feed 999 $FEED_999, }${POOL_999:+pool 999 $POOL_999 (the arbitrageur keeps it on the live market), }"
   echo "  left on their sources: ${left%, }"
   [ "$mode" = owned ] || market_caveat "$asset"
   for p in $targets; do
@@ -462,8 +515,8 @@ for i in range(1, steps + 1):
 release() { # release <asset>: back to the sources
   local asset="$1" coin chain name row
   resolve "$asset"
-  for coin in $VENUE; do
-    sim_control price "$(jq -cn --arg c "$coin" '{coin: $c}')" >/dev/null
+  for coin in $MARKETS; do
+    hand_back "$coin"
     printf '  %s  venue  %-12s handed back to the live market\n' "$(now)" "$coin"
   done
   while read -r chain name; do
@@ -473,7 +526,7 @@ release() { # release <asset>: back to the sources
       printf '  %s  feed   %s %s  resumed (its source again)\n' "$(now)" "$chain" "$name"
     fi
   done < <(feeds)
-  if [ -n "$POOL_999" ] && [ -n "$VENUE" ]; then
+  if [ -n "$POOL_999" ] && [ -n "$MARKETS" ]; then
     # A hold ends with the scenario, and the pool has no source of its own on
     # the fork: its market price is the venue's, so that is where it is put
     # back (and where the arbitrageur keeps it from here on).
@@ -495,7 +548,7 @@ reset() { # reset [asset]
       feed_post "$chain" resume "$(jq -cn --arg n "$held" '{name: $n}')"
       printf '  %s  feed   %s %s  resumed (its source again)\n' "$(now)" "$chain" "$held"
       if [ "$chain" = 999 ]; then
-        case "$held" in *:*) sim_control price "$(jq -cn --arg c "$held" '{coin: $c}')" >/dev/null
+        case "$held" in *:*) hand_back "$held"
           printf '  %s  venue  %-12s handed back to the live market\n' "$(now)" "$held" ;; esac
       fi
     done
@@ -509,13 +562,13 @@ reset() { # reset [asset]
   # control route called by hand), in either posture.
   scenarios
   if [ -n "$SCENARIOS" ]; then
-    echo "$SCENARIOS" | jq -r '.held[].coin' | while IFS= read -r held; do
-      sim_control price "$(jq -cn --arg c "$held" '{coin: $c}')" >/dev/null
+    echo "$SCENARIOS" | jq -r '[.held[].coin] | unique[]' | while IFS= read -r held; do
+      hand_back "$held"
       printf '  %s  venue  %-12s handed back to the live market\n' "$(now)" "$held"
     done
     scenarios
-    held=$(echo "$SCENARIOS" | jq -r '[.held[].coin] | join(", ")')
-    [ -z "$held" ] || die "the venue still holds: $held"
+    held=$(echo "$SCENARIOS" | jq -r '[.held[] | "\(.coin) on \(.venue)"] | join(", ")')
+    [ -z "$held" ] || die "a venue still holds: $held"
     echo "  no venue price is held"
   fi
 }

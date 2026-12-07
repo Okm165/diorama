@@ -75,45 +75,48 @@ probes = []
 http = ["http://anvil-t:8545"]
 "#;
 
-const VENUES: &str = r#"
+/// A venue unit of each protocol: the same keys, each its own `adapter`.
+const ALPHA: &str = r#"
 [unit]
-name = "venues"
-kind = "venues"
+name = "alpha"
+kind = "venue"
 namespace = "v"
 
-[venues]
-primary = "alpha"
-
-[venue.alpha]
+[venue]
 protocol = "hyperliquid"
 gateway = "hyperevm"
 gateway_poll_interval_ms = 1000
 verify_signatures = true
-api = { addr = "0.0.0.0", port = 8090 }
-[venue.alpha.source]
+[venue.source]
 rest = "https://alpha.example"
 ws = "wss://alpha.example/ws"
 poll_interval_ms = 8000
 timeout_secs = 10
 markets = ["BTC"]
 spot_markets = []
-[venue.alpha.adapter]
+[venue.adapter]
 system_gas_stipend_wei = "1"
+"#;
 
-[venue.beta]
+const BETA: &str = r#"
+[unit]
+name = "beta"
+kind = "venue"
+namespace = "v"
+
+[venue]
 protocol = "lighter"
 gateway = "ethereum"
 gateway_poll_interval_ms = 2000
 verify_signatures = true
-api = { addr = "0.0.0.0", port = 8092 }
-[venue.beta.source]
+[venue.source]
 rest = "https://beta.example"
 ws = []
 poll_interval_ms = 2000
 timeout_secs = 10
 markets = ["ETH"]
 spot_markets = []
-[venue.beta.adapter]
+[venue.adapter]
 chain_id = 304
 book_depth = 50
 impact_notional_usd = 10000
@@ -134,11 +137,10 @@ fn every_tracked_unit_loads_checks_and_takes_its_sections() {
         assert_eq!(own.row.evm_chain_id, MIRROR_CHAIN_ID_OFFSET + own.row.id, "{name}");
         assert!(!own.chain.fork.is_empty(), "{name}");
     }
-    let mut venues = tracked_with_template("venues");
-    let taken = venues.take_venues().unwrap();
-    let protocols: Vec<Protocol> = taken.rows.values().map(|row| row.protocol).collect();
-    assert_eq!(protocols, vec![Protocol::Hyperliquid, Protocol::Lighter]);
-    assert_eq!(taken.process.primary, "hyperliquid");
+    for (name, protocol) in [("hyperliquid", Protocol::Hyperliquid), ("lighter", Protocol::Lighter)] {
+        let mut unit = tracked_with_template(name);
+        assert_eq!(unit.take_venue().unwrap().protocol, protocol, "{name}");
+    }
     let mut pools = tracked_with_template("pools");
     let keeper = pools.take_pools().unwrap();
     assert_eq!(keeper.print_sync.chain, "hyperevm");
@@ -152,7 +154,7 @@ fn every_tracked_unit_loads_checks_and_takes_its_sections() {
 /// other lacks is refused by name.
 #[test]
 fn the_tracked_chain_units_have_one_shape_and_a_missing_key_is_named() {
-    let units = ["ethereum", "hyperevm", "venues", "pools", "cctp"].map(tracked);
+    let units = ["ethereum", "hyperevm", "hyperliquid", "lighter", "pools", "cctp"].map(tracked);
     shape::check_units(&units).expect("one shape per kind");
 
     let dir = std::env::temp_dir().join(format!("diorama-shape-{}", std::process::id()));
@@ -166,19 +168,21 @@ fn the_tracked_chain_units_have_one_shape_and_a_missing_key_is_named() {
     assert!(err.contains("engine.loops.prepend_rounds"), "{err}");
 }
 
-/// Every venue row has one shape: each key is required of every row, so a row
-/// missing one (here Lighter's empty `spot_markets`) does not load; only the
-/// `adapter` table is the protocol's own.
+/// Every venue unit has one shape: each key is required of every venue, so
+/// one missing a key (here Lighter's empty `spot_markets`) does not load;
+/// only the `adapter` table is the protocol's own.
 #[test]
-fn every_venue_row_has_one_shape_but_its_adapter_table() {
-    let unit = load(VENUES, None).unwrap();
-    let keys = |name: &str| -> Vec<String> {
-        let value = toml::Value::try_from(&unit.venue[name]).unwrap();
-        value.as_table().unwrap().keys().cloned().collect()
-    };
-    assert_eq!(keys("alpha"), keys("beta"));
-    let short = VENUES.replacen("spot_markets = []\n[venue.beta.adapter]", "[venue.beta.adapter]", 1);
-    assert_ne!(short, VENUES);
+fn every_venue_unit_has_one_shape_but_its_adapter_table() {
+    let dir = std::env::temp_dir().join(format!("diorama-venue-shape-{}", std::process::id()));
+    for (name, src) in [("alpha", ALPHA), ("beta", BETA)] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join("unit.toml"), src).unwrap();
+    }
+    let checked = shape::check_units(&[dir.join("alpha/unit.toml"), dir.join("beta/unit.toml")]);
+    std::fs::remove_dir_all(&dir).ok();
+    checked.expect("two protocols, one shape");
+    let short = BETA.replacen("spot_markets = []\n", "", 1);
+    assert_ne!(short, BETA);
     let err = load(&short, None).unwrap_err();
     assert!(format!("{err:?}").contains("spot_markets"), "{err:?}");
 }
@@ -205,15 +209,15 @@ fn a_key_set_in_two_layers_is_refused() {
 fn a_unit_carries_exactly_its_kinds_sections() {
     let unit = load(CHAIN, None).unwrap();
     unit.check().unwrap();
-    assert!(unit.venues.is_none() && unit.bridge.is_none(), "the defaults' other kinds are pruned");
+    assert!(unit.venue.is_none() && unit.bridge.is_none(), "the defaults' other kinds are pruned");
 
-    let foreign = format!("{VENUES}\n[[watchlist]]\naddress = \"0x00000000000000000000000000000000000000aa\"\n");
+    let foreign = format!("{ALPHA}\n[[watchlist]]\naddress = \"0x00000000000000000000000000000000000000aa\"\n");
     let err = load(&foreign, None).unwrap().check().unwrap_err().to_string();
-    assert!(err.contains("a venues unit must not carry [watchlist]"), "{err}");
+    assert!(err.contains("a venue unit must not carry [watchlist]"), "{err}");
 
-    let empty = "[unit]\nname = \"venues\"\nkind = \"venues\"\nnamespace = \"v\"\n[venues]\nprimary = \"alpha\"\n";
-    let err = load(empty, None).unwrap().check().unwrap_err().to_string();
-    assert!(err.contains("a venues unit requires [venue]"), "{err}");
+    let empty = "[unit]\nname = \"alpha\"\nkind = \"venue\"\nnamespace = \"v\"\n";
+    let err = format!("{:?}", load(empty, None).unwrap_err());
+    assert!(err.contains("protocol"), "the defaults' process keys are not a venue: {err}");
 }
 
 /// The chains table is checked for every unit: a wire id off the mirror rule
@@ -234,26 +238,28 @@ fn the_chains_table_holds_the_mirror_rule() {
     assert!(err.contains("`arbitrum`") && err.contains("not a row of [chains]"), "{err}");
 }
 
-/// A venue row's protocol reads its adapter table: an unknown key, a gateway
-/// that is not a chain, and two listeners on one port are refused by row.
+/// A venue's protocol reads its adapter table: an unknown key, a gateway
+/// that is not a chain, and two listeners on one port are refused by name.
 #[test]
-fn a_venue_row_is_checked_by_its_protocol_and_its_gateway() {
-    let unit = load(VENUES, None).unwrap();
+fn a_venue_is_checked_by_its_protocol_and_its_gateway() {
+    let unit = load(BETA, None).unwrap();
     unit.check().unwrap();
-    let params: adapters::LighterParams = unit.venue["beta"].adapter("beta").unwrap();
+    let params: adapters::LighterParams = unit.venue.as_ref().unwrap().adapter("beta").unwrap();
     assert_eq!(params.chain_id, 304);
 
-    let unknown = VENUES.replace("system_gas_stipend_wei = \"1\"", "system_gas_stipend_wei = \"1\"\nbook_depth = 5");
+    let unknown = ALPHA.replace("system_gas_stipend_wei = \"1\"", "system_gas_stipend_wei = \"1\"\nbook_depth = 5");
     let err = load(&unknown, None).unwrap().check().unwrap_err().to_string();
-    assert!(err.contains("venue.alpha.adapter") && err.contains("book_depth"), "{err}");
+    assert!(err.contains("venue `alpha` adapter") && err.contains("book_depth"), "{err}");
 
-    let gateway = VENUES.replace("gateway = \"ethereum\"", "gateway = \"solana\"");
+    let gateway = BETA.replace("gateway = \"ethereum\"", "gateway = \"solana\"");
     let err = load(&gateway, None).unwrap().check().unwrap_err().to_string();
-    assert!(err.contains("venue.beta.gateway `solana`"), "{err}");
+    assert!(err.contains("venue.gateway `solana`"), "{err}");
 
-    let clash = VENUES.replace("port = 8092", "port = 8091");
-    let err = load(&clash, None).unwrap().check().unwrap_err().to_string();
-    assert!(err.contains("venue.beta.api.port 8091 is also venues.control's"), "{err}");
+    let mut clash = load(ALPHA, None).unwrap();
+    let venue = clash.venue.as_mut().unwrap();
+    venue.control.port = venue.api.port;
+    let err = clash.check().unwrap_err().to_string();
+    assert!(err.contains("is also venue.control's"), "{err}");
 }
 
 /// The fork's endpoint group takes its chain id from the chain's row; a group
@@ -269,8 +275,9 @@ fn the_forks_endpoint_group_takes_its_chain_id_from_the_row() {
     assert!(err.contains("endpoints.anvil.chain_id 1"), "{err}");
 }
 
-/// The exports are derived from rows: a chain's keys from its real id, each
-/// venue's API from its row's name, and the anvil pod's start values.
+/// The exports are derived from rows: a chain's keys from its real id, a
+/// venue's API and control API from its unit's name, and the anvil pod's
+/// start values.
 #[test]
 fn the_exports_are_derived_from_rows() {
     let chain = load(CHAIN, Some("[chain]\nfork_pin = 7\n")).unwrap();
@@ -287,18 +294,17 @@ fn the_exports_are_derived_from_rows() {
     );
     assert_eq!(chain.export_env("anvil").unwrap(), ["EVM_CHAIN_ID=900000001", "FORK_OFFSET=128", "FORK_PIN=7"]);
 
-    let venues = load(VENUES, None).unwrap();
+    let venue = load(ALPHA, None).unwrap();
     assert_eq!(
-        venues.export_env("client").unwrap(),
+        venue.export_env("client").unwrap(),
         [
             "VENUE_ALPHA_API_URL=http://alpha.v.svc.cluster.local:8090",
-            "VENUE_BETA_API_URL=http://beta.v.svc.cluster.local:8092",
-            "VENUES_CONTROL_URL=http://venues.v.svc.cluster.local:8091",
+            "VENUE_ALPHA_CONTROL_URL=http://alpha.v.svc.cluster.local:8091",
         ]
     );
-    assert!(venues.export_env("anvil").is_err(), "only a chain has a fork");
+    assert!(venue.export_env("anvil").is_err(), "only a chain has a fork");
 
-    let extra = format!("{VENUES}\n[client.env]\nVENUES_CONTROL_URL = \"http://elsewhere\"\n");
+    let extra = format!("{ALPHA}\n[client.env]\nVENUE_ALPHA_CONTROL_URL = \"http://elsewhere\"\n");
     let err = load(&extra, None).unwrap().export_env("client").unwrap_err().to_string();
     assert!(err.contains("duplicates"), "{err}");
 }

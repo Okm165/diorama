@@ -40,17 +40,17 @@ pub use endpoints::{Capability, EndpointEntry, EndpointGroup, Endpoints, WsEndpo
 pub use env::{require_resolved, require_resolved_logged};
 pub use scenario::{
     PoolList, ScenarioArbitrageur, ScenarioAsset, ScenarioChain, ScenarioPool, ScenarioStock,
-    ScenarioTable, SCENARIO_POOL_CHAINS,
+    ScenarioTable, VenueMarket, SCENARIO_POOL_CHAINS,
 };
 pub use sections::{
     BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
     EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, ForkSourceSection, HttpSection,
     JournalSection, LaneFee, LoopsSection, MappingSpec, OracleWord, PoolsSection, PrintFeed,
-    PrintSyncSection, Probe, RelayerMode, SourceSyncSection, Sweep, VenueRow, VenueSource,
-    VenuesSection, VerifierSection,
+    PrintSyncSection, Probe, RelayerMode, SourceSyncSection, Sweep, VenueSection, VenueSource,
+    VerifierSection,
 };
 pub use unit::{
-    ChainRow, ChainSection, ClientSection, FollowHead, Kind, OwnChain, Unit, UnitMeta, Venues,
+    ChainRow, ChainSection, ClientSection, FollowHead, Kind, OwnChain, Unit, UnitMeta,
     WatchEntry, RETH_STATE_WINDOW_BLOCKS,
 };
 

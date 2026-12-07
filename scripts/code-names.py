@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """No component names a concrete chain or venue outside the adapter that
 speaks its wire: the configuration names them (`[chains.<name>]`,
-`[venue.<name>] protocol`), the code serves whichever a unit's rows say.
+`[venue] protocol`), the code serves whichever a unit's rows say.
 
 Reads production Rust code (comments, `*tests.rs` files and everything from a
 column-0 `#[cfg(test)]` on are not code paths), and refuses an identifier or

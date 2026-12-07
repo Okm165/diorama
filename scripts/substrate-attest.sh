@@ -124,12 +124,14 @@ else
 fi
 
 echo "== venue market plane =="
-sim_ready=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -o /dev/null -w '%{http_code}' -m 5 http://hyperliquid:8090/readyz 2>/dev/null | tr -d '\r')
-if [ "$sim_ready" = "200" ]; then
-  ok "venue-sim /readyz 200 (market plane fresh)"
-else
-  bad "venue-sim /readyz ${sim_ready:-unreachable}"
-fi
+for venue in $("$K" -n "$NS_VENUE" get deploy -l app.kubernetes.io/component=venue -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+  sim_ready=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$venue:8091/readyz" 2>/dev/null | tr -d '\r')
+  if [ "$sim_ready" = "200" ]; then
+    ok "$venue /readyz 200 (market plane fresh)"
+  else
+    bad "$venue /readyz ${sim_ready:-unreachable}"
+  fi
+done
 
 # The scenario record (GET /control/scenarios). A held venue price is a
 # scenario's, not the market's — and a market-mode hold (`make price …
@@ -138,9 +140,9 @@ fi
 # and every market-mode window of the last day (released ones too): the
 # served price history, and any volatility measured from it, carry a
 # market-mode move like a real one until it ages out.
-scenarios=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/scenarios 2>/dev/null </dev/null || true)
+scenarios=$("$K" -n "$NS_VENUE" exec deploy/hyperliquid -- curl -sf -m 15 localhost:8091/control/scenarios 2>/dev/null </dev/null || true)
 if [ -z "$scenarios" ]; then
-  warning "venue-sim serves no scenario record (GET /control/scenarios: an image older than market mode); a held venue price is visible only by its controlOwned bit"
+  warning "the hyperliquid venue serves no scenario record (GET /control/scenarios: an image older than market mode); a held venue price is visible only by its controlOwned bit"
 else
   while IFS='|' read -r kind line; do
     case "$kind" in
@@ -223,7 +225,7 @@ with open(sys.argv[1], "rb") as f:
     table = tomllib.load(f)
 for row in table.get("asset", {}).values():
     if row.get("pool_999"):
-        print(row["pool_999"], row["token_999"], (row.get("venue") or "-").split()[0])
+        print(row["pool_999"], row["token_999"], (row.get("markets") or "-").split()[0], row.get("venue") or "-")
 ' "$(dirname "${BASH_SOURCE[0]}")/../config/scenario.toml" 2>/dev/null)
 if [ -z "$pool_rows" ]; then
   info "config/scenario.toml names no chain-999 pool"
@@ -256,24 +258,17 @@ for row in doc.get("pools", []):
             print(value)
 ' "$1" "$2" 2>/dev/null
   }
-  venue_price() { # venue_price <market> -> the oracle price of a perp, the mid of a spot pair
-    case "$1" in
-      @*|*/*)
-        "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
-          -d '{"type":"allMids"}' http://hyperliquid:8090/info 2>/dev/null </dev/null | json "d.get('$1')" ;;
-      *)
-        "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
-          -d '{"type":"metaAndAssetCtxs"}' http://hyperliquid:8090/info 2>/dev/null </dev/null \
-          | json "next((ctx['oraclePx'] for market, ctx in zip(d[0]['universe'], d[1]) if market['name'] == '$1'), None)" ;;
-    esac
+  venue_price() { # venue_price <venue> <market> -> the reference the keeper holds the pool to (the venue's GET /control/references)
+    "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 "http://$1:8091/control/references?markets=$2" 2>/dev/null </dev/null \
+      | json "d[0].get('reference')"
   }
-  # pool_verdict <pool> <asset token> <market> <fee> -> "<in|out> <price> <gap %> <band %> <venue price>"
+  # pool_verdict <pool> <asset token> <market> <fee> <venue> -> "<in|out> <price> <gap %> <band %> <venue price>"
   pool_verdict() {
-    local pool=$1 base=$2 market=$3 fee=$4 sqrt token0 token1 dec0 dec1 venue
+    local pool=$1 base=$2 market=$3 fee=$4 venue_name=$5 sqrt token0 token1 dec0 dec1 venue
     sqrt=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
     token0=$(v_cast call "$pool" 'token0()(address)'); token1=$(v_cast call "$pool" 'token1()(address)')
     dec0=$(v_cast call "$token0" 'decimals()(uint8)'); dec1=$(v_cast call "$token1" 'decimals()(uint8)')
-    venue=$(venue_price "$market")
+    venue=$(venue_price "$venue_name" "$market")
     python3 -I -c '
 import sys
 from decimal import Decimal, getcontext
@@ -286,7 +281,7 @@ band = Decimal(fee) / Decimal(1_000_000)
 print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), round(band * 100, 2), venue)
 ' "$sqrt" "$dec0" "$dec1" "$([ "${token0,,}" = "${base,,}" ] && echo 1 || echo 0)" "$venue" "$fee" 2>/dev/null
   }
-  while read -r pool token_in table_market; do
+  while read -r pool token_in table_market table_venue; do
     fee=$(v_cast call "$pool" 'fee()(uint24)' | awk '{print $1}')
     label="chain 999 ($table_market)"
     if [ -z "$fee" ]; then
@@ -298,7 +293,7 @@ print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), 
     if [ -z "$arbitrage" ]; then
       # No report to name the pool's market: this checkout's table does, so
       # the distance is still measured.
-      set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
+      set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee" "$table_venue")
       at=""; [ -z "${2:-}" ] || at=" at $2, ${3} % from the venue's $market price $5,"
       warning "$label: pool $pool$at has no standing writer — the venue simulator serves no arbitrageur (GET /control/arbitrage: an image older than it, or config/scenario.toml not mounted), so it is the fork pin's state plus the devnet's own swaps"
       continue
@@ -307,7 +302,7 @@ print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), 
       warning "$label: pool $pool has no writer — the simulator's mounted config/scenario.toml does not name it, so it is the fork pin's state plus the devnet's own swaps"
       continue
     fi
-    set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
+    set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee" "$table_venue")
     if [ "${1:-}" != in ] && [ "${1:-}" != out ]; then
       bad "$label: pool $pool could not be priced against the venue's $market price (slot0 or the venue's price unread)"
       continue
@@ -329,7 +324,7 @@ print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), 
       # A pass may be mid-swap: a kept pool is outside its band for at most a
       # pass that had already started plus the one that trades it.
       sleep $(( (interval_ms * 2 + 999) / 1000 ))
-      set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
+      set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee" "$table_venue")
       at="pool $pool at ${2:-unread}, ${3:-?} % from the venue's $market price ${5:-unread}"
     fi
     said=$(arbitrage_field "$pool" 'row.get("said")')
@@ -391,11 +386,11 @@ if [ "${venue_journal:-0}" -gt 0 ]; then
 else
   warning "venue journal is empty; recovery relies on shadow.json + sim.json"
 fi
-venue_sim_state=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- sh -c 'test -s /state/sim.json && echo yes' 2>/dev/null | tr -d '[:space:]')
+venue_sim_state=$("$K" -n "$NS_VENUE" exec deploy/hyperliquid -- sh -c 'test -s /state/sim.json && echo yes' 2>/dev/null | tr -d '[:space:]')
 if [ "$venue_sim_state" = "yes" ]; then
-  ok "venue-sim state file present"
+  ok "the hyperliquid venue's state file present"
 else
-  bad "venue-sim state file missing/empty"
+  bad "the hyperliquid venue's state file missing/empty"
 fi
 
 echo "== cctp store =="

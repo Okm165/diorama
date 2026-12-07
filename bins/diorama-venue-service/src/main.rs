@@ -1,5 +1,5 @@
-//! The venues service binary: every `[venue.<name>]` row of its unit, each
-//! started by its protocol's adapter over the shared market core.
+//! The venue service binary: one venue unit, started by its protocol's
+//! adapter over the shared market core (one pod per venue).
 //!
 //! Thin shell by design, the same shell as every other service binary: the
 //! runtime and the boot order live in `diorama_venues::main_entry`. The

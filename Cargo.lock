@@ -1784,25 +1784,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "diorama-venues"
-version = "0.1.0"
-dependencies = [
- "diorama-config",
- "diorama-hyperliquid",
- "diorama-lighter",
- "diorama-market",
- "rust_decimal",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "diorama-venues-service"
+name = "diorama-venue-service"
 version = "0.1.0"
 dependencies = [
  "diorama-config",
  "diorama-venues",
+]
+
+[[package]]
+name = "diorama-venues"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "diorama-config",
+ "diorama-devnet",
+ "diorama-hyperliquid",
+ "diorama-lighter",
+ "diorama-market",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

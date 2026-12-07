@@ -128,18 +128,18 @@ impl Unit {
         }
     }
 
-    /// Every venue's upstream, its endpoint references resolved.
+    /// The venue's upstream, its endpoint references resolved.
     fn resolve_venue_endpoints(
         &mut self,
         groups: &BTreeMap<String, EndpointGroup>,
         issues: &mut Vec<String>,
     ) {
-        for (name, row) in &mut self.venue {
-            if let Err(error) = row.source.rest.expand(groups) {
-                issues.push(format!("venue.{name}.source.rest: {error}"));
+        if let Some(venue) = &mut self.venue {
+            if let Err(error) = venue.source.rest.expand(groups) {
+                issues.push(format!("venue.source.rest: {error}"));
             }
-            if let Err(error) = row.source.ws.expand(groups) {
-                issues.push(format!("venue.{name}.source.ws: {error}"));
+            if let Err(error) = venue.source.ws.expand(groups) {
+                issues.push(format!("venue.source.ws: {error}"));
             }
         }
     }

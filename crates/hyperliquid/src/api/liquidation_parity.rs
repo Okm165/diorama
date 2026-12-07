@@ -306,11 +306,8 @@ fn every_surface_serves_the_same_liquidation_px() {
             Arc::new(crate::sim::memory()),
             api,
             None,
-            None,
             Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .unwrap(),
+        ),
     );
     let user = Address::repeat_byte(0xaa);
     for dex in [None, Some("xyz".to_string())] {

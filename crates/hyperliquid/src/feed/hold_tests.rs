@@ -1,5 +1,6 @@
 //! A held price's posture and scope ([`super::hold`]): what the served
 //! context says, which planes follow, and what the journal keeps.
+use diorama_market::market::Market as _;
 use super::hold::{Action, Hold, Posture, Scope};
 use super::{MarketFeed, Overrides, PriceOverride};
 use crate::wire::{test_ctx, L2Book, Level};
@@ -119,7 +120,7 @@ fn the_live_feed_does_not_overwrite_a_held_price_until_the_hand_back() {
     assert_eq!(feed.mark("HYPE"), Some(d("54.4984")));
     assert_eq!(feed.all_mids().0.get("HYPE"), Some(&d("54.4984")));
     assert_eq!(
-        feed.live_oracle("HYPE"),
+        feed.plane().live_oracle("HYPE"),
         Some(d("62.41")),
         "the live feed is cached underneath"
     );
@@ -165,7 +166,7 @@ fn a_scripted_book_is_a_control_write_unless_it_is_the_market_moves_own() {
         served(&feed).control_owned,
         "a set_book over a market move is a control write"
     );
-    assert_eq!(feed.scripted_books(), vec!["HYPE".to_string()]);
+    assert_eq!(feed.plane().scripted_books(), vec!["HYPE".to_string()]);
 }
 
 /// The scope decides which planes follow: a hold of the whole asset is the
@@ -182,15 +183,15 @@ fn a_perp_only_hold_is_not_followed_by_the_planes_that_follow_the_asset() {
         "the venue's perp is moved"
     );
     assert_eq!(
-        feed.asset_hold_oracle("HYPE"),
+        feed.plane().asset_hold_oracle("HYPE"),
         None,
         "the other planes are not"
     );
-    assert_eq!(feed.live_oracle("HYPE"), Some(d("61.93")));
+    assert_eq!(feed.plane().live_oracle("HYPE"), Some(d("61.93")));
 
     feed.hold_price("HYPE", at("54.4984"), hold(Posture::Market, Scope::Asset))
         .expect("held");
-    assert_eq!(feed.asset_hold_oracle("HYPE"), Some(d("54.4984")));
+    assert_eq!(feed.plane().asset_hold_oracle("HYPE"), Some(d("54.4984")));
 }
 
 /// The journal is the scenario record a market-posture hold leaves: every
@@ -210,7 +211,7 @@ fn the_journal_keeps_every_hold_and_release_through_a_reset() {
         .expect("held");
     feed.clear_overrides().expect("reset");
 
-    let journal = feed.journal();
+    let journal = feed.plane().journal();
     let actions: Vec<Action> = journal.iter().map(|e| e.action).collect();
     assert_eq!(
         actions,
@@ -235,7 +236,7 @@ fn the_journal_keeps_every_hold_and_release_through_a_reset() {
         journal[0].reason.as_deref(),
         Some("make price ASSET=WHYPE PCT=-12 MODE=market")
     );
-    assert!(feed.holds().is_empty(), "the reset dropped the hold");
+    assert!(feed.plane().holds().is_empty(), "the reset dropped the hold");
 }
 
 /// A state file is a scenario's memory: the hold's posture and the journal
@@ -252,10 +253,10 @@ fn a_restart_keeps_the_posture_and_the_journal_and_an_old_state_file_reads_owned
             .expect("held");
     }
     let feed = MarketFeed::load(path, vec!["HYPE".into()]).expect("reloaded");
-    let holds = feed.holds();
+    let holds = feed.plane().holds();
     assert_eq!(holds.len(), 1);
     assert_eq!(holds[0].2.posture, Posture::Market);
-    assert_eq!(feed.journal().len(), 1);
+    assert_eq!(feed.plane().journal().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 
     let old: Overrides = serde_json::from_str(r#"{"prices":{"HYPE":{"mark":"54","oracle":"54"}}}"#)

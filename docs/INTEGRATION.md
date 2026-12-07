@@ -31,7 +31,7 @@ bridge does, never by a consumer's rules.
 | a perp dex's `sendAsset` to a system address | unconfirmed | refused |
 | chain clocks | slot time | T trails the parent by about two blocks; `/admin/time` offsets |
 | `safe`, `finalized` | the chain's | anvil's: 32 and 64 blocks back (on V, about 32 s where HyperEVM is one block) |
-| chain-1 and chain-999 pools | real flow | the fork's state plus one arbitrageur per chain, keeping every pool `config/scenario.toml` names inside its own fee band of the price authority (a pool quoted in another listed asset, WBTC/WETH, at the ratio of the two prices); a pool the table does not name is the fork's and does not follow |
+| chain-1 and chain-999 pools | real flow | the fork's state plus one arbitrageur per chain, keeping every pool `config/scenario.toml` names inside its own fee band of its venue's reference price (a pool quoted in another listed asset, WBTC/WETH, at the ratio of the two prices); a pool the table does not name is the fork's and does not follow |
 | chain-999 HIP-3 price feeds | none | `MirrorPriceFeed` prints (`print_sync`) |
 | Iris message fields | `message`, `attestation`, `status`, `eventNonce`, `decodedMessage`, `cctpVersion`, `delayReason`, … | `message`, `attestation`, `status`, and the mirror's `burnLogIndex` |
 | CCTP finality executed | 1000 for a fast burn Circle can serve (its fee and its allowance), else 2000 | 2000 for every burn, after `finality_delay_secs`: a fast burn pays the standard fee |

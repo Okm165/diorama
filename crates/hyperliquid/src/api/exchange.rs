@@ -1210,11 +1210,8 @@ mod tests {
                 sim,
                 api,
                 None,
-                None,
-                std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
             )
-            .unwrap()
             .with_signatures(verify),
         )
     }
@@ -1714,11 +1711,8 @@ mod tests {
                 sim,
                 api,
                 None,
-                None,
-                std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
             )
-            .unwrap()
             .with_signatures(false),
         )
     }
@@ -2494,11 +2488,8 @@ mod tests {
                 Arc::new(crate::sim::memory()),
                 api,
                 None,
-                None,
-                std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
             )
-            .unwrap()
             .with_signatures(false),
         );
         let who: Address = OWNER.parse().unwrap();

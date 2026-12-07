@@ -1,13 +1,13 @@
 //! One unit's configuration: its identity and kind, the shared chains table,
 //! and its kind's sections. A unit is one deployable thing (a chain, the
-//! venues, the pool keeper, a bridge); every unit of a kind has the same shape
+//! venue, the pool keeper, a bridge); every unit of a kind has the same shape
 //! and differs from the others in values only.
 use alloy_primitives::Address;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::endpoints::{EndpointGroup, Endpoints};
-use crate::sections::{CctpSection, EngineSection, PoolsSection, VenueRow, VenuesSection};
+use crate::sections::{CctpSection, EngineSection, PoolsSection, VenueSection};
 use crate::ConfigError;
 
 /// One unit, merged from its three layers (`config/defaults.toml`, its
@@ -37,11 +37,8 @@ pub struct Unit {
     pub chain: Option<ChainSection>,
     /// Kind "chain": the fork follower.
     pub engine: Option<EngineSection>,
-    /// Kind "venues": the process every venue row runs in.
-    pub venues: Option<VenuesSection>,
-    /// Kind "venues": the venues, by name.
-    #[serde(default)]
-    pub venue: BTreeMap<String, VenueRow>,
+    /// Kind "venue": the venue the unit runs.
+    pub venue: Option<VenueSection>,
     /// Kind "pools": the pool keeper.
     pub pools: Option<PoolsSection>,
     /// Kind "bridge": attest and relay.
@@ -66,8 +63,8 @@ pub struct UnitMeta {
 pub enum Kind {
     /// A chain's fork, its follower and the fork's source forwarder.
     Chain,
-    /// The order-book venues over the shared market core.
-    Venues,
+    /// One order-book venue over the shared market core (one pod).
+    Venue,
     /// Pools and prints kept at the venues' reference prices.
     Pools,
     /// Attest and relay between chains.
@@ -80,7 +77,7 @@ impl Kind {
     pub(crate) fn sections(self) -> &'static [&'static str] {
         match self {
             Kind::Chain => &["chain", "engine", "watchlist"],
-            Kind::Venues => &["venues", "venue"],
+            Kind::Venue => &["venue"],
             Kind::Pools => &["pools"],
             Kind::Bridge => &["bridge"],
         }
@@ -88,7 +85,7 @@ impl Kind {
 
     /// Every kind's sections, for the pruning.
     pub(crate) fn all_sections() -> BTreeSet<&'static str> {
-        [Kind::Chain, Kind::Venues, Kind::Pools, Kind::Bridge]
+        [Kind::Chain, Kind::Venue, Kind::Pools, Kind::Bridge]
             .iter()
             .flat_map(|kind| kind.sections().iter().copied())
             .collect()
@@ -192,13 +189,6 @@ pub struct OwnChain {
     pub engine: EngineSection,
 }
 
-/// The venues unit's sections, moved out for the run path.
-#[derive(Debug, Clone)]
-pub struct Venues {
-    pub process: VenuesSection,
-    pub rows: BTreeMap<String, VenueRow>,
-}
-
 /// reth's state window: a pin deeper than this cannot be replayed (measured:
 /// the BAL/state serve window is 10,064 blocks). Public because the applier's
 /// rebased-cursor gap bound is the same measured window, not a second copy.
@@ -276,12 +266,9 @@ impl Unit {
         Ok((chain.source.clone(), target))
     }
 
-    /// The venues unit's sections, moved out for the run path.
-    pub fn take_venues(&mut self) -> Result<Venues, ConfigError> {
-        Ok(Venues {
-            process: required(self.venues.take(), "a venues unit requires [venues]")?,
-            rows: std::mem::take(&mut self.venue),
-        })
+    /// A venue unit's section, moved out for the run path.
+    pub fn take_venue(&mut self) -> Result<VenueSection, ConfigError> {
+        required(self.venue.take(), "a venue unit requires [venue]")
     }
 
     /// The pool keeper's section, moved out for the run path.

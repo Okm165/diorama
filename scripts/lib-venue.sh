@@ -10,7 +10,7 @@
 #           API, 8090-shaped), SIM_CTRL (the control API, 8091-shaped); the
 #           proof script boots its own with scripts/venue-sim-stack.sh;
 #   cluster (default): the diorama-venue namespace, every call exec'd from the
-#           venue-sim pod (cluster-internal service names — the same
+#           hyperliquid venue pod (cluster-internal service names — the same
 #           transport the engine itself uses).
 #
 # What lives here: the simulator doors and the venue-shaped client gates
@@ -86,7 +86,7 @@ if [ -n "${SIM_INFO:-}" ]; then
   sreadyz() { # the sim's readiness code: 200 live, 503 on the stalled plane
     curl -s -m 5 -o /dev/null -w '%{http_code}' "$SIM_INFO/readyz"; }
 else
-  exec_pod() { kubectl -n "$NS" exec -i deploy/venue-sim -- "$@"; }
+  exec_pod() { kubectl -n "$NS" exec -i deploy/hyperliquid -- "$@"; }
   sget()   { exec_pod curl -s --fail-with-body -m 30 "http://localhost:8090$1"; }
   sipost() { exec_pod curl -s --fail-with-body -m 30 -X POST "http://localhost:8090$1" -H 'Content-Type: application/json' -d "$2"; }
   spost()  { exec_pod curl -s --fail-with-body -m 30 -X POST "http://localhost:8091$1" -H 'Content-Type: application/json' -d "$2"; }

@@ -5,7 +5,7 @@
 #   scripts/venue-sim-stack.sh up <dir>   # boot; writes <dir>/stack.env
 #   scripts/venue-sim-stack.sh down <dir> # stop; removes the dir
 #
-# The stack is the real `diorama-venues-service` bin (its poller, WS client,
+# The stack is the real `diorama-venue-service` bin (its poller, WS client,
 # freshness gates, order lane and both API surfaces) pointed at a local
 # Hyperliquid-shaped upstream (scripts/venue-upstream-mock.py) — no egress
 # off the host. `up` waits for /readyz before it returns.
@@ -28,34 +28,30 @@ bin() {
     echo "$DIORAMA_VENUE_SIM_BIN"
     return
   fi
-  (cd "$(repo_root)" && cargo build -q -p diorama-venues-service)
-  echo "$(repo_root)/target/debug/diorama-venues-service"
+  (cd "$(repo_root)" && cargo build -q -p diorama-venue-service)
+  echo "$(repo_root)/target/debug/diorama-venue-service"
 }
 
 write_unit() { # write_unit <path>
   cat > "$1" <<EOF
-# The order-lane proof's local venues unit: the real venue-sim wiring, every
-# upstream on 127.0.0.1 (the local upstream mock). The gateway chain's address
-# is the defaults' row; nothing answers it here, so the Core<->EVM bridge only
-# retries (the proof drives the order lane, not deposits). The state root and
-# the control listener are the defaults' keys: the launch overrides them
-# (DIORAMA__VENUES__*), never a second home in this file.
+# The order-lane proof's local venue unit: the real Hyperliquid venue wiring,
+# every upstream on 127.0.0.1 (the local upstream mock). The gateway chain's
+# address is the defaults' row; nothing answers it here, so the Core<->EVM
+# bridge only retries (the proof drives the order lane, not deposits). The
+# state root and both listeners are the defaults' keys: the launch overrides
+# them (DIORAMA__VENUE__*), never a second home in this file.
 [unit]
-name = "venues"
-kind = "venues"
+name = "hyperliquid"
+kind = "venue"
 namespace = "venue-order-proof"
 
-[venues]
-primary = "hyperliquid"
-
-[venue.hyperliquid]
+[venue]
 protocol = "hyperliquid"
 gateway = "hyperevm"
 gateway_poll_interval_ms = 1000
 verify_signatures = false
-api = { addr = "127.0.0.1", port = $INFO_PORT }
 
-[venue.hyperliquid.source]
+[venue.source]
 rest = ["http://$UPSTREAM_REST"]
 ws = ["ws://$UPSTREAM_WS"]
 poll_interval_ms = 500
@@ -63,7 +59,7 @@ timeout_secs = 10
 markets = ["ETH"]
 spot_markets = []
 
-[venue.hyperliquid.adapter]
+[venue.adapter]
 system_gas_stipend_wei = "1000000000000000000"
 EOF
 }
@@ -78,9 +74,11 @@ up() {
     > "$DIR/upstream.log" 2>&1 &
   echo $! > "$DIR/upstream.pid"
 
-  DIORAMA__VENUES__STATE_DIR="$DIR/state" \
-  DIORAMA__VENUES__CONTROL__ADDR=127.0.0.1 \
-  DIORAMA__VENUES__CONTROL__PORT="$CTRL_PORT" \
+  DIORAMA__VENUE__STATE_DIR="$DIR/state" \
+  DIORAMA__VENUE__API__ADDR=127.0.0.1 \
+  DIORAMA__VENUE__API__PORT="$INFO_PORT" \
+  DIORAMA__VENUE__CONTROL__ADDR=127.0.0.1 \
+  DIORAMA__VENUE__CONTROL__PORT="$CTRL_PORT" \
   "$sim_bin" run --config "$DIR/unit.toml" > "$DIR/sim.log" 2>&1 &
   echo $! > "$DIR/sim.pid"
 

@@ -4,19 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The venues process: every [venue.<name>] row started by its protocol's adapter over one price authority"
+description = "The venue process: one venue unit started by its protocol's adapter over the shared market core, serving its control API"
 
 [dependencies]
 diorama-config = { path = "../config" }
+diorama-devnet = { path = "../devnet" }
 diorama-market = { path = "../market" }
 diorama-hyperliquid = { path = "../hyperliquid" }
 diorama-lighter = { path = "../lighter" }
+axum = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-
-[dev-dependencies]
-rust_decimal = { workspace = true }
 
 [lints]
 workspace = true

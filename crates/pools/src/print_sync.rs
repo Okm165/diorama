@@ -1,4 +1,4 @@
-//! `print_sync` — keep a chain's prints in step with the venues' oracle.
+//! `print_sync` — keep a chain's prints in step with a venue's oracle.
 //!
 //! Why this exists
 //! ---------------
@@ -11,8 +11,8 @@
 //! unpricable (measured 2026-11-21: the x-* set sat 4–12 % high after a day,
 //! xSOXL 29 % — refused every round, held at the deploy print).
 //!
-//! The loop reads the venues' oracle for each print's market (`GET
-//! /control/references`), reads the feed's current answer and decimals off the
+//! The loop reads its venue's oracle for each print's market (that venue's
+//! `GET /control/references`; `[pools.print_sync] venue`), reads the feed's current answer and decimals off the
 //! chain, and steps the print
 //! toward the oracle through the engine's journaled `/admin/feed` control —
 //! clamped per pass and with a deadband, so both of the consumer's bounds hold
@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use alloy_primitives::Address;
 use diorama_anvil::Rpc;
-use diorama_config::PrintSyncSection;
+use diorama_config::{PrintSyncSection, VenueMarket};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
@@ -88,6 +88,7 @@ pub(crate) fn spawn(
     let url = format!("{}/admin/feed", chain.admin.trim_end_matches('/'));
     let rpc_url = chain.rpc.clone();
     let interval = Duration::from_millis(sync.interval_ms);
+    let venue = sync.venue.clone();
     let policy = Policy {
         deadband_bps: sync.deadband_bps,
         max_step_bps: sync.max_step_bps,
@@ -103,10 +104,16 @@ pub(crate) fn spawn(
         let mut decimals: HashMap<Address, u32> = HashMap::new();
         loop {
             let prints = prints(&http, &url).await;
-            let markets: Vec<String> = prints.iter().map(|(coin, _)| coin.clone()).collect();
+            let markets: Vec<VenueMarket> = prints
+                .iter()
+                .map(|(coin, _)| VenueMarket {
+                    venue: venue.clone(),
+                    market: coin.clone(),
+                })
+                .collect();
             prices.refresh(&markets).await;
-            for (coin, address) in prints {
-                follow_one(&rpc, &prices, &http, &url, &mut decimals, &coin, address, policy).await;
+            for (print, (_, address)) in markets.iter().zip(prints) {
+                follow_one(&rpc, &prices, &http, &url, &mut decimals, print, address, policy).await;
             }
             tokio::time::sleep(interval).await;
         }
@@ -195,12 +202,13 @@ async fn follow_one(
     http: &reqwest::Client,
     url: &str,
     decimals: &mut HashMap<Address, u32>,
-    coin: &str,
+    print: &VenueMarket,
     address: Address,
     policy: Policy,
 ) {
+    let coin = print.market.as_str();
     // The asset's oracle: a perp-only hold (`make basis`) is not followed.
-    let Some((oracle, oracle_live)) = prices.oracle(coin) else { return };
+    let Some((oracle, oracle_live)) = prices.oracle(print) else { return };
     let Some((current, scale_by)) = installed_print(rpc, decimals, address).await else {
         return;
     };

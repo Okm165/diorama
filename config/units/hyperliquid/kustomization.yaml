@@ -1,0 +1,47 @@
+# The hyperliquid venue unit: the `venue` kind's template (k8s/kinds/venue) named
+# after the unit - the Deployment and the Service `hyperliquid`, the claim
+# `hyperliquid-state` - and the unit's files as the Secret `hyperliquid-unit`, mounted at
+# /etc/mirror: the tracked unit.toml and this host's gitignored host.toml (its
+# endpoints and keys; the tracked host.example.toml is the template it starts
+# from). The generator FAILS the build when host.toml is absent: a fresh clone
+# must name its host's facts before it deploys. It is a Secret because
+# host.toml carries keys; the hash suffix rolls the pod when either file
+# changes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../k8s/kinds/venue
+  # The public order path on a stable NodePort (31090): the Funnel ingress and
+  # any host-side proxy point at the node, not at a forward that dies with its
+  # session (measured 2026-11-20: the funnel's upstream forward lost its pod
+  # and 502'd /info and /exchange). Only the API: the control door mints.
+  - nodeport.yaml
+
+labels:
+  - pairs: { app.kubernetes.io/name: hyperliquid }
+    includeSelectors: true
+    includeTemplates: true
+
+# The template's objects take the unit's name; its pod mounts the unit's own
+# Secret and claim (each named here, so two venues in one namespace never
+# share a reference).
+patches:
+  - target: { name: venue }
+    patch: |-
+      - { op: replace, path: /metadata/name, value: hyperliquid }
+    options: { allowNameChange: true }
+  - target: { kind: PersistentVolumeClaim, name: venue-state }
+    patch: |-
+      - { op: replace, path: /metadata/name, value: hyperliquid-state }
+    options: { allowNameChange: true }
+  - target: { kind: Deployment, name: venue }
+    patch: |-
+      - { op: replace, path: /spec/template/spec/volumes/0/secret/secretName, value: hyperliquid-unit }
+      - { op: replace, path: /spec/template/spec/volumes/1/persistentVolumeClaim/claimName, value: hyperliquid-state }
+
+secretGenerator:
+  - name: hyperliquid-unit
+    files:
+      - unit.toml=unit.toml
+      - host.toml=host.toml

@@ -1,0 +1,71 @@
+# The lighter venue unit: one order-book venue, one pod (the `venue` kind's
+# template, `k8s/kinds/venue`), reading only this file, the defaults and its
+# host file. Every venue unit has the same keys: the `protocol` names the
+# adapter that speaks the venue's wire (`hyperliquid`, `lighter`), the
+# `gateway` names the chain (a row of `[chains]`) its cash enters and leaves
+# through, and `adapter` holds the protocol's own parameters. The process's
+# shared values (state root, tick, the API and control listeners) are `[venue]`
+# in `config/defaults.toml`; this host's upstream endpoints are `host.toml`.
+[unit]
+name = "lighter"
+kind = "venue"
+namespace = "diorama-venue"
+
+# Lighter: it follows Lighter's public REST market data for the listed
+# markets, serves Lighter's REST API, and credits
+# `ZkLighter.deposit` on its Ethereum gateway, making a secure withdrawal
+# claimable through `withdrawPendingBalance` after `batch_interval_secs`.
+[venue]
+protocol = "lighter"
+gateway = "ethereum"
+gateway_poll_interval_ms = 2000
+# Signatures are verified as Lighter verifies them: a transaction's against the
+# key its account registered (Schnorr on mainnet, ECDSA on testnet), a key
+# registration's L1 signature against the account's owner, and the private
+# reads' auth token. Off only for a keyless harness; nothing may rely on it.
+verify_signatures = true
+
+# The upstream: Lighter's public REST API, polled (no websocket), and the
+# perps followed.
+[venue.source]
+rest = "@lighter_rest"
+ws = []
+poll_interval_ms = 2000
+timeout_secs = 10
+markets = ["ETH", "BTC"]
+spot_markets = []
+
+[venue.adapter]
+# The chain id transactions are signed for (Lighter mainnet: 304).
+chain_id = 304
+# Resting orders asked per book side (`orderBookOrders` `limit`, at most 250).
+book_depth = 50
+# The notional the funding premium's impact prices are taken at, in USD
+# (Lighter's funding docs do not give theirs: a deployment value).
+impact_notional_usd = 10000
+# The `ZkLighter` proxy on the gateway chain.
+zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
+# How long a secure withdrawal waits for its L1 batch before it is claimable
+# (minutes on the mirror; hours on mainnet).
+batch_interval_secs = 300
+# The LLP is mainnet's account (its index), seeded once with
+# `llp_collateral_usd` (mainnet holds $74M there): it takes positions over only
+# while it keeps its initial margin, so an empty LLP would refuse every
+# takeover.
+llp_account_index = 281474976710654
+llp_collateral_usd = 10000000
+
+# The served book is two-sided for every followed market: a side the source did
+# not send is seeded around that market's own mark through the same book the
+# engine trades against. The best level sits `best_bps` from the mark, each
+# next one `step_bps` further, `levels` a side, each `size_usd / px`.
+[venue.adapter.book_seed]
+best_bps = 5
+step_bps = 5
+levels = 10
+size_usd = 250000
+
+# Extra client-facing env values rendered by
+# `diorama-config export-env --section client`. The generated endpoint block
+# stays authoritative; these are additive and duplicate keys are refused.
+[client.env]

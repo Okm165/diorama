@@ -87,6 +87,11 @@ pub enum Error {
     #[error(transparent)]
     Shell(#[from] diorama_devnet::engine::ShellFault),
 
+    /// The venue's unit names something it cannot start with (its adapter
+    /// table, its gateway chain).
+    #[error("configuration: {reason}")]
+    Config { reason: String },
+
     #[error("decoding {what}: {source}")]
     Decode {
         what: &'static str,

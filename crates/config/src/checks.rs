@@ -108,23 +108,21 @@ impl Unit {
     }
 
     /// Exactly the kind's sections are present: a chain unit carries its
-    /// chain and engine, the venues unit its process and at least one venue
-    /// row, a bridge its bridge. Composition happens across units, never
+    /// chain and engine, a venue unit its venue, a bridge its bridge. Composition happens across units, never
     /// inside one file.
     fn check_kind(&self, issues: &mut Vec<String>) {
         let present = [
             ("chain", self.chain.is_some()),
             ("engine", self.engine.is_some()),
             ("watchlist", !self.watchlist.is_empty()),
-            ("venues", self.venues.is_some()),
-            ("venue", !self.venue.is_empty()),
+            ("venue", self.venue.is_some()),
             ("pools", self.pools.is_some()),
             ("bridge", self.bridge.is_some()),
         ];
         let own = self.unit.kind.sections();
         let required: &[&str] = match self.unit.kind {
             Kind::Chain => &["chain", "engine"],
-            Kind::Venues => &["venues", "venue"],
+            Kind::Venue => &["venue"],
             Kind::Pools => &["pools"],
             Kind::Bridge => &["bridge"],
         };
@@ -229,52 +227,47 @@ impl Unit {
         if let Some(eng) = &self.engine {
             check_engine(eng, issues);
         }
-        if let Some(venues) = &self.venues {
-            check_venues(venues, issues);
+        if let Some(venue) = &self.venue {
+            self.check_venue(venue, issues);
         }
-        self.check_venue_rows(issues);
         self.check_pools(issues);
         if let Some(cctp) = &self.bridge {
             check_cctp(self, cctp, issues);
         }
     }
 
-    /// Every venue row: a gateway that is a chain, its protocol's own
-    /// parameters, its upstream, and a port no other listener takes.
-    fn check_venue_rows(&self, issues: &mut Vec<String>) {
-        let mut ports: BTreeMap<u16, String> = BTreeMap::new();
-        if let Some(venues) = &self.venues {
-            ports.insert(venues.control.port, "venues.control".into());
-            if !self.venue.contains_key(&venues.primary) {
-                issues.push(format!("venues.primary `{}` is not a [venue.<name>] row", venues.primary));
+    /// The venue: a gateway that is a chain, its protocol's own parameters,
+    /// its upstream, its state root, every cadence and timeout positive, and
+    /// two listeners on two ports.
+    fn check_venue(&self, venue: &crate::sections::VenueSection, issues: &mut Vec<String>) {
+        if !self.chains.contains_key(&venue.gateway) {
+            issues.push(format!("venue.gateway `{}` is not a row of [chains]", venue.gateway));
+        }
+        if let Err(why) = venue.protocol.check(venue, &self.unit.name) {
+            issues.push(why);
+        }
+        check_source("venue.source", &venue.source, issues);
+        require_path(&venue.state_dir, "venue.state_dir", issues);
+        for (field, value) in [
+            ("gateway_poll_interval_ms", venue.gateway_poll_interval_ms),
+            ("terminal_orders", venue.terminal_orders as u64),
+            ("tick_interval_ms", venue.tick_interval_ms),
+            ("heartbeat_interval_secs", venue.heartbeat_interval_secs),
+            ("rpc_timeout_secs", venue.rpc_timeout_secs),
+            ("admin_timeout_secs", venue.admin_timeout_secs),
+        ] {
+            if value == 0 {
+                issues.push(format!("venue.{field} must be > 0"));
             }
         }
-        let mut protocols = std::collections::HashSet::new();
-        for (name, row) in &self.venue {
-            let key = format!("venue.{name}");
-            if !self.chains.contains_key(&row.gateway) {
-                issues.push(format!("{key}.gateway `{}` is not a row of [chains]", row.gateway));
-            }
-            if row.gateway_poll_interval_ms == 0 {
-                issues.push(format!("{key}.gateway_poll_interval_ms must be > 0"));
-            }
-            if let Err(why) = row.protocol.check(row, name) {
-                issues.push(why);
-            }
-            // One row per protocol: an adapter's state files are named for
-            // its protocol in the process's state root.
-            if !protocols.insert(row.protocol) {
-                issues.push(format!("{key}: a second {:?} row (one row per protocol)", row.protocol));
-            }
-            check_source(&format!("{key}.source"), &row.source, issues);
-            if let Some(other) = ports.insert(row.api.port, format!("{key}.api")) {
-                issues.push(format!("{key}.api.port {} is also {other}'s", row.api.port));
-            }
+        if venue.api.port == venue.control.port {
+            issues.push(format!("venue.api.port {} is also venue.control's", venue.api.port));
         }
     }
 
-    /// The pool keeper: the prints' chain is a chain, the venues' control API
-    /// an http URL, every cadence and timeout positive.
+    /// The pool keeper: the prints' chain is a chain and their venue one it
+    /// reads, each venue's control API an http URL, every cadence and timeout
+    /// positive.
     fn check_pools(&self, issues: &mut Vec<String>) {
         let Some(pools) = &self.pools else {
             return;
@@ -283,8 +276,16 @@ impl Unit {
         if !self.chains.contains_key(&sync.chain) {
             issues.push(format!("pools.print_sync.chain `{}` is not a row of [chains]", sync.chain));
         }
+        if !pools.venues.contains_key(&sync.venue) {
+            issues.push(format!("pools.print_sync.venue `{}` is not a key of [pools.venues]", sync.venue));
+        }
         require_path(&pools.scenario, "pools.scenario", issues);
-        check_http_url("pools.venues", &pools.venues, issues);
+        if pools.venues.is_empty() {
+            issues.push("pools.venues names no venue (the reference prices are read from one)".into());
+        }
+        for (name, url) in &pools.venues {
+            check_http_url(&format!("pools.venues.{name}"), url, issues);
+        }
         for (field, value) in [
             ("rpc_timeout_secs", pools.rpc_timeout_secs),
             ("admin_timeout_secs", pools.admin_timeout_secs),
@@ -293,22 +294,6 @@ impl Unit {
             if value == 0 {
                 issues.push(format!("pools.{field} must be > 0"));
             }
-        }
-    }
-}
-
-/// The venues process: its state root and every cadence and timeout positive.
-fn check_venues(venues: &crate::sections::VenuesSection, issues: &mut Vec<String>) {
-    require_path(&venues.state_dir, "venues.state_dir", issues);
-    for (field, value) in [
-        ("terminal_orders", venues.terminal_orders as u64),
-        ("tick_interval_ms", venues.tick_interval_ms),
-        ("heartbeat_interval_secs", venues.heartbeat_interval_secs),
-        ("rpc_timeout_secs", venues.rpc_timeout_secs),
-        ("admin_timeout_secs", venues.admin_timeout_secs),
-    ] {
-        if value == 0 {
-            issues.push(format!("venues.{field} must be > 0"));
         }
     }
 }

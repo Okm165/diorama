@@ -6,8 +6,9 @@ run on, and the CCTP bridge between them:
 - **diorama-mainnet** — an Ethereum mirror: reth + a local Lighthouse, a
   fork-mode anvil (`anvil-t`), and the engine that follows the chain;
 - **diorama-venue** — a HyperEVM mirror: a fork-mode anvil (`anvil-v`), the
-  venue engine (follow + bridge + shadow registry), and the venue simulator
-  (the market/account plane the test harness drives);
+  venue engine (follow + bridge + shadow registry), the venues - one pod per
+  venue (`hyperliquid`, `lighter`), each the market/account plane the test
+  harness drives - and the pool keeper;
 - **diorama-cctp** — the standalone bridge that relays burns between the two
   mirrors.
 
@@ -28,7 +29,7 @@ plus its host files; **moving this stack**, data and all, is the runbook under
 ## Boot a stack (from a fresh clone)
 
 ```sh
-make up INSTANCE=diorama-venue    # the venue mirror (engine, anvil-v, venue-sim)
+make up INSTANCE=diorama-venue    # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
 make up INSTANCE=diorama-mainnet  # the Ethereum mirror (reth, lighthouse, anvil-t, engine)
 make up INSTANCE=diorama-cctp     # the bridge (its relay key goes in config/units/cctp/host.toml first)
 ```
@@ -65,7 +66,7 @@ hand-written:
 
 ```sh
 make port-forward INSTANCE=diorama-venue &   # the forwards chosen in harness.env
-make endpoints INSTANCE=diorama-venue        # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUES_CONTROL_URL (in-cluster DNS)
+make endpoints INSTANCE=diorama-venue        # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUE_<NAME>_CONTROL_URL (in-cluster DNS)
 make endpoints INSTANCE=diorama-mainnet      # CHAIN_1_*
 ```
 
@@ -77,8 +78,8 @@ edit, not a manifest one.
 
 ### Place orders in the simulated venue (testers)
 
-The venue simulator is the trading surface. The `hyperliquid-nodeport` Service
-publishes the **info listener** (`/info`, `/exchange`, `/ws`) on node port
+The `hyperliquid` venue is the trading surface. The `hyperliquid-nodeport` Service
+publishes its **API** (`/info`, `/exchange`, `/ws`) on node port
 **31090**, so a tester does not need a port-forward. From another machine the
 same API is published on the tailnet Funnel:
 
@@ -92,7 +93,7 @@ export VENUE_INFO_URL=https://venue.<tailnet>.ts.net
 Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`:
 the account is the one the signature names (its own key, or an API wallet
 it approved), as on the venue. A deployment that sets
-`verify_signatures = false` on the venue's `[venue.<name>]` row also takes the keyless
+`verify_signatures = false` in the venue unit's `[venue]` also takes the keyless
 envelope below, `user` named and nothing verified; nothing a real client
 does may depend on it. Spot is served symmetrically: `spotMeta` /
 `spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
@@ -264,7 +265,8 @@ data that any host can re-download.
 | `diorama-mainnet/engine-state` | 10Gi | 7.5Mi | mainnet engine | `cursor.json`, `journal/` (rewind), `shadow.json` (the COW record of T's writes), `drift.jsonl` | **copy** (7.5 Mi): exactness for ~0 cost. Re-derive = re-follow from the pin + re-scan T's own blocks into the shadow registry (the rewind window is lost) |
 | `diorama-venue/anvil-v-state` | 20Gi | 1.4Gi | `anvil-v` | `/state/pin` (51273700), `anvil-state.json` (257 Mi), fork cache, seven pre-epoch backups | **copy** (~260 Mi w/o backups): V's epoch state. Re-derive = a fresh pin; the venue's writes are gone |
 | `diorama-venue/engine-state` | 10Gi | 5.8Mi | venue engine | `cursor.json`, `shadow.json` (5.8 Mi — the venue's write record), `drift.jsonl`; the journal is empty | **copy** (5.8 Mi): without it a same-pin re-fork cannot restore the venue's writes (ADR 0003) and the write-backs are only recoverable from a re-scan |
-| `diorama-venue/venue-sim-state` | 5Gi | 120Ki | `venue-sim` | `sim.json` (the market/account scenario), `feed.json` (held prices and their provenance), `scenario-journal.json` (every price hold and release), dated backups | **copy** (120Ki). Re-derive = `/control/reset` blanks the account plane and the sim re-seeds from its config |
+| `diorama-venue/hyperliquid-state` (was `venue-sim-state`) | 5Gi | 120Ki | `hyperliquid` | `sim.json` (the market/account scenario), `feed.json` (held prices and their provenance), `scenario-journal.json` (every price hold and release), dated backups | **copy** (120Ki). Re-derive = `/control/reset` blanks the account plane and the sim re-seeds from its config |
+| `diorama-venue/lighter-state` | 5Gi | (new) | `lighter` | `lighter.json` (accounts, nonces, keys, orders, withdrawals, credited deposits), `lighter-sim.json` (the engine and the gateway's cursor), `lighter-feed.json` (held prices and their journal); until the split these lived on `venue-sim-state` | **copy** the three `lighter*` files from `venue-sim-state` (they are what the deposits on the fork credited). Without them the venue starts with no account |
 | `diorama-cctp/cctp-state` | 5Gi | 760Ki | `cctp-bridge` | `cctp.json` (watcher cursors + in-flight ledger), `retired/` | **copy** (760Ki). Re-derive = the watcher re-scans both chains; a burn in flight at the cut needs re-attesting |
 
 Total claimed: 1990 GiB. Total live data: ~624 GiB. `k3s`' local-path
@@ -460,7 +462,7 @@ make price-status [ASSET=WHYPE]       # every plane's price, read-only
 
 The real market keeps a venue, its feeds and its pools together by arbitrage,
 so `make price` moves an
-asset's venue markets (`venue-sim` `POST /control/price`), its feed on every
+asset's venue markets (each venue pod's `POST /control/price`), its feed on every
 chain that has one, and every pool `config/scenario.toml` names on either
 chain to one number, seconds apart: the chain-999 pool by its step, then one
 arbitrageur pass on every chain (`POST /control/arbitrage/pass`), which also
@@ -515,10 +517,27 @@ from it) until it ages out of the window. Evidence gathered
 during or after one must name it: take the window from the attestation or the
 journal, and treat anything measured over it as a scenario's, not organic.
 
-| route (8091) | body | effect |
+Each venue is its own pod (`config/units/<venue>`, the `venue` kind's template
+`k8s/kinds/venue`), and each serves its own control API on 8091 (its Service,
+ClusterIP): the routes below act on that venue's book alone. A scenario that
+moves an asset everywhere asks every venue (`make price` does: an asset-wide
+move goes to each venue pod, and one that does not list the asset answers
+404; a perp-only move goes to the row's `venue`).
+
+| route (each venue, 8091) | body | effect |
 |---|---|---|
 | `POST /control/price` | `{"coin": "HYPE", "price": "54.5", "mode": "market", "scope": "perp", "reason": "…"}` | hold the coin's mark, oracle and book at `price`; `mode` `owned` (default) or `market`, `scope` `asset` (default) or `perp`; no `price` hands the coin back |
 | `GET /control/scenarios` | | every held price (posture, scope, since, reason, the live price under it, whether it is served `controlOwned`), scripted books, held funding, the stall, the journal |
+| `POST /control/crash`, `/control/rally` | `{"coin": "HYPE", "pct": "10"}` | hold the coin `pct` below / above its mark; no `pct` hands it back |
+| `POST /control/stall` | `{"seconds": 30}` | the staleness drill: the live plane drops its writes until then (0 clears) |
+| `GET /control/references?markets=ETH,@166` | | each market's reference price, its oracle and whether the oracle is live (what the pool keeper holds pools and prints to) |
+| `POST /control/deal` | the venue's own deal shape | credit an account (a venue whose accounts hold only its gateway's deposits, Lighter, refuses: 409) |
+| `POST /control/reset`, `/control/epoch_new` | `{"confirm": "reset"}` (`"epoch_new"`), `"dry_run": true` | blank every account (and, `epoch_new`, re-pin the venue's gateway chain first); refused (409) where the deal is |
+| `GET /healthz`, `/readyz`, `/metrics` | | the probes (the venue's state can serve; its market plane serves) and the venue's metrics |
+
+A venue's own control routes ride the same port: Hyperliquid's are hl_mock's
+(`/control/order`, `cancel`, `advance`, `clock`, `set_book`, `set_funding`,
+`set_account`, `agent`, `clear_account`, `clear_fixture`, `state`).
 
 **Every chain's pools have an arbitrageur** (one per chain the table declares
 pools on: `[chain.1]`, `[chain.999]`; each chain reached through its
@@ -529,10 +548,10 @@ difference a pool walks out of its own fee band, which a real pool's
 arbitrageurs never let it do (measured 2026-11-25: WHYPE/USDC 1.27 % from the
 venue's oracle within an hour of a manual reset). The pool keeper
 (`config/units/pools`, the `pool-keeper` Deployment) runs the trader a real
-chain has, reading the venues' reference prices from their control API
-(`GET /control/references`), declared per pool in `config/scenario.toml`
-(`arbitrage = true`, the venue market it is held to, the account and the stock
-it trades with), and it is the **one sender** of a pool move — the scenario
+chain has, reading each pool's reference from the venue its row names (that
+venue's `GET /control/references`), declared per pool in `config/scenario.toml`
+(`arbitrage = true`, the venue and market it is held to, the account and the
+stock it trades with), and it is the **one sender** of a pool move — the scenario
 verb's pool step is a call to it:
 
 - **when it trades:** only while the pool is outside its own fee band around
@@ -551,7 +570,7 @@ verb's pool step is a call to it:
   the real pool trades at the market's USDT/USDC rate, which follows the live
   USDT/USD and USDC/USD marks (0.99879 and 0.99988 on 2026-11-25), not 1.0;
 - **scenarios:** what moves the *venue* is followed (`make price`, the
-  simulator's `/control/crash|rally|price`, `make price-reset`); what moves
+  venues' `/control/crash|rally|price`, `make price-reset`); what moves
   only a *feed* leaves the pool with the venue (`make feed-outage`, a feed-only
   asset); a swap that pushes the *pool* away — a liquidation's sale — is traded
   back, which is what lets a liquidation drill sell at a price the oracle
@@ -569,7 +588,7 @@ verb's pool step is a call to it:
   nothing when idle, an error for a fault.
 
 The keeper's control API (8097, the `pool-keeper` Service) serves it; the
-reference prices it holds pools to are the venues' control API's
+reference prices it holds pools to are the control API's of each pool's venue
 (`GET /control/references?markets=ETH,@166`: each market's reference, its
 oracle, whether the oracle is live):
 

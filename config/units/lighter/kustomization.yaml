@@ -1,0 +1,42 @@
+# The lighter venue unit: the `venue` kind's template (k8s/kinds/venue) named
+# after the unit - the Deployment and the Service `lighter`, the claim
+# `lighter-state` - and the unit's files as the Secret `lighter-unit`, mounted at
+# /etc/mirror: the tracked unit.toml and this host's gitignored host.toml (its
+# endpoints and keys; the tracked host.example.toml is the template it starts
+# from). The generator FAILS the build when host.toml is absent: a fresh clone
+# must name its host's facts before it deploys. It is a Secret because
+# host.toml carries keys; the hash suffix rolls the pod when either file
+# changes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../k8s/kinds/venue
+
+labels:
+  - pairs: { app.kubernetes.io/name: lighter }
+    includeSelectors: true
+    includeTemplates: true
+
+# The template's objects take the unit's name; its pod mounts the unit's own
+# Secret and claim (each named here, so two venues in one namespace never
+# share a reference).
+patches:
+  - target: { name: venue }
+    patch: |-
+      - { op: replace, path: /metadata/name, value: lighter }
+    options: { allowNameChange: true }
+  - target: { kind: PersistentVolumeClaim, name: venue-state }
+    patch: |-
+      - { op: replace, path: /metadata/name, value: lighter-state }
+    options: { allowNameChange: true }
+  - target: { kind: Deployment, name: venue }
+    patch: |-
+      - { op: replace, path: /spec/template/spec/volumes/0/secret/secretName, value: lighter-unit }
+      - { op: replace, path: /spec/template/spec/volumes/1/persistentVolumeClaim/claimName, value: lighter-state }
+
+secretGenerator:
+  - name: lighter-unit
+    files:
+      - unit.toml=unit.toml
+      - host.toml=host.toml

@@ -1,20 +1,19 @@
 //! `diorama-hyperliquid` — Hyperliquid on the shared market core: the adapter
-//! a `[venue.<name>]` row with `protocol = "hyperliquid"` runs.
+//! a venue unit with `protocol = "hyperliquid"` runs.
 //!
 //! - its rules as data (`rules`) and its listing reader (`instruments`);
 //! - its live source: `/info` snapshots and the websocket (`feed`);
-//! - its wire: `/info`, `/exchange`, `/ws` and the control API (`api`, `wire`,
-//!   `render`);
+//! - its wire: `/info`, `/exchange`, `/ws` and its own control routes (`api`,
+//!   `wire`, `render`);
 //! - its verbs over the shared engine (`sim`);
 //! - its chain boundary on the gateway chain: system-address credits and
 //!   CoreWriter actions (`bridge`);
-//! - the reference prices it serves whoever keeps pools and prints in step
-//!   with it (`GET /control/references`).
+//! - the venue as its process's control API drives it (`VenueControl`, on the
+//!   API's state).
 //!
-//! The venues process (`diorama-venues`) starts it: [`service::open`] builds
-//! the planes and hands back the venue's side of the price authority,
-//! [`service::Opened::serve`] starts the tasks and the listeners over the
-//! authority every venue of the process shares.
+//! The venue process (`diorama-venues`) starts it ([`service::start`]): the
+//! planes, the tasks and the API, handing back the venue's `VenueControl` and
+//! its own control routes.
 mod api;
 mod bridge;
 mod error;
@@ -68,6 +67,5 @@ mod design_assertions {
         is_normal::<crate::wire::MetaAndAssetCtxs>();
         is_normal::<crate::wire::L2Book>();
         is_normal::<crate::wire::SpotMeta>();
-        is_normal::<crate::service::Opened>();
     }
 }

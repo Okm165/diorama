@@ -17,15 +17,13 @@
 //! friends): a crash owns both mark and oracle, and `metaAndAssetCtxs` serves
 //! the same owned numbers the account plane computes with — the consumer must never
 //! read a different mark than the sim used for margin.
-pub(crate) mod authority;
+pub(crate) mod hold_move;
 pub(crate) mod budget;
 pub(crate) mod dex;
 /// A held price's provenance (the market core's).
 pub(crate) use diorama_market::hold;
 #[cfg(test)]
 mod hold_tests;
-#[cfg(test)]
-mod reference_tests;
 pub(crate) mod l2;
 pub(crate) mod metrics;
 pub(crate) mod relay;
@@ -312,28 +310,9 @@ impl MarketFeed {
         }
     }
 
-    /// `stall`: hold the live market plane for `seconds` (0 clears) — the
-    /// staleness drill. Live writes are dropped while stalled (a real stall
-    /// serves nothing new); the control plane's scripted writes are never
-    /// gated. Returns the deadline in ms since the epoch (0 = not stalled).
-    pub(crate) fn stall(&self, seconds: u64) -> u64 {
-        self.plane.stall(seconds, crate::now_ms())
-    }
-
     /// Whether the live plane is currently held (the staleness drill).
     pub(crate) fn stalled(&self) -> bool {
         self.plane.stalled(crate::now_ms())
-    }
-
-    /// The stall's deadline while one is in force (0 = not stalled).
-    pub(crate) fn stalled_until(&self) -> u64 {
-        self.plane.stalled_until(crate::now_ms())
-    }
-
-    /// The coins whose funding rate a scenario owns now (an expired override
-    /// is inert and not listed).
-    pub(crate) fn owned_funding(&self) -> Vec<String> {
-        self.plane.owned_funding(crate::now_ms())
     }
 
     /// The served book's age when it is live-sourced and older than `max_ms`:
@@ -463,69 +442,6 @@ impl MarketFeed {
     /// price, in either posture, is listed by [`Self::holds`].
     pub fn market_is_owned(&self, coin: &str) -> bool {
         self.plane.market_is_owned(coin, crate::now_ms())
-    }
-
-    /// The held oracle the harness's **other planes** follow for `coin`: the
-    /// held price (the scenario's present, current however long ago it was
-    /// set) when its scope is the whole asset, `None` when nothing holds
-    /// it or the hold is the perp's alone (`make basis` — the pool and the
-    /// chain print then stay on the live market).
-    pub(crate) fn asset_hold_oracle(&self, coin: &str) -> Option<Decimal> {
-        self.plane.asset_hold_oracle(coin)
-    }
-
-    /// The oracle the harness's other planes follow for `coin`: the held price
-    /// of an asset-wide hold, else the live oracle (a perp-only hold leaves
-    /// them on the live market).
-    pub(crate) fn asset_oracle(&self, coin: &str) -> Option<Decimal> {
-        self.plane.asset_oracle(coin)
-    }
-
-    /// The price a pool is held to for `market`: a scenario's asset-wide held
-    /// price (the scenario's present, never stale), else the live oracle (a
-    /// perp), else the live mark (a spot pair's mid), each no older than the
-    /// staleness window. `None` is a silent venue — stalled, down, or a
-    /// market it does not carry — and a pool is not traded against a price
-    /// nobody is quoting. A perp-only hold (`make basis`) is not the asset's:
-    /// the pool stays on the live market underneath.
-    pub(crate) fn reference(&self, market: &str, now_ms: u64) -> Option<Decimal> {
-        if let Some(held) = self.asset_hold_oracle(market) {
-            return Some(held);
-        }
-        let (price, age_ms) = match self.live_oracle(market) {
-            Some(oracle) => (oracle, self.stale_ms(market, now_ms)?),
-            None => (self.live_mark(market)?, self.mids_age_ms(now_ms)?),
-        };
-        (age_ms <= Self::MAX_STALE_MS && price > Decimal::ZERO).then_some(price)
-    }
-
-    /// `market`'s row of `GET /control/references`: its reference, its
-    /// asset's oracle, and whether that oracle was heard within the window.
-    pub(crate) fn reference_row(&self, market: &str, now_ms: u64) -> diorama_market::reference::Reference {
-        diorama_market::reference::Reference {
-            market: market.to_string(),
-            reference: self.reference(market, now_ms),
-            oracle: self.asset_oracle(market),
-            oracle_live: self
-                .last_ctx_at(market)
-                .is_some_and(|at| now_ms.saturating_sub(at) <= Self::MAX_STALE_MS),
-        }
-    }
-
-    /// Every held price with its provenance (a price held without one reads
-    /// as an owned, asset-wide hold of unknown age).
-    pub fn holds(&self) -> Vec<(String, PriceOverride, Hold)> {
-        self.plane.holds()
-    }
-
-    /// The scripted books that are not a held price's own (`/control/set_book`).
-    pub fn scripted_books(&self) -> Vec<String> {
-        self.plane.scripted_books()
-    }
-
-    /// The scenario journal, oldest first.
-    pub fn journal(&self) -> Vec<JournalEntry> {
-        self.plane.journal()
     }
 
     /// Whether this coin's hourly funding rate is scenario-owned and still
@@ -938,12 +854,6 @@ impl MarketFeed {
         self.plane.mark(coin)
     }
 
-    /// The coin's **live** mark, whatever a scenario holds: what the venue's
-    /// own feed last said (a spot pair's `allMids` value).
-    pub fn live_mark(&self, coin: &str) -> Option<Decimal> {
-        self.plane.live_mark(coin)
-    }
-
     /// The coin's mark, or `fallback` when no mark has landed (the caller's
     /// standing price): the order lane's one read.
     #[cfg(test)] // the engine reads it through `Market`; the feed's own tests here
@@ -955,11 +865,6 @@ impl MarketFeed {
     #[cfg(test)] // the engine reads it through `Market`; the feed's own tests here
     pub fn oracle(&self, coin: &str) -> Option<Decimal> {
         self.plane.oracle(coin)
-    }
-
-    /// The coin's **live** oracle, whatever a scenario holds.
-    pub fn live_oracle(&self, coin: &str) -> Option<Decimal> {
-        self.plane.live_oracle(coin)
     }
 
     /// The coin's published hourly funding rate. A live, non-expired
@@ -1994,7 +1899,7 @@ mod tests {
         // The stall: live writes drop, scripted writes land.
         // The deadline is computed from the stall's own clock read: compare in
         // a window, not to the millisecond (the two reads may straddle one).
-        let until = feed.stall(30);
+        let until = feed.plane().stall(30, crate::now_ms());
         assert!(
             until >= now + 30_000 && until <= now + 31_000,
             "the stall's deadline is ~30 s out: {until} vs {now}"
@@ -2022,7 +1927,7 @@ mod tests {
             BookAge::Scripted
         );
         // Clearing the stall lets the live plane back in.
-        feed.stall(0);
+        feed.plane().stall(0, crate::now_ms());
         assert!(!feed.stalled());
         feed.put_ctx("BTC".into(), test_ctx("999", "999"), now);
         assert_eq!(feed.mark("BTC"), Some(Decimal::from(999)));

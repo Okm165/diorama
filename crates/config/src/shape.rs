@@ -5,8 +5,8 @@
 //!
 //! The shape is read over the tracked layers (the defaults and the unit's
 //! file): a host's file is a host's. Rows keyed by name (`[chains.<name>]`,
-//! `[endpoints.<name>]`, `[venue.<name>]`) are compared by their keys, not
-//! their names; a venue's `adapter` table is its protocol's (checked by
+//! `[endpoints.<name>]`) are compared by their keys, not their names; a
+//! venue's `adapter` table is its protocol's (checked by
 //! [`crate::adapters`]), and an array is one leaf.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -15,7 +15,7 @@ use crate::unit::Kind;
 use crate::{ConfigError, Layers};
 
 /// The tables whose keys are row names, not keys.
-const ROWS: [&str; 3] = ["chains", "endpoints", "venue"];
+const ROWS: [&str; 2] = ["chains", "endpoints"];
 
 /// Every leaf key of a TOML value, as a dotted path (an array is a leaf).
 pub(crate) fn leaves(value: &toml::Value) -> BTreeSet<String> {
@@ -24,8 +24,8 @@ pub(crate) fn leaves(value: &toml::Value) -> BTreeSet<String> {
     out
 }
 
-/// A unit's shape: its leaves, row names folded to `*`, a venue row's
-/// adapter table and the free-form `client.env` taken whole.
+/// A unit's shape: its leaves, row names folded to `*`, a venue's adapter
+/// table and the free-form `client.env` taken whole.
 pub fn of(value: &toml::Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     walk(value, "", &mut out, true);
@@ -45,7 +45,7 @@ fn walk(value: &toml::Value, prefix: &str, out: &mut BTreeSet<String>, fold: boo
         } else {
             format!("{prefix}.{segment}")
         };
-        let opaque = fold && (path == "client.env" || path.starts_with("venue.*.adapter"));
+        let opaque = fold && (path == "client.env" || path == "venue.adapter");
         if opaque {
             out.insert(path);
         } else {

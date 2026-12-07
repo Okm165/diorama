@@ -229,11 +229,8 @@ fn world_on(venue: &str) -> (Arc<ApiState>, Address) {
             Arc::new(crate::sim::memory()),
             api,
             None,
-            None,
             Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .unwrap(),
+        ),
     );
     let user = Address::repeat_byte(0xaa);
     for dex in [None, Some("xyz".to_string())] {

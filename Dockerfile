@@ -2,7 +2,7 @@
 #
 # One Dockerfile, one binary per image: `--build-arg BIN=<package>` selects
 # which workspace binary to build (diorama-mainnet-engine,
-# diorama-venue-engine, diorama-venues-service, diorama-pool-keeper and
+# diorama-venue-engine, diorama-venue-service, diorama-pool-keeper and
 # diorama-cctp-bridge). The runtime
 # entrypoint is a symlink to it. `diorama-ast-scope` (the AST gate) ships no image, but its manifest is still copied: cargo resolves
 # the whole workspace before building one package.
@@ -38,11 +38,11 @@ COPY bins/diorama-cctp-bridge/Cargo.toml bins/diorama-cctp-bridge/
 COPY bins/diorama-mainnet-engine/Cargo.toml bins/diorama-mainnet-engine/
 COPY bins/diorama-pool-keeper/Cargo.toml bins/diorama-pool-keeper/
 COPY bins/diorama-venue-engine/Cargo.toml bins/diorama-venue-engine/
-COPY bins/diorama-venues-service/Cargo.toml bins/diorama-venues-service/
+COPY bins/diorama-venue-service/Cargo.toml bins/diorama-venue-service/
 RUN for d in crates/anvil crates/cctp crates/config crates/devnet crates/hyperliquid crates/lighter crates/mainnet crates/market crates/pools crates/venue crates/venues; do \
       mkdir -p "$d/src" && : > "$d/src/lib.rs"; \
     done \
-    && for d in bins/diorama-ast-scope bins/diorama-cctp-bridge bins/diorama-mainnet-engine bins/diorama-pool-keeper bins/diorama-venue-engine bins/diorama-venues-service; do \
+    && for d in bins/diorama-ast-scope bins/diorama-cctp-bridge bins/diorama-mainnet-engine bins/diorama-pool-keeper bins/diorama-venue-engine bins/diorama-venue-service; do \
       mkdir -p "$d/src" && echo 'fn main() {}' > "$d/src/main.rs"; \
     done \
     && cargo build --release --locked -p ${BIN} \

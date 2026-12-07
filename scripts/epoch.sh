@@ -202,7 +202,7 @@ for d in /mnt/*; do
   case "$(basename "$d")" in
     anvil-t-state|anvil-v-state) rm -f "$d/anvil-state.json" "$d/state.json" "$d/pin" "$d/.anvil-booted" ;;
     engine-state)                rm -f "$d/cursor.json" "$d/shadow.json" "$d"/drift.jsonl*; rm -rf "$d/journal" ;;
-    venue-sim-state)             rm -f "$d/sim.json" "$d/feed.json" "$d/scenario-journal.json" ;;
+    hyperliquid-state)           rm -f "$d/sim.json" "$d/feed.json" "$d/scenario-journal.json" ;;
     cctp-state)                  rm -f "$d/cctp.json" ;;
     *) echo "unexpected claim $d" >&2; exit 1 ;;
   esac
@@ -235,7 +235,7 @@ wipe() { # wipe <namespace> <claim>...
 
 step "clear the old epoch's state"
 wipe "$T_NS" anvil-t-state engine-state
-wipe "$V_NS" anvil-v-state engine-state venue-sim-state
+wipe "$V_NS" anvil-v-state engine-state hyperliquid-state
 wipe "$C_NS" cctp-state
 
 # ---- 3. the pins ---------------------------------------------------------------
@@ -294,7 +294,8 @@ $KUBECTL -n "$T_NS" rollout status deploy/engine --timeout=960s
 LAG_FIRST=$($KUBECTL -n "$T_NS" exec deploy/engine -- curl -s -m 10 localhost:8080/metrics | awk '$1 == "diorama_lag_blocks" { print $2 }')
 LAG_FIRST_AT=$(now)
 $KUBECTL -n "$V_NS" rollout status deploy/engine --timeout=1560s
-$KUBECTL -n "$V_NS" rollout status deploy/venue-sim --timeout=600s
+$KUBECTL -n "$V_NS" rollout status deploy/hyperliquid --timeout=600s
+$KUBECTL -n "$V_NS" rollout status deploy/lighter --timeout=600s
 $KUBECTL -n "$C_NS" rollout status deploy/cctp-bridge --timeout=960s
 
 # ---- 6. assert -----------------------------------------------------------------
@@ -370,9 +371,9 @@ else
   check FAIL "attester" "the bridge serves no /v2/publicKeys"
 fi
 
-ready=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -s -m 10 -o /dev/null -w '%{http_code}' localhost:8090/readyz)
-markets=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -s -m 10 -H 'content-type: application/json' -d '{"type":"meta"}' localhost:8090/info | jq -r '.universe | length')
-expect "venue-sim answers" "/readyz $ready, /info meta lists ${markets:-0} markets" \
+ready=$($KUBECTL -n "$V_NS" exec deploy/hyperliquid -- curl -s -m 10 -o /dev/null -w '%{http_code}' localhost:8091/readyz)
+markets=$($KUBECTL -n "$V_NS" exec deploy/hyperliquid -- curl -s -m 10 -H 'content-type: application/json' -d '{"type":"meta"}' localhost:8090/info | jq -r '.universe | length')
+expect "the hyperliquid venue answers" "/readyz $ready, /info meta lists ${markets:-0} markets" \
   test "$ready" = 200 -a "${markets:-0}" -gt 0
 
 # A fresh fork has read almost nothing yet: every first touch of an address is

@@ -2,7 +2,7 @@
 //! faucet behind the [`Chain`] seam, and a fixed table of the venues'
 //! reference prices. Every number a test starts from is one the live
 //! substrate showed on 2026-11-25. (How a venue's held price becomes a
-//! reference is the venue's: `diorama-hyperliquid`'s feed tests.)
+//! reference is the market core's: `diorama_market::reference`'s tests.)
 use super::*;
 use alloy_primitives::{address, U512};
 
@@ -51,13 +51,15 @@ max_step_bps = 10000
 
 {stock}
 [asset.WHYPE]
-venue = "HYPE @107"
+venue = "alpha"
+markets = "HYPE @107"
 pool_999 = "{WHYPE_POOL}"
 token_999 = "{WHYPE}"
 arbitrage = {whype_kept}
 
 [asset.USDT]
-venue = "@166"
+venue = "alpha"
+markets = "@166"
 pool_999 = "{USDT_POOL}"
 token_999 = "{USDT0}"
 arbitrage = true
@@ -306,7 +308,10 @@ fn usdt_at(price: &str) -> U256 {
     math::sqrt_price_for(d(price), USDT_ORIENTATION).expect("a limit")
 }
 
-/// One market's reference, as the venues serve it while they hear it.
+/// The venue the tables' rows hold their pools to.
+const VENUE: &str = "alpha";
+
+/// One market's reference, as the venue serves it while it hears it.
 fn quoted(market: &str, price: &str) -> diorama_market::reference::Reference {
     diorama_market::reference::Reference {
         market: market.into(),
@@ -319,8 +324,8 @@ fn quoted(market: &str, price: &str) -> diorama_market::reference::Reference {
 /// The venues' references: HYPE's oracle and the USDT0/USDC pair's mid.
 fn venue(hype_oracle: &str, usdt_mid: &str) -> Arc<Prices> {
     let prices = Prices::default();
-    prices.set(quoted("HYPE", hype_oracle));
-    prices.set(quoted("@166", usdt_mid));
+    prices.set(VENUE, quoted("HYPE", hype_oracle));
+    prices.set(VENUE, quoted("@166", usdt_mid));
     Arc::new(prices)
 }
 
@@ -357,7 +362,7 @@ impl World {
     }
 
     fn hype_oracle(&self, price: &str, _at_ms: u64) {
-        self.feed.set(quoted("HYPE", price));
+        self.feed.set(VENUE, quoted("HYPE", price));
     }
 
     async fn whype_price(&self) -> Decimal {
@@ -534,7 +539,7 @@ async fn a_hold_needs_an_expiry_and_a_declared_pool() {
 async fn a_silent_venue_is_no_reference() {
     let world = World::new("60.70", "61.932");
     let stale = NOW + 30_001;
-    world.feed.forget("HYPE");
+    world.feed.forget(VENUE, "HYPE");
     world.arbitrageur.pass(stale).await;
     assert_eq!(world.chain.swaps(), 0);
     let status = world.state_of("WHYPE", stale).await;
@@ -556,7 +561,7 @@ async fn a_silent_venue_is_no_reference() {
 #[tokio::test]
 async fn a_pool_that_is_not_kept_drifts_and_the_scenario_step_still_moves_it() {
     let world = World::with_table(&table(false, &FULL_STOCK), "60.70", "61.932");
-    assert_eq!(world.arbitrageur.kept(), vec!["USDT@@166".to_string()]);
+    assert_eq!(world.arbitrageur.kept(), vec!["USDT (@166 on alpha)".to_string()]);
     world.arbitrageur.pass(NOW).await;
     assert_eq!(world.chain.swaps(), 0);
     assert_eq!(world.state_of("WHYPE", NOW).await.state, "off");
@@ -739,13 +744,15 @@ token = "{WBTC}"
 amount = 50000
 
 [asset.WETH]
-venue = "ETH"
+venue = "alpha"
+markets = "ETH"
 pool_1 = "{WETH_POOL}"
 token_1 = "{WETH}"
 arbitrage = true
 
 [asset.WBTC]
-venue = "BTC"
+venue = "alpha"
+markets = "BTC"
 pool_1 = "{WBTC_POOL}"
 token_1 = "{WBTC}"
 arbitrage = true
@@ -777,7 +784,8 @@ gas_stipend_wei = "1000000000000000000"
 max_step_bps = 10000
 {stock}
 [asset.WHYPE]
-venue = "HYPE @107"
+venue = "alpha"
+markets = "HYPE @107"
 pool_999 = "{WHYPE_POOL}"
 token_999 = "{WHYPE}"
 arbitrage = true
@@ -808,7 +816,7 @@ fn mainnet_chain() -> Arc<FakeChain> {
 /// The venues' references for ETH, BTC and HYPE.
 fn authority(feed: &Prices, (eth, btc, hype): (&str, &str, &str), _at_ms: u64) {
     for (coin, price) in [("ETH", eth), ("BTC", btc), ("HYPE", hype)] {
-        feed.set(quoted(coin, price));
+        feed.set(VENUE, quoted(coin, price));
     }
 }
 

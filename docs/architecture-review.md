@@ -162,9 +162,9 @@ consumer (`3bd2cde`).
 ```
 
 A venue is: one `Rules` value, one listing reader, one live source, one wire
-adapter and one chain boundary. The process (`crates/venues`, since the
-restructure) hosts every venue over one price authority, so one price control moves an asset on every
-venue that lists it.
+adapter and one chain boundary. Each venue is its own pod (`crates/venues`,
+one venue unit per process, since the restructure), serving its own control
+API; a scenario moves an asset on every venue by asking each one.
 
 ## 6. The moves, in order
 
@@ -185,8 +185,7 @@ venue that lists it.
 One engine instance hosting both venues (rules per collateral scope instead
 of per `Sim`) is not on this list: the venues share no account (an HL account
 is an EVM address, a Lighter account an index owned by one), so two engines of
-one type in one process, over one price authority, give the same laws with
-less coupling. It becomes worth doing only if a cross-venue margin rule (one
+one type, each in its own pod, give the same laws with less coupling. It becomes worth doing only if a cross-venue margin rule (one
 collateral pool across venues) is ever simulated, which neither venue has.
 
 ## 7. After the moves

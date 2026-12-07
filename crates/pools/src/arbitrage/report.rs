@@ -153,8 +153,9 @@ pub(crate) struct PoolStatus {
     pub interval_ms: u64,
     pub asset: String,
     pub pool: Address,
-    /// The venue market the pool is held to.
+    /// The venue market the pool is held to, and its venue.
     pub reference_market: String,
+    pub reference_venue: String,
     /// Whether the passes keep it (`arbitrage` in the table).
     pub arbitrage: bool,
     /// `held` (a scenario's hold), `off` (not kept), `silent` (no live
@@ -249,7 +250,8 @@ impl Arbitrageur {
             interval_ms: u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX),
             asset: row.asset.clone(),
             pool: row.pool,
-            reference_market: row.reference.clone(),
+            reference_market: row.reference.market.clone(),
+            reference_venue: row.reference.venue.clone(),
             arbitrage: row.arbitrage,
             state,
             fee_pips: pool.map(|pool| pool.fee_pips),

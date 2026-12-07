@@ -1,22 +1,20 @@
-//! Hyperliquid's start in the venues process: [`open`] builds the market and
-//! account planes over the row's upstream and hands back the venue's side of
-//! the price authority; [`Opened::serve`] starts the market plane, the
-//! gateway boundary, the engine's tick and the listeners (the row's API and
-//! the process's control API) over the authority every venue of the process
-//! shares.
+//! Hyperliquid's start in its venue process ([`start`]): the market and
+//! account planes over the unit's upstream, then the market plane, the
+//! gateway boundary, the engine's tick and the venue's API; it hands back
+//! what the process's control API serves: the venue's `VenueControl` and its
+//! own control routes.
 use crate::Result;
 use diorama_config::adapters::HyperliquidParams;
-use diorama_config::{ChainRow, HttpSection, Unit, VenueRow, VenuesSection};
-use diorama_market::authority::{PriceAuthority, PriceHolder};
+use diorama_config::{ChainRow, Unit, VenueSection};
+use diorama_market::control::VenueControl;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A Hyperliquid row with its planes built, not yet serving.
-pub struct Opened {
-    row: VenueRow,
+/// A Hyperliquid venue with its planes built, not yet serving.
+struct Opened {
+    row: VenueSection,
     params: HyperliquidParams,
     gateway: ChainRow,
-    process: VenuesSection,
     feed: Arc<crate::feed::MarketFeed>,
     sim: Arc<crate::sim::Sim>,
     /// The bridge's cursor, saved in the engine's file with the engine.
@@ -25,39 +23,44 @@ pub struct Opened {
     ws_pool: diorama_anvil::EndpointPool,
 }
 
-/// A serving Hyperliquid venue: what the process's shutdown needs.
+/// A serving Hyperliquid venue: what its process's control API serves, and
+/// what its shutdown needs.
 pub struct Running {
+    /// The venue as the process's venue-neutral control routes drive it.
+    pub control: Arc<dyn VenueControl>,
+    /// Hyperliquid's own control routes, merged into the control API.
+    pub routes: axum::Router,
     sim: Arc<crate::sim::Sim>,
-    listeners: [tokio::task::JoinHandle<Result<()>>; 2],
+    api: tokio::task::JoinHandle<Result<()>>,
 }
 
 impl Running {
-    /// Stop the listeners and save the engine.
+    /// Stop the API and save the engine.
     pub fn stop(self) -> Result<()> {
-        for listener in &self.listeners {
-            listener.abort();
-        }
+        self.api.abort();
         Ok(self.sim.save()?)
     }
 }
 
-/// Build the row's planes: the market plane over its upstream, the engine
-/// with Hyperliquid's rules over the process's state root, the clients.
-pub fn open(cfg: &Unit, process: &VenuesSection, name: &str, row: &VenueRow) -> Result<Opened> {
+/// Start the venue from its unit: build its planes, then start its tasks and
+/// its API.
+pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
+    open(cfg, row)?.serve()
+}
+
+/// Build the venue's planes: the market plane over its upstream, the engine
+/// with Hyperliquid's rules over its state root, the clients.
+fn open(cfg: &Unit, row: &VenueSection) -> Result<Opened> {
     let params: HyperliquidParams = row
-        .adapter(name)
+        .adapter(&cfg.unit.name)
         .map_err(|reason| crate::Error::MarketFault { reason })?;
     let gateway = cfg.chain_row(&row.gateway)?.clone();
     let source = &row.source;
     let feed = Arc::new(
-        crate::feed::MarketFeed::load(process.state_dir.join("feed.json"), source.markets.clone())?
+        crate::feed::MarketFeed::load(row.state_dir.join("feed.json"), source.markets.clone())?
             .with_spot_markets(source.spot_markets.clone()),
     );
-    let engine = crate::sim::load(
-        process.state_dir.join("sim.json"),
-        process.terminal_orders,
-        crate::rules::rules(),
-    )?;
+    let engine = crate::sim::load(row.state_dir.join("sim.json"), row.terminal_orders, crate::rules::rules())?;
     let api_client = crate::feed::rest::RestClient::with_specs(
         cfg.endpoint_specs(source.rest.as_slice()),
         cfg.endpoint_policy(),
@@ -70,7 +73,6 @@ pub fn open(cfg: &Unit, process: &VenuesSection, name: &str, row: &VenueRow) -> 
         row: row.clone(),
         params,
         gateway,
-        process: process.clone(),
         feed,
         sim: Arc::new(engine.sim),
         cursor: engine.cursor,
@@ -79,27 +81,18 @@ pub fn open(cfg: &Unit, process: &VenuesSection, name: &str, row: &VenueRow) -> 
 }
 
 impl Opened {
-    /// The venue's side of the process's price authority.
-    pub fn holder(&self) -> Arc<dyn PriceHolder> {
-        self.feed.clone()
-    }
-
-    /// Start every task and both listeners; `control` is the process's
-    /// control API.
-    pub fn serve(self, authority: PriceAuthority, control: &HttpSection) -> Result<Running> {
-        let process = &self.process;
+    /// Start every task and the venue's API.
+    fn serve(self) -> Result<Running> {
+        let process = &self.row;
         let bridge_metrics = Arc::new(crate::bridge::metrics::BridgeMetrics::default());
         let state = Arc::new(
             crate::api::ApiState::new(
                 self.feed.clone(),
                 self.sim.clone(),
                 self.api_client.clone(),
-                Some(self.gateway.admin.clone()),
                 Some(bridge_metrics.clone()),
-                Duration::from_secs(process.admin_timeout_secs),
                 Duration::from_millis(process.tick_interval_ms),
-            )?
-            .with_prices(authority)
+            )
             .with_ws_pool(self.ws_pool.clone())
             .with_signatures(self.row.verify_signatures),
         );
@@ -113,15 +106,20 @@ impl Opened {
         );
         spawn_bridge(process, &self, &bridge_metrics)?;
         spawn_tick(&self.sim, &self.feed, Duration::from_millis(process.tick_interval_ms));
-        let listeners = serve(&self.row.api, control, &state);
+        let addr = format!("{}:{}", self.row.api.addr, self.row.api.port);
+        let api = tokio::spawn(crate::api::serve(addr.clone(), crate::api::info_router(state.clone())));
         tracing::info!(
-            api = %format!("{}:{}", self.row.api.addr, self.row.api.port),
-            control = %format!("{}:{}", control.addr, control.port),
+            api = %addr,
             markets = self.row.source.markets.len(),
             source = %self.row.source.rest,
             "hyperliquid venue running"
         );
-        Ok(Running { sim: self.sim, listeners })
+        Ok(Running {
+            routes: crate::api::control_router(state.clone()),
+            control: state,
+            sim: self.sim,
+            api,
+        })
     }
 }
 
@@ -218,7 +216,7 @@ fn spawn_plane_heartbeat(
 /// The Core↔EVM bridge on the gateway chain: system-address credits and
 /// CoreWriter actions become sim state.
 fn spawn_bridge(
-    process: &VenuesSection,
+    process: &VenueSection,
     hl: &Opened,
     metrics: &Arc<crate::bridge::metrics::BridgeMetrics>,
 ) -> crate::Result<()> {
@@ -258,24 +256,4 @@ fn spawn_tick(sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, t
             }
         }
     });
-}
-
-/// Serve the two listeners: the info API the consumer reads, the control API the
-/// harness drives. The handles are the shutdown tail's.
-fn serve(
-    info: &HttpSection,
-    control: &HttpSection,
-    state: &Arc<crate::api::ApiState>,
-) -> [tokio::task::JoinHandle<crate::Result<()>>; 2] {
-    let info_addr = format!("{}:{}", info.addr, info.port);
-    let control_addr = format!("{}:{}", control.addr, control.port);
-    let info = tokio::spawn(crate::api::serve(
-        info_addr,
-        crate::api::info_router(state.clone()),
-    ));
-    let control = tokio::spawn(crate::api::serve(
-        control_addr,
-        crate::api::control_router(state.clone()),
-    ));
-    [info, control]
 }

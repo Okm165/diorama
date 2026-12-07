@@ -62,7 +62,7 @@ pub(crate) use report::{HoldStatus, Move, Statuses};
 use crate::error::{Error, Result};
 use crate::prices::Prices;
 use alloy_primitives::{Address, U256};
-use diorama_config::{ScenarioPool, ScenarioStock, ScenarioTable};
+use diorama_config::{ScenarioPool, ScenarioStock, ScenarioTable, VenueMarket};
 use futures_util::future::BoxFuture;
 use math::Orientation;
 use rust_decimal::Decimal;
@@ -215,7 +215,7 @@ struct Pool {
     /// row's own on this chain (WETH in WBTC/WETH): the pool is then held to
     /// the ratio of the two references. `None`: the other token is the
     /// reference's unit (USDC).
-    quote_reference: Option<String>,
+    quote_reference: Option<VenueMarket>,
     fee_pips: u32,
     orientation: Orientation,
     token0: Token,
@@ -374,7 +374,7 @@ pub(crate) struct Arbitrageur {
     /// The chain id (`1`, `999`).
     chain_id: String,
     chain: Arc<dyn Chain>,
-    /// The venues' reference prices, read before each pass.
+    /// Each venue's reference prices, read before each pass.
     prices: Arc<Prices>,
     account: Address,
     interval: Duration,
@@ -382,7 +382,7 @@ pub(crate) struct Arbitrageur {
     stepping: Stepping,
     rows: Vec<ScenarioPool>,
     /// Each row's token on this chain with the market it is held to.
-    quotes: HashMap<Address, String>,
+    quotes: HashMap<Address, VenueMarket>,
     stock_rows: Vec<ScenarioStock>,
     resolved: tokio::sync::OnceCell<Resolved>,
     /// One pool move at a time: one account, one nonce sequence, and a quote
@@ -432,8 +432,8 @@ impl Arbitrageur {
 
     /// Every market this chain's pools are held to (each row's reference and
     /// each quote token's): what the prices are read for.
-    fn markets(&self) -> Vec<String> {
-        let mut markets: Vec<String> = self.rows.iter().map(|row| row.reference.clone()).collect();
+    fn markets(&self) -> Vec<VenueMarket> {
+        let mut markets: Vec<VenueMarket> = self.rows.iter().map(|row| row.reference.clone()).collect();
         markets.extend(self.quotes.values().cloned());
         markets.sort();
         markets.dedup();
@@ -450,7 +450,7 @@ impl Arbitrageur {
         self.rows
             .iter()
             .filter(|row| row.arbitrage)
-            .map(|row| format!("{}@{}", row.asset, row.reference))
+            .map(|row| format!("{} ({})", row.asset, row.reference))
             .collect()
     }
 
@@ -486,7 +486,7 @@ impl Arbitrageur {
                 Ok(Kept::Silent) => {
                     let silent = Fault::NoReference {
                         asset: pool.row.asset.clone(),
-                        market: pool.row.reference.clone(),
+                        market: pool.row.reference.to_string(),
                     };
                     self.say(pool.row.pool, tracing::Level::WARN, &silent.to_string());
                 }
@@ -546,7 +546,7 @@ impl Arbitrageur {
             self.read_prices().await;
             self.target(pool).ok_or_else(|| Fault::NoReference {
                 asset: pool.row.asset.clone(),
-                market: pool.row.reference.clone(),
+                market: pool.row.reference.to_string(),
             })?
         };
         match self.settle(pool, target).await {
@@ -563,7 +563,7 @@ impl Arbitrageur {
     }
 
     /// The price the pool is held to: its asset's reference, divided by its
-    /// quote token's when that token is a row's own (one price authority per
+    /// quote token's when that token is a row's own (one reference per
     /// asset: a move of ETH moves every WETH-quoted pool's target with it).
     /// `None` when either reference is silent.
     fn target(&self, pool: &Pool) -> Option<Decimal> {

@@ -1,12 +1,13 @@
-//! The simulator's HTTP surface: the consumer-facing info API (8090) and the
-//! control API (8091).
+//! The venue's HTTP surface: the consumer-facing info API (8090), and the
+//! venue's own control routes the process's control API (8091) carries.
 //!
 //! Two routers, one state ([`ApiState`]): the info router answers the venue's
 //! info types (simulated for touched accounts, passed through to the real
-//! venue for untouched ones), the control router drives scenarios. The error
-//! mapping keeps the taxonomy's meaning on the wire: control refusals are
-//! 4xx, a warming market plane is 503, a venue fault is 502.
-pub(crate) mod references;
+//! venue for untouched ones), the control routes drive Hyperliquid's own
+//! scenario surface. [`ApiState`] is also the venue's `VenueControl` (the
+//! process's venue-neutral routes: `venue`). The error mapping keeps the
+//! taxonomy's meaning on the wire: control refusals are 4xx, a warming market
+//! plane is 503, a venue fault is 502.
 pub(crate) mod candles;
 pub(crate) mod control;
 pub(crate) mod cors;
@@ -19,6 +20,7 @@ mod parity;
 pub(crate) mod shape;
 pub(crate) mod signing;
 mod user_actions;
+mod venue;
 pub(crate) mod ws;
 pub(crate) mod ws_codec;
 
@@ -35,10 +37,6 @@ pub struct ApiState {
     pub sim: Arc<Sim>,
     /// The venue's public API (passthrough reads).
     pub api: RestClient,
-    /// The venue engine's admin base (`/admin/epoch`), for `epoch_new`.
-    pub engine_admin: Option<String>,
-    /// Plain client for the engine admin call.
-    pub http: reqwest::Client,
     /// The bridge's counters (rendered with the sim's metrics), when the
     /// bridge is configured.
     pub bridge: Option<Arc<crate::bridge::metrics::BridgeMetrics>>,
@@ -52,9 +50,6 @@ pub struct ApiState {
     /// The relayed candle streams (the venue serves candles; the sim has no
     /// trade tape to build them from).
     pub candles: Arc<candles::CandleHub>,
-    /// One price per asset across this process's venues (the feed first):
-    /// the price control routes write through it.
-    pub(crate) prices: diorama_market::authority::PriceAuthority,
     /// The last `/readyz` verdict (`None` before the first probe), so a flip
     /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
     /// 503s and not one line saying which gate refused.
@@ -67,36 +62,24 @@ pub struct ApiState {
 }
 
 impl ApiState {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the state's inputs are the deployment's own boundaries; grouping them would \
-                  hide which caller supplied each"
-    )]
     pub fn new(
         feed: Arc<MarketFeed>,
         sim: Arc<Sim>,
         api: RestClient,
-        engine_admin: Option<String>,
         bridge: Option<Arc<crate::bridge::metrics::BridgeMetrics>>,
-        admin_timeout: std::time::Duration,
         push_interval: std::time::Duration,
-    ) -> Result<Self> {
-        Ok(Self {
-            prices: diorama_market::authority::PriceAuthority::new(feed.clone()),
+    ) -> Self {
+        Self {
             feed,
             sim,
             api,
-            engine_admin,
-            // The engine's re-pin forks from a public RPC: the deployment
-            // sets this call's own budget.
-            http: reqwest::Client::builder().timeout(admin_timeout).build()?,
             bridge,
             ws_pool: None,
             push_interval,
             candles: Arc::new(candles::CandleHub::default()),
             last_ready: std::sync::Mutex::new(None),
             verify_signatures: true,
-        })
+        }
     }
 
     /// Whether signatures are verified. Off is the keyless harness shape:
@@ -108,13 +91,6 @@ impl ApiState {
     pub fn with_signatures(mut self, verify: bool) -> Self {
         self.verify_signatures = verify;
         self
-    }
-
-    /// The process's price authority over every venue it runs (`new`'s is
-    /// this venue's alone): the price controls reach each venue it holds.
-    #[must_use]
-    pub fn with_prices(self, prices: diorama_market::authority::PriceAuthority) -> Self {
-        Self { prices, ..self }
     }
 
     /// Attach the market websocket lane's pool so `/metrics` can expose its
@@ -278,13 +254,12 @@ pub fn info_router(state: Arc<ApiState>) -> Router {
         .with_state(state)
 }
 
-/// The control router (8091): scenario mutations, the state read, metrics.
+/// Hyperliquid's own control routes, which the process's control API (8091)
+/// carries beside its venue-neutral ones: orders and cancels, the clock,
+/// scripted funding and books, account fixtures and agents.
 pub fn control_router(state: Arc<ApiState>) -> Router {
     use axum::routing::{get, post};
     Router::new()
-        .route("/health", get(control::health))
-        .route(diorama_devnet::handlers::METRICS, get(control::metrics))
-        .route("/control/deal", post(control::deal))
         .route("/control/order", post(control::order))
         .route("/control/cancel", post(control::cancel))
         .route("/control/advance", post(control::advance))
@@ -292,10 +267,6 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
             "/control/clock",
             get(control::get_clock).post(control::set_clock),
         )
-        .route("/control/crash", post(control::crash))
-        .route("/control/rally", post(control::rally))
-        .route("/control/price", post(control::price))
-        .route("/control/stall", post(control::stall))
         .route("/control/set_book", post(control::set_book))
         .route("/control/set_funding", post(control::set_funding))
         .route("/control/set_account", post(control::set_account))
@@ -312,10 +283,6 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
             "/control/state/{address}",
             get(control::get_state).post(control::post_state),
         )
-        .route("/control/scenarios", get(control::scenarios))
-        .route("/control/references", get(references::references))
-        .route("/control/reset", post(control::reset))
-        .route("/control/epoch_new", post(control::epoch_new))
         .with_state(state)
 }
 
@@ -359,11 +326,8 @@ mod readiness_tests {
                 Arc::new(crate::sim::memory()),
                 RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap(),
                 None,
-                None,
                 Duration::from_secs(1),
-                Duration::from_secs(1),
-            )
-            .unwrap(),
+            ),
         )
     }
 

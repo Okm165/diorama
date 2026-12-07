@@ -76,35 +76,17 @@ pub async fn health(State(state): State<Arc<ApiState>>) -> Response {
     (StatusCode::OK, Json(serde_json::json!({"status":"ok"}))).into_response()
 }
 
+/// `GET /readyz` on the info port: the venue's readiness
+/// ([`diorama_market::control::VenueControl::ready`]), the same verdict the
+/// process's control API serves its probe; the body names the failing gate (a
+/// 503 with no reason made a flapping readiness indistinguishable from an
+/// outage).
 pub(crate) async fn readyz(State(state): State<Arc<ApiState>>) -> Response {
-    if let Err(refusal) = super::sim_gate(&state) {
-        return refusal.into_response();
-    }
-    let verdict = state.readiness(crate::feed::MarketFeed::MAX_STALE_MS);
-    let was = state
-        .last_ready
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .replace(verdict.is_ok());
-    match (&verdict, was) {
-        (Ok(()), Some(false) | None) => {
-            tracing::info!("venue-sim ready: the market plane is serving");
-        }
-        (Err(reason), Some(true)) => tracing::warn!(reason = %reason, "venue-sim not ready"),
-        (Err(reason), None) => {
-            tracing::info!(reason = %reason, "venue-sim not ready yet (warming)");
-        }
-        _ => {}
-    }
-    match verdict {
+    use diorama_market::control::VenueControl;
+    match VenueControl::ready(state.as_ref()) {
         Ok(()) => (StatusCode::OK, "ready").into_response(),
-        // The body names the failing market: a 503 with no reason is what made
-        // the venue's flapping readiness indistinguishable from an outage.
-        Err(reason) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("market plane warming up: {reason}"),
-        )
-            .into_response(),
+        Err(diorama_market::Error::Poisoned { .. }) => super::SimPoisoned.into_response(),
+        Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason.to_string()).into_response(),
     }
 }
 
@@ -1591,11 +1573,8 @@ mod tests {
                 Arc::new(crate::sim::memory()),
                 api,
                 None,
-                None,
                 std::time::Duration::from_secs(1),
-                std::time::Duration::from_secs(1),
-            )
-            .unwrap(),
+            ),
         )
     }
 
@@ -1607,11 +1586,8 @@ mod tests {
                 sim,
                 api,
                 None,
-                None,
                 std::time::Duration::from_secs(1),
-                std::time::Duration::from_secs(1),
-            )
-            .unwrap(),
+            ),
         )
     }
 
@@ -1716,11 +1692,8 @@ mod tests {
             Arc::new(crate::sim::memory()),
             api,
             None,
-            None,
             std::time::Duration::from_secs(1),
-            std::time::Duration::from_secs(1),
-        )
-        .unwrap();
+        );
         let user = Address::repeat_byte(0xaa);
         let err = active_asset_data(&state, user, &account::Account::default(), "ETH").unwrap_err();
         assert!(matches!(err, Error::NotFound { .. }), "{err}");
@@ -1739,11 +1712,8 @@ mod tests {
             Arc::new(crate::sim::memory()),
             api,
             None,
-            None,
             std::time::Duration::from_secs(1),
-            std::time::Duration::from_secs(1),
-        )
-        .unwrap();
+        );
         let metas = serde_json::to_value(vec![state.feed.meta().unwrap()]).unwrap();
         let arr = metas.as_array().unwrap();
         assert_eq!(arr.len(), 1);

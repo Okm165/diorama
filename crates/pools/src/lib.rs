@@ -10,11 +10,12 @@
 //!   declares pools on, trading each pool back inside its own fee band around
 //!   its reference, through that chain's own fork and engine admin (its
 //!   `[chains]` row);
-//! - the prints (`print_sync`): the chain's prints stepped toward the venues'
+//! - the prints (`print_sync`): the chain's prints stepped toward a venue's
 //!   oracle through that chain's engine;
-//! - the reference prices (`prices`): read from the venues' control API
-//!   (`GET /control/references`) before each pass — never from a venue's own
-//!   wire, so the keeper speaks no venue protocol;
+//! - the reference prices (`prices`): read from the control API of the venue
+//!   each row names (`GET /control/references`; each venue its own pod,
+//!   `[pools.venues]` its address) before each pass — never from a venue's
+//!   own wire, so the keeper speaks no venue protocol;
 //! - the control API (`api`): status, the scenario verb's step and pass, holds.
 mod api;
 mod arbitrage;
@@ -46,7 +47,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let arbitrageurs = Arc::new(lanes(&cfg, &pools, &prices, &http)?);
     tracing::info!(
         kept = %arbitrageurs.kept().join(" "),
-        venues = %pools.venues,
+        venues = %pools.venues.keys().cloned().collect::<Vec<_>>().join(" "),
         "pools: keeping the scenario table's pools on every chain at the venues' reference prices (inside each pool's own fee band)"
     );
     arbitrageurs.spawn();
@@ -81,6 +82,11 @@ fn lanes(
     http: &reqwest::Client,
 ) -> Result<arbitrage::Arbitrageurs> {
     let table = diorama_config::ScenarioTable::load(&pools.scenario)?;
+    if table.pools().iter().any(|pool| !pools.venues.contains_key(&pool.reference.venue)) {
+        return Err(Error::NotConfigured {
+            what: "a [pools.venues] address for every venue the scenario table holds a pool to",
+        });
+    }
     let mut lanes = Vec::new();
     for (id, declared) in table.pool_chains() {
         let row = id

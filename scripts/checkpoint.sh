@@ -57,7 +57,7 @@ echo "== engine state =="
 "$K" -n "$NS_VENUE" exec deploy/engine -- sh -c 'cat /state/cursor.json' > "$OUT/v-cursor.json"
 
 echo "== simulator/bridge state =="
-"$K" -n "$NS_VENUE" exec deploy/venue-sim -- sh -c 'cat /state/sim.json' > "$OUT/sim.json"
+"$K" -n "$NS_VENUE" exec deploy/hyperliquid -- sh -c 'cat /state/sim.json' > "$OUT/sim.json"
 "$K" -n "$NS_CCTP" exec deploy/cctp-bridge -- sh -c 'cat /state/cctp.json' > "$OUT/cctp.json"
 
 echo "== manifest =="

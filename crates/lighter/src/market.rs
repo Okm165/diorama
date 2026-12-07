@@ -1,15 +1,14 @@
 //! The Lighter venue's market as the engine reads it: one price plane (the
 //! followed marks, index prices and books, with the scenario's owned values
 //! on top), the registry of the followed perp markets, and USDC as the one
-//! collateral. It is also the venue's side of the price authority: an asset
-//! is the market Lighter lists under the asset's symbol, and a hold moves the
-//! market's mark, index and book together, as Hyperliquid's does.
+//! collateral. A scenario's hold moves a market's mark, index and book
+//! together, as Hyperliquid's does; an asset is the market Lighter lists
+//! under the asset's symbol.
 //!
 //! The owned values and the scenario journal persist in the venue's own file
 //! (the live values never do: a stale file would masquerade as fresh data).
 use crate::error::Result;
 use crate::listing::{Listing, USDC, USDC_DECIMALS};
-use diorama_market::authority::PriceHolder;
 use diorama_market::book::{Book, Consumption};
 use diorama_devnet::venue_store::PlaneFile;
 use diorama_market::hold::Hold;
@@ -57,6 +56,12 @@ impl LighterMarket {
     #[must_use]
     pub fn followed(&self) -> &[String] {
         &self.followed
+    }
+
+    /// The market Lighter lists for `asset`: its own symbol, when followed.
+    #[must_use]
+    pub fn instrument_of(&self, asset: &str) -> Option<String> {
+        self.followed.iter().find(|s| *s == asset).cloned()
     }
 
     /// A new listing from the source.
@@ -188,40 +193,12 @@ impl Market for LighterMarket {
 }
 
 /// A venue fault as the core's.
-fn core(fault: &crate::Error) -> diorama_market::Error {
+pub(crate) fn core(fault: &crate::Error) -> diorama_market::Error {
     match fault {
         crate::Error::Market(inner) => inner.clone(),
         other => diorama_market::Error::Venue {
             reason: other.to_string(),
         },
-    }
-}
-
-impl PriceHolder for LighterMarket {
-    fn venue_name(&self) -> &str {
-        crate::VENUE
-    }
-
-    /// Lighter lists an asset's perp under the asset's own symbol; only a
-    /// followed market is held.
-    fn instrument_of(&self, asset: &str) -> Option<String> {
-        self.followed.iter().find(|s| *s == asset).cloned()
-    }
-
-    fn instrument_mark(&self, instrument: &str) -> Option<Decimal> {
-        self.plane.mark(instrument)
-    }
-
-    fn hold_at(&self, instrument: &str, price: Decimal, hold: Hold) -> diorama_market::Result<()> {
-        self.hold_moved(instrument, price, hold).map_err(|e| core(&e))
-    }
-
-    fn hand_back(&self, instrument: &str) -> diorama_market::Result<()> {
-        self.release(instrument).map_err(|e| core(&e))
-    }
-
-    fn instrument_owned(&self, instrument: &str) -> bool {
-        self.plane.market_is_owned(instrument, crate::now_ms())
     }
 }
 
@@ -251,15 +228,15 @@ mod tests {
     #[test]
     fn a_hold_moves_the_whole_market_and_the_hand_back_releases_it() {
         let market = quoted();
-        market.hold_at("ETH", Decimal::from(80), Hold::owned("test", 1)).unwrap();
+        market.hold_moved("ETH", Decimal::from(80), Hold::owned("test", 1)).unwrap();
         assert_eq!(market.mark("ETH"), Some(Decimal::from(80)));
         assert_eq!(market.oracle("ETH"), Some(Decimal::from(80)));
         let book = market.book("ETH", crate::now_ms()).unwrap();
         assert_eq!(book.levels[0][0].px, "79.2".parse::<Decimal>().unwrap());
-        assert!(market.instrument_owned("ETH"));
-        market.hand_back("ETH").unwrap();
+        assert!(market.plane().market_is_owned("ETH", crate::now_ms()));
+        market.release("ETH").unwrap();
         assert_eq!(market.mark("ETH"), Some(Decimal::from(100)));
-        assert!(!market.instrument_owned("ETH"));
+        assert!(!market.plane().market_is_owned("ETH", crate::now_ms()));
         assert_eq!(market.instrument_of("BTC"), None);
         assert_eq!(market.plane().journal().len(), 2, "the hold and its release are journaled");
     }

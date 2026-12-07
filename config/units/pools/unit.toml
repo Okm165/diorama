@@ -2,9 +2,9 @@
 # scenario table (`config/scenario.toml`, mounted) names every chain's pools,
 # the venue market each is held to and the account that trades them; each
 # chain is reached through its `[chains]` row (`config/defaults.toml`), the
-# reference prices through the venues' control API (`GET
-# /control/references`). The keeper's timeouts and control port are `[pools]`
-# in the defaults.
+# reference prices through the control API of the venue each row names (`GET
+# /control/references`; each venue is its own pod). The keeper's timeouts and
+# control port are `[pools]` in the defaults.
 [unit]
 name = "pools"
 kind = "pools"
@@ -12,10 +12,14 @@ namespace = "diorama-venue"
 
 [pools]
 scenario = "/etc/scenario/scenario.toml"
-# The venues' control API, in-cluster.
-venues = "http://venues.diorama-venue.svc.cluster.local:8091"
 
-# Keep the chain's prints in step with the venues' oracle.
+# Each venue a scenario row or the prints read references from: its control
+# API, in-cluster (its unit's Service).
+[pools.venues]
+hyperliquid = "http://hyperliquid.diorama-venue.svc.cluster.local:8091"
+lighter = "http://lighter.diorama-venue.svc.cluster.local:8091"
+
+# Keep the chain's prints in step with a venue's oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out
 # of the consuming indexer's two ingestion bounds (a round may not diverge
 # >1500 bps from the venue oracle nor move >2000 bps from the previous served
@@ -33,8 +37,10 @@ venues = "http://venues.diorama-venue.svc.cluster.local:8091"
 # live, so a stalled market plane lets the print age into the consumer's
 # staleness rule. Nothing else may re-stamp these feeds.
 [pools.print_sync]
-# The chain whose prints are kept (its `[engine] prints`).
+# The chain whose prints are kept (its `[engine] prints`), and the venue whose
+# market of each print's name it follows.
 chain = "hyperevm"
+venue = "hyperliquid"
 interval_ms = 15000
 deadband_bps = 100
 max_step_bps = 1500

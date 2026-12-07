@@ -1,5 +1,5 @@
-//! The venue protocols: the closed set of wire adapters a `[venue.<name>]`
-//! row may name (`protocol = "..."`), and each one's parameters (the row's
+//! The venue protocols: the closed set of wire adapters a venue unit's
+//! `[venue]` may name (`protocol = "..."`), and each one's parameters (its
 //! `adapter` table). This is the one place the configuration names a
 //! concrete venue protocol; every other section is protocol-neutral, and a
 //! venue's own code lives in its adapter crate.
@@ -9,7 +9,7 @@
 use alloy_primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 
-/// The wire protocol a venue row speaks: the adapter that serves it.
+/// The wire protocol a venue speaks: the adapter that serves it.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -19,8 +19,8 @@ pub enum Protocol {
 
 impl Protocol {
     /// The protocol's own parameters, checked against its shape: an unknown
-    /// or missing key is a load error naming the row.
-    pub(crate) fn check(self, row: &crate::VenueRow, name: &str) -> Result<(), String> {
+    /// or missing key is a load error naming the venue.
+    pub(crate) fn check(self, row: &crate::VenueSection, name: &str) -> Result<(), String> {
         match self {
             Protocol::Hyperliquid => row.adapter::<HyperliquidParams>(name).map(drop),
             Protocol::Lighter => row.adapter::<LighterParams>(name).map(drop),

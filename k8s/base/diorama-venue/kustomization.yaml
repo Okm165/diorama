@@ -1,5 +1,6 @@
 # The Venue Mirror's manifest base: V (the fork-mode anvil), the venue engine,
-# the simulator, and the instance's Secret inventory. The namespace, the
+# the pool keeper, and the instance's Secret inventory (each venue is its own
+# unit, from the `venue` kind's template: k8s/kinds/venue). The namespace, the
 # instance ConfigMap and the harness services are the overlay's — the same
 # split as k8s/base/diorama-mainnet. The cross-mirror CCTP bridge is its own
 # base (k8s/base/cctp-bridge), not a venue specialization.
@@ -12,6 +13,4 @@ resources:
   - fork-source.yaml
   - anvil-v.yaml
   - engine.yaml
-  - venue-sim.yaml
-  - venue-sim-services.yaml
   - pool-keeper.yaml

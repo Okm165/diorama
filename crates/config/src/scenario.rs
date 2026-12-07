@@ -2,7 +2,7 @@
 //! on each plane of the harness, and who writes each chain's pools.
 //!
 //! Two readers, one file: `scripts/price.sh` (the scenario verb) reads the
-//! asset rows, and the venue simulator reads the pool rows of every chain the
+//! asset rows, and the pool keeper reads the pool rows of every chain the
 //! table declares (Ethereum's `1`, HyperEVM's `999`) — the swap router and
 //! quoter, the arbitrageur's account and stock, and the pools each asset row
 //! names — so a pool's standing writer is declared where the scenario verb
@@ -10,8 +10,9 @@
 //!
 //! The typed loader is the gate: an unknown key is an error at every level,
 //! and a row naming a pool must say whether the arbitrageur keeps it
-//! (`arbitrage`), which venue market it is held to (`venue`), and which of the
-//! pool's tokens is the asset (`token_<chain>`). A pool nobody declared a
+//! (`arbitrage`), which venue market it is held to (`venue` and its first
+//! `markets` entry), and which of the pool's tokens is the asset
+//! (`token_<chain>`). A pool nobody declared a
 //! writer for cannot be expressed. A pool whose other token is another row's
 //! `token_<chain>` (WBTC/WETH) is held to the ratio of the two rows'
 //! references; any other quote token is the reference's unit (USDC).
@@ -102,10 +103,14 @@ pub struct ScenarioStock {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ScenarioAsset {
-    /// The simulator's markets for the asset, space-separated; the first is
-    /// the reference a pool is held to.
+    /// The venue (a venue unit's name) whose markets `markets` names: the
+    /// one a pool of the asset is held to and a basis move moves.
     #[serde(default)]
     pub venue: Option<String>,
+    /// The venue's markets for the asset, space-separated; the first is the
+    /// reference a pool is held to.
+    #[serde(default)]
+    pub markets: Option<String>,
     #[serde(default)]
     pub feed_1: Option<String>,
     #[serde(default)]
@@ -156,10 +161,26 @@ pub struct ScenarioPool {
     pub pool: Address,
     /// The asset's token in the pool (the price is quoted per one of these).
     pub base: Address,
-    /// The venue market the pool is held to (the row's first `venue` market).
-    pub reference: String,
+    /// The venue market the pool is held to (the row's venue and its first
+    /// market).
+    pub reference: VenueMarket,
     /// Whether the arbitrageur keeps it.
     pub arbitrage: bool,
+}
+
+/// One market on one venue: where a reference price is read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VenueMarket {
+    /// The venue unit's name.
+    pub venue: String,
+    /// The market, as the venue names it (`ETH`, `@166`, `xyz:SOXL`).
+    pub market: String,
+}
+
+impl std::fmt::Display for VenueMarket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} on {}", self.market, self.venue)
+    }
 }
 
 impl ScenarioTable {
@@ -218,7 +239,7 @@ impl ScenarioTable {
                 asset: name.clone(),
                 pool,
                 base,
-                reference: reference.to_string(),
+                reference: reference.clone(),
                 arbitrage,
             }));
         }
@@ -228,10 +249,10 @@ impl ScenarioTable {
     /// Each row's token on `chain` with the market it is held to: the
     /// reference of a pool's quote token when that token is a row's own.
     #[must_use]
-    pub fn references_on(&self, chain: &str) -> BTreeMap<Address, String> {
+    pub fn references_on(&self, chain: &str) -> BTreeMap<Address, VenueMarket> {
         self.asset
             .values()
-            .filter_map(|row| Some((row.token(chain)?, row.reference()?.to_string())))
+            .filter_map(|row| Some((row.token(chain)?, row.reference()?)))
             .collect()
     }
 
@@ -265,8 +286,11 @@ impl ScenarioTable {
 
 impl ScenarioAsset {
     /// The venue market a pool of this asset is held to.
-    fn reference(&self) -> Option<&str> {
-        self.venue.as_deref()?.split_whitespace().next()
+    fn reference(&self) -> Option<VenueMarket> {
+        Some(VenueMarket {
+            venue: self.venue.clone()?,
+            market: self.markets.as_deref()?.split_whitespace().next()?.to_string(),
+        })
     }
 
     /// The row's pools on `chain`.
@@ -288,6 +312,11 @@ impl ScenarioAsset {
     }
 
     fn issues(&self, name: &str, chain: &str, issues: &mut Vec<String>) {
+        if chain == "999" && self.venue.is_some() != self.markets.is_some() {
+            issues.push(format!(
+                "[asset.{name}] names a venue without its markets or markets without their venue (both, or neither)"
+            ));
+        }
         let any_pool = SCENARIO_POOL_CHAINS.iter().any(|id| self.pools(id).is_some());
         if self.pools(chain).is_none() {
             if self.arbitrage.is_some() && !any_pool && chain == "999" {
@@ -391,7 +420,7 @@ amount = 1000000
         let pools = table.pools();
         let kept: Vec<(&str, String, &str, &str, bool)> = pools
             .iter()
-            .map(|p| (p.chain.as_str(), p.pool.to_string(), p.asset.as_str(), p.reference.as_str(), p.arbitrage))
+            .map(|p| (p.chain.as_str(), p.pool.to_string(), p.asset.as_str(), p.reference.market.as_str(), p.arbitrage))
             .collect();
         let row = |chain, pool: &str, asset, reference| (chain, pool.to_string(), asset, reference, true);
         assert_eq!(
@@ -412,7 +441,9 @@ amount = 1000000
             assert_eq!(stocked.len(), stock, "chain {id}: each asset and its quote token");
         }
         let references = table.references_on("1");
-        assert_eq!(references.values().collect::<Vec<_>>(), vec!["BTC", "ETH"], "WETH quotes WBTC/WETH at ETH");
+        let markets: Vec<&str> = references.values().map(|r| r.market.as_str()).collect();
+        assert_eq!(markets, vec!["BTC", "ETH"], "WETH quotes WBTC/WETH at ETH");
+        assert!(pools.iter().all(|p| p.reference.venue == "hyperliquid"), "every tracked pool names its venue");
     }
 
     /// A pool's writer is stated: a row that names a pool and says nothing
@@ -432,7 +463,8 @@ amount = 1000000
     fn a_pool_without_its_chain_rows_is_refused() {
         let src = r#"
 [asset.WHYPE]
-venue = "HYPE @107"
+venue = "alpha"
+markets = "HYPE @107"
 pool_999 = "0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9"
 token_999 = "0x5555555555555555555555555555555555555555"
 arbitrage = true
@@ -444,7 +476,7 @@ arbitrage = true
     fn one_pool_has_one_row_and_one_token_one_stock() {
         let row = |name: &str| {
             format!(
-                "[asset.{name}]\nvenue = \"HYPE\"\npool_999 = \"0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9\"\ntoken_999 = \"0x5555555555555555555555555555555555555555\"\narbitrage = false\n"
+                "[asset.{name}]\nvenue = \"alpha\"\nmarkets = \"HYPE\"\npool_999 = \"0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9\"\ntoken_999 = \"0x5555555555555555555555555555555555555555\"\narbitrage = false\n"
             )
         };
         let twice = format!(
@@ -473,17 +505,20 @@ arbitrage = true
         assert!(issues_of(&stray).contains("arbitrage without a pool"));
     }
 
-    /// The reference is the row's first venue market (the same rule the
-    /// scenario verb and the attestation use).
+    /// The reference is the row's venue and its first market (the same rule
+    /// the scenario verb and the attestation use); a venue without markets,
+    /// or markets without their venue, is refused.
     #[test]
-    fn the_reference_is_the_first_venue_market() {
+    fn the_reference_is_the_rows_venue_and_its_first_market() {
         let src = format!(
-            "{CHAIN}\n[asset.WHYPE]\nvenue = \"HYPE @107\"\npool_999 = \"0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9\"\ntoken_999 = \"0x5555555555555555555555555555555555555555\"\narbitrage = false\n"
+            "{CHAIN}\n[asset.WHYPE]\nvenue = \"alpha\"\nmarkets = \"HYPE @107\"\npool_999 = \"0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9\"\ntoken_999 = \"0x5555555555555555555555555555555555555555\"\narbitrage = false\n"
         );
         let table = ScenarioTable::parse(&src, "test").expect("loads");
         let pools = table.pools();
         assert_eq!(pools.len(), 1);
-        assert_eq!(pools[0].reference, "HYPE");
+        assert_eq!(pools[0].reference, VenueMarket { venue: "alpha".into(), market: "HYPE".into() });
         assert!(!pools[0].arbitrage);
+        let orphan = format!("{CHAIN}\n[asset.GOLD]\nmarkets = \"xyz:GOLD\"\n");
+        assert!(issues_of(&orphan).contains("both, or neither"));
     }
 }

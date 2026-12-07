@@ -1,6 +1,6 @@
-//! The kinds' sections: `[engine]` (a chain unit's follower), `[venues]` and
-//! `[venue.<name>]` (the venues unit), `[pools]` (the pool keeper's rows) and
-//! `[bridge]` (attest and relay). Each process reads its own kind's.
+//! The kinds' sections: `[engine]` (a chain unit's follower), `[venue]` (a
+//! venue unit), `[pools]` (the pool keeper's rows) and `[bridge]` (attest and
+//! relay). Each process reads its own kind's.
 //!
 //! Values live here only as *shapes*; the numbers live in
 //! `config/defaults.toml` (a kind's shared values) or the unit's file. Fields
@@ -154,40 +154,16 @@ pub struct LaneFee {
     pub minimum_fee: u64,
 }
 
-/// `[venues]`: the process every venue row runs in — the state root, the
-/// shared engines' tick, memory bound and timeouts, and the control API. The
-/// rows themselves are `[venue.<name>]` ([`VenueRow`]).
+/// `[venue]`: one order-book venue, the unit's own (the unit's name is the
+/// venue's). Every venue has this shape: the `protocol` names the adapter
+/// that speaks its wire and reads its `adapter` table ([`crate::adapters`]),
+/// the `gateway` names the chain (a row of `[chains]`) its cash enters and
+/// leaves through. The process's values every venue shares (the state root,
+/// the engine's tick, memory bound and timeouts, the two listeners) are the
+/// defaults'.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct VenuesSection {
-    /// The venue a price control without a venue named reaches first, and
-    /// whose mark a percentage move takes (a `[venue.<name>]` row): the price
-    /// authority's order is this row, then the others.
-    pub primary: String,
-    /// The state root: each venue's engine, plane and boundary files.
-    pub state_dir: PathBuf,
-    /// Every engine's self-advance tick (funding, liquidations, persist).
-    pub tick_interval_ms: u64,
-    /// The `orderStatus` history's bound: how many terminal orders an engine
-    /// keeps. A declared deployment policy: no venue publishes its window.
-    pub terminal_orders: usize,
-    /// The market-plane heartbeat log cadence.
-    pub heartbeat_interval_secs: u64,
-    /// HTTP timeout for the gateways' chain reads.
-    pub rpc_timeout_secs: u64,
-    /// HTTP timeout for an engine admin call (`/admin/epoch`, `/admin/feed`).
-    pub admin_timeout_secs: u64,
-    /// The control API (8091).
-    pub control: HttpSection,
-}
-
-/// `[venue.<name>]`: one order-book venue. Every venue has this shape; the
-/// `protocol` names the adapter that speaks its wire and reads its `adapter`
-/// table ([`crate::adapters`]), and the `gateway` names the chain (a row of
-/// `[chains]`) its cash enters and leaves through.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct VenueRow {
+pub struct VenueSection {
     pub protocol: crate::adapters::Protocol,
     /// The gateway chain's row in `[chains]`.
     pub gateway: String,
@@ -198,26 +174,43 @@ pub struct VenueRow {
     /// unless a keyless harness turns it off: off, the mirror accepts what
     /// the venue refuses.
     pub verify_signatures: bool,
-    /// The client-facing API (the venue's own paths and shapes).
-    pub api: HttpSection,
     /// The upstream the venue's markets follow.
     pub source: VenueSource,
     /// The protocol's own parameters, read by its adapter.
     pub adapter: toml::Table,
+    /// The state root: the venue's engine, plane and boundary files.
+    pub state_dir: PathBuf,
+    /// The engine's self-advance tick (funding, liquidations, persist).
+    pub tick_interval_ms: u64,
+    /// The `orderStatus` history's bound: how many terminal orders the engine
+    /// keeps. A declared deployment policy: no venue publishes its window.
+    pub terminal_orders: usize,
+    /// The market-plane heartbeat log cadence.
+    pub heartbeat_interval_secs: u64,
+    /// HTTP timeout for the gateway's chain reads.
+    pub rpc_timeout_secs: u64,
+    /// HTTP timeout for a call to the gateway chain's engine admin
+    /// (`/admin/epoch`).
+    pub admin_timeout_secs: u64,
+    /// The client-facing API (the venue's own paths and shapes).
+    pub api: HttpSection,
+    /// The venue's control API: the venue-neutral routes (price controls,
+    /// deal, reset, probes, metrics) and the venue's own.
+    pub control: HttpSection,
 }
 
-impl VenueRow {
+impl VenueSection {
     /// The protocol's parameters, typed as its adapter reads them (an unknown
-    /// or missing key is a load error naming the row).
+    /// or missing key is a load error naming the venue).
     pub fn adapter<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T, String> {
         toml::Value::Table(self.adapter.clone())
             .try_into()
-            .map_err(|e| format!("venue.{name}.adapter ({:?}): {e}", self.protocol))
+            .map_err(|e| format!("venue `{name}` adapter ({:?}): {e}", self.protocol))
     }
 }
 
 /// One venue's upstream, the same shape for every venue
-/// (`[venue.<name>.source]`). A provider whose key rides in its URL (ZAN's)
+/// (`[venue.source]`). A provider whose key rides in its URL (ZAN's)
 /// keeps the URL in the host's file; no upstream takes an authorization
 /// header.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -245,15 +238,16 @@ pub struct VenueSource {
 /// mounted) naming every chain's pools, the venue market each is held to and
 /// the account that trades them, and the chain feeds kept at a venue's
 /// oracle. Each chain is reached through its `[chains]` row; the reference
-/// prices through the venues' control API.
+/// prices through each venue's control API.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PoolsSection {
     /// The mounted scenario table.
     pub scenario: PathBuf,
-    /// The venues' control API, whose `GET /control/references` serves the
-    /// reference prices (in-cluster).
-    pub venues: String,
+    /// Each venue the scenario table's rows name, by its unit's name: its
+    /// control API, whose `GET /control/references` serves the reference
+    /// prices (in-cluster).
+    pub venues: std::collections::BTreeMap<String, String>,
     /// HTTP timeout for a chain's reads and the keeper's swaps.
     pub rpc_timeout_secs: u64,
     /// HTTP timeout for an engine admin call (`/admin/deal`, `/admin/feed`)
@@ -281,6 +275,9 @@ pub struct PrintSyncSection {
     /// The chain the feeds are on (a row of `[chains]`); its prints are the
     /// feeds kept.
     pub chain: String,
+    /// The venue (a key of `[pools.venues]`) whose market of a print's name
+    /// the print follows.
+    pub venue: String,
     /// One pass per interval.
     pub interval_ms: u64,
     /// Do not write while the drift is at or below this (keeps a quiet feed quiet).

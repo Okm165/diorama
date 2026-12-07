@@ -15,7 +15,7 @@ silent.
 |---|---|---|
 | `crates/market` (`diorama-market`) | the engine and every concept below | no: time is handed in, persistence is the adapter's `Saver`; a test holds its manifest to pure dependencies |
 | `crates/hyperliquid` (`diorama-hyperliquid`) | Hyperliquid: its rules (`rules.rs`), its listing (`instruments.rs`), its live source (`feed/`), its API (`api/`, `wire.rs`, `render.rs`), its chain boundary (`bridge/`), its verbs over the engine (`sim/`); its start (`service.rs`: `open`, then `serve` over the process's price authority) | yes |
-| `crates/venues` (`diorama-venues`) | the process: every `[venue.<name>]` row started by its protocol's adapter (`adapters.rs`, the one dispatch), one price authority over them, `[venues] primary` first | no (its adapters do) |
+| `crates/venues` (`diorama-venues`) | the venue process, one pod per venue unit: its `[venue]` started by its protocol's adapter (`adapters.rs`, the one dispatch), and its control API (`control/`): the venue-neutral routes over the adapter's `VenueControl`, the venue's own routes merged in | no (its adapters do) |
 | `crates/lighter` (`diorama-lighter`) | Lighter: its rules, listing, market, live source, API and Ethereum gateway | yes |
 
 ## The concepts, one owner each
@@ -28,7 +28,8 @@ silent.
 | `MaintenanceTier`, `LiquidationLeg`, `ZeroPriceLeg` | `market::margin` | the requirement of a notional, the liquidation price of a leg, the zero price of a close |
 | `PricePlane`, `Overrides`, `Quote` | `market::plane` | one venue's followed values with the scenario's owned values on top |
 | `Hold`, `Posture`, `Scope`, `JournalEntry` | `market::hold` | a held price's provenance |
-| `PriceAuthority`, `PriceHolder` | `market::authority` | one price per asset, handed to every venue that lists it |
+| `VenueControl` | `market::control` | a venue as its own control API drives it: price holds on its book, probes, metrics, a deal, a reset |
+| `Reference` | `market::reference` | a market's reference price read off a venue's plane (what the pool keeper holds pools and prints to) |
 | `PremiumRule`, `PremiumWindow`, `impact_price` | `market::premium` | a funding rate from the book's premium over the index (Lighter's) |
 | `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
 | `NonceRule`, `NonceBook`, `NonceRefusal` | `market::signer` | the replay rule a signer's nonces are held to (Hyperliquid's window of the 100 highest within two days back and one ahead; Lighter's sequence per API key from 0), one book per signer, refused in each venue's words |
@@ -114,12 +115,14 @@ rung whose action closes something ends the walk. The actions:
 The core never does IO, never reads a clock it is not handed, never names a
 venue. A venue's adapter supplies a `Rules` instance and implements two core
 traits: `Market` (its plane and listing, read by the engine) and
-`PriceHolder` (how it names and holds an asset, read by the authority).
+`VenueControl` (how it names and holds an asset, its probes and its account
+controls, read by its process's control API).
 Around them it keeps its own live source, served API and chain boundary:
 
 | | Hyperliquid | Lighter |
 |---|---|---|
-| `Market`, `PriceHolder` | `feed::MarketFeed` | `market::LighterMarket` |
+| `Market` | `feed::MarketFeed` | `market::LighterMarket` |
+| `VenueControl` | `api::ApiState` | `venue::Venue` (deal and reset refused: its accounts hold only its gateway's deposits) |
 | live source | `feed/{rest, ws, relay, l2, dex}`: WS pushes with a REST backfill under a rate budget | `follow.rs`: REST polls of `orderBookDetails` and `orderBookOrders` |
 | served API | `/info`, `/exchange`, `/ws` | Lighter's REST paths (below) |
 | chain boundary | `bridge/`: HyperEVM (V) system addresses, CoreWriter, precompiles | `gateway.rs`: `ZkLighter` on the Ethereum fork (T) |
@@ -130,12 +133,13 @@ routes are each venue's own, and the two chain boundaries have no common
 operation. Each trait would have two implementations and no caller that
 holds either generically.
 
-One price control moves an asset everywhere: the control API writes through
-`PriceAuthority`, whose primary is the HL feed. An asset-wide hold reaches
-every venue that lists the asset (Lighter: a followed market whose symbol is
-the asset), moving each venue's mark, oracle or index, and book. A perp-only
-hold, or a request naming `venue`, reaches one venue. The chain feeds follow
-the primary's asset-wide hold, as before.
+Each venue is its own pod and its control API acts on its own book: a hold
+moves that venue's mark, oracle or index, and book. A scenario that moves an
+asset everywhere asks every venue's control API (`scripts/price.sh` fans an
+asset-wide move out to each venue pod, and a venue that does not list the
+asset answers 404); a perp-only move goes to the asset row's own venue. The
+pools and the prints follow the asset-wide hold of the venue their row names
+(`GET /control/references` of that venue).
 
 ## The moves
 
@@ -360,21 +364,21 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 
 ### Running it
 
-A `[venue.<name>]` row with `protocol = "lighter"` (`config/units/venues/
-unit.toml`): the shape every venue row has — `gateway` (the chain its cash
-moves through, a `[chains]` row: `ethereum`), `gateway_poll_interval_ms`,
-`verify_signatures`, `api {addr, port}`, the `source` (`rest`, `ws` empty: it
+A venue unit with `protocol = "lighter"` (`config/units/lighter/unit.toml`,
+its own pod): the shape every venue unit's `[venue]` has — `gateway` (the
+chain its cash moves through, a `[chains]` row: `ethereum`),
+`gateway_poll_interval_ms`, `verify_signatures`, the `source` (`rest`, `ws` empty: it
 polls, `poll_interval_ms`, `timeout_secs`, `markets`, `spot_markets`) — and its
 `adapter` table: `chain_id`, `book_depth`, `impact_notional_usd`, `zklighter`,
 `batch_interval_secs`, `llp_account_index`, `llp_collateral_usd`, and the
 `book_seed` table (`best_bps`, `step_bps`, `levels`, `size_usd`). The
-venue's files live in the venues' `state_dir`: `lighter.json` (accounts,
+venue's files live in its own `state_dir` (its claim, `lighter-state`): `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the credited deposit logs),
 `lighter-sim.json` (the engine, with the gateway's cursor saved in the
 same write) and `lighter-feed.json` (the owned prices and the journal),
 the last two in the shape every venue shares
-(`diorama_devnet::venue_store`). The `lighter` Service exposes it (8092, ClusterIP); the
-harness forwards it to the host on 31092.
+(`diorama_devnet::venue_store`). The `lighter` Service exposes it (the API on 8090, the control
+API on 8091; ClusterIP); the harness forwards the API to the host on 31092.
 
 ## What resisted
 

@@ -34,14 +34,14 @@ impl Unit {
         Ok(vars)
     }
 
-    /// The client-facing endpoint block: a chain's `CHAIN_<id>_*` keys, each
-    /// venue's API by its row's name and the venues' control API, the
-    /// bridge's Iris base; then the unit's own `[client.env]`. In-cluster
+    /// The client-facing endpoint block: a chain's `CHAIN_<id>_*` keys, a
+    /// venue's API and control API by its unit's name, the pool keeper's
+    /// control API, the bridge's Iris base; then the unit's own `[client.env]`. In-cluster
     /// URLs, qualified with the unit's namespace for a consumer in another.
     fn client_env(&self) -> Result<Vec<String>, ConfigError> {
         let mut vars = match self.unit.kind {
             Kind::Chain => self.client_env_chain()?,
-            Kind::Venues => self.client_env_venues()?,
+            Kind::Venue => self.client_env_venue()?,
             Kind::Pools => self.client_env_pools()?,
             Kind::Bridge => self.client_env_bridge()?,
         };
@@ -66,27 +66,23 @@ impl Unit {
         ])
     }
 
-    /// The venues unit's block: each venue's API (`VENUE_<NAME>_API_URL`, on
-    /// the Service named after its row) and the control API.
-    fn client_env_venues(&self) -> Result<Vec<String>, ConfigError> {
-        let venues = required(self.venues.as_ref(), "export-env client requires [venues]")?;
-        let namespace = &self.unit.namespace;
-        let mut vars: Vec<String> = self
-            .venue
-            .iter()
-            .map(|(name, row)| {
-                format!(
-                    "VENUE_{}_API_URL={}",
-                    name.to_uppercase().replace('-', "_"),
-                    cluster_url(&format!("http://{name}:{}", row.api.port), namespace)
-                )
-            })
-            .collect();
-        vars.push(format!(
-            "VENUES_CONTROL_URL={}",
-            cluster_url(&format!("http://venues:{}", venues.control.port), namespace)
-        ));
-        Ok(vars)
+    /// A venue unit's block: its API and its control API, each on the
+    /// Service named after the unit (`VENUE_<NAME>_API_URL`,
+    /// `VENUE_<NAME>_CONTROL_URL`).
+    fn client_env_venue(&self) -> Result<Vec<String>, ConfigError> {
+        let venue = required(self.venue.as_ref(), "export-env client requires [venue]")?;
+        let (name, namespace) = (&self.unit.name, &self.unit.namespace);
+        let key = name.to_uppercase().replace('-', "_");
+        Ok(vec![
+            format!(
+                "VENUE_{key}_API_URL={}",
+                cluster_url(&format!("http://{name}:{}", venue.api.port), namespace)
+            ),
+            format!(
+                "VENUE_{key}_CONTROL_URL={}",
+                cluster_url(&format!("http://{name}:{}", venue.control.port), namespace)
+            ),
+        ])
     }
 
     /// The pool keeper's block: its control API (the pool routes).

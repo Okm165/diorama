@@ -142,26 +142,33 @@ addr = "0.0.0.0"
 # to avoid a collision on one machine.
 port = 8080
 
-# ---- kind "venues": the order-book venues ------------------------------------
-# The process every venue row (`[venue.<name>]`, the unit's) runs in: its state
-# root, the shared engines' tick, memory bound and timeouts, and the control API.
-[venues]
-# The state root: the venues pod's own PVC mount path.
+# ---- kind "venue": one order-book venue per unit, one pod each ----------------
+# The process every venue (`[venue]` of its unit) runs in: its state root, the
+# engine's tick, memory bound and timeouts, and its two listeners. Every venue
+# pod comes from one template (`k8s/kinds/venue`), whose container ports are
+# these.
+[venue]
+# The state root: the venue pod's own PVC mount path.
 state_dir = "/state"
-# Every engine's self-advance tick (funding, liquidations, persist).
+# The engine's self-advance tick (funding, liquidations, persist).
 tick_interval_ms = 1000
 # The `orderStatus` terminal-history bound (a deployment memory policy).
 terminal_orders = 1024
 # The market-plane heartbeat log cadence.
 heartbeat_interval_secs = 60
-# HTTP timeouts: the gateways' chain reads and the engine admin calls.
+# HTTP timeouts: the gateway's chain reads and its engine's admin calls.
 rpc_timeout_secs = 30
 admin_timeout_secs = 45
 
-[venues.control]
+[venue.api]
 addr = "0.0.0.0"
-# The control API (admin drills, scenario prices); the harness's control URL
-# derives from it.
+# The client-facing API: the venue's own paths and shapes.
+port = 8090
+
+[venue.control]
+addr = "0.0.0.0"
+# The control API: the venue-neutral routes (price controls, deal, reset,
+# probes, metrics) and the venue's own. ClusterIP only: it mints and blanks.
 port = 8091
 
 # ---- kind "pools": pools and prints kept at the venues' reference prices -----

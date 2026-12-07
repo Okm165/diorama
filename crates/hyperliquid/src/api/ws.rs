@@ -1370,11 +1370,8 @@ mod tests {
                 Arc::new(crate::sim::memory()),
                 api,
                 None,
-                None,
-                Duration::from_secs(45),
                 Duration::from_secs(1),
-            )
-            .unwrap(),
+            ),
         )
     }
 

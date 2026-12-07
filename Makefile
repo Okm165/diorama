@@ -57,7 +57,13 @@ IMAGE_TAG    := $(shell git log -1 --format=%h -- $(BUILD_INPUTS) 2>/dev/null)
 
 # The images a manifest of the selected instance pins (`localhost/…` are this
 # repo's builds, one binary per image, `--build-arg BIN=<binary>`).
-INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY) \
+# The config units the selected overlay deploys (`config/units/<unit>`), read
+# from the overlay's own resources: one list, never a second copy here.
+INSTANCE_UNITS := $(shell sed -n 's|^ *- \.\./\.\./\.\./config/units/\([a-z0-9-]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null)
+# The kind templates those units instantiate (`k8s/kinds/<kind>`, read from each
+# unit's kustomization): their images are the instance's too.
+INSTANCE_KINDS := $(sort $(foreach u,$(INSTANCE_UNITS),$(shell sed -n 's|^ *- \.\./\.\./\.\./\(k8s/kinds/[a-z0-9-]*\).*|\1|p' config/units/$(u)/kustomization.yaml 2>/dev/null)))
+INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY) $(INSTANCE_KINDS) \
   $(patsubst ../../components/%,k8s/components/%,$(shell sed -n 's|^ *- \(\.\./\.\./components/[^ ]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null))
 ENGINE_MANIFEST    := k8s/base/$(INSTANCE)/engine.yaml
 ENGINE_REF         := $(shell grep -ohE 'image: localhost/[^ ]+' $(ENGINE_MANIFEST) 2>/dev/null | head -1 | awk '{print $$2}')
@@ -74,9 +80,6 @@ PINNED_IMAGES      := $(filter-out localhost/%,$(INSTANCE_IMAGES))
 # The selected instance's Namespace manifest: the overlay owns it (instance
 # identity, not a service template) - one rule for every unit.
 NS_MANIFEST := $(OVERLAY)/namespace.yaml
-# The config units the selected overlay deploys (`config/units/<unit>`), read
-# from the overlay's own resources: one list, never a second copy here.
-INSTANCE_UNITS := $(shell sed -n 's|^ *- \.\./\.\./\.\./config/units/\([a-z0-9-]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null)
 
 .DEFAULT_GOAL := help
 

@@ -31,7 +31,7 @@
 set -euo pipefail
 
 # The transport is chosen once the sim's doors are known: without a sim to
-# talk to, boot the local stack (the real diorama-venues-service over a 127.0.0.1
+# talk to, boot the local stack (the real diorama-venue-service over a 127.0.0.1
 # upstream mock — see scripts/venue-sim-stack.sh) and tear it down when the
 # proof ends, whatever its verdict. lib-venue.sh is sourced after, so its
 # direct/cluster choice reads the booted doors.

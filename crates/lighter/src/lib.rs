@@ -10,8 +10,7 @@
 //!   instruments, and each market's funding parameters
 //!   (<https://docs.lighter.xyz/api/orders/orderbookdetails>);
 //! - [`market`]: the venue's market — a price plane under the core's
-//!   [`diorama_market::market::Market`] and the price authority's
-//!   [`diorama_market::authority::PriceHolder`];
+//!   [`diorama_market::market::Market`];
 //! - [`follow`]: the live source: Lighter's public REST market data (marks,
 //!   index prices, order books) and the hourly funding rate derived from it
 //!   (<https://docs.lighter.xyz/trading/funding>);
@@ -19,6 +18,8 @@
 //!   nonces, the transactions `sendTx` executes and the orders they placed;
 //! - [`wire`], [`render`], [`api`]: Lighter's REST shapes as its API
 //!   reference gives them (<https://docs.lighter.xyz/api>), served;
+//! - [`control`]: the venue as its process's control API drives it (the
+//!   core's [`diorama_market::control::VenueControl`]);
 //! - [`gateway`]: the Ethereum boundary on the fork — `ZkLighter.deposit`
 //!   credits an account, a secure withdrawal becomes a pending balance
 //!   `withdrawPendingBalance` pays after the L1 batch interval
@@ -27,6 +28,7 @@
 //! What Lighter's docs leave unsaid is named in `docs/market-core.md`
 //! (Lighter: what is simulated), never invented here.
 pub mod api;
+pub mod control;
 #[cfg(test)]
 mod api_tests;
 pub mod ecgfp5;
@@ -46,9 +48,6 @@ pub mod venue;
 pub mod wire;
 
 pub use error::{Error, Result};
-
-/// The venue's name in a request that names one (the price authority).
-pub const VENUE: &str = "lighter";
 
 /// The venue's clock: the processes' one wall clock.
 pub use diorama_config::boot::now_ms;

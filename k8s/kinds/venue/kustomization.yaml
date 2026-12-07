@@ -1,0 +1,11 @@
+# The `venue` kind's template: one order-book venue, one pod. Every venue unit
+# (config/units/<venue>/kustomization.yaml) takes this base and names its
+# objects after itself: the Deployment and the Service `venue` become
+# `<venue>`, the claim `venue-state` and the Secret `venue-unit` become
+# `<venue>-state` and `<venue>-unit`. Nothing here names a
+# venue: which adapter runs is the unit file's `protocol`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - venue.yaml

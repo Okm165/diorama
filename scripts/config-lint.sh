@@ -112,12 +112,12 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
     done < <(grep -rnE '^[^#]*(local-path|k3s|/var/lib/rancher)' k8s/ --include="*.yaml")
     # 7c. Every repo image is mapped in the one registry component, and every
     #     mapping names an image a manifest actually uses.
-    for ref in $(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sed 's/:.*//' | sort -u); do
+    for ref in $(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sed 's/:.*//' | sort -u); do
         grep -qE "^  - name: $ref\$" k8s/components/registry/kustomization.yaml \
             || bad "image $ref is used by a manifest but not mapped in k8s/components/registry/kustomization.yaml"
     done
     while read -r mapped; do
-        grep -rqE "image: $mapped:" k8s/base k8s/bootstrap --include="*.yaml" \
+        grep -rqE "image: $mapped:" k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" \
             || bad "k8s/components/registry maps $mapped but no manifest uses it"
     done < <(awk '/^  - name: /{print $3}' k8s/components/registry/kustomization.yaml)
     # 7d. The namespace is instance-parameterized: the overlay's transform
@@ -137,8 +137,8 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
         stray=$(grep -E '^  namespace: ' "$f" | grep -vc "namespace: $ns\$" || true)
         [ "$stray" = "0" ] || bad "$inst: $stray rendered object(s) carry a namespace other than '$ns'"
     done
-    if grep -rn '^  namespace:' k8s/base --include="*.yaml" | grep -q .; then
-        grep -rn '^  namespace:' k8s/base --include="*.yaml" >&2
+    if grep -rn '^  namespace:' k8s/base k8s/kinds --include="*.yaml" | grep -q .; then
+        grep -rn '^  namespace:' k8s/base k8s/kinds --include="*.yaml" >&2
         bad "a base manifest pins a namespace (the overlay's transform is the one place)"
     fi
     # The negative: a missing host.toml must FAIL the build, never silently skip
@@ -180,7 +180,7 @@ while read -r ref; do
         *@sha256:*) continue ;;
         *) bad "third-party image not pinned by digest: $ref" ;;
     esac
-done <<< "$(grep -rhoE 'image: [^ ]+' k8s/base k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sort -u)"
+done <<< "$(grep -rhoE 'image: [^ ]+' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sort -u)"
 for u in "${units[@]}"; do
     if git ls-files --error-unmatch "config/units/$u/host.toml" >/dev/null 2>&1; then
         bad "config/units/$u/host.toml is tracked; it is deployment data - keyed endpoints and wallet keys never enter git"

@@ -1,0 +1,114 @@
+# One venue: the generic order-book venue (the market core and the protocol
+# adapters, image diorama-venue-service) reading only its own unit file. It
+# serves the venue's wire on the API port (8090) and its control API on 8091:
+# the venue-neutral routes (price controls, deal, reset, references, the
+# scenario record, probes, metrics) and the venue's own control routes.
+#
+# State (the engine, the plane's owned values, the gateway cursor) lives on
+# the venue's own claim: a restart resumes the scenario.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: venue
+  labels:
+    app.kubernetes.io/name: venue
+    app.kubernetes.io/component: venue
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: venue
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: venue
+        app.kubernetes.io/component: venue
+    spec:
+      # The unit's Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: venue
+          image: localhost/diorama-venue-service:c312dc4
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--config", "/etc/mirror/unit.toml"]
+          # No env: the configuration is the mounted unit file and this host's
+          # host.toml beside it (a keyed upstream's key never enters git).
+          ports:
+            - { name: api, containerPort: 8090 }
+            - { name: control, containerPort: 8091 }
+          volumeMounts:
+            - { name: unit, mountPath: /etc/mirror, readOnly: true }
+            - { name: state, mountPath: /state }
+          # The probes are the control API's, the same for every venue:
+          # `/healthz` answers 503 once the venue's state is poisoned (a panic
+          # mid-update, the one state a restart repairs), `/readyz` while the
+          # venue's market plane is not serving (the body names the gate).
+          # The startupProbe suspends the others through a boot that may
+          # outlast a dependency's restart (measured: exit 137 at ~2 minutes
+          # when a dependency restarted under a rolling engine). The 3 s
+          # timeouts date from 2026-11-21, when the default 1 s reported
+          # `context deadline exceeded` on a healthy pod (a worker waiting on
+          # an fsync; the write now runs off the workers).
+          startupProbe:
+            httpGet: { path: /healthz, port: 8091 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8091 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            # Liveness asks "is it dead": a restart drops every tester's venue
+            # connection, so the timeout is the whole period and three missed
+            # periods in a row (90 s) restart it. A slow answer is an answer.
+            httpGet: { path: /healthz, port: 8091 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 3
+          resources:
+            # No CPU limit. Measured 2026-10-31 (60 s sample, the Hyperliquid
+            # venue): ~4m CPU, 23-24 MiB RSS. The limit is the OOM ceiling for
+            # a market-plane catch-up spike.
+            requests: { cpu: "5m", memory: 32Mi }
+            limits: { memory: 1Gi }
+      volumes:
+        - name: unit
+          secret: { secretName: venue-unit, defaultMode: 288 }
+        - name: state
+          persistentVolumeClaim: { claimName: venue-state }
+---
+# The venue's two listeners: ClusterIP. The control API never gets a node
+# address (it mints funds and blanks the venue); a unit that publishes its API
+# on a node adds its own NodePort Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: venue
+  labels: { app.kubernetes.io/name: venue, app.kubernetes.io/component: venue }
+spec:
+  selector: { app.kubernetes.io/name: venue }
+  ports:
+    - { name: api, port: 8090, targetPort: 8090 }
+    - { name: control, port: 8091, targetPort: 8091 }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: venue-state
+  labels: { app.kubernetes.io/name: venue, app.kubernetes.io/component: venue }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: mirror-retain
+  resources:
+    requests:
+      # The engine, the plane's owned values, the cursor: small JSON files.
+      storage: 5Gi

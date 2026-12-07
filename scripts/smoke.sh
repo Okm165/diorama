@@ -168,16 +168,20 @@ else
     bad "engine /metrics missing venue_head"
   fi
 
-  echo "-- venue-sim"
-  if h=$(run curl -sf -m 10 http://hyperliquid:8090/healthz); then ok "sim /healthz: $h"; else bad "sim /healthz unreachable"; fi
-  ready=$(run curl -s -o /dev/null -w '%{http_code}' -m 10 http://hyperliquid:8090/readyz || true)
-  case "$ready" in
-    200) ok "sim /readyz: the market plane is fresh" ;;
-    503) bad "sim /readyz: market plane warming up (no fresh ctxs yet)" ;;
-    *) bad "sim /readyz unreachable (HTTP $ready)" ;;
-  esac
-  if c=$(run curl -sf -m 10 http://venues:8091/health); then ok "sim control /health: $c"; else bad "sim control /health unreachable"; fi
-  sim_metrics=$(run curl -sf -m 10 http://venues:8091/metrics || true)
+  # Every venue pod (the `venue` kind), by its own Service: the control API's
+  # probes, the venue-neutral pair every venue serves.
+  for venue in $(kubectl -n "$NS" get deploy -l app.kubernetes.io/component=venue -o jsonpath='{.items[*].metadata.name}'); do
+    echo "-- venue $venue"
+    if h=$(run curl -sf -m 10 "http://$venue:8091/healthz"); then ok "$venue /healthz: $h"; else bad "$venue /healthz unreachable"; fi
+    ready=$(run curl -s -o /dev/null -w '%{http_code}' -m 10 "http://$venue:8091/readyz" || true)
+    case "$ready" in
+      200) ok "$venue /readyz: the market plane is fresh" ;;
+      503) bad "$venue /readyz: market plane warming up" ;;
+      *) bad "$venue /readyz unreachable (HTTP $ready)" ;;
+    esac
+  done
+  echo "-- hyperliquid (its market plane and bridge counters)"
+  sim_metrics=$(run curl -sf -m 10 http://hyperliquid:8091/metrics || true)
   if echo "$sim_metrics" | grep -q '^venue_sim_ws_connected'; then
     ws=$(echo "$sim_metrics" | awk '/^venue_sim_ws_connected /{print $2}')
     ok "market-plane ws connected: $ws"

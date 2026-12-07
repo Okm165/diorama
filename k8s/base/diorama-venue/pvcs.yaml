@@ -25,19 +25,6 @@ spec:
       # range is 10-40Gi.
       storage: 20Gi
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: venue-sim-state
-  labels: { app.kubernetes.io/part-of: diorama-venue, app: venue-sim }
-spec:
-  accessModes: [ReadWriteOnce]
-  storageClassName: mirror-retain
-  resources:
-    requests:
-      # sim.json + feed.json: small JSON state, 5Gi is plenty.
-      storage: 5Gi
----
 # Shared by profiles: PVCs are namespaced, so the venue instance
 # carries its own claim of the same name/shape as the mainnet mirror's.
 apiVersion: v1

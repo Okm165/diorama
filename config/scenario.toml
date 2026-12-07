@@ -16,10 +16,14 @@
 # the on-chain feed on every chain that has one, and the AMM pool a sale goes
 # through.
 #
-#   venue      the simulator's markets for the asset, space-separated (a perp,
-#              a spot pair). The first one is the reference: a percentage move
+#   venue      the venue (a venue unit's name, `config/units/<venue>`) the
+#              asset's pools are held to and a basis move moves: its pod's
+#              control API serves the reference prices
+#   markets    that venue's markets for the asset, space-separated (a perp, a
+#              spot pair). The first one is the reference: a percentage move
 #              is taken from it, and the asset's pool is held to it (a perp's
-#              oracle price, a spot pair's mid).
+#              oracle price, a spot pair's mid). An asset-wide price move goes
+#              to every venue (each holds the asset where it lists it).
 #   feed_1     the feed's name on the mainnet engine's GET /admin/feed; several
 #              are separated by commas (ETH and BTC are each priced by two
 #              aggregators: the `(guard)` feed and the one Aave reads)
@@ -32,17 +36,16 @@
 #              pools at the reference between scenarios (true), or the
 #              scenario verb is their only writer and they drift (false)
 #
-# An asset that is not listed here and is the name of both a simulator market
-# and a chain-999 feed (the simulator's prints, e.g. xyz:GOLD) needs no row:
-# its venue market and its feed carry the same name.
+# An asset that is not listed here and is the name of both a venue market and
+# a chain-999 feed (the prints, e.g. xyz:GOLD) needs no row: its market and
+# its feed carry the same name, and the asset-wide move reaches every venue.
 #
-# Chain 1's pools are held to the price authority too. The engine follows a
+# Chain 1's pools are held to the venues' prices too. The engine follows a
 # watched pool from the source only until the devnet first swaps in it; from
 # then on the pool is the devnet's whole (the watch-list's `own_whole`) and
 # nothing but this arbitrageur brings it back to the market, exactly as on
 # chain 999. Measured 2026-12-06 on the Ethereum mirror: USDC/WETH 0.05 %
-# priced ETH at 1,709.15 while the price authority, Aave's oracle and both
-# venue simulators read 1,395-1,397, and a liquidation sold 1.554 WETH there
+# priced ETH at 1,709.15 while Aave's oracle and both venues read 1,395-1,397, and a liquidation sold 1.554 WETH there
 # at 1,708. A row's `pool_1` is kept by the same arbitrageur, on chain 1's
 # own account and stock (`[chain.1]`).
 #
@@ -59,15 +62,16 @@
 #
 # A chain-999 pool is the fork pin's state plus the devnet's own swaps: the
 # follow cannot mirror a pool's storage, so nothing of the real market's flow
-# reaches it. The venue's price keeps moving (the simulator follows the live
-# venue), and without a trader the pool walks out of its own fee band, which a
+# reaches it. The venue's price keeps moving (the mirror's venue follows the
+# live one), and without a trader the pool walks out of its own fee band, which a
 # real pool's arbitrageurs never let it do (measured 2026-11-25: WHYPE/USDC
 # 1.27 % from the venue's oracle within an hour of a manual reset). The
 # arbitrageur is that trader.
 #
 # The rule, per kept pool and pass:
 #
-#   * the reference is the venue's price for the row's first market;
+#   * the reference is the row's venue's price for its first market (that
+#     venue's GET /control/references);
 #   * it trades only when the pool is outside its own fee band around the
 #     reference, |pool / reference - 1| > fee tier / 1e6 - the same test
 #     `make substrate-attest` applies, and the point at which a real
@@ -87,8 +91,8 @@
 #
 #   * whatever moves the venue's price moves the reference, and the pool is
 #     traded after it: `make price` (the venue is owned at the scenario's
-#     number; the verb also steps the pool there itself, at once), the
-#     simulator's /control/crash, /control/rally and /control/price, and
+#     number; the verb also steps the pool there itself, at once), a venue's
+#     /control/crash, /control/rally and /control/price, and
 #     `make price-reset` (the live market again). The posture does not
 #     matter: a `MODE=market` move (served without controlOwned) is followed
 #     exactly like an owned one;
@@ -201,7 +205,8 @@ token = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb"
 amount = 1000000
 
 [asset.WHYPE]
-venue = "HYPE @107"
+venue = "hyperliquid"
+markets = "HYPE @107"
 feed_999 = "WHYPE/USD"
 # WHYPE/USDC 0.3 % (measured 2026-11-25: 9,505 WHYPE and 203,075 USDC). Held to
 # the venue's HYPE oracle: the price the pool's real counterpart is arbitraged
@@ -211,7 +216,8 @@ token_999 = "0x5555555555555555555555555555555555555555"
 arbitrage = true
 
 [asset.WETH]
-venue = "ETH"
+venue = "hyperliquid"
+markets = "ETH"
 feed_1 = "WETH/USD (guard), ETH/USD (Aave)"
 # USDC/WETH 0.05 % (token0 USDC): the pool a WETH sale on chain 1 goes
 # through. Measured at 1,709.15 against the authority's 1,396 (2026-12-06).
@@ -220,7 +226,8 @@ token_1 = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
 arbitrage = true
 
 [asset.WBTC]
-venue = "BTC"
+venue = "hyperliquid"
+markets = "BTC"
 # Aave prices WBTC as its WBTC/BTC ratio feed times this BTC/USD: a scenario
 # moves the dollar leg, and Aave's WBTC lands at the number times the ratio.
 feed_1 = "WBTC/USD (guard), BTC/USD (Aave)"
@@ -248,7 +255,8 @@ feed_999 = "USDC/USD"
 # pool at the fork pin 0.998867). A pool held at 1.0 would sit eleven of its
 # own fee widths above the marks it is compared with, and would not follow a
 # depeg at all.
-venue = "@166"
+venue = "hyperliquid"
+markets = "@166"
 feed_1 = "USDT/USD (guard)"
 feed_999 = "USDT/USD"
 # USDT0/USDC 0.01 % (HyperEVM's USDT0/USDC pool at the 100 fee tier).

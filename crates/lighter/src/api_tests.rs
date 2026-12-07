@@ -286,9 +286,8 @@ async fn a_secure_withdrawal_waits_for_the_batch() {
 /// prices: a scenario's held price is what a client reads.
 #[tokio::test]
 async fn the_served_listing_carries_a_held_price() {
-    use diorama_market::authority::PriceHolder;
     let venue = funded();
-    venue.market.hold_at("ETH", "80".parse().unwrap(), diorama_market::hold::Hold::owned("test", 1)).unwrap();
+    venue.market.hold_moved("ETH", "80".parse().unwrap(), diorama_market::hold::Hold::owned("test", 1)).unwrap();
     let (_, details) = get(&venue, "/api/v1/orderBookDetails?market_id=0").await;
     let eth = &details["order_book_details"][0];
     assert_eq!((eth["mark_price"].clone(), eth["index_price"].clone()), (json!("80.00"), json!("80.00")));

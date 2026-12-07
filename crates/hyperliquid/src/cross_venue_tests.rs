@@ -1,18 +1,18 @@
-//! Both venues in one process, as the simulator runs them: Hyperliquid's and
-//! Lighter's engines are the one market core's `Sim`, each under its own
-//! `Rules`, over one `PriceAuthority`. One trader holds the same concept on
-//! both (the engine's `Account`, named by `AccountId`: an EVM address on
-//! Hyperliquid, the index its L1 address owns on Lighter), opens the same
-//! position through each venue's own door (the engine's lane for
-//! Hyperliquid, `sendTx` for Lighter), and one price control moves both.
-//! What differs is only data: the margin schedule, the fees, the admission.
+//! Both venues on one market core: Hyperliquid's and Lighter's engines are
+//! the one core's `Sim`, each under its own `Rules` (each venue runs in its
+//! own pod; this law runs them side by side). One trader holds the same
+//! concept on both (the engine's `Account`, named by `AccountId`: an EVM
+//! address on Hyperliquid, the index its L1 address owns on Lighter), opens
+//! the same position through each venue's own door (the engine's lane for
+//! Hyperliquid, `sendTx` for Lighter), and one scenario price - held on each
+//! venue, as a scenario's fan-out does - moves both. What differs is only
+//! data: the margin schedule, the fees, the admission.
 use crate::feed::MarketFeed;
 use crate::sim::{Deal, DealClass, HyperliquidSim as _};
 use alloy_primitives::Address;
 use diorama_lighter::listing::Listing;
 use diorama_lighter::market::LighterMarket;
 use diorama_lighter::venue::{Settings, Venue};
-use diorama_market::authority::{PriceAuthority, PriceHolder};
 use diorama_market::book::{Book, Level};
 use diorama_market::engine::account::{self, Account};
 use diorama_market::engine::order::{Order, Tif};
@@ -146,8 +146,8 @@ fn buy_one_on_each(feed: &MarketFeed, hl: &Sim, lighter: &Venue) {
 
 /// One trader buys 1 ETH on each venue, through each venue's own door, and
 /// holds the same concept on both: a +1 ETH position at its venue's ask
-/// (100.1). One asset-wide hold through the one authority moves ETH to 80
-/// on both venues at once; each then margins the same position by its own
+/// (100.1). One asset-wide hold at 80 on each venue moves ETH there on
+/// both; each then margins the same position by its own
 /// rule (Hyperliquid's tier: 80 × 1 / (2 × 25) = 1.6; Lighter's fraction:
 /// 80 × 1.2 % = 0.96), and each charged its own fee (Hyperliquid's 4.5 bp
 /// taker, Lighter's zero).
@@ -155,8 +155,6 @@ fn buy_one_on_each(feed: &MarketFeed, hl: &Sim, lighter: &Venue) {
 fn one_trader_on_both_venues_under_one_price() {
     let (feed, hl) = hyperliquid();
     let lighter = lighter();
-    let authority = PriceAuthority::new(feed.clone() as Arc<dyn PriceHolder>)
-        .with(lighter.market.clone() as Arc<dyn PriceHolder>);
     buy_one_on_each(&feed, &hl, &lighter);
 
     let hl_who = AccountId::from(TRADER);
@@ -174,10 +172,9 @@ fn one_trader_on_both_venues_under_one_price() {
         assert_eq!((p.szi, p.entry_px), (Decimal::ONE, dec("100.1")), "{venue}: +1 ETH at the ask");
     }
 
-    let reached = authority
-        .hold("ETH", Decimal::from(80), &Hold::owned("cross-venue test", crate::now_ms()), None)
-        .unwrap();
-    assert_eq!(reached.len(), 2, "one hold reaches both venues: {reached:?}");
+    let hold = Hold::owned("cross-venue test", crate::now_ms());
+    feed.hold_moved("ETH", Decimal::from(80), hold.clone()).unwrap();
+    lighter.market.hold_moved("ETH", Decimal::from(80), hold).unwrap();
     assert_eq!(feed.mark("ETH"), Some(Decimal::from(80)));
     assert_eq!(lighter.market.mark("ETH"), Some(Decimal::from(80)));
 

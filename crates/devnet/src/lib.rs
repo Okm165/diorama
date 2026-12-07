@@ -15,6 +15,7 @@ pub mod admin;
 pub mod adopt;
 pub mod bal;
 pub mod closure;
+pub mod confirm;
 pub mod cow;
 pub mod deal;
 pub mod drift;
