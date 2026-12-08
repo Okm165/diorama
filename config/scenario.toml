@@ -219,6 +219,8 @@ arbitrage = true
 venue = "hyperliquid"
 markets = "ETH"
 feed_1 = "WETH/USD (guard), ETH/USD (Aave)"
+# HyperEVM's RedStone ETH/USD (the word HyperLend prices UETH with).
+feed_999 = "ETH/USD"
 # USDC/WETH 0.05 % (token0 USDC): the pool a WETH sale on chain 1 goes
 # through. Measured at 1,709.15 against the authority's 1,396 (2026-12-06).
 pool_1 = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
@@ -231,6 +233,8 @@ markets = "BTC"
 # Aave prices WBTC as its WBTC/BTC ratio feed times this BTC/USD: a scenario
 # moves the dollar leg, and Aave's WBTC lands at the number times the ratio.
 feed_1 = "WBTC/USD (guard), BTC/USD (Aave)"
+# HyperEVM's RedStone BTC/USD (the word HyperLend prices UBTC with).
+feed_999 = "BTC/USD"
 # WBTC/WETH 0.3 % (token0 WBTC): held to BTC / ETH, the ratio of the two rows'
 # references, so a move of either asset moves it. WBTC/USDC 0.3 % (token0
 # WBTC): the pool a WBTC sale on chain 1 goes through (the consumer's

@@ -52,6 +52,12 @@ oracle_words = [
   { name = "WHYPE/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1", feed = "0xb60224122830FD6cF5119f548477a190310D2c94" },
   { name = "USDC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0", feed = "0xEdC6287D3D41b322AF600317628D7E226DD3add4" },
   { name = "USDT/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61", feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6" },
+  # The feeds HyperLend prices UETH and UBTC with (its oracle's
+  # getSourceOfAsset, read 2026-12-08); each word's slot is the one the feed's
+  # latestRoundData reads (an access list on the fork). ETH's feed reads its
+  # own adapter.
+  { name = "ETH/USD", adapter = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc", slot = "0x5b571ba02c48d3853dc284403ff36dead2af3f806e3cbf00d5b0dad64966f13a", feed = "0x4BAD96DD1C7D541270a0C92e1D4e5f12EEEA7a57" },
+  { name = "BTC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xcd621226b7bdc759897574c42a4f734984fad7513a8c54f2f7260b3befac2df8", feed = "0x89621c11aAD52C1535E36EB9Dbf43E638E9A3E9a" },
 ]
 
 # The prints this chain names: `MirrorPriceFeed` aggregators the pool keeper
@@ -173,12 +179,24 @@ contract = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
 # follow is these feeds' only writer. Measured on the source 2026-11-25 (all
 # four words moving): the first slot is the original closure; the other three
 # are the feeds a consumer reads through the adapter — HYPE/USD, USDC/USD and
-# USDT/USD (`keccak256(abi.encode(feedId, base))`).
+# USDT/USD (`keccak256(abi.encode(feedId, base))`) — and BTC/USD (added
+# 2026-12-08: unfollowed, the fork's word stood at the pin and its feed
+# reverted `InvalidLastUpdateDetails` 6.6 days on, while the source's moved).
 slots = [
   "0x3e54e5ae16d7bdb0bade122edbe34ab784fcd78c6d535e29aff3bc7d357e7586",
   "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1",
   "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0",
   "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61",
+  "0xcd621226b7bdc759897574c42a4f734984fad7513a8c54f2f7260b3befac2df8",
+]
+
+[[engine.closures.fixed]]
+contract = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc"
+# The RedStone adapter ETH/USD's feed reads (not the one above): its price
+# word, mirrored from the source by the follow as the words above are (added
+# 2026-12-08, for the same stale-and-reverting reason as BTC/USD).
+slots = [
+  "0x5b571ba02c48d3853dc284403ff36dead2af3f806e3cbf00d5b0dad64966f13a",
 ]
 
 # What an entry means on this chain: the follow reads the account's balance,
@@ -230,7 +248,11 @@ note = "wstHYPE: the staked gas token"
 
 [[watchlist]]
 address = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
-note = "RedStone multi-feed adapter: the HYPE/wstHYPE price words (see the fixed closure above)"
+note = "RedStone multi-feed adapter: the HYPE, USDC, USDT and BTC price words (see the fixed closure above)"
+
+[[watchlist]]
+address = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc"
+note = "RedStone adapter of the ETH/USD feed: its price word (see its fixed closure above)"
 
 # The fork the engine drives (in-namespace service DNS).
 [endpoints.anvil]
