@@ -99,6 +99,13 @@ conf_in() { # conf_in <file> <section> <key> -> the quoted value, or nothing
   ' "$1"
 }
 conf() { conf_in "$CONF" "$@"; }
+conf_num() { # conf_num <section> <key> -> the unquoted number, or nothing
+  awk -v sec="[$1]" -v key="$2" '
+    $0 == sec { f = 1; next }
+    /^\[/ { f = 0 }
+    f && $0 ~ "^" key "[[:space:]]*=" { if (match($0, /[0-9]+/)) { print substr($0, RSTART, RLENGTH); exit } }
+  ' "$CONF"
+}
 # The venue the pool keeper follows the prints on (its unit's print_sync).
 PRINTS_VENUE=$(conf_in config/units/pools/unit.toml pools.print_sync venue)
 assets() { sed -n 's/^\[asset\.\(.*\)\]$/\1/p' "$CONF"; }
@@ -551,6 +558,49 @@ for i in range(1, steps + 1):
   status_asset "$asset"
 }
 
+# The release's ramp (`[release]` of the table): a held price walks back to
+# its source in RAMP_STEPS steps over RAMP_SECS, every plane each step.
+RAMP_SECS=$(conf_num release ramp_secs); RAMP_STEPS=$(conf_num release ramp_steps)
+# Step <i> of <n> from <held> to <source>: one geometric step of the way, so
+# every step moves the price by the same factor.
+ramp_price() { # ramp_price <held> <source> <i> <n>
+  py 'import sys
+from decimal import Decimal, getcontext
+getcontext().prec = 50
+held, source, i, n = Decimal(sys.argv[1]), Decimal(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+print(format((held * (source / held) ** (Decimal(i) / Decimal(n))).quantize(Decimal("0.00000001")).normalize(), "f"))' "$@"
+}
+# ramp <asset...>: each asset held asset-wide on its row's venue walks back to
+# the venue's live price (read again each step: the source keeps moving), in
+# the posture it is held in; a perp-only hold is not walked (its release is a
+# basis, small). The release itself (`release`) then hands every plane back
+# where the market already is.
+ramp() {
+  local steps="${RAMP_STEPS:-0}" i asset row held live mode p
+  local -A start=()
+  [ "${INSTANT:-}" != 1 ] && [ "$steps" -gt 1 ] || return 0
+  scenarios
+  for asset in "$@"; do
+    resolve "$asset"; row=$(held_row "${MARKETS%% *}")
+    [ -n "$row" ] && [ "$(echo "$row" | jq -r '.scope')" = asset ] && [ "$(echo "$row" | jq -r '.live_oracle // ""')" != "" ] \
+      && start[$asset]=$(echo "$row" | jq -r .mark)
+  done
+  [ "${#start[@]}" -gt 0 ] || return 0
+  echo "  ramp: ${!start[*]} back to the source in $steps steps over ${RAMP_SECS} s (INSTANT=1 hands back at once)"
+  for i in $(seq 1 $((steps - 1))); do
+    scenarios
+    for asset in "${!start[@]}"; do
+      resolve "$asset"; row=$(held_row "${MARKETS%% *}")
+      [ -n "$row" ] || continue
+      live=$(echo "$row" | jq -r .live_oracle); mode=$(echo "$row" | jq -r .posture)
+      p=$(ramp_price "${start[$asset]}" "$live" "$i" "$steps")
+      echo "  ramp $i/$steps  $asset  ${start[$asset]} -> $p (source $live)"
+      apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"
+    done
+    sleep $((RAMP_SECS / steps))
+  done
+}
+
 release() { # release <asset>: back to the sources
   local asset="$1" coin chain name row
   resolve "$asset"
@@ -579,7 +629,8 @@ release() { # release <asset>: back to the sources
 reset() { # reset [asset]
   local asset="$1" chain held
   echo "== $(now)  release ${asset:-every scenario}"
-  if [ -n "$asset" ]; then release "$asset"; status_asset "$asset"; return 0; fi
+  if [ -n "$asset" ]; then ramp "$asset"; release "$asset"; status_asset "$asset"; return 0; fi
+  ramp $(assets)
   for asset in $(assets); do release "$asset"; done
   # Whatever else is held by name (a simulator print, a feed outside the table).
   for chain in 999 1; do

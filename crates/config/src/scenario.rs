@@ -36,6 +36,21 @@ pub struct ScenarioTable {
     /// `[asset.<name>]`: one asset's planes.
     #[serde(default)]
     pub asset: BTreeMap<String, ScenarioAsset>,
+    /// `[release]`: how `price-reset` walks a held price back to its source.
+    /// Absent: at once.
+    #[serde(default)]
+    pub release: Option<ScenarioRelease>,
+}
+
+/// `[release]`: a held price goes back to its source in `ramp_steps` steps
+/// over `ramp_secs` (every plane each step, one geometric step of the way),
+/// so the return reads as a market drifting back, not as a second gap; the
+/// scenario verb's instant mode skips it.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioRelease {
+    pub ramp_secs: u64,
+    pub ramp_steps: u32,
 }
 
 /// `[chain.<id>]`.
@@ -279,6 +294,14 @@ impl ScenarioTable {
         }
         for (id, chain) in &self.chain {
             chain.arbitrageur.issues(id, &mut issues);
+        }
+        if let Some(release) = self.release {
+            if release.ramp_steps == 0 || release.ramp_secs < u64::from(release.ramp_steps) {
+                issues.push(format!(
+                    "[release] needs at least one step and a second a step (ramp_steps {}, ramp_secs {})",
+                    release.ramp_steps, release.ramp_secs
+                ));
+            }
         }
         issues
     }

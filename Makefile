@@ -448,8 +448,8 @@ price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRI
 basis: ## Move an asset's venue perp alone (basis widening): make basis ASSET=WHYPE BP=+80 [STEPS=1 STEP_SECS=20] [MODE=owned|market]
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh basis "$(ASSET)" "$(BP)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
 
-price-reset: ## Release scenarios to their sources: make price-reset [ASSET=WHYPE] (every asset and held feed without ASSET)
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh reset "$(ASSET)"
+price-reset: ## Release scenarios to their sources, walked back over [release] of config/scenario.toml: make price-reset [ASSET=WHYPE] [INSTANT=1]
+	@KUBECTL="$(KUBECTL)" INSTANT="$(INSTANT)" ./scripts/price.sh reset "$(ASSET)"
 
 price-status: ## Every plane's price for an asset, read-only: make price-status [ASSET=WHYPE]
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh status "$(ASSET)"

@@ -40,7 +40,7 @@ pub use chain_id::{
 pub use endpoints::{Capability, EndpointEntry, EndpointGroup, Endpoints, WsEndpoints};
 pub use env::{require_resolved, require_resolved_logged};
 pub use scenario::{
-    PoolList, ScenarioArbitrageur, ScenarioAsset, ScenarioChain, ScenarioPool, ScenarioStock,
+    PoolList, ScenarioArbitrageur, ScenarioAsset, ScenarioChain, ScenarioPool, ScenarioRelease, ScenarioStock,
     ScenarioTable, VenueMarket, SCENARIO_POOL_CHAINS,
 };
 pub use sections::{

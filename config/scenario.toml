@@ -114,6 +114,21 @@
 #   * a stalled venue plane (/control/stall, or a venue outage) is no
 #     reference: nothing is traded until the venue speaks again.
 
+
+# ---- the release (every scenario) ----------------------------------------------
+#
+# `make price-reset` walks a held price back to its source: `ramp_steps` steps
+# over `ramp_secs`, every plane of the asset each step (its venues, feeds and
+# pools), one geometric step of the way to the source's price as it is then;
+# the last step hands each plane back to its source. A return in one jump is a
+# second gap: after a -40 % lever the reset's +67 % read as a crash to every
+# volatility estimate and inflated the risk charge for about an hour (H5,
+# 2026-12-08). One step a minute for half an hour moves at most 1/30 of the way
+# each minute. `make price-reset ... INSTANT=1` hands back at once.
+[release]
+ramp_secs = 1800
+ramp_steps = 30
+
 [chain.1]
 # Uniswap v3 on Ethereum: SwapRouter02 and QuoterV2 (code read on the mirror,
 # chain 900000001, 2026-12-06).
