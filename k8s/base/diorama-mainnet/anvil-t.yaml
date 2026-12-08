@@ -105,8 +105,6 @@ spec:
                 chmod 0666 /state/pin 2>/dev/null || true
                 exit 0
               fi
-              # The offset's single home is the instance TOML:
-              # this is a read of the mounted file, not a second definition.
               [ -n "${FORK_OFFSET:-}" ] || { echo "ERROR: FORK_OFFSET missing from /run/anvil/anvil.env"; exit 1; }
               echo "resolving pin: $EVM_URL head - $FORK_OFFSET"
               PIN=$((HEAD - FORK_OFFSET))
@@ -156,19 +154,17 @@ spec:
               # base is a new epoch, and the engine clears the shadow registry
               # — the 2026-11-02 07:40Z re-fork left every chain-1 project
               # address codeless for exactly this reason.
-              # The offset's single home is the instance TOML:
-              # this is a read of the mounted file, not a second definition.
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
               [ -n "${FORK_OFFSET:-}" ] || { echo "ERROR: FORK_OFFSET missing from /run/anvil/anvil.env"; exit 1; }
               # The wire id (the `[chains]` row's `evm_chain_id`, the mirror rule's
               # 900000001): a read of the mounted file, like fork_offset. No
               # default: an anvil that answered chain 1 would make every
               # transaction and signature on it valid on Ethereum.
               [ -n "${EVM_CHAIN_ID:-}" ] || { echo "ERROR: EVM_CHAIN_ID missing from /run/anvil/anvil.env"; exit 1; }
-              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
-              # when the host pins the epoch), written by the `anvil-env` init
-              # container from the mounted unit files: one loader, no TOML parsed
-              # here.
-              . /run/anvil/anvil.env
               FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"

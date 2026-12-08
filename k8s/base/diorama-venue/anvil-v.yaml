@@ -69,17 +69,17 @@ spec:
               # attempts over fork_url and its fallbacks; fork-source.yaml says
               # why anvil must not talk to a source directly).
               EVM_FORK_URL=http://fork-source:8544
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
               # An explicit pin preserves the epoch across a source change. A
               # re-pin to the source's current head is a *new base*: the driver
               # clears the shadow registry (measured 2026-11-01, a restart moved
               # 50,042,205 -> 50,086,498 and cleared 1,974 slots / 109 accounts).
               # A deployment that must keep its writes pins the block in the
               # specialization TOML; the instance file is the fallback.
-              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
-              # when the host pins the epoch), written by the `anvil-env` init
-              # container from the mounted unit files: one loader, no TOML parsed
-              # here.
-              . /run/anvil/anvil.env
               FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"
@@ -135,6 +135,11 @@ spec:
               # attempts over fork_url and its fallbacks; fork-source.yaml says
               # why anvil must not talk to a source directly).
               EVM_FORK_URL=http://fork-source:8544
+              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
+              # when the host pins the epoch), written by the `anvil-env` init
+              # container from the mounted unit files: one loader, no TOML parsed
+              # here.
+              . /run/anvil/anvil.env
               # The wire id (the `[chains]` row's `evm_chain_id`, the mirror rule's
               # 900000999): a read of the mounted instance file. No default: an
               # anvil that answered chain 999 would make every transaction and
@@ -145,11 +150,6 @@ spec:
               # container on OOM): a fresh base is an epoch, and the driver
               # reconciles it from the shadow registry (same base -> restore,
               # new base -> clear). `cast` is in the image.
-              # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
-              # when the host pins the epoch), written by the `anvil-env` init
-              # container from the mounted unit files: one loader, no TOML parsed
-              # here.
-              . /run/anvil/anvil.env
               FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
                 PIN="$FORK_PIN"
