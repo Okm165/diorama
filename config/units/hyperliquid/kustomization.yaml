@@ -12,11 +12,6 @@ kind: Kustomization
 
 resources:
   - ../../../k8s/kinds/venue
-  # The public order path on a stable NodePort (31090): the Funnel ingress and
-  # any host-side proxy point at the node, not at a forward that dies with its
-  # session (measured 2026-11-20: the funnel's upstream forward lost its pod
-  # and 502'd /info and /exchange). Only the API: the control door mints.
-  - nodeport.yaml
 
 labels:
   - pairs: { app.kubernetes.io/name: hyperliquid }
@@ -34,6 +29,12 @@ patches:
   - target: { name: venue }
     patch: |-
       - { op: replace, path: /metadata/name, value: hyperliquid }
+    options: { allowNameChange: true }
+  # Its API on the node (the template's `venue-nodeport`): node port 31090.
+  - target: { kind: Service, name: venue-nodeport }
+    patch: |-
+      - { op: replace, path: /metadata/name, value: hyperliquid-nodeport }
+      - { op: add, path: /spec/ports/0/nodePort, value: 31090 }
     options: { allowNameChange: true }
   - target: { kind: PersistentVolumeClaim, name: venue-state }
     patch: |-

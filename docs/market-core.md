@@ -378,7 +378,9 @@ nonces, transactions, orders, withdrawals, the credited deposit logs),
 same write) and `lighter-feed.json` (the owned prices and the journal),
 the last two in the shape every venue shares
 (`diorama_devnet::venue_store`). The `lighter` Service exposes it (the API on 8090, the control
-API on 8091; ClusterIP); the harness forwards the API to the host on 31092.
+API on 8091; ClusterIP), `lighter-nodeport` publishes the API on node port 31092
+(the `venue` kind's template, as Hyperliquid's 31090), and the harness forwards
+the API and control to the host on 31092 and 31093.
 
 ## What resisted
 

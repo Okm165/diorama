@@ -30,6 +30,12 @@ patches:
     patch: |-
       - { op: replace, path: /metadata/name, value: lighter }
     options: { allowNameChange: true }
+  # Its API on the node (the template's `venue-nodeport`): node port 31092.
+  - target: { kind: Service, name: venue-nodeport }
+    patch: |-
+      - { op: replace, path: /metadata/name, value: lighter-nodeport }
+      - { op: add, path: /spec/ports/0/nodePort, value: 31092 }
+    options: { allowNameChange: true }
   - target: { kind: PersistentVolumeClaim, name: venue-state }
     patch: |-
       - { op: replace, path: /metadata/name, value: lighter-state }

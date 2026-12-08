@@ -12,6 +12,11 @@ here) and refuses:
     any chain unit's `[engine] boot_timeout_secs` plus five minutes;
   * a chain's anvil with other than one Service, or one that drops the fork
     while it is not Ready (`publishNotReadyAddresses`: every chain alike);
+  * two venue units whose Deployment differs in anything but names, a venue
+    without exactly one NodePort Service publishing its API (8090) alone on a
+    fixed node port, or a venue whose API and control (8090, 8091) the
+    tracked harness does not both forward (`k8s/kinds/venue` is the one
+    template);
   * a process of ours (a `localhost/diorama-*` image) without a startup,
     readiness and liveness probe, or probing a path outside /livez, /healthz,
     /readyz.
@@ -107,6 +112,63 @@ def check_chains(rendered):
                               "(one template, k8s/kinds/chain)")
 
 
+def harness_forwards(namespace):
+    """The tracked harness's forwards for a namespace: service -> its remote
+    ports."""
+    path = os.path.join(ROOT, "k8s/overlays", namespace, "harness.example.env")
+    forwards = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("FORWARD_") and "=" in line:
+                    var, spec = line.strip().split("=", 1)
+                    service = var[len("FORWARD_"):].lower().replace("_", "-")
+                    forwards[service] = sorted(int(pair.split(":")[1]) for pair in spec.split())
+    return forwards
+
+
+def check_venues(rendered):
+    """Every venue alike: one Deployment shape, its API (and only its API) on a
+    fixed node port, its API and control forwarded to the host."""
+    venues = units("venue")
+    shapes = []
+    for name, unit in venues:
+        namespace = unit["unit"]["namespace"]
+        docs = rendered.get(namespace, [])
+        selector = {"app.kubernetes.io/name": name}
+        deploys = [d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == name]
+        if len(deploys) != 1:
+            faults.append(f"venue {name}: {len(deploys)} Deployments named after it (the venue kind has one)")
+            continue
+        shape = normal(deploys[0], name)
+        shape["metadata"]["name"] = "<venue>"
+        for meta in (shape["metadata"], shape["spec"]["template"]["metadata"]):
+            meta["labels"]["app.kubernetes.io/name"] = "<venue>"
+        shape["spec"]["selector"]["matchLabels"]["app.kubernetes.io/name"] = "<venue>"
+        for vol in shape["spec"]["template"]["spec"]["volumes"]:
+            if "persistentVolumeClaim" in vol:
+                vol["persistentVolumeClaim"]["claimName"] = "<venue>-state"
+        shapes.append((name, shape))
+        nodeports = [d for d in docs if d["kind"] == "Service" and d["spec"].get("type") == "NodePort"
+                     and d["spec"].get("selector") == selector]
+        if len(nodeports) != 1:
+            faults.append(f"venue {name}: {len(nodeports)} NodePort Services (every venue publishes its API on one)")
+        for svc in nodeports:
+            ports = svc["spec"]["ports"]
+            if [p.get("targetPort") for p in ports] != [8090] or not ports[0].get("nodePort"):
+                faults.append(f"venue {name}: {svc['metadata']['name']} must publish the API (8090) alone, on a "
+                              f"fixed node port: {ports}")
+        forwarded = harness_forwards(namespace).get(name)
+        if forwarded != [8090, 8091]:
+            faults.append(f"venue {name}: the harness forwards {forwarded} of it, not its API and control "
+                          "(8090, 8091)")
+    for other_name, other in shapes[1:]:
+        if other != shapes[0][1]:
+            faults.append(f"venue kind: {other_name} differs from {shapes[0][0]} beyond names (one template, "
+                          "k8s/kinds/venue)")
+    return len(venues)
+
+
 def check_probes(rendered):
     for namespace, docs in rendered.items():
         for d in docs:
@@ -132,13 +194,15 @@ def main():
         for d in render(instance):
             rendered.setdefault(d["metadata"].get("namespace", instance), []).append(d)
     check_chains(rendered)
+    venues = check_venues(rendered)
     check_probes(rendered)
     for fault in faults:
         print(f"kinds: {fault}", file=sys.stderr)
     if faults:
         return 1
     print(f"kinds: {len(units('chain'))} chain units one shape, their startup budget covers each boot wait, "
-          "every chain's Service publishes its fork, every process keeps the probes' convention")
+          f"every chain's Service publishes its fork, {venues} venue units one shape and one exposure, "
+          "every process keeps the probes' convention")
     return 0
 
 

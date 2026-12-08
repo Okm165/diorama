@@ -87,8 +87,8 @@ spec:
           persistentVolumeClaim: { claimName: venue-state }
 ---
 # The venue's two listeners: ClusterIP. The control API never gets a node
-# address (it mints funds and blanks the venue); a unit that publishes its API
-# on a node adds its own NodePort Service.
+# address (it mints funds and blanks the venue); the host reaches it through a
+# loopback forward (`harness.env`), the API too.
 apiVersion: v1
 kind: Service
 metadata:
@@ -99,6 +99,23 @@ spec:
   ports:
     - { name: api, port: 8090, targetPort: 8090 }
     - { name: control, port: 8091, targetPort: 8091 }
+---
+# The venue's API on the node, for testers and an ingress that must not depend
+# on a forward that dies with its session (measured 2026-11-20: a funnel's
+# upstream forward lost its pod and 502'd /info and /exchange). Only the API:
+# measured 2026-11-24, a control NodePort answered `POST /control/deal` from
+# the node, a mint to anyone on the network. Every venue alike; the unit gives
+# the node port (`<venue>-nodeport`, its unit kustomization).
+apiVersion: v1
+kind: Service
+metadata:
+  name: venue-nodeport
+  labels: { app.kubernetes.io/name: venue, app.kubernetes.io/component: venue }
+spec:
+  type: NodePort
+  selector: { app.kubernetes.io/name: venue }
+  ports:
+    - { name: api, port: 8090, targetPort: 8090 }
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

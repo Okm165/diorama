@@ -58,8 +58,9 @@ make smoke INSTANCE=diorama-venue    # the venue's end-to-end smoke test
 
 ## Reach the stack from the host
 
-The services are ClusterIP by design (one exception: the venue info listener,
-NodePort 31090, below): the anvil cheatcode set and the `/admin`+`/control` APIs
+The services are ClusterIP by design (one exception: each venue's API, a
+NodePort from the `venue` kind's template: Hyperliquid's 31090, Lighter's
+31092, below): the anvil cheatcode set and the `/admin`+`/control` APIs
 must never bind a host interface (a NodePort exposes them to the LAN). The host
 uses loopback port-forwards, and the harness's env is derived, never
 hand-written:
@@ -89,6 +90,10 @@ export VENUE_INFO_URL=http://<node-ip>:31090
 # another machine on the tailnet
 export VENUE_INFO_URL=https://venue.<tailnet>.ts.net
 ```
+
+Lighter's API is published the same way (`lighter-nodeport`, node port
+**31092**, the template every venue shares); only Hyperliquid's is on the
+Funnel.
 
 Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`:
 the account is the one the signature names (its own key, or an API wallet
@@ -409,10 +414,13 @@ applies there. It is the *source* host's cleanup if it keeps running:
    scale the bridge to 0, delete the claim (760Ki of cursors; the volume stays
    `Retain`), re-apply — or leave it bound and accept one Invalid object on the
    next `make apply INSTANCE=diorama-cctp`.
-3. **NodePorts.** `hyperliquid-nodeport` (31090) is the one intentional NodePort:
-   the trading surface has to be reachable without a port-forward. The rest of
-   the venue services are ClusterIP by design (the harness uses loopback
-   forwards). The old generic `-nodeport` twins (`anvil-t-nodeport`,
+3. **NodePorts.** Each venue's API is the one intentional NodePort, from the
+   `venue` kind's template (`k8s/kinds/venue`; the unit names the port:
+   `hyperliquid-nodeport` 31090, `lighter-nodeport` 31092): a trading surface
+   has to be reachable without a port-forward. A venue's control API and the
+   rest of the services are ClusterIP by design (the harness uses loopback
+   forwards: each venue's API and control, Hyperliquid's 31090/31091,
+   Lighter's 31092/31093). The old generic `-nodeport` twins (`anvil-t-nodeport`,
    `engine-nodeport`, …) are not in the manifests; they may still exist on an
    older host as ClusterIP objects and are not carried by a move — delete them
    once or let `make delete` take the namespace.
