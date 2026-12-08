@@ -466,6 +466,21 @@ impl Arbitrageur {
             .collect()
     }
 
+    /// What keeps this lane from holding its pools now (empty: ready): its
+    /// pools not yet read from the chain, or a kept pool with no price to be
+    /// held to (its venue's reference unread or silent).
+    pub(crate) fn unready(&self) -> Vec<String> {
+        let Some(resolved) = self.resolved.get() else {
+            return vec![format!("chain {}: its pools are not read from the chain yet", self.chain_id)];
+        };
+        resolved
+            .pools
+            .iter()
+            .filter(|pool| pool.row.arbitrage && self.target(pool).is_none())
+            .map(|pool| format!("chain {}: {} has no price from {}", self.chain_id, pool.row.asset, pool.row.reference))
+            .collect()
+    }
+
     /// The loop: one pass per interval, for the life of the process.
     pub(crate) async fn run(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(self.interval);
@@ -926,6 +941,12 @@ impl Arbitrageurs {
             .iter()
             .flat_map(|lane| lane.kept().into_iter().map(move |pool| format!("{}:{pool}", lane.chain_id)))
             .collect()
+    }
+
+    /// What keeps the keeper from holding every kept pool now, lane by lane
+    /// (empty: ready; `GET /readyz`).
+    pub(crate) fn unready(&self) -> Vec<String> {
+        self.0.iter().flat_map(|lane| lane.unready()).collect()
     }
 
     /// Every chain's loop.

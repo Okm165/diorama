@@ -11,7 +11,5 @@ resources:
   - ../shared
   - limits.yaml
   - pvcs.yaml
-  - fork-source.yaml
   - anvil-v.yaml
-  - engine.yaml
   - pool-keeper.yaml

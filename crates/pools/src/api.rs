@@ -3,6 +3,8 @@
 //!
 //! | route | body | effect |
 //! |---|---|---|
+//! | `GET /healthz` | | 200 while the process answers (liveness) |
+//! | `GET /readyz` | | 200 once every kept pool is read from its chain and has a price to be held to; 503 naming each that has not (readiness) |
 //! | `GET /control/arbitrage` | | every declared pool against its reference, the holds, the inventory |
 //! | `POST /control/arbitrage/step` | `{"pool": "WHYPE", "price": "52"}` | swap the pool to `price`; without `price`, to the venue's price now |
 //! | `POST /control/arbitrage/hold` | `{"pool": "WHYPE", "seconds": 600, "reason": "…"}` | the arbitrageur leaves the pool alone until the expiry |
@@ -25,7 +27,8 @@ use std::sync::Arc;
 /// The routes, over the keeper's arbitrageurs.
 pub(crate) fn router(state: Arc<Arbitrageurs>) -> Router {
     Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
         .route("/control/arbitrage", get(status))
         .route("/control/arbitrage/step", post(step))
         .route("/control/arbitrage/pass", post(pass))
@@ -33,6 +36,17 @@ pub(crate) fn router(state: Arc<Arbitrageurs>) -> Router {
         .route("/control/arbitrage/hold", post(hold))
         .route("/control/arbitrage/release", post(release))
         .with_state(state)
+}
+
+/// `GET /readyz`: the probes' convention (the venues' and the engines'): 503
+/// with one line per kept pool the keeper cannot hold yet.
+pub(crate) async fn readyz(State(state): State<Arc<Arbitrageurs>>) -> (axum::http::StatusCode, String) {
+    let unready = state.unready();
+    if unready.is_empty() {
+        (axum::http::StatusCode::OK, "ready".into())
+    } else {
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE, unready.join("\n"))
+    }
 }
 
 /// `GET /control/arbitrage`.

@@ -44,12 +44,23 @@ spec:
             # the market each is held to, the account and stock that trade
             # them (`[pools] scenario`).
             - { name: scenario, mountPath: /etc/scenario, readOnly: true }
+          # The probes' convention (the venues', the engines', the bridge's):
+          # a startupProbe through the boot, `/readyz` for readiness (503 while
+          # a kept pool is not read from its chain or has no price to be held
+          # to: the body names each), `/healthz` for liveness (the process
+          # answers). The scenario verb reaches the keeper inside its pod, not
+          # through the Service, so a not-ready keeper still answers it.
+          startupProbe:
+            httpGet: { path: /healthz, port: 8097 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30
           readinessProbe:
-            httpGet: { path: /health, port: 8097 }
+            httpGet: { path: /readyz, port: 8097 }
             periodSeconds: 10
             timeoutSeconds: 3
           livenessProbe:
-            httpGet: { path: /health, port: 8097 }
+            httpGet: { path: /healthz, port: 8097 }
             initialDelaySeconds: 30
             periodSeconds: 30
             timeoutSeconds: 30

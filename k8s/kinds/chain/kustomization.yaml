@@ -1,0 +1,13 @@
+# The `chain` kind's template: one forked chain's engine and the forwarder its
+# anvil forks through. Every chain unit (config/units/<chain>/kustomization.yaml)
+# takes this base and points both pods at its own unit Secret: `chain-unit`
+# becomes `<chain>-unit`. Nothing here names a chain: which one runs, its
+# driver and its sources are the unit file's. The anvil itself stays in the
+# instance's base (k8s/base/<instance>/anvil-*.yaml): its flags (mining,
+# hardfork, history, memory) are the chain's own values.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - engine.yaml
+  - fork-source.yaml

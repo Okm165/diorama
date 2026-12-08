@@ -556,6 +556,23 @@ async fn a_silent_venue_is_no_reference() {
     assert_eq!(world.state_of("WHYPE", stale).await.said, None);
 }
 
+/// Readiness (`GET /readyz`) says whether the keeper can hold its pools now:
+/// not before its pools are read from the chain, not while a kept pool's
+/// venue is silent (naming the pool and the market), and again once it speaks.
+#[tokio::test]
+async fn the_keeper_is_ready_only_while_it_can_hold_every_kept_pool() {
+    let world = World::new("61.80", "61.932");
+    let unread = world.arbitrageur.unready();
+    assert!(unread.len() == 1 && unread[0].contains("not read from the chain"), "{unread:?}");
+    world.arbitrageur.pass(NOW).await;
+    assert_eq!(world.arbitrageur.unready(), Vec::<String>::new(), "read and priced: ready");
+    world.feed.forget(VENUE, "HYPE");
+    let silent = world.arbitrageur.unready();
+    assert!(silent.len() == 1 && silent[0].contains("WHYPE") && silent[0].contains("HYPE"), "{silent:?}");
+    world.hype_oracle("61.932", NOW);
+    assert_eq!(world.arbitrageur.unready(), Vec::<String>::new(), "the venue speaks again");
+}
+
 /// `arbitrage = false`: the passes leave the pool to drift, and the scenario
 /// verb's step still moves it — through the same sender.
 #[tokio::test]

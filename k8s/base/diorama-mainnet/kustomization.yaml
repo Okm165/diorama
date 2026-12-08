@@ -16,6 +16,4 @@ resources:
   - ../shared
   - limits.yaml
   - pvcs.yaml
-  - fork-source.yaml
   - anvil-t.yaml
-  - engine.yaml

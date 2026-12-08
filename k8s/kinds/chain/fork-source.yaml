@@ -1,21 +1,22 @@
-# fork-source - the forwarder anvil-t forks through.
+# fork-source - the forwarder a chain's anvil forks through. The `chain` kind's
+# template (k8s/kinds/chain); its sources are the unit file's `[chain] fork`.
 #
 # A fork-mode anvil reads every address it has not touched yet from its fork
 # source, and it treats one unanswered request as final: it waits `--timeout`,
 # does not retry (it retries HTTP 429/503 only), fails the caller with an
-# internal error, and serves nothing meanwhile. Measured 2026-11-25 on chain
-# 999: two 45 s waits in a row, a consumer's deployment aborted on the first,
-# no block in either window (crates/devnet/src/fork_source.rs has the detail).
+# internal error, and serves nothing meanwhile. Measured 2026-11-25: two 45 s
+# waits in a row, a consumer's deployment aborted on the first, no block in
+# either window (crates/devnet/src/fork_source.rs has the detail).
 #
-# This forwarder gives each request several bounded attempts over
-# the chain-1 source group (`[endpoints.evm] http`: one LAN node here, so its attempts are retries on fresh connections),
-# and answers 503 - which anvil does retry - when none answered.
+# This forwarder gives each request several bounded attempts over the unit's
+# sources (with several, its attempts fail over), and answers 503 - which
+# anvil does retry - when none answered.
 #
 # It is the engine binary's `fork-source` subcommand: no state, no volume,
 # one replica behind the Service (the mirror runs minimal, 2026-12-07) and a
 # rolling update that starts the new one before the old one stops, so an image
-# roll never leaves anvil-t without a fork source. A crash leaves it without one
-# for the seconds of the restart: anvil's read fails, the caller retries.
+# roll never leaves the anvil without a fork source. A crash leaves it without
+# one for the seconds of the restart: anvil's read fails, the caller retries.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -23,7 +24,6 @@ metadata:
   name: fork-source
   labels:
     app.kubernetes.io/name: fork-source
-    app.kubernetes.io/part-of: diorama-mainnet
 spec:
   replicas: 1
   strategy:
@@ -36,7 +36,6 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: fork-source
-        app.kubernetes.io/part-of: diorama-mainnet
     spec:
       # The instance Secret is mode 0440; the image runs as uid 1000.
       securityContext:
@@ -52,6 +51,13 @@ spec:
             - { name: rpc, containerPort: 8544 }
           volumeMounts:
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
+          # A startupProbe like every other process's: the boot reads the unit
+          # file and binds, seconds; two minutes is the budget.
+          startupProbe:
+            httpGet: { path: /healthz, port: 8544 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
           readinessProbe:
             httpGet: { path: /healthz, port: 8544 }
             periodSeconds: 5
@@ -68,13 +74,13 @@ spec:
             limits: { memory: 64Mi }
       volumes:
         - name: instance
-          secret: { secretName: ethereum-unit, defaultMode: 288 }
+          secret: { secretName: chain-unit, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: fork-source
-  labels: { app.kubernetes.io/name: fork-source, app.kubernetes.io/part-of: diorama-mainnet }
+  labels: { app.kubernetes.io/name: fork-source }
 spec:
   selector: { app.kubernetes.io/name: fork-source }
   ports:

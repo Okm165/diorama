@@ -70,7 +70,8 @@ INSTANCE_UNITS := $(shell sed -n 's|^ *- \.\./\.\./\.\./config/units/\([a-z0-9-]
 INSTANCE_KINDS := $(sort $(foreach u,$(INSTANCE_UNITS),$(shell sed -n 's|^ *- \.\./\.\./\.\./\(k8s/kinds/[a-z0-9-]*\).*|\1|p' config/units/$(u)/kustomization.yaml 2>/dev/null)))
 INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY) $(INSTANCE_KINDS) \
   $(patsubst ../../components/%,k8s/components/%,$(shell sed -n 's|^ *- \(\.\./\.\./components/[^ ]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null))
-ENGINE_MANIFEST    := k8s/base/$(INSTANCE)/engine.yaml
+# The engine's template: the `chain` kind's, when the instance's units take it.
+ENGINE_MANIFEST    := $(firstword $(wildcard $(addsuffix /engine.yaml,$(INSTANCE_KINDS))))
 ENGINE_REF         := $(shell grep -ohE 'image: localhost/[^ ]+' $(ENGINE_MANIFEST) 2>/dev/null | head -1 | awk '{print $$2}')
 ENGINE_IMAGE       := $(word 1,$(subst :, ,$(ENGINE_REF)))
 ENGINE_TAG         := $(lastword $(subst :, ,$(ENGINE_REF)))

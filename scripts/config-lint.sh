@@ -159,7 +159,7 @@ done
 a=$(cd k8s/overlays/diorama-mainnet && ls -1 | sort)
 b=$(cd k8s/overlays/diorama-venue && ls -1 | sort)
 [ "$a" = "$b" ] || bad "overlays differ (only in one: $(comm -3 <(echo "$a") <(echo "$b") | tr -d ' \t' | tr '\n' ' '))"
-for f in kustomization.yaml pvcs.yaml engine.yaml; do
+for f in kustomization.yaml pvcs.yaml limits.yaml; do
     [ -f "k8s/base/diorama-mainnet/$f" ] && [ -f "k8s/base/diorama-venue/$f" ] || bad "base $f exists in only one chain base"
 done
 for tgt in up apply diff delete secrets deps build snapshot status logs smoke port-forward endpoints; do
@@ -324,5 +324,11 @@ bash scripts/anvil-boot-test.sh || fail=1
 #     source, the last one the source (price-reset's walk back).
 bash scripts/price-ramp-test.sh || fail=1
 
-[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter, the anvils' memory watch and boot check hold, the release ramps"
+# 14. One kind, one shape: the chain units render one engine and fork-source
+#     (k8s/kinds/chain), the startup budget covers every boot wait, every
+#     chain's Service publishes its fork, every process keeps the probes'
+#     convention.
+python3 -I scripts/kinds-check.py "$ROOT" || fail=1
+
+[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter, the anvils' memory watch and boot check hold, the release ramps, every kind one shape"
 exit "$fail"

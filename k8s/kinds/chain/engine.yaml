@@ -1,15 +1,11 @@
-# engine - the Mainnet Mirror engine: the BAL applier (T), the shadow scan,
-# the state probes, the feed bridge, and the admin surface (/admin/epoch,
-# /admin/shadow, /admin/feed, /admin/time, /admin/rewind).
-#
-# Chain 1 is read over the LAN from the source host's reth; this host runs no
-# execution/consensus node and no top-up loop (the source host's engine owns
-# reth's single CL writer).
-#
-# Same shape as the venue engine deployment: the image carries the mainnet
-# binary, the mounted instance file selects the profile, and the
-# state (cursor, journal, shadow registry, drift log) lives on the engine-state
-# PVC so restarts resume where they left.
+# engine - one chain's engine: the fork-driver loop over its anvil, the at-pin
+# probes, the epoch rule (same pin -> restore, new pin -> clear) and the admin
+# surface (/admin/deal, /admin/shadow, /admin/epoch, /admin/pause,
+# /admin/resume). The `chain` kind's template (k8s/kinds/chain): every chain
+# unit takes it and mounts its own unit Secret (`chain-unit` here, named by the
+# unit); which chain, which driver and which bridge scan run is the unit file's.
+# Driver state (cursor, shadow registry, journal) lives on the namespace's
+# engine-state claim, so a restart resumes where it left.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -17,7 +13,6 @@ metadata:
   name: engine
   labels:
     app.kubernetes.io/name: engine
-    app.kubernetes.io/part-of: diorama-mainnet
 spec:
   replicas: 1
   strategy:
@@ -29,7 +24,6 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: engine
-        app.kubernetes.io/part-of: diorama-mainnet
     spec:
       # The instance Secret is mode 0440; the image runs as uid 1000.
       securityContext:
@@ -41,9 +35,9 @@ spec:
           image: localhost/diorama-chain-engine:5f44253
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
-          # No env: the configuration is the mounted specialization file
-          # (/etc/mirror/host.toml beside the unit file). The
-          # specialization is the only per-deployment source of truth.
+          # No env: the configuration is the mounted unit file and this host's
+          # host.toml beside it (a keyed upstream's key never enters git or a
+          # tracked Secret).
           ports:
             - { name: http, containerPort: 8080 }
           volumeMounts:
@@ -51,20 +45,22 @@ spec:
             - { name: state, mountPath: /state }
           # `/livez`, not `/healthz`: the engine's healthz reports its own
           # state (503 while paused), and probing it would drop the pod out of
-          # its Service — and eventually restart it — in the middle of a
-          # documented pause drill, while the contract says a paused engine
-          # keeps serving reads and writes.
+          # its Service - and eventually restart it - in the middle of a pause
+          # drill, while a paused engine keeps serving reads and writes.
           # The boot-wait may outlast a dependency's own restart (the
           # engines wait for their anvil/reth, the bridge for two chains): a
           # startupProbe suspends the liveness/readiness probes through it, so
           # a coordinated rollout never kills a booting container (measured:
           # exit 137 at ~2 minutes when anvil-t restarted under a rolling
-          # engine). The 30 x 10 s window (5 min) was shorter than a reth
-          # restart; 90 x 10 s (15 min) covers the measured ~10 min outage.
+          # engine). One budget for every chain: 150 x 10 s (25 min) covers
+          # the longest boot wait of any chain unit (`[engine]
+          # boot_timeout_secs`: a re-forking anvil's 1200 s) plus five minutes;
+          # scripts/config-lint.sh holds it to every unit's. A longer budget
+          # only delays the restart of an engine stuck in its boot.
           startupProbe:
             httpGet: { path: /livez, port: 8080 }
             periodSeconds: 10
-            failureThreshold: 90
+            failureThreshold: 150
           readinessProbe:
             # `/livez`, not `/healthz`: a gap-paused engine is still serving
             # reads/writes (it is catching up, not dead), so it must stay in
@@ -86,8 +82,8 @@ spec:
             timeoutSeconds: 1
             failureThreshold: 3
           livenessProbe:
-            # Liveness asks "is it dead", and a restart is an outage (this
-            # engine is chain 1's only block producer): the timeout is the whole
+            # Liveness asks "is it dead", and a restart is an outage (the
+            # engine composes its chain's blocks): the timeout is the whole
             # period, so a probe fails only when the process gave no answer at
             # all before the next probe was due, and three such periods in a row
             # (90 s) restart it. A slow answer is an answer. The default 1 s
@@ -96,27 +92,23 @@ spec:
             # applying blocks (48 liveness misses in 3.5 h; every answer slower
             # than 1 s was a runtime worker waiting on an fsync, for up to 12.3
             # s when measured; fixed at the source in
-            # `diorama_config::boot::off_worker`).
+            # `diorama_config::boot::off_worker`). The other engine missed 49
+            # liveness probes in the same hours and was never more than two
+            # misses from the same restart.
             httpGet: { path: /livez, port: 8080 }
             initialDelaySeconds: 30
             periodSeconds: 30
             timeoutSeconds: 30
             failureThreshold: 3
           resources:
-            # No CPU limit (the applier's passes are latency-sensitive).
-            # Measured 2026-11-18: ~4m CPU, 63 MiB RSS — the request was the
-            # 2026-10-31 steady state (32 Mi) and the pod now uses 2× it, so
-            # the node's 2026-11-18 memory sweep ranked the engine an easy
-            # victim (OOMKilled alongside anvil-t; the journal resume made it
-            # recoverable, but the BAL application silently stopped for the
-            # restart's duration). The request covers the measured working
-            # set; the limit stays the OOM ceiling for a wide window's
-            # composition state.
+            # No CPU limit (the follow's passes are latency-sensitive).
+            # Measured 2026-10-31 (60 s sample): ~1-2m CPU, 8-10 MiB RSS. The
+            # request tracks the measured steady state. The 512Mi limit was
+            # measured OOM-killing the engine during the 2026-11-06 wide
+            # catch-up (the composition state grows with the window, and a
+            # restart resets the follow cursor to the pin). 2Gi is the OOM
+            # ceiling for a wide catch-up window; the steady state stays tiny.
             requests: { cpu: "10m", memory: 64Mi }
-            # 2026-11-06: the 512Mi ceiling OOMed during a wide-window
-            # composition (exit 137 at 13:50Z). The venue engine was already
-            # raised to 2Gi for the same reason; match it. The applier is
-            # stateless and resumes from the journal.
             # 2026-12-07: 1Gi (the owner bounds every pod on the shared node).
             # Working sets that day: 86 MiB (chain 1) and 35 MiB (chain 999).
             # Not 512Mi: that ceiling OOMed in a wide-window composition
@@ -124,7 +116,7 @@ spec:
             limits: { memory: 1Gi }
       volumes:
         - name: instance
-          secret: { secretName: ethereum-unit, defaultMode: 288 }
+          secret: { secretName: chain-unit, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: engine-state }
 ---
@@ -132,7 +124,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: engine
-  labels: { app.kubernetes.io/name: engine, app.kubernetes.io/part-of: diorama-mainnet }
+  labels: { app.kubernetes.io/name: engine }
 spec:
   selector: { app.kubernetes.io/name: engine }
   ports:

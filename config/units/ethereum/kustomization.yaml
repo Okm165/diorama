@@ -4,8 +4,25 @@
 # generator FAILS the build when host.toml is absent: a fresh clone must name
 # its host's facts before it deploys. It is a Secret because host.toml carries
 # keys; the hash suffix rolls the unit's pods when either file changes.
+#
+# The unit's engine and fork-source are the `chain` kind's template
+# (k8s/kinds/chain), mounting this unit's Secret.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+
+resources:
+  - ../../../k8s/kinds/chain
+
+# The instance the unit runs in (its unit.toml's namespace): `make logs`
+# selects by it. Not in the selectors: a Deployment's selector is immutable.
+labels:
+  - pairs: { app.kubernetes.io/part-of: diorama-mainnet }
+    includeTemplates: true
+
+patches:
+  - target: { kind: Deployment, name: "^(engine|fork-source)$" }
+    patch: |-
+      - { op: replace, path: /spec/template/spec/volumes/0/secret/secretName, value: ethereum-unit }
 
 secretGenerator:
   - name: ethereum-unit
