@@ -33,7 +33,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: pool-keeper
-          image: localhost/diorama-pool-keeper:6c4d59d
+          image: localhost/diorama-pool-keeper:dfb0c88
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
           ports:
