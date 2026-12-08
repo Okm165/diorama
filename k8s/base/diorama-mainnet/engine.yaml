@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: engine
-          image: localhost/diorama-chain-engine:dfb0c88
+          image: localhost/diorama-chain-engine:5f44253
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
           # No env: the configuration is the mounted specialization file
