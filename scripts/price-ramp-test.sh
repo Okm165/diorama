@@ -31,3 +31,45 @@ assert max(ratios) - min(ratios) < Decimal("0.000001"), f"unequal steps: {min(ra
 assert max(ratios) < Decimal("1.02"), f"a step of {max(ratios)}: the return must read as a drift"
 PY
 echo "price ramp: $steps equal geometric steps from the held price to the source, under 2 % each on a -40 % gap's return"
+
+# The ramp never stands in the release's way (2026-12-08: a WBTC pool outside
+# its band killed `make price-reset` at ramp step 2, and ETH stayed held at
+# 1,155.76, live 1,435, on every plane for everyone): a step that fails ends
+# the ramp and returns, so the release that follows it runs; and each step's
+# own work counts against its share of ramp_secs (it took over 40 minutes
+# for a 30-minute ramp).
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+ramp_case() { # ramp_case <fail at step|0> -> "<status> <sleeps...>"
+  ( eval "$(sed -n '/^ramp() {/,/^}/p' scripts/price.sh)"
+    RAMP_STEPS=3 RAMP_SECS=180 SCENARIOS=x
+    scenarios() { SECONDS=$((SECONDS + 50)); }          # each step's own work: 50 s of its 60
+    resolve() { MARKETS=ETH; }
+    held_row() { echo '{"scope":"asset","live_oracle":"1400","mark":"1100","posture":"market"}'; }
+    sleep() { echo "$1" >> "$tmp/sleeps.$2"; }
+    apply_price() { case "$4" in *"ramp $1/"*) echo "price: pools still outside their bands" >&2; exit 1 ;; esac; }
+    eval "$(declare -f sleep | sed "s/\$2/$1/")"
+    eval "$(declare -f apply_price | sed "s/\$1\\//$1\\//")"
+    ramp WETH >/dev/null 2>&1; echo "$? $(cat "$tmp/sleeps.$1" 2>/dev/null | tr '\n' ' ')" )
+}
+read -r code sleeps <<<"$(ramp_case 0)"
+[ "$code" = 0 ] && [ "$sleeps" = "10 10" ] || fail "a whole ramp: status $code, sleeps '$sleeps' (want 0, '10 10': 60 s a step less its 50 s of work)"
+read -r code sleeps <<<"$(ramp_case 2)"
+[ "$code" = 0 ] && [ "$sleeps" = "10" ] || fail "a failing step: status $code, sleeps '$sleeps' (want 0 at step 2, after one sleep)"
+
+# A reset cut short hands back before it ends: TERM in the middle of the ramp
+# releases every asset at once.
+cat > "$tmp/reset.sh" <<SH
+set -uo pipefail
+$(sed -n '/^reset() {/,/^}/p' scripts/price.sh)
+now() { echo now; }; assets() { echo WETH WBTC; }
+ramp() { command sleep 30 & wait \$!; }
+release() { echo "released \$1" >> "$tmp/released"; }
+reset ""
+SH
+bash "$tmp/reset.sh" >/dev/null 2>&1 & pid=$!
+command sleep 1
+kill -TERM "$pid" || fail "the reset ended before it was interrupted"
+wait "$pid" || true
+[ "$(sort "$tmp/released" 2>/dev/null | tr '\n' ' ')" = "released WBTC released WETH " ] \
+  || fail "an interrupted reset released '$(cat "$tmp/released" 2>/dev/null | tr '\n' ' ')' (want both assets)"
+echo "price ramp: a failing step hands back at once, each step's work counts against its share, an interrupted reset releases every asset"

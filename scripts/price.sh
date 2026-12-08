@@ -574,9 +574,13 @@ print(format((held * (source / held) ** (Decimal(i) / Decimal(n))).quantize(Deci
 # the venue's live price (read again each step: the source keeps moving), in
 # the posture it is held in; a perp-only hold is not walked (its release is a
 # basis, small). The release itself (`release`) then hands every plane back
-# where the market already is.
+# where the market already is. A ramp only softens the release, so it never
+# stands in its way: a step that fails (a pool of any asset outside its band,
+# a venue that does not answer) ends the ramp and the release follows at once,
+# instead of leaving every plane held where that step left it. Each step's own
+# work counts against its share of RAMP_SECS, so the ramp lasts RAMP_SECS.
 ramp() {
-  local steps="${RAMP_STEPS:-0}" i asset row held live mode p
+  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left
   local -A start=()
   [ "${INSTANT:-}" != 1 ] && [ "$steps" -gt 1 ] || return 0
   scenarios
@@ -588,6 +592,7 @@ ramp() {
   [ "${#start[@]}" -gt 0 ] || return 0
   echo "  ramp: ${!start[*]} back to the source in $steps steps over ${RAMP_SECS} s (INSTANT=1 hands back at once)"
   for i in $(seq 1 $((steps - 1))); do
+    t0=$SECONDS
     scenarios
     for asset in "${!start[@]}"; do
       resolve "$asset"; row=$(held_row "${MARKETS%% *}")
@@ -595,9 +600,14 @@ ramp() {
       live=$(echo "$row" | jq -r .live_oracle); mode=$(echo "$row" | jq -r .posture)
       p=$(ramp_price "${start[$asset]}" "$live" "$i" "$steps")
       echo "  ramp $i/$steps  $asset  ${start[$asset]} -> $p (source $live)"
-      apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"
+      if ! (apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"); then
+        echo "  ramp $i/$steps  $asset: the step failed; the release follows now, not the rest of the ramp" >&2
+        return 0
+      fi
     done
-    sleep $((RAMP_SECS / steps))
+    left=$((RAMP_SECS / steps - (SECONDS - t0)))
+    # waited on, not slept in the foreground: an interrupt reaches the reset's trap at once
+    [ "$left" -le 0 ] || { sleep "$left" & wait $!; }
   done
 }
 
@@ -628,6 +638,10 @@ release() { # release <asset>: back to the sources
 
 reset() { # reset [asset]
   local asset="$1" chain held
+  # A reset that is cut short (its caller's timeout, a closed terminal) hands
+  # every plane back at once before it ends: a hold outlives no reset.
+  trap 'trap - TERM INT HUP; echo "  $(now)  the reset was interrupted: handing back at once" >&2
+    for held in ${asset:-$(assets)}; do (release "$held") || true; done; exit 1' TERM INT HUP
   echo "== $(now)  release ${asset:-every scenario}"
   if [ -n "$asset" ]; then ramp "$asset"; release "$asset"; status_asset "$asset"; return 0; fi
   ramp $(assets)
