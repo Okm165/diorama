@@ -133,7 +133,7 @@ spec:
         - name: anvil
           image: ghcr.io/foundry-rs/foundry:v1.8.6@sha256:4a16a86f41d30418fbdca47ce2868121bbb0aeaa0a34bde2dd1e2911c4be2464
           # The image entrypoint is `/bin/sh -c` and swallows bare args; use a
-          # shell wrapper and `exec` so SIGTERM reaches anvil (clean shutdown).
+          # shell wrapper that forwards SIGTERM to anvil (clean shutdown).
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -266,7 +266,10 @@ spec:
               fi
               # The boot marker: this volume now has a history to protect.
               date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-booted 2>/dev/null || true
-              exec anvil \
+              # anvil runs as the shell's child so the shell can watch its memory
+              # (the unit's [chain.memory_watch], below); the pod's SIGTERM is
+              # forwarded to it.
+              anvil \
                 --host 0.0.0.0 --port 8545 \
                 --fork-url "$EVM_URL" \
                 --fork-block-number "$PIN" \
@@ -288,7 +291,30 @@ spec:
                 --fork-retry-backoff 1000 \
                 --no-rate-limit \
                 --no-request-size-limit \
-                --no-fork-node-info
+                --no-fork-node-info &
+              ANVIL_PID=$!
+              trap 'kill -TERM "$ANVIL_PID" 2>/dev/null' TERM INT
+              # The memory watch: above MEMORY_STOP_AT_PERCENT of the container's
+              # limit (its anonymous memory: the page cache of the dump file is
+              # reclaimable and never causes an OOM), anvil is stopped cleanly. It
+              # dumps its state on SIGTERM and exits; the container restarts in
+              # this pod from that dump. An OOM kill would instead lose every
+              # block since the last periodic dump and boot behind its history.
+              LIMIT=$(cat /sys/fs/cgroup/memory.max)
+              case "$LIMIT" in max|'') STOP_AT=0 ;; *) STOP_AT=$((LIMIT / 100 * MEMORY_STOP_AT_PERCENT)) ;; esac
+              while kill -0 "$ANVIL_PID" 2>/dev/null; do
+                sleep "$MEMORY_CHECK_SECS" & wait $!
+                [ "$STOP_AT" -gt 0 ] || continue
+                ANON=$(awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/memory.stat)
+                if [ "${ANON:-0}" -gt "$STOP_AT" ] && kill -0 "$ANVIL_PID" 2>/dev/null; then
+                  echo "anvil-t: memory watch: anonymous memory $ANON B is over ${MEMORY_STOP_AT_PERCENT}% of the limit $LIMIT B; stopping anvil cleanly (it dumps its state; the container restarts from the dump)" >&2
+                  kill -TERM "$ANVIL_PID"
+                  wait "$ANVIL_PID"
+                  echo "anvil-t: memory watch: anvil stopped (exit $?) after its dump; restarting from it" >&2
+                  exit 0
+                fi
+              done
+              wait "$ANVIL_PID"
           # No config env: the fork source comes from the mounted
           # specialization file, read above. Only container plumbing remains.
           env:

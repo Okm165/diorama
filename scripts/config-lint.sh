@@ -311,5 +311,10 @@ fi
 # 10. No concrete chain or venue named in code outside its adapter.
 python3 -I scripts/code-names.py "$ROOT" || fail=1
 
-[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter"
+# 11. Each anvil's memory watch, as rendered: over its unit's share it stops
+#     anvil cleanly (the dump is written first); under it, the pod's SIGTERM
+#     still reaches anvil.
+bash scripts/anvil-watch-test.sh || fail=1
+
+[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter, the anvils' memory watch holds"
 exit "$fail"

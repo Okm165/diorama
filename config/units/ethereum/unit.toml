@@ -26,6 +26,16 @@ follow_margin_blocks = 2
 # window.
 fork_offset = 128
 
+
+# The anvil container's memory watcher: above this share of the container's
+# memory limit (its anonymous memory, read every `check_secs`), it stops anvil
+# cleanly - anvil dumps its state and exits, and the container restarts in the
+# same pod from that dump. An OOM kill would instead lose everything since the
+# last periodic dump (up to 300 s) and come back behind its own history.
+[chain.memory_watch]
+stop_at_percent = 85
+check_secs = 15
+
 [engine]
 # The boot wait for the fork (reth unwinding and an anvil re-forking both take
 # minutes on a bad source day; a crash-loop is worse than a slow boot).

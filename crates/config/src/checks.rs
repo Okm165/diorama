@@ -161,6 +161,16 @@ impl Unit {
             if chain.fork_pin == Some(0) {
                 issues.push("chain.fork_pin must be a positive block number".into());
             }
+            let watch = chain.memory_watch;
+            if !(1..=99).contains(&watch.stop_at_percent) {
+                issues.push(format!(
+                    "chain.memory_watch.stop_at_percent {} must be in 1..=99 (a share of the container's limit)",
+                    watch.stop_at_percent
+                ));
+            }
+            if watch.check_secs == 0 {
+                issues.push("chain.memory_watch.check_secs must be > 0".into());
+            }
             check_http_urls("chain.source", &chain.source, issues);
             check_http_urls("chain.fork", &chain.fork, issues);
         }

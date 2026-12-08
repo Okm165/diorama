@@ -49,6 +49,10 @@ follow = "latest"
 follow_margin_blocks = 2
 fork_offset = 128
 
+[chain.memory_watch]
+stop_at_percent = 85
+check_secs = 15
+
 [engine]
 boot_timeout_secs = 900
 fixture_addresses = []
@@ -228,6 +232,19 @@ fn a_unit_carries_exactly_its_kinds_sections() {
     assert!(err.contains("protocol"), "the defaults' process keys are not a venue: {err}");
 }
 
+/// The anvil's memory watch is a share of its limit and a positive cadence:
+/// a share of 0 or 100 (a watcher that always or never fires) and a zero
+/// cadence are refused by name.
+#[test]
+fn the_memory_watch_is_a_share_and_a_cadence() {
+    for (percent, secs, refused) in [(0, 15, "stop_at_percent 0"), (100, 15, "stop_at_percent 100"), (85, 0, "check_secs")] {
+        let mut unit = load(CHAIN, None).unwrap();
+        unit.chain.as_mut().unwrap().memory_watch = crate::unit::MemoryWatch { stop_at_percent: percent, check_secs: secs };
+        let err = unit.check().unwrap_err().to_string();
+        assert!(err.contains(refused), "{err}");
+    }
+}
+
 /// The chains table is checked for every unit: a wire id off the mirror rule
 /// is refused by row name, and a chain unit must be a row.
 #[test]
@@ -300,7 +317,10 @@ fn the_exports_are_derived_from_rows() {
             format!("CHAIN_1_ADMIN_URL={}", row.admin),
         ]
     );
-    assert_eq!(chain.export_env("anvil").unwrap(), ["EVM_CHAIN_ID=900000001", "FORK_OFFSET=128", "FORK_PIN=7"]);
+    assert_eq!(
+        chain.export_env("anvil").unwrap(),
+        ["EVM_CHAIN_ID=900000001", "FORK_OFFSET=128", "MEMORY_STOP_AT_PERCENT=85", "MEMORY_CHECK_SECS=15", "FORK_PIN=7"]
+    );
 
     let venue = load(ALPHA, None).unwrap();
     assert_eq!(

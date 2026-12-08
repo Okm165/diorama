@@ -27,6 +27,8 @@ impl Unit {
         let mut vars = vec![
             format!("EVM_CHAIN_ID={evm_chain_id}"),
             format!("FORK_OFFSET={}", chain.fork_offset),
+            format!("MEMORY_STOP_AT_PERCENT={}", chain.memory_watch.stop_at_percent),
+            format!("MEMORY_CHECK_SECS={}", chain.memory_watch.check_secs),
         ];
         if let Some(pin) = chain.fork_pin {
             vars.push(format!("FORK_PIN={pin}"));

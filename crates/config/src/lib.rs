@@ -51,6 +51,7 @@ pub use sections::{
     VerifierSection,
 };
 pub use unit::{
+    MemoryWatch,
     ChainRow, ChainSection, ClientSection, FollowHead, Kind, OwnChain, Unit, UnitMeta,
     WatchEntry, RETH_STATE_WINDOW_BLOCKS,
 };

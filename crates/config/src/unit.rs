@@ -131,6 +131,21 @@ pub struct ChainSection {
     /// epoch across restarts.
     #[serde(default)]
     pub fork_pin: Option<u64>,
+    /// When the anvil stops itself cleanly before its pod's memory limit.
+    pub memory_watch: MemoryWatch,
+}
+
+/// `[chain.memory_watch]`: the anvil container's watcher. Above
+/// `stop_at_percent` of the container's memory limit (its anonymous memory,
+/// read every `check_secs`), it stops anvil with SIGTERM: anvil dumps its
+/// state and exits, and the container restarts in the same pod from that
+/// dump - no OOM kill, so no rewind to an older dump, and no second pod on the
+/// volume.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryWatch {
+    pub stop_at_percent: u8,
+    pub check_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
