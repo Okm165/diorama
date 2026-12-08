@@ -143,7 +143,9 @@ pub fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
         return Ok(());
     };
     let sz_dec = u32::from(asset.sz_decimals);
-    if req.size.scale() > sz_dec {
+    // The value's decimals, not its representation's: 46992.70 and 46992.7
+    // are one price (a division can leave trailing zeros in the scale).
+    if req.size.normalize().scale() > sz_dec {
         return Err(Error::bad_request(format!(
             "size {} has more than {sz_dec} decimals ({}'s szDecimals)",
             req.size, req.coin
@@ -153,7 +155,7 @@ pub fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
         return Ok(());
     };
     match asset.price_decimals {
-        Some(decimals) if px.scale() > u32::from(decimals) => {
+        Some(decimals) if px.normalize().scale() > u32::from(decimals) => {
             tracing::warn!(coin = %req.coin, price = %px, decimals, "order refused: tick size");
             Err(Error::bad_request("Price must be divisible by tick size."))
         }
@@ -203,7 +205,7 @@ pub fn validate_price(
         return Ok(()); // an integer price is always valid
     }
     let max_dec = max_decimals.saturating_sub(sz_decimals);
-    if px.scale() > max_dec {
+    if px.normalize().scale() > max_dec {
         // The venue's tick-size refusal (its tick is 10^(MAX_DECIMALS − szDecimals)).
         tracing::warn!(coin = %coin, price = %px, max_dec, "order refused: tick size");
         return Err(Error::bad_request("Price must be divisible by tick size."));

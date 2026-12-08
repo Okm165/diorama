@@ -575,8 +575,8 @@ fn engine_order(tx: &CreateOrder, detail: &MarketDetail) -> Result<Order> {
     Ok(Order {
         coin: detail.symbol.clone(),
         is_buy: tx.is_ask == 0,
-        size: Decimal::from(tx.base_amount) / detail.size_scale(),
-        limit_px: Some(Decimal::from(tx.price) / detail.price_scale()),
+        size: detail.size_of(tx.base_amount),
+        limit_px: Some(detail.price_of(tx.price)),
         tif,
         reduce_only: tx.reduce_only != 0,
         cloid: client_id(tx.client_order_index),
@@ -595,7 +595,7 @@ pub fn client_id(client_order_index: i64) -> Option<B128> {
 
 /// The order's record from its outcome.
 fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i64, u64), outcome: &Outcome) -> OrderRecord {
-    let initial_base = Decimal::from(tx.base_amount) / detail.size_scale();
+    let initial_base = detail.size_of(tx.base_amount);
     let (status, filled_base, filled_quote) = match outcome {
         Outcome::Placed { filled, resting } => {
             let (size, avg) = filled.unwrap_or((Decimal::ZERO, Decimal::ZERO));
@@ -614,7 +614,7 @@ fn order_record(tx: &CreateOrder, detail: &MarketDetail, (order_index, now): (i6
         market_id: detail.market_id,
         symbol: detail.symbol.clone(),
         initial_base,
-        price: Decimal::from(tx.price) / detail.price_scale(),
+        price: detail.price_of(tx.price),
         nonce: tx.nonce,
         is_ask: tx.is_ask != 0,
         kind: tx.kind,

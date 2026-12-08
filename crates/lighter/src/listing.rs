@@ -154,6 +154,22 @@ impl MarketDetail {
     pub fn size_scale(&self) -> Decimal {
         Decimal::from(10u64.pow(u32::from(self.size_decimals)))
     }
+
+    /// A transaction's integer price as the market's price: exactly
+    /// `price_decimals` decimals (`Decimal::new`, never a division, whose
+    /// result keeps whatever scale the operands' bits leave: 469927 / 10 came
+    /// out 46992.70, which the tick check read as two decimals).
+    #[must_use]
+    pub fn price_of(&self, price: u32) -> Decimal {
+        Decimal::new(i64::from(price), u32::from(self.price_decimals))
+    }
+
+    /// A transaction's integer size as the market's size: exactly
+    /// `size_decimals` decimals.
+    #[must_use]
+    pub fn size_of(&self, base_amount: i64) -> Decimal {
+        Decimal::new(base_amount, u32::from(self.size_decimals))
+    }
 }
 
 /// A percent figure as a fraction.
@@ -260,5 +276,41 @@ pub(crate) mod tests {
             (dec("0.0001"), dec("0.0005"), dec("0.04"), Decimal::ONE)
         );
         assert!(listing.registry(&[]).instruments.is_empty(), "only followed markets trade");
+    }
+
+    /// Every integer price on a market's grid is a valid price: BTC at one
+    /// price decimal, each of 469,900..=469,999 (46,990.0..46,999.9) built
+    /// from the transaction's integer passes the engine's tick/lot check -
+    /// 469,927 included, and the division-built 46,992.70 that the old path
+    /// produced and the check refused (s05c's unfilled close, O3).
+    #[test]
+    fn every_integer_price_on_the_grid_passes_the_tick_check() {
+        let btc = ETH
+            .replace(r#""symbol":"ETH","market_id":0"#, r#""symbol":"BTC","market_id":1"#)
+            .replace(r#""size_decimals":4,"price_decimals":2"#, r#""size_decimals":5,"price_decimals":1"#);
+        let body = format!(r#"{{"code":200,"order_book_details":[{btc}],"spot_order_book_details":[]}}"#);
+        let listing = Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap();
+        let registry = listing.registry(&["BTC".to_string()]);
+        let detail = &listing.by_id(1).unwrap().detail;
+        let order = |px: Decimal| diorama_market::engine::order::Order {
+            coin: "BTC".into(),
+            is_buy: true,
+            size: detail.size_of(1_000),
+            limit_px: Some(px),
+            tif: diorama_market::engine::order::Tif::Ioc,
+            reduce_only: false,
+            cloid: None,
+            trigger: None,
+        };
+        for price in 469_900u32..=469_999 {
+            let px = detail.price_of(price);
+            assert_eq!(px.scale(), 1, "{price}: exactly the market's decimals");
+            diorama_market::engine::validate::validate_tick_lot(Some(&registry), &order(px))
+                .unwrap_or_else(|e| panic!("{price} at one decimal refused: {e}"));
+        }
+        assert_eq!(detail.price_of(469_927), dec("46992.7"));
+        let divided = Decimal::from(469_927) / Decimal::from(10);
+        diorama_market::engine::validate::validate_tick_lot(Some(&registry), &order(divided.round_dp(2)))
+            .expect("46992.70 is 46992.7: the check reads the value, not its representation");
     }
 }
