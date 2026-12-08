@@ -37,6 +37,11 @@ BOOTSTRAP    := k8s/bootstrap
 KUBECTL      ?= kubectl
 SUDO         ?= sudo
 RUNTIME      ?= podman
+# An image build runs bounded on the shared host (the owner, 2026-12-07: limit
+# memory everywhere, slower is fine): the container's memory cap and the
+# compile's jobs.
+BUILD_MEMORY ?= 6g
+BUILD_JOBS   ?= 3
 CTR          ?= $(SUDO) k3s ctr
 K3S_STORAGE  ?= /var/lib/rancher/k3s/storage
 JQ           ?= jq
@@ -225,7 +230,7 @@ build: ## Build + import the instance's images, tagged with their sources' commi
 	    printf "== %s (already built from this commit)\n" "$$want"; \
 	  else \
 	    printf "== %s (build)\n" "$$want"; \
-	    $(RUNTIME) build --no-cache -q -f Dockerfile --build-arg BIN=$$bin -t "$$want" . || exit 1; \
+	    $(RUNTIME) build --no-cache -q --memory=$(BUILD_MEMORY) -f Dockerfile --build-arg BIN=$$bin --build-arg CARGO_BUILD_JOBS=$(BUILD_JOBS) -t "$$want" . || exit 1; \
 	    rm -f "$(IMG_TAR)"; \
 	    $(RUNTIME) save -o "$(IMG_TAR)" "$$want" || exit 1; \
 	    $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \

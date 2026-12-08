@@ -10,6 +10,10 @@
 # rebuilt image is reproducible and no tag can silently move under us.
 FROM docker.io/library/rust:1.99.1-slim-trixie@sha256:e6cd1d294a300601eaaa4a294b337e5f0826f427fb2d481e9f76e69e7981e244 AS builder
 ARG BIN=diorama-chain-engine
+# The compile's parallelism, the host's to bound (`make build BUILD_JOBS=`): each
+# rustc job holds its own memory, so fewer jobs is a smaller peak.
+ARG CARGO_BUILD_JOBS=3
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # Hosts without an IPv6 route (this one): crates.io resolves AAAA first and
 # cargo's libcurl fails instantly on the unreachable v6 address. Prefer IPv4.
 RUN echo 'precedence ::ffff:0:0/96 100' >> /etc/gai.conf
