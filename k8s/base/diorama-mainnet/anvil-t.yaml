@@ -424,8 +424,12 @@ spec:
             # of page cache in it (reclaimable). 8 GiB leaves ~1.6 GiB above
             # the anonymous working set: an OOM is a restart from the last
             # dump, one pod, never the node.
-            requests: { cpu: "100m", memory: 4Gi }
-            limits: { memory: 8Gi }
+            # 2026-12-08: 10 GiB (request 6 GiB). After a restart anvil-t
+            # reloads to 6.3 GiB, and the memory watch's 85 % of 8 GiB (6.97
+            # GiB) stopped it every few hours (11:28), voiding the scenario in
+            # flight; 85 % of 10 GiB is 8.5 GiB, 2.2 GiB above the reload.
+            requests: { cpu: "100m", memory: 6Gi }
+            limits: { memory: 10Gi }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }
