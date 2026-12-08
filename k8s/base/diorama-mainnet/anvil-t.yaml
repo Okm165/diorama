@@ -40,7 +40,7 @@ spec:
         # The unit's start values, read by the chain's own loader (the engine
         # image's `anvil-env`) into a file the containers below source.
         - name: anvil-env
-          image: localhost/diorama-chain-engine:c312dc4
+          image: localhost/diorama-chain-engine:6c4d59d
           imagePullPolicy: IfNotPresent
           args: ["anvil-env", "--config", "/etc/mirror/unit.toml", "--out", "/run/anvil/anvil.env"]
           resources:
