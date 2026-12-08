@@ -381,10 +381,10 @@ spec:
             # source or the engine has stopped.
             #
             # The engine is what makes T's head recent, so it must reach a T that
-            # is not Ready: it talks to the `anvil-t-engine` Service below, which
-            # publishes not-ready addresses. Through this Service it would be
-            # cut off by the very check it is needed to pass (every epoch starts
-            # T at the pin's time, and every restart at its last block's).
+            # is not Ready: the `anvil-t` Service publishes not-ready addresses
+            # (below). Otherwise it would be cut off by the very check it is
+            # needed to pass (every epoch starts T at the pin's time, and every
+            # restart at its last block's).
             exec:
               command:
                 - /bin/sh
@@ -445,23 +445,16 @@ metadata:
   labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
 spec:
   selector: { app.kubernetes.io/name: anvil-t }
+  # Every chain's Service publishes its fork whether or not it is Ready (the
+  # same rule as anvil-v's). A client - the consumer, the engine, the bridge,
+  # the pool keeper - is a client of the node, not of its readiness verdict: an
+  # old head is a fact each client judges from the block itself, and a removed
+  # endpoint would turn every read into a transport error. The engine above all
+  # must reach a T that is not Ready: T's readiness fails on an old head, and
+  # the engine is what advances it. Readiness still reports the head's age, and
+  # the liveness probe still restarts a dead process.
+  publishNotReadyAddresses: true
   ports:
     # anvil serves WebSocket upgrades on the same port as HTTP (the plan's A18:
     # "delivery is event-driven" - eth_subscribe over ws://...:8545).
-    - { name: http, port: 8545, targetPort: 8545 }
----
-# The engine's door to T. T's readiness fails while its head is old, and the
-# engine is what makes the head recent (T mines only when the engine applies a
-# source block), so the engine reaches T through this Service, which lists the
-# pod whether or not it is Ready. Every other client keeps `anvil-t`, which
-# drops a stalled or frozen T.
-apiVersion: v1
-kind: Service
-metadata:
-  name: anvil-t-engine
-  labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
-spec:
-  selector: { app.kubernetes.io/name: anvil-t }
-  publishNotReadyAddresses: true
-  ports:
     - { name: http, port: 8545, targetPort: 8545 }

@@ -348,11 +348,11 @@ note = "Aave WBTC source: WBTC/BTC aggregator"
 address = "0xe1D97bF61901B075E9626c8A2340a7De385861Ef"
 note = "Aave oracle source: wstETH/USD"
 
-# The engine reaches T through `anvil-t-engine`, which lists T while it is not
-# Ready: T's readiness fails on an old head, and the engine is what advances it
-# (k8s/base/diorama-mainnet/anvil-t.yaml). Every other client uses `anvil-t`.
+# The fork the engine drives (in-namespace service DNS). Its Service publishes
+# the fork while it is not Ready (T's readiness fails on an old head, and the
+# engine is what advances it).
 [endpoints.anvil]
-http = ["http://anvil-t-engine:8545"]
+http = ["http://anvil-t:8545"]
 # No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
 # `[chains]` (the knob is its single home); the pool asserts it per endpoint.
 

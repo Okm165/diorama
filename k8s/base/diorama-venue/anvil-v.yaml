@@ -520,7 +520,8 @@ spec:
   # The consumer is a client of the node, not of its readiness verdict: a probe
   # that loses one 4 s RPC race must not remove the only endpoint and turn every
   # dependent read into a transport error. Readiness still reports the head's age
-  # and the liveness probe still restarts a dead process (T has the same setting).
+  # and the liveness probe still restarts a dead process (every chain's Service
+  # has this rule: anvil-t's too).
   publishNotReadyAddresses: true
   ports:
     # anvil serves WebSocket upgrades on the same port as HTTP (the consumer's
