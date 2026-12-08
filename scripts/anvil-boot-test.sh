@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Each anvil's boot check on its state dump, run as rendered (`kubectl
+# kustomize` of each overlay), against a scratch state directory:
+#
+#   1. a dump still being written (another writer appending, then closing it
+#      with `}`) is waited for, not judged: it is not parked and the boot goes on;
+#   2. a dump that stands still and is complete boots at once;
+#   3. a dump that stands still and is torn is parked as `.corrupt-…` and the
+#      boot refuses.
+#
+# The test substitutes the state directory and shortens the poll (5 s -> 1 s);
+# the rule is the rendered script's.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+fail() { echo "anvil-boot: FAIL: $*" >&2; exit 1; }
+
+check_of() { # check_of <overlay> <deployment>: the boot check, from its first line to its end marker
+  kubectl kustomize "k8s/overlays/$1" | python3 -I -c '
+import sys, yaml
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d["kind"] == "Deployment" and d["metadata"]["name"] == sys.argv[1]:
+        body = d["spec"]["template"]["spec"]["containers"][0]["args"][0]
+        print(body[body.index("# The dump'"'"'s boot check"):body.index("# The boot check ends here.")])
+' "$2"
+}
+
+run() { # run <check script> <state dir>: the check's output and status, then `booted` if it went on
+  local rc=0
+  ( PIN=1 sh -c "$(cat "$1"); echo booted" ) > "$2/out" 2>&1 || rc=$?
+  echo "rc=$rc" >> "$2/out"
+}
+
+for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
+  overlay=${pair%:*} deploy=${pair#*:}
+  for case in writing complete torn; do
+    dir=$(mktemp -d)
+    check_of "$overlay" "$deploy" | sed -e "s#/state#$dir#g" -e 's/sleep 5; WAITED=$((WAITED + 5))/sleep 1; WAITED=$((WAITED + 1))/' > "$dir/check.sh"
+    : > "$dir/.anvil-booted"
+    case $case in
+      writing)
+        printf '{"block":' > "$dir/anvil-state.json"
+        ( for i in 1 2 3 4 5 6; do sleep 0.5; printf '"%s",' "$i" >> "$dir/anvil-state.json"; done; printf '"end"}' >> "$dir/anvil-state.json" ) &
+        writer=$!
+        run "$dir/check.sh" "$dir"; wait "$writer"
+        ls "$dir" | grep -q corrupt && fail "$deploy parked a dump that was still being written: $(cat "$dir/out")"
+        grep -q '^booted$' "$dir/out" || fail "$deploy did not boot once the dump was complete: $(cat "$dir/out")"
+        ;;
+      complete)
+        printf '{"block":"1"}\n' > "$dir/anvil-state.json"
+        run "$dir/check.sh" "$dir"
+        grep -q '^booted$' "$dir/out" || fail "$deploy refused a complete dump: $(cat "$dir/out")"
+        ;;
+      torn)
+        printf '{"block":"1",' > "$dir/anvil-state.json"
+        run "$dir/check.sh" "$dir"
+        ls "$dir" | grep -q 'anvil-state.json.corrupt-' || fail "$deploy did not park a torn dump: $(cat "$dir/out")"
+        grep -q '^rc=1$' "$dir/out" || fail "$deploy booted on a torn dump: $(cat "$dir/out")"
+        ;;
+    esac
+    rm -rf "$dir"
+  done
+done
+echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one"
