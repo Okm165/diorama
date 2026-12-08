@@ -8,6 +8,7 @@
 //! | `POST /control/arbitrage/hold` | `{"pool": "WHYPE", "seconds": 600, "reason": "…"}` | the arbitrageur leaves the pool alone until the expiry |
 //! | `POST /control/arbitrage/release` | `{"pool": "WHYPE"}` | end the hold now |
 //! | `POST /control/arbitrage/pass` | `{}` | one pass on every chain now: every pool outside its fee band is traded back |
+//! | `POST /control/arbitrage/check` | `{"prices": [{"venue": "hyperliquid", "market": "ETH", "price": "861.5"}]}` | nothing sent: each kept pool's verdict at the new prices (`inside`, `moves` with the input it needs and the stock, `held`, `silent`, `refused` with the reason) and `ok` |
 //!
 //! `pool` is the asset's name in `config/scenario.toml` (its first pool) or a
 //! pool's address, on whichever chain declares it. The step and the pass are
@@ -28,6 +29,7 @@ pub(crate) fn router(state: Arc<Arbitrageurs>) -> Router {
         .route("/control/arbitrage", get(status))
         .route("/control/arbitrage/step", post(step))
         .route("/control/arbitrage/pass", post(pass))
+        .route("/control/arbitrage/check", post(check))
         .route("/control/arbitrage/hold", post(hold))
         .route("/control/arbitrage/release", post(release))
         .with_state(state)
@@ -42,6 +44,26 @@ pub(crate) async fn status(State(state): State<Arc<Arbitrageurs>>) -> Result<Jso
 /// the swaps it made.
 pub(crate) async fn pass(State(state): State<Arc<Arbitrageurs>>) -> Result<Json<Vec<Move>>> {
     Ok(Json(state.pass(crate::now_ms()).await))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckRequest {
+    /// The venue markets' prices the scenario is about to set.
+    pub prices: Vec<crate::arbitrage::NewPrice>,
+}
+
+/// `POST /control/arbitrage/check`: whether every kept pool can follow the
+/// prices whole (each pool's verdict: inside, moves, held, silent, refused).
+/// Nothing is sent: the scenario verb asks before it moves any plane.
+pub(crate) async fn check(
+    State(state): State<Arc<Arbitrageurs>>,
+    Json(req): Json<CheckRequest>,
+) -> Result<Json<crate::arbitrage::Checked>> {
+    if req.prices.iter().any(|p| p.price <= Decimal::ZERO) {
+        return Err(Error::bad_request("every price must be positive"));
+    }
+    Ok(Json(state.check(&req.prices, crate::now_ms()).await))
 }
 
 #[derive(Debug, Deserialize)]

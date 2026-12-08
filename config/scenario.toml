@@ -124,13 +124,17 @@ account = "0x00000000000000000000000000000000005ce0a1"
 # T mines about one block in twelve seconds: one pass a block.
 interval_ms = 12000
 gas_stipend_wei = "1000000000000000000"
-# A move is made in steps of at most 2 % of price each, up to 16 swaps a pass
-# (the next pass continues); a refused step is retried at half the size.
-# The `LS` (liquidity underflow) a 22 % USDC/WETH swap reverted with on
-# 2026-12-06, and every step after it down to 1 bp, was the pool's storage
-# half followed and half the devnet's, not the move's size: see `own_whole`
-# in the Ethereum mirror's watch-list.
-max_step_bps = 200
+# A move is made in steps of at most 50 % of price each, up to 16 swaps a pass
+# (the next pass continues); a refused step is retried at half the size. T
+# mines one block in twelve seconds and each swap is a block, so the step is
+# what bounds a gap's time: a -40 % ETH gap is one swap on USDC/WETH and two on
+# WBTC/WETH (+67 %), where 2 % steps took 26 swaps on one pool, past a pass,
+# and timed the scenario verb out half-applied (s11, 2026-12-08). The `LS`
+# (liquidity underflow) a 22 % USDC/WETH swap reverted with on 2026-12-06, the
+# reason for the old 2 %, was the pool's storage half followed and half the
+# devnet's, not the move's size: see `own_whole` in the Ethereum mirror's
+# watch-list.
+max_step_bps = 5000
 max_swaps_per_pass = 16
 # Mainnet's deep pools take large moves: USDC/WETH 0.05 % holds over
 # $100M in range, and the measured 18 % gap is tens of thousands of WETH.

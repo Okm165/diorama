@@ -109,7 +109,7 @@ assets() { sed -n 's/^\[asset\.\(.*\)\]$/\1/p' "$CONF"; }
 # refusal with the component's own words.
 http() {
   local ns="$1" deploy="$2" out code; shift 2
-  out=$($KUBECTL -n "$ns" exec "deploy/$deploy" -- curl -sS -m 60 -H 'content-type: application/json' -w '\n%{http_code}' "$@") \
+  out=$($KUBECTL -n "$ns" exec "deploy/$deploy" -- curl -sS -m "${HTTP_TIMEOUT:-60}" -H 'content-type: application/json' -w '\n%{http_code}' "$@") \
     || die "$deploy in $ns did not answer"
   code=${out##*$'\n'}
   [ "${code:0:1}" = 2 ] || die "$deploy refused (HTTP $code): ${out%$'\n'*}"
@@ -164,7 +164,10 @@ hand_back() { # hand_back <coin>
   venues_price asset "$(jq -cn --arg c "$1" '{coin: $c}')" >/dev/null
 }
 # The pool keeper's control API: the one sender of a pool move.
-keeper_control() { http "$V_NS" pool-keeper -d "$2" "localhost:8097/control/$1"; }
+# Its deadline is a pass's: at most `max_swaps_per_pass` swaps a pool, and on
+# chain 1 each swap is a block of about 12 s (a 60 s call ran out half-applied
+# on a -40 % gap, s11 2026-12-08).
+keeper_control() { HTTP_TIMEOUT=600 http "$V_NS" pool-keeper -d "$2" "localhost:8097/control/$1"; }
 engine_ns() { [ "$1" = 1 ] && echo "$T_NS" || echo "$V_NS"; }
 feed_list() { http "$(engine_ns "$1")" engine localhost:8080/admin/feed; }
 feed_post() { http "$(engine_ns "$1")" engine -d "$3" "localhost:8080/admin/feed/$2" >/dev/null; }
@@ -337,6 +340,33 @@ pool_pass() {
   keeper_control arbitrage/pass '{}' \
     | jq -r --arg t "$(now)" '.[] | "  \($t)  pool   \(.pool) \(.asset)  swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)"'
 }
+# Every kept pool inside its band after the move: a few more passes when one
+# is still outside (a pass sends a bounded number of swaps), then a refusal
+# naming the pools, never a silent half-move.
+pools_settled() {
+  local i outside=""
+  for i in 1 2 3; do
+    outside=$(HTTP_TIMEOUT=600 http "$V_NS" pool-keeper localhost:8097/control/arbitrage \
+      | jq -r '[.pools[] | select(.state == "outside") | "\(.asset) on chain \(.chain)"] | join(", ")')
+    [ -n "$outside" ] || return 0
+    pool_pass
+  done
+  die "pools still outside their bands after the move: $outside"
+}
+# The move checked before any plane moves: every kept pool can follow the
+# asset's reference market to <price> whole (quoted in one piece, within what
+# funds it), or the move is refused and nothing is moved.
+check_move() { # check_move <price>
+  [ -n "$MARKETS" ] && [ -n "$HOME_VENUE" ] || return 0
+  local out
+  out=$(keeper_control arbitrage/check "$(jq -cn --arg v "$HOME_VENUE" --arg m "${MARKETS%% *}" --arg p "$1" \
+    '{prices: [{venue: $v, market: $m, price: $p}]}')")
+  if [ "$(echo "$out" | jq -r .ok)" != true ]; then
+    echo "$out" | jq -r '.pools[] | select(.state == "refused") | "  refused  chain \(.chain) \(.asset) \(.pool): \(.reason)"' >&2
+    die "the pools cannot follow ${MARKETS%% *} to $1 whole: the move is refused, nothing was moved"
+  fi
+  echo "$out" | jq -r '.pools[] | select(.state == "moves") | "  check  chain \(.chain) \(.asset): follows to \(.target) (needs \(.needed), has \(.stock))"'
+}
 
 # ---- the verbs ------------------------------------------------------------------
 
@@ -441,6 +471,7 @@ apply_price() { # apply_price <asset> <price> <mode> <reason>: every plane to on
     printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999" "$price")"
   fi
   pool_pass
+  pools_settled
 }
 
 move() { # move <asset> <price> <pct> <steps> <step_secs> <mode>
@@ -466,6 +497,7 @@ for i in range(1, steps + 1):
     print(format((ref + (target - ref) * i / steps).quantize(Decimal("0.00000001")).normalize(), "f"))
 ' "$ref" "$price" "$pct" "$steps") || die "$targets"
   echo "== $(now)  $asset: from $ref to $(echo "$targets" | tail -1)${pct:+ ($pct %)} in $steps step(s), MODE=$mode"
+  check_move "$(echo "$targets" | tail -1)"
   [ "$mode" = owned ] || market_caveat "$asset"
   for p in $targets; do
     i=$((i + 1))

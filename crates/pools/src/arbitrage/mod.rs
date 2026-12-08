@@ -51,12 +51,14 @@
 //! engine's faucet set the balance to the stock row (logged), and a move that
 //! needs more than the row is refused with the amount it needed.
 mod chain;
+mod check;
 mod math;
 mod report;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use chain::AnvilChain;
+pub(crate) use check::{Checked, NewPrice};
 pub(crate) use report::{HoldStatus, Move, Statuses};
 
 use crate::error::{Error, Result};
@@ -70,6 +72,16 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+/// The price `pool` is held to over a table of references (the served one,
+/// or the check's: the prices a scenario is about to set over it).
+fn target_with(pool: &Pool, reference: impl Fn(&VenueMarket) -> Option<Decimal>) -> Option<Decimal> {
+    let base = reference(&pool.row.reference)?;
+    match &pool.quote_reference {
+        None => Some(base),
+        Some(quote) => base.checked_div(reference(quote)?),
+    }
+}
 
 /// The smallest step a refused move is cut to (one basis point of price).
 const MIN_STEP_BPS: u32 = 1;
@@ -567,11 +579,7 @@ impl Arbitrageur {
     /// asset: a move of ETH moves every WETH-quoted pool's target with it).
     /// `None` when either reference is silent.
     fn target(&self, pool: &Pool) -> Option<Decimal> {
-        let base = self.prices.reference(&pool.row.reference)?;
-        match &pool.quote_reference {
-            None => Some(base),
-            Some(quote) => base.checked_div(self.prices.reference(quote)?),
-        }
+        target_with(pool, |market| self.prices.reference(market))
     }
 
     /// Move the pool to `target` in bounded steps: each swap's price limit is

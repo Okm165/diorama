@@ -724,6 +724,12 @@ async fn the_status_document_names_the_pools_the_holds_and_the_inventory() {
 /// Both chains' tables: chain 1's USDC/WETH and WBTC/WETH, chain 999's WHYPE
 /// and USDT pools.
 fn two_chain_table() -> ScenarioTable {
+    two_chain_table_with("", "1000000")
+}
+
+/// The two-chain table with chain 1's stepping rows (`extra`) and its WETH
+/// stock in whole tokens.
+fn two_chain_table_with(extra: &str, weth_stock: &str) -> ScenarioTable {
     let src = format!(
         r#"
 [chain.1]
@@ -733,12 +739,13 @@ swap_quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
 account = "0x00000000000000000000000000000000005ce0a1"
 interval_ms = 12000
 gas_stipend_wei = "1000000000000000000"
+{extra}
 [[chain.1.arbitrageur.stock]]
 token = "{MAINNET_USDC}"
 amount = 2000000000
 [[chain.1.arbitrageur.stock]]
 token = "{WETH}"
-amount = 1000000
+amount = {weth_stock}
 [[chain.1.arbitrageur.stock]]
 token = "{WBTC}"
 amount = 50000
@@ -970,3 +977,72 @@ async fn no_step_asks_past_the_target() {
     assert_eq!(chain.sqrt_price(WETH_POOL).await.expect("slot0"), past, "not swapped back toward 1,396");
 }
 
+
+/// Chain 1's stepping rows as the tracked table declares them.
+fn tracked_chain_1_stepping() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
+    let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");
+    let declared = &table.chain["1"].arbitrageur;
+    format!("max_step_bps = {}\nmax_swaps_per_pass = {}", declared.max_step_bps, declared.max_swaps_per_pass)
+}
+
+/// Chain 1 alone, its pools inside their bands at ETH 1,396, and its keeper.
+async fn settled_mainnet(table: &ScenarioTable) -> (Arc<FakeChain>, Arc<Prices>, Arbitrageurs) {
+    let chain = mainnet_chain();
+    let feed = venue("62.20", "0.998975");
+    authority(&feed, ("1396", "85000", "62.20"), NOW);
+    let lane = Arbitrageur::from_table(table, ("1", chain.clone() as Arc<dyn Chain>), feed.clone()).expect("chain 1");
+    let arbitrageurs = Arbitrageurs::new(vec![Arc::new(lane)]).expect("one chain");
+    for _ in 0..3 {
+        arbitrageurs.pass(NOW).await;
+    }
+    for (chain_id, asset, state) in bands(&arbitrageurs, NOW).await {
+        assert_eq!(state, "inside", "{asset} on chain {chain_id} before the gap");
+    }
+    (chain, feed, arbitrageurs)
+}
+
+fn eth_at(price: &str) -> Vec<NewPrice> {
+    vec![NewPrice { venue: VENUE.into(), market: "ETH".into(), price: d(price) }]
+}
+
+/// A real market can gap 40 % in one move, and the lever must follow it:
+/// with chain 1's tracked stepping (T mines one block in twelve seconds, so
+/// each swap is a block), a -40 % ETH gap (1,396 -> 837.6) puts every chain-1
+/// pool back inside its band in one pass - USDC/WETH at the new price,
+/// WBTC/WETH at the new ratio (+67 %) - in a handful of swaps. At 2 % a swap
+/// it needed 26 for USDC/WETH alone, past the 16 a pass sends, and the
+/// scenario verb's call ran out of time half-applied (s11, 2026-12-08).
+#[tokio::test]
+async fn a_forty_percent_gap_lands_on_every_pool_in_one_pass() {
+    let table = two_chain_table_with(&tracked_chain_1_stepping(), "1000000");
+    let (chain, feed, arbitrageurs) = settled_mainnet(&table).await;
+    let checked = arbitrageurs.check(&eth_at("837.6"), NOW).await;
+    assert!(checked.ok, "the gap can be made whole: {checked:?}");
+    assert!(checked.pools.iter().filter(|v| v.chain == "1").all(|v| v.state == "moves"), "both pools must trade: {checked:?}");
+    let before = chain.swaps();
+    let later = NOW + 1_000;
+    authority(&feed, ("837.6", "85000", "62.20"), later);
+    arbitrageurs.pass(later).await;
+    for (chain_id, asset, state) in bands(&arbitrageurs, later).await {
+        assert_eq!(state, "inside", "{asset} on chain {chain_id} one pass after the gap");
+    }
+    assert!(chain.swaps() - before <= 6, "a handful of swaps, not dozens: {}", chain.swaps() - before);
+}
+
+/// A gap the declared stock cannot cover is refused whole by the check, with
+/// the pool and the reason, and nothing is sent: the scenario verb asks before
+/// it moves any plane, so no plane moves.
+#[tokio::test]
+async fn a_gap_the_stock_cannot_cover_is_refused_before_any_swap() {
+    let table = two_chain_table_with(&tracked_chain_1_stepping(), "1");
+    let (chain, _feed, arbitrageurs) = settled_mainnet(&table).await;
+    chain.give(WETH, 0, 18);
+    let before = chain.swaps();
+    let checked = arbitrageurs.check(&eth_at("837.6"), NOW).await;
+    assert!(!checked.ok, "{checked:?}");
+    let weth = checked.pools.iter().find(|v| v.pool == WETH_POOL).expect("the WETH pool's verdict");
+    assert_eq!(weth.state, "refused");
+    assert!(weth.reason.as_deref().is_some_and(|r| r.contains("declared stock gives")), "{weth:?}");
+    assert_eq!(chain.swaps(), before, "the check sends nothing");
+}
