@@ -322,6 +322,36 @@ mod tests {
         )
     }
 
+    /// Law: keys a registry marked before their mapping was declared (WETH's
+    /// balances and allowances on k8s-7, 2026-12-09) are the fork's by
+    /// declaration once the rows land, for an account the fork wrote
+    /// itself (a sender, a contract with marks) and a nested key of two of
+    /// them; a key keyed by an account the fork never wrote stays
+    /// undeclared.
+    #[test]
+    fn marks_made_before_their_declaration_are_attributed_to_the_forks_accounts() {
+        let (weth, spender, tester, stranger) = (Address::repeat_byte(0xc0), Address::repeat_byte(0x22), Address::repeat_byte(0x5f), Address::repeat_byte(0xee));
+        let mut shadow = Shadow::default();
+        shadow.mark_account_fields(tester);
+        shadow.mark_slot(spender, U256::ZERO);
+        let balance = |who| crate::ownership::mapping_key(who, U256::from(3));
+        let allowance = crate::ownership::mapping_key(spender, crate::ownership::mapping_key(tester, U256::from(4)));
+        for key in [balance(tester), balance(stranger), allowance] {
+            shadow.mark(&diorama_anvil::Write::Storage { address: weth, slot: key, value: U256::from(1) });
+        }
+        let counts = |shadow: &Shadow| shadow.ownership_counts().into_iter().find(|c| c.contract == weth).unwrap();
+        assert_eq!((counts(&shadow).owned, counts(&shadow).undeclared), (0, 3), "before the rows");
+        shadow.set_ownership(crate::ownership::Ownership::from_config(&diorama_config::OwnershipSection {
+            totals: Vec::new(),
+            accounts: vec![
+                diorama_config::AccountMappingSpec { contract: weth, slot: U256::from(3), nested: false },
+                diorama_config::AccountMappingSpec { contract: weth, slot: U256::from(4), nested: true },
+            ],
+            lenders: Vec::new(),
+        }));
+        assert_eq!((counts(&shadow).owned, counts(&shadow).undeclared), (2, 1), "the stranger's balance stays undeclared");
+    }
+
     /// Law: `/status` counts each marked key once, by why the fork owns it:
     /// a declared account's key `owned`, a pool the watch-list owns whole
     /// `whole`, a contract the fork created (named by its trace, or found

@@ -186,12 +186,31 @@ impl Shadow {
     /// total a registry written before them still marks (its net change was
     /// not recorded, so it follows the source from the next diff on).
     /// Returns those totals' names.
+    ///
+    /// A key the registry marked before a mapping was declared is the
+    /// fork's by declaration when it is that mapping's entry for an account
+    /// the fork itself wrote: a sender or recipient of its own transactions,
+    /// a contract it wrote or created (the registry's accounts and
+    /// contracts, every one named by a write; no list of addresses). Decided
+    /// 2026-12-09: rows added to a running mirror (WETH's, WBTC's) would
+    /// otherwise leave the keys already marked counted undeclared until
+    /// rewritten, and marks from before declarations existed for good.
+    /// Rejected: replaying the transactions (their traces are outside the
+    /// node's history window). Proved wrong by a key so attributed whose
+    /// account the fork never acted for.
     pub fn set_ownership(&mut self, ownership: Ownership) -> Vec<String> {
         let mut handed_back = Vec::new();
         for ((contract, slot), total) in ownership.totals() {
             if self.slots.get(contract).is_some_and(|s| s.contains(slot)) {
                 self.unmark_slot(*contract, *slot);
                 handed_back.push(total.name.clone());
+            }
+        }
+        let ours: Vec<Address> = self.accounts.iter().chain(self.slots.keys()).chain(self.created.iter()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+        for (contract, keys) in ownership.account_keys(&ours) {
+            if let Some(marked) = self.slots.get(&contract) {
+                let declared: Vec<U256> = marked.intersection(&keys).copied().collect();
+                self.declared.entry(contract).or_default().extend(declared);
             }
         }
         self.ownership = ownership;

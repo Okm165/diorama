@@ -132,6 +132,29 @@ impl Ownership {
         self.totals.keys().find(|(c, _)| *c == contract).map(|(_, slot)| *slot)
     }
 
+    /// Every entry of a declared per-account mapping keyed by one of
+    /// `accounts` (or, nested, by two of them), per contract: the keys a
+    /// registry marked before its declaration are re-attributed against it
+    /// ([`crate::shadow::Shadow::set_ownership`]). Pure.
+    #[must_use]
+    pub fn account_keys(&self, accounts: &[Address]) -> BTreeMap<Address, std::collections::BTreeSet<U256>> {
+        let mut keys: BTreeMap<Address, std::collections::BTreeSet<U256>> = BTreeMap::new();
+        for (contract, mappings) in &self.accounts {
+            let entry = keys.entry(*contract).or_default();
+            for (base, nested) in mappings {
+                for a in accounts {
+                    let inner = mapping_key(*a, *base);
+                    if *nested {
+                        entry.extend(accounts.iter().map(|b| mapping_key(*b, inner)));
+                    } else {
+                        entry.insert(inner);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
     /// Whether `slot` of `contract` is an entry of a declared per-account
     /// mapping keyed by one of `named` (or, nested, by two of them).
     #[must_use]
