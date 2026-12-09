@@ -885,6 +885,32 @@ async fn one_step_after_a_move_keeps_every_pool_on_both_forks_inside_its_band() 
     assert!(math::gap(wbtc, d("85000") / d("1200")).is_some_and(|gap| gap.abs() < d("0.003")), "BTC / ETH: {wbtc}");
 }
 
+/// Law: one table, every lane. A lane's read never silences another lane's
+/// pools, so at every instant `unready()` names a pool exactly when its pass
+/// would find it silent. Chain 1 reads and trades, then chain 999's lane and
+/// a print follow read their own markets: chain 1 stays ready (it was named
+/// unready for 5 h on 2026-12-09 while its passes kept trading).
+#[tokio::test]
+async fn one_lanes_read_never_silences_another_lanes_pools() {
+    use crate::prices::tests::{heard, venue_serving};
+    let rows = [("ETH", "1396"), ("BTC", "85000"), ("HYPE", "62.20"), ("@107", "62.20"), ("@166", "0.998975")];
+    let served = Arc::new(Mutex::new(std::collections::BTreeMap::from(rows.map(|(m, p)| (m.to_string(), heard(m, p))))));
+    let url = venue_serving(served).await;
+    let venues = std::collections::BTreeMap::from([(VENUE.to_string(), url)]);
+    let prices = Arc::new(Prices::served(&venues, reqwest::Client::new()));
+    let table = two_chain_table();
+    let mainnet = mainnet_chain();
+    let hyperevm = World::new("62.20", "62.20").chain;
+    let chain_1 = Arbitrageur::from_table(&table, ("1", mainnet as Arc<dyn Chain>), prices.clone()).expect("chain 1");
+    let chain_999 = Arbitrageur::from_table(&table, ("999", hyperevm as Arc<dyn Chain>), prices.clone()).expect("chain 999");
+    chain_1.pass(NOW).await;
+    assert_eq!(chain_1.unready(), Vec::<String>::new(), "chain 1 read and priced");
+    chain_999.pass(NOW).await;
+    prices.refresh(&[VenueMarket { venue: VENUE.into(), market: "xyz:TSLA".into() }]).await;
+    assert_eq!(chain_1.unready(), Vec::<String>::new(), "another lane's read left chain 1's rows");
+    assert_eq!(chain_999.unready(), Vec::<String>::new(), "and chain 999's");
+}
+
 // ---- bounded steps -----------------------------------------------------------
 
 /// Chain 1's arbitrageur over `chain`, the authority at ETH 1,396 and BTC
