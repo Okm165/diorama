@@ -128,8 +128,8 @@ async fn fold(ctx: &Ctx, flight: &mut InFlight) -> Result<()> {
 async fn land(ctx: &Ctx, adoption: Adoption) -> Result<()> {
     crate::parent::apply::prepend::mark_own_writes(ctx).await?;
     let adopted = {
-        let shadow = ctx.plane.shadow.lock()?;
-        adoption.finish(&shadow)
+        let mut shadow = ctx.plane.shadow.lock()?;
+        adoption.finish(&mut shadow)
     };
     let applied = diorama_anvil::apply_writes(
         &ctx.target_rpc,

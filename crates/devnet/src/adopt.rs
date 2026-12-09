@@ -99,10 +99,20 @@ impl Adoption {
     }
 
     /// The accounts' state at the last folded block, as the writes the COW
-    /// filter keeps: a key the devnet wrote stays the devnet's.
-    pub fn finish(self, shadow: &Shadow) -> Adopted {
+    /// filter keeps: a key the devnet wrote stays the devnet's, and a
+    /// contract the devnet owns whole (an `own_whole` pool it has swapped)
+    /// takes none of the source's changes: they are claimed, as the follow
+    /// claims them ([`crate::cow::claim_whole`]), so the pool stays the one
+    /// its own swaps made and a hand-back re-reads them. Measured why on
+    /// 2026-12-06: a pool's ticks rewritten by the source under the
+    /// devnet's price and liquidity made every swap across a tick revert
+    /// `LS`; adopting a pool watched after the devnet swapped it would do
+    /// the same. Mutates the registry's marks only.
+    pub fn finish(self, shadow: &mut Shadow) -> Adopted {
         let watch = WatchSet::new(self.folded.iter().copied().collect());
-        let (kept, _) = filter_bal(&watch, shadow, self.changes.into_values().collect());
+        let changes: BlockAccessList = self.changes.into_values().collect();
+        crate::cow::claim_whole(shadow, &changes);
+        let (kept, _) = filter_bal(&watch, shadow, changes);
         Adopted {
             accounts: self.pending,
             writes: diorama_anvil::flatten_bal(&kept),
@@ -168,7 +178,7 @@ mod tests {
         adoption.fold(vec![slot(POOL, 0, 3)]);
         assert_eq!(adoption.next(), 104);
 
-        let adopted = adoption.finish(&Shadow::default());
+        let adopted = adoption.finish(&mut Shadow::default());
         assert_eq!((adopted.first, adopted.last), (101, 103));
         assert_eq!(adopted.accounts, [POOL].into_iter().collect());
         assert_eq!(adopted.writes.len(), 2);
@@ -188,8 +198,27 @@ mod tests {
             Adoption::begin([POOL, TOKEN].into_iter().collect(), &shadow.fixtures, 100);
         adoption.fold(vec![slot(POOL, 0, 1), slot(POOL, 4, 7), slot(TOKEN, 2, 5)]);
 
-        let adopted = adoption.finish(&shadow);
+        let adopted = adoption.finish(&mut shadow);
         assert_eq!(adopted.writes, vec![storage(POOL, 4, 7)]);
         assert_eq!(adopted.accounts, [POOL, TOKEN].into_iter().collect());
+    }
+
+    /// Law: a pool owned whole that the devnet has swapped, then watched,
+    /// is adopted without a single source write: its ticks and liquidity
+    /// stay those its own swaps left, never the source's under the
+    /// devnet's price (the `LS` reverts of 2026-12-06), and every key the
+    /// source changed is claimed, so a hand-back re-reads it. An own-whole
+    /// pool the devnet never wrote is adopted as any account is.
+    #[test]
+    fn an_adoption_claims_a_pool_the_devnet_owns_whole() {
+        let mut shadow = Shadow::default();
+        shadow.set_own_whole([POOL, FEED].into_iter().collect());
+        shadow.mark(&storage(POOL, 0, 99));
+        let mut adoption = Adoption::begin([POOL, FEED].into_iter().collect(), &BTreeSet::new(), 100);
+        adoption.fold(vec![slot(POOL, 0, 1), slot(POOL, 4, 7), slot(POOL, 6, 2), slot(FEED, 9, 1)]);
+        let adopted = adoption.finish(&mut shadow);
+        assert_eq!(adopted.writes, vec![storage(FEED, 9, 1)], "the swapped pool takes nothing");
+        assert_eq!(adopted.accounts, [POOL, FEED].into_iter().collect());
+        assert!([0u64, 4, 6].iter().all(|s| shadow.slots[&POOL].contains(&U256::from(*s))), "claimed");
     }
 }
