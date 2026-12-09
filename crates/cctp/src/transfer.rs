@@ -484,14 +484,19 @@ impl Wallet {
 
 const NO_PARAMS: [u8; 0] = [];
 
-/// The EIP-1559 fee cap from the node's own numbers: the tip is the node's
-/// gas price minus the latest base fee (the priority component it is actually
-/// paying), and the cap is the next block's base fee plus that tip. No
-/// invented multiplier: `eth_feeHistory` supplies both base fees. A value the
-/// EIP-1559 fields cannot carry is a named refusal, never a saturated cap.
+/// The EIP-1559 fee cap: the tip is the node's gas price minus the latest
+/// base fee (the priority component it is actually paying), and the cap is
+/// the mirror's one rule for every writer, twice the latest base fee plus
+/// that tip (`diorama_anvil::fee_cap`). The next block's base fee the node
+/// computes was the cap before, and a mirror block takes its source's base
+/// fee as it is mined, above the node's figure while the source's rises
+/// (k8s-7, 2026-12-09: 40.40 gwei against a cap of 36.35), so the write
+/// never mined. `next_base` is kept as a floor. A value the EIP-1559 fields
+/// cannot carry is a named refusal, never a saturated cap.
 fn fee_cap(gas_price: U256, latest_base: u128, next_base: u128) -> Result<(u128, u128)> {
     let tip = gas_price.saturating_sub(U256::from(latest_base));
-    let cap = U256::from(next_base).saturating_add(tip);
+    let tip_low = u128::try_from(tip).unwrap_or(u128::MAX);
+    let cap = U256::from(diorama_anvil::fee_cap(latest_base, tip_low).max(next_base.saturating_add(tip_low)));
     let cap = u128::try_from(cap).map_err(|_| {
         Error::bad_request(format!(
             "the node's fee cap {cap} does not fit an EIP-1559 maxFeePerGas (u128)"
@@ -999,23 +1004,22 @@ mod tests {
         assert_eq!(measured_fees(19, 19), None);
     }
 
-    /// The EIP-1559 cap is derived from the node's own base fees and gas
-    /// price: the tip is the priority component, the cap is the next base fee
-    /// plus that tip — no invented multiplier.
+    /// Law: the cap is the writers' one rule, twice the latest base fee plus
+    /// the node's tip, so a mint mines while the source's base fee rises
+    /// above the node's own next-block figure.
     #[test]
-    fn the_fee_cap_is_derived_not_multiplied() {
-        // gas price 3 gwei, latest base 2 gwei -> tip 1 gwei; next base 2.5
-        // gwei -> cap 3.5 gwei.
+    fn the_fee_cap_covers_a_rising_base_fee() {
+        // gas price 3 gwei, latest base 2 gwei -> tip 1 gwei; cap 2 x 2 + 1.
         let gas_price = U256::from(3_000_000_000u64);
         let (cap, tip) = fee_cap(gas_price, 2_000_000_000, 2_500_000_000).unwrap();
         assert_eq!(tip, 1_000_000_000);
-        assert_eq!(cap, 3_500_000_000);
+        assert_eq!(cap, 5_000_000_000);
 
         // A gas price below the base fee has no priority component; the cap
-        // is exactly the next base fee.
+        // is twice the latest base fee.
         let (cap, tip) = fee_cap(U256::from(1u64), 2_000_000_000, 2_500_000_000).unwrap();
         assert_eq!(tip, 0);
-        assert_eq!(cap, 2_500_000_000);
+        assert_eq!(cap, 4_000_000_000);
 
         // A value the EIP-1559 field cannot carry is refused, not saturated.
         let err = fee_cap(U256::MAX, 0, 0).unwrap_err();

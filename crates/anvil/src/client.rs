@@ -2073,11 +2073,28 @@ impl Rpc {
     }
 
     /// `eth_sendTransaction` from an arbitrary sender (V runs
-    /// auto-impersonate): the bridge's system-address completion path.
+    /// auto-impersonate): the bridge's system-address completion path. A
+    /// request that names no fee is priced as a wallet prices it
+    /// ([`with_fees`]), never left to the node's suggestion.
     pub async fn send_transaction(&self, tx: TransactionRequest) -> Result<B256> {
         self.ensure_write()?;
-
+        let tx = self.priced(tx).await?;
         self.call("eth_sendTransaction", (tx,)).await
+    }
+
+    /// `tx` with its fees, when it names none: the latest block's base fee
+    /// and the node's own tip suggestion ([`with_fees`]); unchanged on a chain
+    /// with no base fee.
+    async fn priced(&self, tx: TransactionRequest) -> Result<TransactionRequest> {
+        if tx.gas_price.is_some() || tx.max_fee_per_gas.is_some() {
+            return Ok(tx);
+        }
+        let latest = self.block_by_number(self.block_number().await?, Txs::Hashes).await?;
+        let Some(base_fee) = latest.header.base_fee_per_gas else {
+            return Ok(tx);
+        };
+        let tip: U256 = self.call("eth_maxPriorityFeePerGas", NO_PARAMS).await?;
+        Ok(with_fees(tx, base_fee, tip.saturating_to()))
     }
 
     /// Send, then WAIT FOR THE RECEIPT and demand a success status.
@@ -2144,6 +2161,32 @@ impl Rpc {
         .await?;
         Ok(())
     }
+}
+
+/// A transaction's fees as a wallet sets them: the tip it names, else `tip`,
+/// and a fee cap of twice `base_fee` (the latest block's) plus the tip.
+///
+/// Left to the node, `eth_sendTransaction` priced a write at `eth_gasPrice`,
+/// which on the mirror lags the base fee its blocks are given: each block of
+/// Ethereum's fork takes its parent's base fee as it is mined, so while
+/// mainnet's rose from 26 to 41 gwei in 20 blocks every write of the pool
+/// keeper was priced under it (cap 36.35 gwei against 40.40 gwei) and never
+/// mined (k8s-7, 2026-12-09 15:05Z). Twice the base fee covers five blocks of
+/// EIP-1559's largest rise (12.5 % each), as mainnet wallets price for it.
+#[must_use]
+pub fn with_fees(mut tx: TransactionRequest, base_fee: u64, tip: u128) -> TransactionRequest {
+    let tip = tx.max_priority_fee_per_gas.unwrap_or(tip);
+    tx.max_priority_fee_per_gas = Some(tip);
+    tx.max_fee_per_gas = Some(fee_cap(u128::from(base_fee), tip));
+    tx
+}
+
+/// The fee cap every writer of the mirror's chains sets: twice the latest
+/// block's base fee plus the tip ([`with_fees`] says why), whether the node
+/// signs the write or the writer does.
+#[must_use]
+pub fn fee_cap(latest_base_fee: u128, tip: u128) -> u128 {
+    latest_base_fee.saturating_mul(2).saturating_add(tip)
 }
 
 /// The `anvil_reset` params envelope: `alloy-rpc-types-anvil` models the
@@ -2257,6 +2300,20 @@ mod tests {
             Error::Rpc { payload, .. } => assert_eq!(payload.code, -32601),
             other => panic!("expected the Rpc class, got {other:?}"),
         }
+    }
+
+    /// Law: a write that names no fee is priced to mine through a rising
+    /// base fee: k8s-7's figures (base fee 40.40 gwei, tip 1 gwei) give a
+    /// cap of 81.80 gwei, above five blocks of the largest rise (72.81 gwei);
+    /// a fee the caller names is kept.
+    #[test]
+    fn a_write_is_priced_over_the_base_fee_it_will_meet() {
+        let priced = with_fees(TransactionRequest::default(), 40_400_540_307, 1_000_000_000);
+        assert_eq!((priced.max_fee_per_gas, priced.max_priority_fee_per_gas), (Some(81_801_080_614), Some(1_000_000_000)));
+        let five_rises = 40_400_540_307_f64 * 1.125_f64.powi(5);
+        assert!(priced.max_fee_per_gas.unwrap() as f64 > five_rises, "{five_rises}");
+        let named = TransactionRequest { max_priority_fee_per_gas: Some(2), ..Default::default() };
+        assert_eq!(with_fees(named, 10, 1_000_000_000).max_fee_per_gas, Some(22));
     }
 
     /// Law: the next block's context is the parent's, its gas limit
