@@ -31,7 +31,7 @@
 #   8. a host file (live or template) carries host facts only: endpoints, the
 #      epoch pin, the relay key — a product fact in it is one a fresh clone
 #      would silently lose;
-#   9. the tracked tree names no consumer outside docs/archive/;
+#   9. the tracked tree names no consumer;
 #  10. no component names a concrete chain or venue in code outside the adapter
 #      that speaks its wire (`scripts/code-names.py`).
 #
@@ -297,14 +297,14 @@ for member in crates/* bins/*; do
   grep -E '^RUN for d in|^    && for d in' Dockerfile | grep -qw "$member" || bad "Dockerfile does not stub $member"
 done
 
-# 9. No consumer named in the tracked tree outside docs/archive/. The name is
+# 9. No consumer named anywhere in the tracked tree. The name is
 #    a pattern, so this file does not name it either; a tree that is not a git
 #    checkout has no tracked set to read and is not judged.
 if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  named=$(git -C "$ROOT" grep -n -I -i -e 'd[a]loc' -- . ':!docs/archive/' || true)
+  named=$(git -C "$ROOT" grep -n -I -i -e 'd[a]loc' -- . || true)
   if [ -n "$named" ]; then
     printf '%s\n' "$named" >&2
-    bad "the tracked tree names a consumer outside docs/archive/ (the lines above): say what the real chain, venue or bridge does instead"
+    bad "the tracked tree names a consumer (the lines above): say what the real chain, venue or bridge does instead"
   fi
 fi
 
