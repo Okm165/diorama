@@ -6,7 +6,9 @@
 #      anvil with SIGTERM, anvil writes its dump and exits, the script exits 0
 #      (the container restarts from the dump) and says so in one line;
 #   2. under it: nothing fires, and the pod's SIGTERM still reaches anvil (it
-#      dumps) and the script exits with anvil's status.
+#      dumps) and the script exits with anvil's status;
+#   3. anvil's log reaches the pod without colour and without the lines that
+#      are only an RPC method name; a mined transaction's lines stay.
 #
 # The fake anvil writes `dump` when it is sent SIGTERM, as anvil writes its
 # state file. The test substitutes only the cgroup's directory.
@@ -31,6 +33,8 @@ run_case() { # run_case <overlay> <deployment> <anon bytes> <external TERM: 0|1>
   cat > "$DIR/bin/anvil" <<'EOF'
 #!/bin/sh
 trap 'echo dumped > "$FAKE_DIR/dump"; exit 0' TERM
+echo "args: $*"
+printf 'eth_call\nanvil_setStorageAt\n    Transaction: 0xabc\n    Error: reverted with: EvmError: Revert\n'
 while :; do sleep 1; done
 EOF
   chmod +x "$DIR/bin/anvil"
@@ -58,9 +62,12 @@ for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
   grep -q '^rc=0$' <<<"$OUT" || fail "$deploy: the script must exit 0 after a clean stop: $OUT"
   rm -rf "$DIR"
   run_case "$overlay" "$deploy" 100000 1
+  grep -q -- '--color never' <<<"$OUT" || fail "$deploy: anvil is not started with --color never: $OUT"
+  grep -qx 'eth_call' <<<"$OUT" && fail "$deploy: a bare RPC method name reached the log: $OUT"
+  grep -q 'Transaction: 0xabc' <<<"$OUT" && grep -q 'reverted with' <<<"$OUT" || fail "$deploy: a mined transaction's lines were dropped: $OUT"
   [ -f "$DIR/dump" ] || fail "$deploy: the pod's SIGTERM did not reach anvil: $OUT"
   grep -q 'memory watch' <<<"$OUT" && fail "$deploy under its share: the watcher fired: $OUT"
   grep -q 'hung' <<<"$OUT" && fail "$deploy: the script did not end after anvil did: $OUT"
   rm -rf "$DIR"
 done
-echo "anvil watch: both anvils stop cleanly over their share, and forward the pod's SIGTERM under it"
+echo "anvil watch: both anvils stop cleanly over their share, forward the pod's SIGTERM under it, and log without colour or bare method names"

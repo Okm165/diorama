@@ -350,7 +350,23 @@ spec:
               # anvil runs as the shell's child so the shell can watch its memory
               # (the unit's [chain.memory_watch], below); the pod's SIGTERM is
               # forwarded to it.
+              # anvil's log, kept to what a reader needs: colour off
+              # (`--color never`, foundry's global option), and without the
+              # lines that are only an RPC method name (`eth_call`,
+              # `anvil_setStorageAt`: the engine's own reads and writes, 94 %
+              # of 157k lines an hour on 2026-12-09). Mined transactions,
+              # their reverts and failed requests stay. Not `--silent`: it
+              # drops those too. The filter reads a FIFO so `$!` stays anvil's
+              # own pid (the memory watch and the SIGTERM forward signal it).
+              # Foundry 44467a6 (5 Dec 2026, "scope node logs by -v
+              # verbosity") shows method names only from `-v`: the first
+              # release that contains it makes this filter unnecessary; pin
+              # it, run anvil without `-v`, and drop the FIFO and the grep.
+              LOG_FIFO=/tmp/anvil-log.fifo
+              rm -f "$LOG_FIFO"; mkfifo "$LOG_FIFO"
+              grep --line-buffered -v -E '^[a-z]+_[A-Za-z0-9]+$' < "$LOG_FIFO" &
               anvil \
+                --color never \
                 --host 0.0.0.0 --port 8545 \
                 --fork-url "$EVM_FORK_URL" \
                 --fork-block-number "$PIN" \
@@ -372,7 +388,7 @@ spec:
                 --fork-retry-backoff 1000 \
                 --no-rate-limit \
                 --no-request-size-limit \
-                --no-fork-node-info &
+                --no-fork-node-info > "$LOG_FIFO" 2>&1 &
               ANVIL_PID=$!
               trap 'kill -TERM "$ANVIL_PID" 2>/dev/null' TERM INT
               # The memory watch: above MEMORY_STOP_AT_PERCENT of the container's
