@@ -127,6 +127,12 @@ pub struct CctpChain {
     /// First block the watcher scans on this chain (absent = 0).
     #[serde(default)]
     pub start_block: Option<u64>,
+    /// How long after a burn **on this chain** its attestation is served: the
+    /// source chain's finality as Circle waits for it before signing a
+    /// Standard transfer (its documented average). Absent = the bridge's
+    /// `finality_delay_secs`.
+    #[serde(default)]
+    pub finality_delay_secs: Option<u64>,
 }
 
 /// One directed CCTP lane: a burn on `source` is attested and minted on

@@ -315,7 +315,7 @@ impl Bridge {
                 start_block: source.start_block,
                 scanned_upto: std::sync::atomic::AtomicU64::new(0),
                 chunk_blocks: self.section.scan_chunk_blocks,
-                finality_delay: Duration::from_secs(self.section.finality_delay_secs),
+                finality_delay: source_finality(&source, self.section.finality_delay_secs),
                 expiration_blocks: self.section.expiration_blocks,
                 fees: lane.fee_table().unwrap_or_default(),
                 clamp_warned: std::sync::atomic::AtomicU64::new(0),
@@ -797,11 +797,48 @@ pub(crate) async fn fund_relayer(
     Ok(())
 }
 
+/// The attestation delay of a burn on `source`: that chain's own finality as
+/// Circle waits for it before signing a Standard transfer (its
+/// `finality_delay_secs` row), or the bridge's `global` delay when the chain
+/// states none. Each lane's watcher reads its source chain's.
+fn source_finality(source: &crate::chains::Chain, global: u64) -> Duration {
+    Duration::from_secs(source.finality_delay_secs.unwrap_or(global))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chains::fixtures::DOMAIN_ETHEREUM;
     use crate::transfer::tests_support::sample_wallet;
+
+    /// A burn is attested after its own source chain's finality, as Circle
+    /// signs a Standard transfer: the tracked unit's Ethereum row waits 1020 s
+    /// (Circle: ~65 blocks, 15-19 min) and its HyperEVM row 5 s (1 block); a
+    /// chain stating none waits the bridge's global delay.
+    #[test]
+    fn a_burn_waits_its_source_chains_finality() {
+        #[derive(serde::Deserialize)]
+        struct Unit {
+            bridge: Bridge,
+        }
+        #[derive(serde::Deserialize)]
+        struct Bridge {
+            chains: Vec<diorama_config::CctpChain>,
+        }
+        let unit: Unit = toml::from_str(include_str!("../../../config/units/cctp/unit.toml")).unwrap();
+        let delay = |name: &str, global: u64| {
+            let row = unit.bridge.chains.iter().find(|c| c.chain == name).unwrap();
+            let policy = diorama_anvil::PoolPolicy::default();
+            let mut source = crate::chains::Chain::ethereum("http://127.0.0.1:1", Duration::from_secs(1), policy).unwrap();
+            source.finality_delay_secs = row.finality_delay_secs;
+            source_finality(&source, global)
+        };
+        assert_eq!(delay("ethereum", 0), Duration::from_secs(1020), "Ethereum: Circle's 15-19 min");
+        assert_eq!(delay("hyperevm", 0), Duration::from_secs(5), "HyperEVM: one block");
+        let policy = diorama_anvil::PoolPolicy::default();
+        let silent = crate::chains::Chain::ethereum("http://127.0.0.1:1", Duration::from_secs(1), policy).unwrap();
+        assert_eq!(source_finality(&silent, 7), Duration::from_secs(7), "no row: the global delay");
+    }
 
     /// CC-07: after a top-up, the transaction that followed it on 2026-11-25
     /// (the chain-1 wrapper deploy, 0.001612151147705452 ETH of gas) leaves

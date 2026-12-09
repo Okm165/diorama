@@ -79,6 +79,10 @@ pub struct Chain {
     /// is a statement ("begin at the base"), not a stale number to correct.
     /// `Some(0)` = genesis, correct but slow on a deep fork.
     pub start_block: Option<u64>,
+    /// How long after a burn on this chain its attestation is served (the
+    /// chain's own finality, Circle's average); `None` = the bridge's global
+    /// `finality_delay_secs`.
+    pub finality_delay_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for Chain {
@@ -116,6 +120,7 @@ impl Chain {
             message_transmitter: chain.message_transmitter,
             token_minter: chain.token_minter,
             start_block: chain.start_block,
+            finality_delay_secs: chain.finality_delay_secs,
         })
     }
 
@@ -361,6 +366,7 @@ mod tests {
                 message_transmitter: MESSAGE_TRANSMITTER_V2,
                 token_minter: Some(TOKEN_MINTER_V2),
                 start_block: None,
+                finality_delay_secs: None,
             },
             Chain {
                 name: "hyper_evm",
@@ -373,6 +379,7 @@ mod tests {
                 message_transmitter: MESSAGE_TRANSMITTER_V2,
                 token_minter: Some(TOKEN_MINTER_V2),
                 start_block: None,
+                finality_delay_secs: None,
             },
         ];
         assert_eq!(by_domain(&chains, Domain(0)).unwrap().name, "ethereum");
@@ -442,6 +449,7 @@ pub(crate) mod fixtures {
             message_transmitter: MESSAGE_TRANSMITTER_V2,
             token_minter: Some(TOKEN_MINTER_V2),
             start_block: None,
+            finality_delay_secs: None,
         })
     }
 
@@ -458,6 +466,7 @@ pub(crate) mod fixtures {
             message_transmitter: MESSAGE_TRANSMITTER_V2,
             token_minter: Some(TOKEN_MINTER_V2),
             start_block: None,
+            finality_delay_secs: None,
         })
     }
 

@@ -38,3 +38,7 @@ tracing = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The tracked unit file read as the bridge reads it, in the finality test.
+toml = { workspace = true }
