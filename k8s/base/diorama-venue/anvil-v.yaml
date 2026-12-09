@@ -217,6 +217,12 @@ spec:
               #   --gas-limit          HyperEVM's own, read at the pin (above).
               #                        The 3e8 of the pre-launch override let a
               #                        batch no real block holds pass here.
+              #   --slots-in-an-epoch 0  HyperEVM is final at its head: `safe`
+              #                        and `finalized` are `latest` (anvil puts
+              #                        them N and 2N blocks back, default 32:
+              #                        every HyperEVM fact a client waited for
+              #                        arrived 32 to 64 s late, measured
+              #                        2026-12-09). Anvil 1.8.6's flag.
               #   --code-size-limit    their entrypoint's deliberate 99999: an
               #                        oversize deploy must not surface at run
               #                        time.
@@ -351,6 +357,7 @@ spec:
                 --chain-id "$EVM_CHAIN_ID" \
                 --hardfork cancun \
                 --gas-limit "$GAS_LIMIT" \
+                --slots-in-an-epoch 0 \
                 --code-size-limit 99999 \
                 --disable-pool-balance-checks \
                 --order fifo \

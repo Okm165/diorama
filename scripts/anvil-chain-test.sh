@@ -10,6 +10,9 @@
 #   2. a source that cannot be read keeps the value read before;
 #   3. a source that cannot be read with nothing read before refuses to boot.
 #
+# Its finality: an anvil given the rendered `--slots-in-an-epoch` answers
+# `safe` and `finalized` with its head, as HyperEVM does.
+#
 # The test substitutes the state directory and the source's URL; the rule is
 # the rendered script's. Needs anvil and cast (foundry) on PATH or in
 # ~/.foundry/bin.
@@ -28,6 +31,8 @@ for d in yaml.safe_load_all(sys.stdin):
 ')
 segment=$(echo "$script" | sed -n '/# The block gas limit, read/,/# The gas limit read ends here./{/ends here/!p}')
 [ -n "$segment" ] || fail "no gas-limit segment in the rendered anvil-v"
+slots=$(echo "$script" | sed -n 's/.*--slots-in-an-epoch \([0-9]*\).*/\1/p' | head -1)
+[ -n "$slots" ] || fail "the rendered anvil-v names no --slots-in-an-epoch (anvil's default puts safe 32 blocks back)"
 
 port=$((20000 + RANDOM % 20000))
 anvil --port "$port" --silent --no-mining >/dev/null 2>&1 &
@@ -61,4 +66,13 @@ run "$dir" "http://127.0.0.1:1"
 grep -q '^rc=1$' "$dir/out" || fail "an unreadable source with nothing read before booted: $(cat "$dir/out")"
 rm -rf "$dir"
 
-echo "anvil chain: anvil-v takes HyperEVM's big-block limit read at the pin, keeps it through an unreadable source, refuses to boot with none"
+final_port=$((port + 1))
+anvil --port "$final_port" --silent --no-mining --slots-in-an-epoch "$slots" >/dev/null 2>&1 &
+final_pid=$!
+trap 'kill "$source_pid" "$final_pid" 2>/dev/null || true' EXIT
+final="http://127.0.0.1:$final_port"
+for _ in $(seq 50); do cast chain-id --rpc-url "$final" >/dev/null 2>&1 && break; sleep 0.1; done
+cast rpc --rpc-url "$final" anvil_mine 0x5 >/dev/null
+tags="$(cast block latest --field number --rpc-url "$final") $(cast block safe --field number --rpc-url "$final") $(cast block finalized --field number --rpc-url "$final")"
+[ "$tags" = "5 5 5" ] || fail "latest, safe, finalized read $tags with --slots-in-an-epoch $slots: HyperEVM is final at its head"
+echo "anvil chain: anvil-v takes HyperEVM's big-block limit read at the pin, keeps it through an unreadable source, refuses to boot with none, and is final at its head"
