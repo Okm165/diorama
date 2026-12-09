@@ -171,16 +171,22 @@ spec:
                 i=$((i+1)); [ "$i" -lt 150 ] || { echo "anvil-v: the fork source at $EVM_FORK_URL did not answer in 5 minutes" >&2; exit 1; }
                 sleep 2
               done
-              # The block gas limit, read from the chain at the pin: HyperEVM
-              # makes small blocks (3M gas, one a second) and big ones (30M, one
-              # a minute, for an address that opted in with `evmUserModify`).
+              # The block gas limit, read from the chain at the pin. Real
+              # HyperEVM (read 2026-12-09 15:28Z from rpc.hyperliquid.xyz/evm):
+              # small blocks of 3,000,000 gas about every 1 s, big blocks of
+              # 30,000,000 every 60 s on the minute (for an address that opted
+              # in with `evmUserModify`), the base fee about 100 Mwei on both.
               # One anvil block has one limit, so V's is the big blocks': the
               # largest limit among the 70 blocks up to the pin (a minute holds
-              # one). A tx no real HyperEVM block can hold is refused here too;
-              # the small-block lane is not modelled: a tx over 3M lands in V's
-              # next one-second block, where HyperEVM would hold it for the next
-              # big block (a contract deploy over 3M gas needs that lane). A
-              # source that cannot be read keeps the value read last.
+              # one), on every one-second block.
+              # A KNOWN GAP, not modelled by decision (2026-12-09): the fork
+              # does not refuse a transaction between 3M and 30M gas that real
+              # HyperEVM would hold for the next big block (or refuse, from a
+              # sender that has not opted in); it lands in the next one-second
+              # block. A transaction over 30M is refused here as there. A
+              # consumer that must not send such a transaction enforces it on
+              # its own side. A source that cannot be read keeps the value read
+              # last.
               GAS_LIMIT=0
               for i in $(seq 0 69); do
                 G=$(cast block $((PIN - i)) --field gasLimit --rpc-url "$EVM_FORK_URL" 2>/dev/null || echo 0)
