@@ -56,20 +56,41 @@ struct TDriftEntry<'a> {
     duration_ms: u64,
 }
 
+/// Whether this parent block's slot already has its T block: the prepend
+/// mined the devnet's own transactions in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// No block yet: the applied block is the slot's.
+    Open,
+    /// The prepend's block is the slot's.
+    Mined,
+}
+
+/// Whether the applied block is mined: under the per-applied-block rule,
+/// exactly one T block per parent block, as the parent chain makes one per
+/// slot. A slot the prepend already mined gets no second block: the
+/// parent's diffs land in the state and the next slot's block seals them
+/// (a read at `latest` sees them at once; a read at that slot's own number,
+/// once it is past, does not). Two blocks per slot made T's heights run 20 %
+/// fast (10.2 to 10.8 s a block against 12.0, +6,359 blocks in 8 days,
+/// measured 2026-12-09).
+pub(crate) fn mines_applied_block(mine: MinePolicy, slot: Slot) -> bool {
+    mine == MinePolicy::PerAppliedBlock && slot == Slot::Open
+}
+
 /// Write the filtered diffs to T (batched; padding is mandatory — measured)
-/// and mine the aligned parent block. Returns the writes applied.
-async fn write_and_mine(ctx: &Ctx, header: &Header, filtered: &[Write]) -> Result<usize> {
+/// and, when the slot has no block yet, mine it in the slot's context.
+/// Returns the writes applied.
+async fn write_and_mine(ctx: &Ctx, header: &Header, filtered: &[Write], slot: Slot) -> Result<usize> {
     let applied =
         diorama_anvil::apply_writes(&ctx.target_rpc, filtered, ctx.engine.loops.chunk_size).await?;
     let policies = ctx.mirror.policies();
-    // The profile's clock rule: the applied block's context is the parent's
-    // (aligned to timestamp + the plane's live offset) or the devnet's own.
-    if policies.clock == ClockPolicy::AlignToSource {
-        align_context(ctx, header).await?;
-    }
-    // The profile's production rule: one T block per applied parent block
-    // (T's cadence is the devnet's); a pool-drain profile mines elsewhere.
-    if policies.mine == MinePolicy::PerAppliedBlock {
+    if mines_applied_block(policies.mine, slot) {
+        // The profile's clock rule: the block's context is the parent's,
+        // stamped with the wall clock.
+        if policies.clock == ClockPolicy::AlignToSource {
+            align_context(ctx, header).await?;
+        }
         ctx.target_rpc.anvil_mine(1).await?;
     }
     Ok(applied)
@@ -169,13 +190,13 @@ pub(crate) async fn step(ctx: &Ctx, n: u64) -> Result<ApplyOutcome> {
         } => (reapply, reapply_from),
     };
 
-    prepend_and_mark(ctx, n).await?;
+    let slot = prepend_and_mark(ctx, n, &header).await?;
 
     let plan = plan_and_check_base(ctx, n, base).await?;
     let entries =
         diorama_devnet::journal::read_before_values(&ctx.target_rpc, &plan.writes, t_head).await?;
 
-    let applied = write_and_mine(ctx, &header, &plan.writes).await?;
+    let applied = write_and_mine(ctx, &header, &plan.writes, slot).await?;
     journal_and_scan(ctx, n, &entries, t_head).await?;
     // The parent-stream continuity marker (reorg detection reads it).
     ctx.plane.state.set_source_last(n, header.hash)?;
@@ -399,20 +420,22 @@ async fn late_completion(ctx: &Ctx, n: u64, t_head: u64, started: Instant) -> Re
     })
 }
 
-/// Align block context + mine, so `latest` views (Aave-style time
-/// extrapolation) match the parent at N. Always mined: the parent's effects
-/// (diffs + context) must land in their own block, and the cursor advances
-/// once per parent regardless of how many devnet blocks T mined.
-///
-/// Align to the parent, plus the devnet's time offset. Clamped to last+1 so a
-/// deliberate `evm_increaseTime` (or a lowered offset) can never make the
-/// timestamp non-monotonic and fail the alignment - anvil would then mine with
-/// its own default and the context would silently drift (measured).
-/// The applied block's context: the parent's timestamp + the plane's live
-/// offset, clamped to last+1 so a deliberate jump can never go non-monotonic
-/// (`ClockPolicy::AlignToSource`; the venue's clock is native and nothing
-/// re-aligns it).
-async fn align_context(ctx: &Ctx, header: &Header) -> Result<()> {
+/// A slot block's timestamp: the wall clock plus the plane's live offset
+/// (`/admin/time`), clamped to last+1 so a deliberate jump can never go
+/// non-monotonic (anvil would then mine with its own default and the
+/// context would silently drift, measured). The wall clock, not the parent's
+/// timestamp: a real chain's head is within one slot of the clock, and the
+/// parent's own time carried the whole follow pipeline's lag into T's head
+/// (24 to 42 s behind the clock against the real chain's 8.5 s, measured
+/// 2026-12-09), which every expiry and wait timed on T inherited.
+pub(crate) fn slot_timestamp(now_secs: u64, offset: u64, last: u64) -> u64 {
+    now_secs.saturating_add(offset).max(last.saturating_add(1))
+}
+
+/// Align the next block's context to the parent's (coinbase, prevrandao,
+/// base fee, gas limit) at [`slot_timestamp`] (`ClockPolicy::AlignToSource`;
+/// the venue's clock is native and nothing re-aligns it).
+pub(crate) async fn align_context(ctx: &Ctx, header: &Header) -> Result<()> {
     let offset = ctx.plane.time_offset.load(Ordering::Relaxed);
     let last_ts = ctx
         .target_rpc
@@ -423,7 +446,7 @@ async fn align_context(ctx: &Ctx, header: &Header) -> Result<()> {
         .await?
         .header
         .timestamp;
-    let ts = (header.timestamp + offset).max(last_ts.saturating_add(1));
+    let ts = slot_timestamp(diorama_config::boot::now_ms() / 1000, offset, last_ts);
     if let Err(e) = ctx.target_rpc.set_next_block_context(ts, header).await {
         tracing::warn!(error = %e, "context alignment failed");
     }
@@ -461,6 +484,26 @@ mod tests {
             sampled_ok,
             duration_ms: 1,
         }
+    }
+
+    /// Law: a slot block is stamped with the wall clock (plus the scenario
+    /// offset), whatever the parent's own time was, and never at or below
+    /// the last block's.
+    #[test]
+    fn a_slot_block_is_stamped_with_the_wall_clock() {
+        assert_eq!(slot_timestamp(1_000, 0, 900), 1_000, "the clock, not the lagging parent");
+        assert_eq!(slot_timestamp(1_000, 30, 900), 1_030, "a scenario's offset still moves it");
+        assert_eq!(slot_timestamp(1_000, 0, 1_000), 1_001, "never non-monotonic");
+    }
+
+    /// Law: one T block per parent block: the applied block is mined only
+    /// when the prepend did not already mine the slot's block, and never
+    /// under a pool-drain profile.
+    #[test]
+    fn a_slot_gets_exactly_one_block() {
+        assert!(mines_applied_block(MinePolicy::PerAppliedBlock, Slot::Open));
+        assert!(!mines_applied_block(MinePolicy::PerAppliedBlock, Slot::Mined));
+        assert!(!mines_applied_block(MinePolicy::PoolDrain, Slot::Open));
     }
 
     /// Only anomalies are drift-log candidates: a clean apply is not, a

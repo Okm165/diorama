@@ -110,9 +110,11 @@ poll_interval_ms = 1000
 # Chain-1 catch-up: the live gap is ~3.3k blocks; 10k stays below the
 # 10,064-block rebase bound and leaves margin for source advance.
 max_gap_blocks = 10000
-# Devnet txs mined in their own block before the parent's diffs land (a
-# steady parent stream must not starve the devnet's own transactions).
-prepend_rounds = 3
+# Devnet txs mined before the parent's diffs land, in the slot's own block:
+# one round, so a slot has one block as the parent chain's does (the applied
+# block is then not mined; the next slot's block seals the diffs). Three
+# rounds made T's heights run 20 % fast (measured 2026-12-09).
+prepend_rounds = 1
 
 # No declared closures: the source's native block access list carries every
 # changed slot of a watched account.
@@ -131,8 +133,11 @@ probes = [
   { name = "aave_weth_price", to = "0x54586bE62E3c3580375aE3723C145253060Ca0C2", data = "0xb3596f07000000000000000000000000C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" },
   { name = "aave_wbtc_price", to = "0x54586bE62E3c3580375aE3723C145253060Ca0C2", data = "0xb3596f070000000000000000000000002260FAC5E5542a773Aa44fBCfeDf7C193bc2C599" },
   { name = "aave_wsteth_price", to = "0x54586bE62E3c3580375aE3723C145253060Ca0C2", data = "0xb3596f070000000000000000000000007f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0" },
-  { name = "aave_usdc_normalized_income", to = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", data = "0xd15e0053000000000000000000000000A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" },
 ]
+# No time-dependent view (`getReserveNormalizedIncome` was one): T's blocks
+# are stamped with the wall clock, the parent's with its own, so such a view
+# differs by the follow's lag by design. The stored state it extrapolates
+# from is compared (the scaled supply above, the sampled parity of writes).
 
 [[watchlist]]
 address = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"

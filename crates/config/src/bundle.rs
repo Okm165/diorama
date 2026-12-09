@@ -44,8 +44,9 @@ pub enum FollowDriver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClockPolicy {
-    /// The applied block's context is the source's: timestamp + the plane's
-    /// live offset, clamped to last+1 so a deliberate jump can never go
+    /// The applied block's context is the source's (coinbase, prevrandao,
+    /// base fee, gas limit), stamped with the wall clock + the plane's live
+    /// offset, clamped to last+1 so a deliberate jump can never go
     /// non-monotonic. (The offset is runtime state — `/admin/time` — so it is
     /// read from the plane, not declared here.)
     AlignToSource,
