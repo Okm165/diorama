@@ -165,6 +165,7 @@ async fn t_convergence_probes(ctx: &Ctx, n: u64) -> Result<()> {
             _ => diorama_devnet::probes::ClockOffset::Offset,
         },
     )
+    .with_lags(&ctx.probe_lags)
     .parity(&ctx.source_rpc, n, &ctx.target_rpc)
     .await?;
     // The same summary line the venue's at-pin run reports (one shape for

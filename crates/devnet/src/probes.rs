@@ -11,7 +11,56 @@ use alloy_primitives::{Address, Bytes};
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use diorama_anvil::Rpc;
 use diorama_config::Probe;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
+
+/// Each probe's run of consecutive mismatched blocks, kept across one
+/// engine's per-block runs: a mismatch up to `tolerated` blocks long is a lag
+/// (info, its length in blocks), a longer one a lasting divergence (warn).
+#[derive(Debug, Default)]
+pub struct Lags {
+    streaks: Mutex<HashMap<String, u64>>,
+    tolerated: u64,
+}
+
+/// How loud one mismatch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mismatch {
+    /// Within the tolerated lag: an info line.
+    Lag,
+    /// Past it: a warn line.
+    Lasting,
+}
+
+impl Lags {
+    /// A lag of at most `tolerated` blocks (`probe_lag_blocks`).
+    #[must_use]
+    pub fn new(tolerated: u64) -> Self {
+        Self {
+            streaks: Mutex::default(),
+            tolerated,
+        }
+    }
+
+    /// `probe` disagreed at one more block: its run's length now, and how
+    /// loud that is.
+    pub fn mismatch(&self, probe: &str) -> (u64, Mismatch) {
+        let mut streaks = self.streaks.lock().unwrap_or_else(PoisonError::into_inner);
+        let streak = streaks.entry(probe.to_string()).or_insert(0);
+        *streak += 1;
+        let kind = if *streak <= self.tolerated { Mismatch::Lag } else { Mismatch::Lasting };
+        (*streak, kind)
+    }
+
+    /// `probe` agrees: the run it ends (0: none).
+    pub fn agree(&self, probe: &str) -> u64 {
+        self.streaks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(probe)
+            .unwrap_or(0)
+    }
+}
 
 /// One probe run's tally. This is also the `/admin/probes` wire shape on both
 /// engines (the shared route's response): the handlers serve it directly, so
@@ -84,6 +133,8 @@ pub struct ProbeRunner<'a> {
     /// parent by design (that is what the offset is for), so skip instead of
     /// alarming.
     clock: ClockOffset,
+    /// The per-block runs' lags (`None`: every mismatch is a warn).
+    lags: Option<&'a Lags>,
 }
 
 /// Whether the devnet's clock is offset from the parent chain's: the probes'
@@ -104,7 +155,15 @@ impl<'a> ProbeRunner<'a> {
             probes,
             shadow,
             clock,
+            lags: None,
         }
+    }
+
+    /// The same runner, its mismatches judged as lags across runs.
+    #[must_use]
+    pub fn with_lags(mut self, lags: &'a Lags) -> Self {
+        self.lags = Some(lags);
+        self
     }
 
     /// Run every probe against `source` at `at` and `target` at its latest
@@ -156,7 +215,7 @@ impl<'a> ProbeRunner<'a> {
         for ((probe, source_answer), target_answer) in
             runnable.iter().zip(source_answers).zip(target_answers)
         {
-            if count_probe(probe, at, source_answer, target_answer) {
+            if count_probe((probe, self.lags), at, source_answer, target_answer) {
                 out.ok += 1;
             } else {
                 out.failed += 1;
@@ -199,16 +258,23 @@ impl<'a> ProbeRunner<'a> {
 /// decoded mismatch logs the drift, a failed side (or an undecodable answer)
 /// counts failed — never a silent skip.
 fn count_probe<E: std::fmt::Display>(
-    probe: &Probe,
+    (probe, lags): (&Probe, Option<&Lags>),
     at: u64,
     source_answer: std::result::Result<Box<serde_json::value::RawValue>, E>,
     target_answer: std::result::Result<Box<serde_json::value::RawValue>, E>,
 ) -> bool {
     match (source_answer, target_answer) {
         (Ok(a), Ok(b)) => match (decode_call(&a), decode_call(&b)) {
-            (Some(a), Some(b)) if a == b => true,
+            (Some(a), Some(b)) if a == b => {
+                let ended = lags.map_or(0, |lags| lags.agree(&probe.name));
+                if ended > 0 {
+                    tracing::info!(block = at, probe = %probe.name, lag_blocks = ended, "probe agrees with its source again");
+                }
+                true
+            }
             (Some(a), Some(b)) => {
-                log_mismatch(probe, at, &a, &b);
+                let judged = lags.map(|lags| lags.mismatch(&probe.name));
+                log_mismatch(probe, (at, judged), &a, &b);
                 false
             }
             _ => {
@@ -230,15 +296,22 @@ fn decode_call(raw: &serde_json::value::RawValue) -> Option<Bytes> {
     serde_json::from_str(raw.get()).ok()
 }
 
-/// A probe mismatch: both sides hex-encoded and truncated (the log's shape).
-fn log_mismatch(probe: &Probe, at: u64, source: &[u8], target: &[u8]) {
-    tracing::warn!(
-        block = at,
-        probe = %probe.name,
-        source = %diorama_anvil::truncate(&alloy_primitives::hex::encode(source), 80),
-        target = %diorama_anvil::truncate(&alloy_primitives::hex::encode(target), 80),
-        "probe mismatch"
-    );
+/// A probe mismatch: both sides hex-encoded and truncated (the log's shape),
+/// an info line while it is a lag within the tolerated blocks, else a warn.
+fn log_mismatch(probe: &Probe, (at, judged): (u64, Option<(u64, Mismatch)>), source: &[u8], target: &[u8]) {
+    let source = diorama_anvil::truncate(&alloy_primitives::hex::encode(source), 80).to_string();
+    let target = diorama_anvil::truncate(&alloy_primitives::hex::encode(target), 80).to_string();
+    match judged {
+        Some((blocks, Mismatch::Lag)) => tracing::info!(
+            block = at, probe = %probe.name, lag_blocks = blocks, %source, %target,
+            "probe lags its source"
+        ),
+        Some((blocks, Mismatch::Lasting)) => tracing::warn!(
+            block = at, probe = %probe.name, lag_blocks = blocks, %source, %target,
+            "probe mismatch outlives the tolerated lag"
+        ),
+        None => tracing::warn!(block = at, probe = %probe.name, %source, %target, "probe mismatch"),
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +319,22 @@ mod tests {
     use super::*;
     use crate::shared::Shared;
     use std::sync::Arc;
+
+    /// Law: a probe's mismatch is a lag (info) for up to the tolerated
+    /// blocks in a row, a lasting divergence (warn) past them, and an
+    /// agreeing block ends the run: k8s-7's one-block lags of Aave's prices
+    /// are info lines at the default of 2.
+    #[test]
+    fn a_mismatch_is_a_lag_until_it_outlives_the_tolerated_blocks() {
+        let lags = Lags::new(2);
+        assert_eq!(lags.mismatch("aave_weth_price"), (1, Mismatch::Lag));
+        assert_eq!(lags.agree("aave_weth_price"), 1, "the next block agrees: a one-block lag");
+        assert_eq!(lags.mismatch("aave_weth_price"), (1, Mismatch::Lag));
+        assert_eq!(lags.mismatch("aave_weth_price"), (2, Mismatch::Lag));
+        assert_eq!(lags.mismatch("aave_weth_price"), (3, Mismatch::Lasting));
+        assert_eq!(lags.mismatch("aave_wbtc_price"), (1, Mismatch::Lag), "each probe its own run");
+        assert_eq!(lags.agree("usdc_total_supply"), 0);
+    }
 
     /// The offset clock skips every probe, counted, before any read: the
     /// blind spot is visible instead of reading as "no probes configured".

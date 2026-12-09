@@ -58,6 +58,9 @@ pub struct Ctx {
     /// The profile's own set (source/T heads, the applier's counters, the
     /// probes); rendered beside the shared admin gauges.
     pub(crate) follow_metrics: ParentMetrics,
+    /// Each probe's run of mismatched blocks across the applier's per-block
+    /// runs: a lag up to `[engine.verifier] probe_lag_blocks` is an info line.
+    pub(crate) probe_lags: diorama_devnet::probes::Lags,
     /// The feed bridge's counters (shared with the bridge task; /metrics
     /// renders them whether or not the bridge is configured).
     pub(crate) feed_bridge_metrics: Arc<crate::parent::feed::FeedBridgeMetrics>,
@@ -107,6 +110,7 @@ impl Ctx {
             Duration::from_secs(engine.beacon.request_timeout_secs),
         )?;
         let engine_api = build_engine_api(&engine)?;
+        let probe_lags = diorama_devnet::probes::Lags::new(engine.verifier.probe_lag_blocks);
         Ok(Self {
             chain,
             evm_chain_id,
@@ -121,6 +125,7 @@ impl Ctx {
             engine_api,
             plane,
             follow_metrics: ParentMetrics::default(),
+            probe_lags,
             feed_bridge_metrics: Arc::new(crate::parent::feed::FeedBridgeMetrics::default()),
             feed_wake: Arc::new(tokio::sync::Notify::new()),
             drift,
