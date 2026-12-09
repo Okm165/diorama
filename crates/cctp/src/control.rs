@@ -13,9 +13,10 @@ use crate::error::{Error, Result};
 use crate::metrics::{render_counts, CctpMetrics};
 use crate::relayer::{RelayNow, Relayer};
 use crate::store::{MessageRecord, RelayState, Store};
-use crate::transfer::{validate_max_fee, wait_for_receipt, ITokenMessengerV2, TxSender, IERC20};
+use crate::transfer::{validate_max_fee, ITokenMessengerV2, TxSender, IERC20};
 use crate::watcher::{watcher_health_snapshots, HealthStatus, WatcherHealthSnapshot};
 use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_rpc_types_eth::TransactionReceipt;
 use alloy_sol_types::SolCall;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -24,7 +25,6 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Everything the control routes read.
 pub struct ControlState {
@@ -41,8 +41,6 @@ pub struct ControlState {
     /// The boot-probed min-fee surface per source domain (§15.2: absent on
     /// Ethereum, `0` on HyperEVM).
     pub min_fees: BTreeMap<(Domain, Domain), Option<U256>>,
-    pub receipt_timeout: Duration,
-    pub receipt_poll: Duration,
 }
 
 /// The control router (8096), its mutations logged
@@ -418,24 +416,7 @@ pub(crate) async fn transfer(
         destination_caller,
         hook_data.as_ref(),
     );
-    let hash = submit_burn(&state, chain, &calldata).await?;
-    let receipt = match wait_for_receipt(
-        &chain.write_rpc,
-        hash,
-        state.receipt_timeout,
-        state.receipt_poll,
-    )
-    .await?
-    {
-        Some(receipt) if receipt.status() => BurnReceipt::Observed,
-        Some(_) => {
-            return Err(Error::TxReverted {
-                chain: chain.name,
-                tx: hash,
-            });
-        }
-        None => BurnReceipt::Pending,
-    };
+    let (hash, receipt) = submit_burn(&state, chain, &calldata).await?;
     Ok(Json(TransferResponse {
         burn_tx: hash,
         receipt,
@@ -518,53 +499,46 @@ async fn ensure_allowance(state: &ControlState, chain: &Chain, amount: U256) -> 
         amount,
     }
     .abi_encode();
-    let hash = state
-        .sender
-        .send(&chain.write_rpc, chain.usdc, &approve, U256::ZERO)
-        .await?;
-    match wait_for_receipt(
-        &chain.write_rpc,
-        hash,
-        state.receipt_timeout,
-        state.receipt_poll,
-    )
-    .await?
-    {
-        Some(receipt) if receipt.status() => {}
-        Some(_) => {
-            return Err(Error::TxReverted {
-                chain: chain.name,
-                tx: hash,
-            });
+    let sent = state.sender.send(&chain.write_rpc, chain.usdc, &approve, &mut |_| {}).await;
+    match landed(chain, sent)? {
+        Ok(receipt) => {
+            tracing::info!(chain = chain.name, tx = %receipt.transaction_hash, "cctp approve mined");
+            Ok(())
         }
-        None => {
-            return Err(Error::bad_request(format!(
-                "approve tx {hash} was not mined within {}s; retry the transfer",
-                state.receipt_timeout.as_secs()
-            )));
-        }
+        Err((tx, timeout_ms)) => Err(Error::bad_request(format!(
+            "approve tx {tx} was not mined within {} s, with its replacements; retry the transfer",
+            timeout_ms / 1000
+        ))),
     }
-    tracing::info!(chain = chain.name, tx = %hash, "cctp approve submitted");
-    Ok(())
 }
 
-/// Submit `depositForBurn` and log it.
-async fn submit_burn(state: &ControlState, chain: &Chain, calldata: &Bytes) -> Result<B256> {
-    let hash = state
-        .sender
-        .send(
-            &chain.write_rpc,
-            chain.token_messenger,
-            calldata,
-            U256::ZERO,
-        )
-        .await?;
-    tracing::info!(
-        chain = chain.name,
-        tx = %hash,
-        "cctp depositForBurn submitted"
-    );
-    Ok(hash)
+/// Submit `depositForBurn` by the bridge's one write path: its hash and
+/// whether it is observed mined, or still pending after its replacements
+/// (the hash then is the last attempt's; any of them may still mine).
+async fn submit_burn(state: &ControlState, chain: &Chain, calldata: &Bytes) -> Result<(B256, BurnReceipt)> {
+    let sent = state.sender.send(&chain.write_rpc, chain.token_messenger, calldata, &mut |_| {}).await;
+    let (hash, receipt) = match landed(chain, sent)? {
+        Ok(receipt) => (receipt.transaction_hash, BurnReceipt::Observed),
+        Err((tx, _)) => (crate::transfer::named_hash(&tx), BurnReceipt::Pending),
+    };
+    tracing::info!(chain = chain.name, tx = %hash, receipt = ?receipt, "cctp depositForBurn submitted");
+    Ok((hash, receipt))
+}
+
+/// A control write's outcome in the API's terms: mined (`Ok(Ok(receipt))`),
+/// still unmined after its replacements (`Ok(Err((last hash, waited ms)))`),
+/// a mined revert as [`Error::TxReverted`], any other fault as it is.
+fn landed(chain: &Chain, sent: Result<TransactionReceipt>) -> Result<std::result::Result<TransactionReceipt, (String, u64)>> {
+    use diorama_anvil::Error::{WriteOutOfGas, WriteReverted, WriteUnmined};
+    match sent {
+        Ok(receipt) => Ok(Ok(receipt)),
+        Err(Error::Rpc(WriteUnmined { tx, timeout_ms })) => Ok(Err((tx, timeout_ms))),
+        Err(Error::Rpc(WriteReverted { tx } | WriteOutOfGas { tx })) => Err(Error::TxReverted {
+            chain: chain.name,
+            tx: crate::transfer::named_hash(&tx),
+        }),
+        Err(other) => Err(other),
+    }
 }
 
 #[cfg(test)]

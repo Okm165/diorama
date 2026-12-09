@@ -247,6 +247,11 @@ pub enum Error {
     #[error("{tx}: the write mined as a revert, a call frame out of gas")]
     WriteOutOfGas { tx: String },
 
+    /// A write's own key could not sign it (a request missing a field the
+    /// signature covers, or the signer's refusal).
+    #[error("the write could not be signed: {detail}")]
+    Unsigned { detail: String },
+
     /// A submitted write never mined inside the wait bound: the pool
     /// displaced it (a same-nonce sender), or the node stalled. The caller
     /// may retry; the state it assumed is not on chain.
@@ -375,6 +380,7 @@ impl Error {
             | Error::LogRangeTooWide { .. }
             | Error::WriteReverted { .. }
             | Error::WriteOutOfGas { .. }
+            | Error::Unsigned { .. }
             | Error::WriteUnmined { .. } => "<local>",
             Error::NotReady { what, .. } => what,
             Error::Transport { endpoint, .. }

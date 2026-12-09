@@ -7,10 +7,16 @@
 //!   (and on every revert), `usedNonces(nonce)` is read on the destination —
 //!   a consumed nonce means the mint already happened, whatever our record
 //!   says. A relay is idempotent across crashes.
-//! - **Outcome-unknown is a state, not a failure**: a submitted tx is recorded
-//!   ([`MessageRecord::relay_tx`]); the next tick checks its receipt first and
-//!   re-sends only when the tx left the pool without a receipt (an anvil
-//!   restart loses its pool). Blind re-sends cannot happen.
+//! - **Outcome-unknown is a state, not a failure**: each attempt's tx is
+//!   recorded as it is sent ([`MessageRecord::relay_tx`]); the next tick
+//!   checks its receipt first. A tx still in the pool there, or gone from it
+//!   without a receipt (an anvil restart loses its pool), is sent again by the
+//!   mirror's one write path, at the key's nonce on chain: the one still
+//!   pending is replaced at its nonce with higher fees, never stacked behind,
+//!   and only one write per nonce can mine. With `usedNonces` read first,
+//!   one burn mints once (measured why on k8s-7, 2026-12-09: a write priced
+//!   under a rising base fee sat in the pool, and every later write queued
+//!   behind it at the `pending` nonce).
 //! - **Parked, never dropped**: a mined revert (or repeated node-side send
 //!   refusals) parks the record with the reason; `/health` and `/metrics` keep
 //!   it visible for an operator. Transport faults never park — they retry.
@@ -21,9 +27,7 @@ use crate::chains::{by_domain, Chain};
 use crate::error::{Error, Result};
 use crate::metrics::CctpMetrics;
 use crate::store::{MessageRecord, RelayState, Store};
-use crate::transfer::{
-    receipt, receive_message_calldata, wait_for_receipt, IMessageTransmitterV2, Message, TxSender,
-};
+use crate::transfer::{receipt, receive_message_calldata, IMessageTransmitterV2, Message, TxSender};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::TransactionReceipt;
 use diorama_config::RelayerMode;
@@ -47,11 +51,6 @@ pub struct Relayer {
     /// Gas-alert thresholds (the deployment defaults, wei).
     pub balance_low: U256,
     pub balance_critical: U256,
-    /// How long one tick waits for a submitted tx's receipt before leaving it
-    /// for the next tick.
-    pub receipt_timeout: Duration,
-    /// Receipt poll cadence while a submitted tx is pending.
-    pub receipt_poll: Duration,
     /// Node-side send refusals before the record is parked.
     pub max_send_attempts: u32,
     /// The bridge status log's cadence.
@@ -77,12 +76,11 @@ enum Relayed {
     No,
 }
 
-/// What a resume found for a recorded attempt: nothing to resume (no tx, or
-/// the tx left the pool without a receipt — re-send), a tx still in the pool
-/// (in flight), or a receipt that settled (carrying its relay verdict).
+/// What a resume found for a recorded attempt: no receipt (no tx, a tx
+/// still in the pool, or one that left it): send again, replacing a pending
+/// one at its nonce; or a receipt that settled (carrying its relay verdict).
 enum Resume {
     ReSend,
-    InFlight,
     Settled(Relayed),
 }
 
@@ -375,7 +373,6 @@ impl Relayer {
         }
         match self.resume_in_flight(chain, record).await? {
             Resume::ReSend => {}
-            Resume::InFlight => return Ok(Relayed::InFlight),
             Resume::Settled(verdict) => return Ok(verdict),
         }
         self.submit(chain, record, target, &decoded).await
@@ -456,9 +453,11 @@ impl Relayer {
         Ok(burn.is_some())
     }
 
-    /// A previous attempt's tx: a receipt settles it; still in the pool is
-    /// "in flight"; left the pool without a receipt (a restart) means the
-    /// caller re-sends.
+    /// A previous attempt's tx: a receipt settles it. Without one the caller
+    /// sends again: a tx still in the pool (its replacements spent, or the
+    /// process restarted mid-wait) is replaced at its nonce with higher fees
+    /// by the write path; one that left the pool (an anvil restart) is sent
+    /// anew.
     async fn resume_in_flight(&self, chain: &Chain, record: &MessageRecord) -> Result<Resume> {
         let Some(hash) = record.relay_tx else {
             return Ok(Resume::ReSend);
@@ -466,14 +465,13 @@ impl Relayer {
         if let Some(receipt) = receipt(&chain.write_rpc, hash).await? {
             return Ok(Resume::Settled(self.settle(chain, record, &receipt).await?));
         }
-        if self.sender.in_pool(&chain.write_rpc, hash).await? {
-            return Ok(Resume::InFlight);
-        }
+        let pending = self.sender.in_pool(&chain.write_rpc, hash).await?;
         tracing::warn!(
             nonce = %record.nonce,
             tx = %hash,
             chain = chain.name,
-            "cctp relay tx left the pool without a receipt (restart?); re-sending"
+            pending,
+            "cctp relay tx has no receipt; sending it again (a pending one is replaced at its nonce)"
         );
         Ok(Resume::ReSend)
     }
@@ -502,24 +500,36 @@ impl Relayer {
         else {
             return Ok(Relayed::No);
         };
-        match self
-            .sender
-            .send(&chain.write_rpc, target, &calldata, U256::ZERO)
-            .await
-        {
-            Ok(hash) => {
-                self.record_submission(chain, record, hash, has_hook)?;
-                match wait_for_receipt(
-                    &chain.write_rpc,
-                    hash,
-                    self.receipt_timeout,
-                    self.receipt_poll,
-                )
-                .await?
-                {
+        let mut unrecorded = None;
+        let mut recorded = |hash| {
+            if let Err(error) = self.record_submission(chain, record, hash, has_hook) {
+                unrecorded.get_or_insert(error);
+            }
+        };
+        let sent = self.sender.send(&chain.write_rpc, target, &calldata, &mut recorded).await;
+        if let Some(error) = unrecorded {
+            return Err(error);
+        }
+        self.sent(chain, record, sent).await
+    }
+
+    /// What one send came to: a receipt settles by its effect; a mined
+    /// revert is read back and settled the same way; a write still unmined
+    /// after its replacements is in flight (recorded; the next tick replaces
+    /// it); anything else is a send refusal.
+    async fn sent(&self, chain: &Chain, record: &MessageRecord, sent: Result<TransactionReceipt>) -> Result<Relayed> {
+        use diorama_anvil::Error::{WriteOutOfGas, WriteReverted, WriteUnmined};
+        match sent {
+            Ok(receipt) => self.settle(chain, record, &receipt).await,
+            Err(Error::Rpc(WriteReverted { tx } | WriteOutOfGas { tx })) => {
+                match receipt(&chain.write_rpc, crate::transfer::named_hash(&tx)).await? {
                     Some(receipt) => self.settle(chain, record, &receipt).await,
                     None => Ok(Relayed::InFlight),
                 }
+            }
+            Err(Error::Rpc(WriteUnmined { tx, timeout_ms })) => {
+                tracing::warn!(nonce = %record.nonce, chain = chain.name, tx, timeout_ms, "cctp relay tx not mined after its replacements; the next pass replaces it again");
+                Ok(Relayed::InFlight)
             }
             Err(error) => self.send_failed(record, &error),
         }

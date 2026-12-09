@@ -370,6 +370,10 @@ pub struct Rpc {
     /// its nonce to its receipt, so one sender has one write in flight and
     /// its nonces stay in order (shared by every clone of this client).
     senders: Arc<std::sync::Mutex<std::collections::HashMap<Address, Arc<tokio::sync::Mutex<()>>>>>,
+    /// How long a confirmed write waits for one attempt to mine before it is
+    /// replaced ([`Rpc::write_confirmed`]; [`WRITE_WAIT`] unless a test sets
+    /// it shorter).
+    write_wait: Duration,
 }
 
 impl Clone for Rpc {
@@ -380,8 +384,27 @@ impl Clone for Rpc {
             next_id: AtomicU64::new(1),
             write: self.write,
             senders: Arc::clone(&self.senders),
+            write_wait: self.write_wait,
         }
     }
+}
+
+/// How long one attempt of a confirmed write waits to mine before it is
+/// replaced: above the mirror's block cadence (12 s, one block per source
+/// slot), so two blocks pass, and inside the feed bridge's 120 s confirm
+/// window with every replacement ([`REPLACEMENTS`]) counted.
+pub const WRITE_WAIT: Duration = Duration::from_secs(30);
+
+/// Who signs a confirmed write ([`Rpc::write_confirmed`]): the two ways a
+/// writer of the mirror's chains holds its sender.
+pub enum Signer<'a> {
+    /// The node signs (`eth_sendTransaction`): an impersonated or unlocked
+    /// sender (the pool keeper, the Hyperliquid bridge's system address).
+    Node,
+    /// The writer's own key signs: the complete request (chain id, nonce,
+    /// gas, fees) to its raw EIP-2718 bytes, sent with
+    /// `eth_sendRawTransaction` (the CCTP relayer).
+    Key(&'a (dyn Fn(&TransactionRequest) -> Result<Bytes> + Send + Sync)),
 }
 
 /// The method the three block helpers share.
@@ -461,7 +484,16 @@ impl Rpc {
             next_id: AtomicU64::new(1),
             write,
             senders: Arc::default(),
+            write_wait: WRITE_WAIT,
         })
+    }
+
+    /// This client with a confirmed write's wait per attempt set to `wait`
+    /// (tests; every deployment keeps [`WRITE_WAIT`]).
+    #[must_use]
+    pub fn with_write_wait(mut self, wait: Duration) -> Self {
+        self.write_wait = wait;
+        self
     }
 
     /// Refuse a write on a multi-endpoint read pool.
@@ -2103,58 +2135,109 @@ impl Rpc {
         Ok(with_fees(tx, base_fee, tip.saturating_to()))
     }
 
-    /// Send, then WAIT FOR THE RECEIPT and demand a success status: the one
-    /// path every node-signed writer of the mirror's chains takes (the pool
-    /// keeper's swaps, the Hyperliquid bridge's completions).
+    /// Send, then WAIT FOR THE RECEIPT and demand a success status, the node
+    /// signing ([`Self::write_confirmed`] with [`Signer::Node`]): the pool
+    /// keeper's swaps, the Hyperliquid bridge's completions.
+    pub async fn send_transaction_confirmed(&self, tx: TransactionRequest) -> Result<TransactionReceipt> {
+        self.write_confirmed(tx, Signer::Node, &mut |_| {}).await
+    }
+
+    /// The one path every writer of the mirror's chains takes: send, then
+    /// WAIT FOR THE RECEIPT and demand a success status. `on_sent` hears each
+    /// attempt's hash as it is sent (a writer that keeps its attempt in a
+    /// store records it before the wait).
     ///
-    /// `send_transaction` proves admission; on an interval-mining anvil a tx
-    /// that reverts still mines with status `0x0`, so the hash alone cannot
-    /// tell "landed" from "reverted": a revert is [`Error::WriteReverted`].
+    /// Admission proves nothing: on an interval-mining anvil a tx that
+    /// reverts still mines with status `0x0`, so a revert is
+    /// [`Error::WriteReverted`], or [`Error::WriteOutOfGas`] when a frame of
+    /// it starved.
     ///
     /// **One sender, its nonces in order.** The write holds its sender's turn
-    /// (one write in flight per sender in this process) and is sent at the
-    /// sender's nonce on chain. A write that does not mine within the wait is
-    /// **replaced**, never stacked behind: re-sent at the same nonce with its
-    /// fees raised ([`replacement`]), at most [`REPLACEMENTS`] times, every
-    /// earlier hash still accepted if it mines first. Only then is it
+    /// (one write in flight per sender, shared by every clone of this
+    /// client) and is sent at the sender's nonce on chain; a write of this
+    /// sender still in the pool at that nonce (one an earlier process left)
+    /// is outbid, not queued behind ([`outbidding`]). A write that does not
+    /// mine within the wait is **replaced**: re-sent at the same nonce with
+    /// its fees raised ([`replacement`]), at most [`REPLACEMENTS`] times,
+    /// every earlier hash still accepted if it mines first, so one nonce
+    /// lands once whichever attempt mines. Only then is it
     /// [`Error::WriteUnmined`]: the caller keeps what it asked for and tries
     /// again later; it says nothing about the write's size. Measured
     /// 2026-12-09 on k8s-7: a keeper's swap priced under a rising base fee
     /// sat unmined, and its caller halved the swap on each timeout, 5,000
     /// bps down to 9, for a fault no size causes.
-    pub async fn send_transaction_confirmed(
+    pub async fn write_confirmed(
         &self,
         tx: TransactionRequest,
+        signer: Signer<'_>,
+        on_sent: &mut (dyn FnMut(B256) + Send),
     ) -> Result<TransactionReceipt> {
-        // The wait bound must exceed the target chain's block cadence: the
-        // mirror's is 12 s (one block per source slot), so 30 s covers two
-        // blocks and stays inside the feed bridge's 120 s confirm window.
-        const WAIT_MS: u64 = 30_000;
+        self.ensure_write()?;
         let turn = tx.from.map(|from| self.sender_turn(from));
         let _held = match &turn {
             Some(turn) => Some(turn.lock().await),
             None => None,
         };
-        let mut tx = self.gassed(self.priced(self.pinned(tx).await?).await?).await?;
+        let mut tx = self.prepared(tx, &signer).await?;
         let mut sent = Vec::new();
         for attempt in 0..=REPLACEMENTS {
-            sent.push(self.send_transaction(tx.clone()).await?);
-            if let Some((hash, receipt)) = self.first_receipt(&sent, WAIT_MS).await? {
+            let hash = self.send_signed(&tx, &signer).await?;
+            on_sent(hash);
+            sent.push(hash);
+            if let Some((hash, receipt)) = self.first_receipt(&sent).await? {
                 return if receipt.status() { Ok(receipt) } else { Err(self.revert_of(hash).await) };
             }
             if attempt < REPLACEMENTS {
-                let latest = self.block_by_number(self.block_number().await?, Txs::Hashes).await?;
-                tx = replacement(tx, latest.header.base_fee_per_gas.unwrap_or_default());
+                tx = replacement(tx, self.latest_base_fee().await?);
                 tracing::warn!(
-                    tx = %sent[sent.len() - 1], nonce = ?tx.nonce, replacement = attempt + 1, max_fee = ?tx.max_fee_per_gas,
+                    tx = %hash, nonce = ?tx.nonce, replacement = attempt + 1, max_fee = ?tx.max_fee_per_gas,
                     "a write did not mine; replacing it at its nonce with higher fees"
                 );
             }
         }
+        let waited = self.write_wait * (REPLACEMENTS + 1);
         Err(Error::WriteUnmined {
             tx: sent[sent.len() - 1].to_string(),
-            timeout_ms: WAIT_MS * u64::from(REPLACEMENTS + 1),
+            timeout_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         })
+    }
+
+    /// `tx` ready to sign: at its sender's nonce, priced, outbidding a write
+    /// of this sender still in the pool there, with its gas; a key-signed
+    /// write also names its chain.
+    async fn prepared(&self, tx: TransactionRequest, signer: &Signer<'_>) -> Result<TransactionRequest> {
+        let tx = self.priced(self.pinned(tx).await?).await?;
+        let stuck = self.pool_fees(&tx).await;
+        let mut tx = self.gassed(outbidding(tx, stuck)).await?;
+        if matches!(signer, Signer::Key(_)) && tx.chain_id.is_none() {
+            tx.chain_id = Some(self.chain_id().await?);
+        }
+        Ok(tx)
+    }
+
+    /// One attempt sent, signed as `signer` says.
+    async fn send_signed(&self, tx: &TransactionRequest, signer: &Signer<'_>) -> Result<B256> {
+        match signer {
+            Signer::Node => self.send_transaction(tx.clone()).await,
+            Signer::Key(sign) => self.call("eth_sendRawTransaction", (sign(tx)?,)).await,
+        }
+    }
+
+    /// The latest block's base fee (zero on a chain without one).
+    async fn latest_base_fee(&self) -> Result<u64> {
+        let latest = self.block_by_number(self.block_number().await?, Txs::Hashes).await?;
+        Ok(latest.header.base_fee_per_gas.unwrap_or_default())
+    }
+
+    /// The fees (cap, tip) of a write of `tx`'s sender in the node's pool at
+    /// `tx`'s nonce, if there is one. A node without `txpool_contentFrom`
+    /// (anvil 1.8 has it) answers nothing: the write is sent as priced.
+    async fn pool_fees(&self, tx: &TransactionRequest) -> Option<(u128, u128)> {
+        let (from, nonce) = (tx.from?, tx.nonce?);
+        let pool: serde_json::Value = self.call("txpool_contentFrom", (from,)).await.ok()?;
+        let stuck = pool.get("pending")?.get(nonce.to_string())?;
+        let fee = |name: &str| stuck.get(name)?.as_str().and_then(|hex| u128::from_str_radix(hex.trim_start_matches("0x"), 16).ok());
+        Some((fee("maxFeePerGas").or_else(|| fee("gasPrice"))?, fee("maxPriorityFeePerGas").unwrap_or_default()))
     }
 
     /// `tx` with its gas, when it names none: the node's estimate plus a fifth,
@@ -2197,10 +2280,11 @@ impl Rpc {
         Ok(tx)
     }
 
-    /// The first of `sent` (one nonce's attempts) to mine within `wait_ms`.
-    async fn first_receipt(&self, sent: &[B256], wait_ms: u64) -> Result<Option<(B256, TransactionReceipt)>> {
+    /// The first of `sent` (one nonce's attempts) to mine within the write
+    /// wait.
+    async fn first_receipt(&self, sent: &[B256]) -> Result<Option<(B256, TransactionReceipt)>> {
         const POLL_MS: u64 = 250;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let deadline = tokio::time::Instant::now() + self.write_wait;
         loop {
             for hash in sent.iter().rev() {
                 if let Some(receipt) = self.call_opt::<TransactionReceipt>("eth_getTransactionReceipt", (hash,)).await? {
@@ -2278,17 +2362,37 @@ pub fn ran_out_of_gas(frame: &serde_json::Value) -> bool {
 /// before it is reported unmined ([`Rpc::send_transaction_confirmed`]).
 pub const REPLACEMENTS: u32 = 2;
 
+/// A fee raised as a same-nonce replacement must raise it: by an eighth and
+/// one wei (a node takes a same-nonce write only for higher fees, geth for
+/// a tenth more; EIP-1559's largest base-fee rise is an eighth too).
+fn raised(fee: u128) -> u128 {
+    fee.saturating_add(fee / 8).saturating_add(1)
+}
+
 /// A replacement of a write that did not mine: the same nonce, the tip and
-/// the cap each raised by at least an eighth (a node takes a same-nonce
-/// write only for higher fees; EIP-1559's largest base-fee rise is an
-/// eighth too), the cap at least [`fee_cap`] of the latest base fee.
+/// the cap each [`raised`], the cap at least [`fee_cap`] of the latest base
+/// fee.
 #[must_use]
 pub fn replacement(mut tx: TransactionRequest, latest_base_fee: u64) -> TransactionRequest {
-    let raise = |fee: u128| fee.saturating_add(fee / 8).saturating_add(1);
-    let tip = raise(tx.max_priority_fee_per_gas.unwrap_or_default());
-    let cap = raise(tx.max_fee_per_gas.unwrap_or_default()).max(fee_cap(u128::from(latest_base_fee), tip));
+    let tip = raised(tx.max_priority_fee_per_gas.unwrap_or_default());
+    let cap = raised(tx.max_fee_per_gas.unwrap_or_default()).max(fee_cap(u128::from(latest_base_fee), tip));
     tx.max_priority_fee_per_gas = Some(tip);
     tx.max_fee_per_gas = Some(cap.max(tip));
+    tx
+}
+
+/// `tx` priced to replace a write of its sender already in the pool at its
+/// nonce, whose fees are `stuck` (cap, tip): each fee at least that one
+/// [`raised`], so the node takes `tx` in its place and never queues it
+/// behind. A write priced at the base fee (no 1559 fees) or with nothing
+/// stuck is left as it is.
+#[must_use]
+pub fn outbidding(mut tx: TransactionRequest, stuck: Option<(u128, u128)>) -> TransactionRequest {
+    if let (Some((cap, tip)), Some(own_cap)) = (stuck, tx.max_fee_per_gas) {
+        let tip = tx.max_priority_fee_per_gas.unwrap_or_default().max(raised(tip));
+        tx.max_priority_fee_per_gas = Some(tip);
+        tx.max_fee_per_gas = Some(own_cap.max(raised(cap)).max(tip));
+    }
     tx
 }
 
@@ -2456,6 +2560,25 @@ mod tests {
         assert_eq!(next.max_fee_per_gas, Some(81_926_080_615));
         let calm = replacement(next.clone(), 1_000_000_000);
         assert!(calm.max_fee_per_gas.unwrap() > next.max_fee_per_gas.unwrap() * 9 / 8, "an eighth more at least");
+    }
+
+    /// Law: a write meets a write of its sender stuck in the pool at its
+    /// nonce by outbidding it, both fees raised past the stuck one's, never
+    /// by queueing behind it; its own higher fees stand; with nothing stuck,
+    /// or priced without 1559 fees, it is sent as priced.
+    #[test]
+    fn a_write_outbids_its_senders_stuck_write_at_its_nonce() {
+        let priced = TransactionRequest { nonce: Some(7), max_fee_per_gas: Some(21_000_000_000), max_priority_fee_per_gas: Some(1_000_000_000), ..Default::default() };
+        let over = outbidding(priced.clone(), Some((30_000_000_000, 2_000_000_000)));
+        assert_eq!(over.nonce, Some(7));
+        assert_eq!(over.max_fee_per_gas, Some(33_750_000_001));
+        assert_eq!(over.max_priority_fee_per_gas, Some(2_250_000_001));
+        let under = outbidding(priced.clone(), Some((10_000_000_000, 500_000_000)));
+        assert_eq!(under.max_fee_per_gas, Some(21_000_000_000), "its own higher cap stands");
+        assert_eq!(under.max_priority_fee_per_gas, Some(1_000_000_000));
+        assert_eq!(outbidding(priced.clone(), None).max_fee_per_gas, priced.max_fee_per_gas);
+        let legacy = TransactionRequest { nonce: Some(7), ..Default::default() };
+        assert_eq!(outbidding(legacy, Some((30, 2))).max_fee_per_gas, None);
     }
 
     /// Law: a write that names no fee is priced to mine through a rising

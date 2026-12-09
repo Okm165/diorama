@@ -47,7 +47,7 @@ mod ws_logs;
 /// The alloy primitives the bridge's public surface exposes (addresses,
 /// amounts, hashes): the bin reads them from here, never from a second alloy
 /// dependency.
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, U256};
 pub use error::{Error, Result};
 pub use service::main_entry;
 

@@ -8,7 +8,7 @@
 //! (8095 Iris-compatible, 8096 control).
 use crate::chains::{Chain, Domain};
 use crate::transfer::{TxSender, Wallet};
-use crate::{Address, B256, U256};
+use crate::{Address, U256};
 use clap::{Parser, Subcommand};
 use diorama_config::boot;
 use diorama_config::CctpSection;
@@ -27,8 +27,6 @@ struct Bridge {
     attester: Arc<crate::attester::Attester>,
     sender: Arc<TxSender>,
     metrics: Arc<crate::metrics::CctpMetrics>,
-    receipt_timeout: Duration,
-    receipt_poll: Duration,
     poll: Duration,
 }
 
@@ -225,7 +223,7 @@ async fn boot_bridge(
     )?);
     let metrics = Arc::new(crate::metrics::CctpMetrics::default());
     load_archives(&metrics, &section.state_dir);
-    install_hooks(&chains, &store, &sender, receipt_timeout, receipt_poll).await?;
+    install_hooks(&chains, &store, &sender).await?;
     let bridge = Bridge {
         chains,
         lanes,
@@ -233,8 +231,6 @@ async fn boot_bridge(
         attester,
         sender,
         metrics,
-        receipt_timeout,
-        receipt_poll,
         poll: Duration::from_millis(section.poll_interval_ms),
         section,
     };
@@ -337,8 +333,6 @@ impl Bridge {
             mode: self.section.relayer,
             balance_low: self.section.gas.balance_low_wei,
             balance_critical: self.section.gas.balance_critical_wei,
-            receipt_timeout: self.receipt_timeout,
-            receipt_poll: self.receipt_poll,
             max_send_attempts: self.section.max_send_attempts,
             status_log_interval: Duration::from_millis(self.section.status_log_interval_ms),
             heads: self
@@ -385,8 +379,6 @@ impl Bridge {
             metrics: self.metrics.clone(),
             relayer,
             min_fees,
-            receipt_timeout: self.receipt_timeout,
-            receipt_poll: self.receipt_poll,
         });
         let iris = tokio::spawn(crate::iris::serve(
             iris_addr.clone(),
@@ -605,72 +597,26 @@ async fn existing_wrapper(
 }
 
 /// Deploy the wrapper (owner = the relay key, transmitter = the local
-/// `MessageTransmitterV2`), verify it, and record it in the state.
-async fn deploy_wrapper(
-    chain: &Chain,
-    store: &Arc<crate::store::Store>,
-    sender: &TxSender,
-    receipt_timeout: Duration,
-    receipt_poll: Duration,
-) {
-    let hash = match crate::hook::deploy(&chain.write_rpc, sender, chain.message_transmitter).await
-    {
-        Ok(hash) => hash,
-        Err(e) => {
-            tracing::warn!(
-                chain = chain.name,
-                error = %e,
-                "hook wrapper deploy submission failed; hook transfers will refuse until it lands"
-            );
-            return;
-        }
-    };
-    handle_deploy_receipt(chain, store, sender, hash, receipt_timeout, receipt_poll).await;
-}
-
-/// The deploy's receipt: a mined success with a contract address is verified
-/// and recorded; every other outcome is a named warn (the next boot retries).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the receipt's inputs are the deployment's own facts; grouping them would hide \
-              which caller supplied each"
-)]
-async fn handle_deploy_receipt(
-    chain: &Chain,
-    store: &Arc<crate::store::Store>,
-    sender: &TxSender,
-    hash: B256,
-    receipt_timeout: Duration,
-    receipt_poll: Duration,
-) {
-    match crate::transfer::wait_for_receipt(&chain.write_rpc, hash, receipt_timeout, receipt_poll)
-        .await
-    {
-        Ok(Some(receipt)) if receipt.status() => {
+/// `MessageTransmitterV2`) by the bridge's one write path, verify it, and
+/// record it in the state. Every outcome but a mined contract is a named
+/// warn (hook transfers refuse by name; the next boot retries).
+async fn deploy_wrapper(chain: &Chain, store: &Arc<crate::store::Store>, sender: &TxSender) {
+    match crate::hook::deploy(&chain.write_rpc, sender, chain.message_transmitter).await {
+        Ok(receipt) => {
             if let Some(wrapper) = receipt.contract_address {
                 record_wrapper(chain, store, sender, wrapper).await;
             } else {
                 tracing::warn!(
                     chain = chain.name,
-                    tx = %hash,
+                    tx = %receipt.transaction_hash,
                     "hook wrapper deploy mined without a contract address"
                 );
             }
         }
-        Ok(Some(_)) => {
-            tracing::warn!(chain = chain.name, tx = %hash, "hook wrapper deploy reverted");
-        }
-        Ok(None) => tracing::warn!(
-            chain = chain.name,
-            tx = %hash,
-            timeout = receipt_timeout.as_secs(),
-            "hook wrapper deploy not mined within the window; the next boot retries"
-        ),
         Err(e) => tracing::warn!(
             chain = chain.name,
-            tx = %hash,
             error = %e,
-            "hook wrapper deploy receipt read failed"
+            "hook wrapper deploy did not land; hook transfers will refuse until a later boot lands it"
         ),
     }
 }
@@ -716,15 +662,13 @@ async fn install_hooks(
     chains: &[Chain],
     store: &Arc<crate::store::Store>,
     sender: &TxSender,
-    receipt_timeout: Duration,
-    receipt_poll: Duration,
 ) -> crate::Result<()> {
     for chain in chains {
         if let Some(wrapper) = existing_wrapper(chain, store, sender).await? {
             tracing::info!(chain = chain.name, wrapper = %wrapper, "cctp hook wrapper present");
             continue;
         }
-        deploy_wrapper(chain, store, sender, receipt_timeout, receipt_poll).await;
+        deploy_wrapper(chain, store, sender).await;
     }
     Ok(())
 }

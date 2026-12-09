@@ -14,7 +14,7 @@
 //! pins it).
 use crate::error::{Error, Result};
 use crate::transfer::TxSender;
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes};
 use alloy_sol_types::{sol, SolCall};
 use serde::Deserialize;
 
@@ -123,16 +123,16 @@ pub async fn simulate_relay(
     .map_err(Error::from)
 }
 
-/// Deploy the wrapper on `chain` with `owner = sender`; returns the tx hash.
-/// The caller waits for the receipt and records `contractAddress` (the bin's
-/// boot step, [`verify`] then confirms the wiring).
+/// Deploy the wrapper on `chain` with `owner = sender`, waited to its
+/// receipt; the caller records `contractAddress` (the bin's boot step,
+/// [`verify`] then confirms the wiring).
 pub async fn deploy(
     rpc: &diorama_anvil::Rpc,
     sender: &TxSender,
     message_transmitter: Address,
-) -> Result<B256> {
+) -> Result<alloy_rpc_types_eth::TransactionReceipt> {
     let code = creation_code(message_transmitter)?;
-    sender.deploy(rpc, &code, U256::ZERO).await
+    sender.deploy(rpc, &code).await
 }
 
 /// Read back the deployed wrapper's wiring: owner and transmitter must be

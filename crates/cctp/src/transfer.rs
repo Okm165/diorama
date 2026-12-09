@@ -24,7 +24,7 @@ use crate::chains::{Domain, MIN_FEE_MULTIPLIER};
 use crate::error::{Error, Result};
 use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{keccak256, Address, Bytes, TxKind, B256, U256, U64};
+use alloy_primitives::{keccak256, Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_eth::{Transaction, TransactionReceipt, TransactionRequest};
 use alloy_sol_types::{sol, SolCall};
 use diorama_anvil::Rpc;
@@ -482,140 +482,104 @@ impl Wallet {
     }
 }
 
-const NO_PARAMS: [u8; 0] = [];
-
-/// The EIP-1559 fee cap: the tip is the node's gas price minus the latest
-/// base fee (the priority component it is actually paying), and the cap is
-/// the mirror's one rule for every writer, twice the latest base fee plus
-/// that tip (`diorama_anvil::fee_cap`). The next block's base fee the node
-/// computes was the cap before, and a mirror block takes its source's base
-/// fee as it is mined, above the node's figure while the source's rises
-/// (k8s-7, 2026-12-09: 40.40 gwei against a cap of 36.35), so the write
-/// never mined. `next_base` is kept as a floor. A value the EIP-1559 fields
-/// cannot carry is a named refusal, never a saturated cap.
-fn fee_cap(gas_price: U256, latest_base: u128, next_base: u128) -> Result<(u128, u128)> {
-    let tip = gas_price.saturating_sub(U256::from(latest_base));
-    let tip_low = u128::try_from(tip).unwrap_or(u128::MAX);
-    let cap = U256::from(diorama_anvil::fee_cap(latest_base, tip_low).max(next_base.saturating_add(tip_low)));
-    let cap = u128::try_from(cap).map_err(|_| {
-        Error::bad_request(format!(
-            "the node's fee cap {cap} does not fit an EIP-1559 maxFeePerGas (u128)"
-        ))
-    })?;
-    let tip = u128::try_from(tip).map_err(|_| {
-        Error::bad_request(format!(
-            "the node's priority fee {tip} does not fit an EIP-1559 maxPriorityFeePerGas (u128)"
-        ))
-    })?;
-    Ok((cap, tip))
-}
-
-/// Builds, signs (EIP-1559) and submits calls. The devnet's block production
-/// belongs to the deployment (T is mined by the engine's applier; V by the
-/// venue deployment): this sender never mines, it waits.
+/// Builds and signs (EIP-1559) the bridge's own writes, and sends them by the
+/// mirror's one write path (`diorama_anvil::Rpc::write_confirmed`): at the
+/// key's nonce on chain, one write in flight per chain (the relayer and the
+/// control API share each chain's client, so they share its turn), priced
+/// and gassed by the one rule, waited to a receipt, and a write that does not
+/// mine replaced at its nonce with higher fees instead of a new one stacked
+/// behind it. The devnet's block production belongs to the deployment (T is
+/// mined by the engine's applier; V by the venue deployment): this sender
+/// never mines, it waits.
 ///
-/// One submission at a time ([`TxSender::send`] holds a lock): the relayer
-/// and the control API share this sender, and two interleaved `pending`-nonce
-/// reads would hand both the same nonce.
+/// Measured why on k8s-7, 2026-12-09: priced by the node under a rising base
+/// fee, a write sat in the pool, and with each new one taken at the
+/// `pending` nonce every later mint queued behind it.
 pub struct TxSender {
     wallet: Wallet,
-    send_lock: tokio::sync::Mutex<()>,
 }
 
 impl TxSender {
     pub fn new(wallet: Wallet) -> Self {
-        Self {
-            wallet,
-            send_lock: tokio::sync::Mutex::new(()),
-        }
+        Self { wallet }
     }
 
     pub fn address(&self) -> Address {
         self.wallet.address()
     }
 
-    /// Submit a signed call. Nonce from `pending` (serialized against the
-    /// other submitter); gas estimated with a margin; fees from
-    /// `eth_gasPrice`.
-    pub async fn send(&self, rpc: &Rpc, to: Address, input: &[u8], value: U256) -> Result<B256> {
-        self.submit(rpc, TxKind::Call(to), input, value).await
+    /// Send a call and wait for it to mine; `on_sent` hears each attempt's
+    /// hash as it goes out (the relayer records it before the wait). A
+    /// revert is `WriteReverted`/`WriteOutOfGas`, a write that never mined
+    /// after its replacements `WriteUnmined`, each carrying the last hash.
+    pub async fn send(
+        &self,
+        rpc: &Rpc,
+        to: Address,
+        input: &[u8],
+        on_sent: &mut (dyn FnMut(B256) + Send),
+    ) -> Result<TransactionReceipt> {
+        self.write(rpc, Some(to), input, on_sent).await
     }
 
-    /// Submit a signed contract creation (the hook wrapper, §15.4). Same
-    /// discipline as [`TxSender::send`]: nonce from `pending`, estimated gas,
-    /// one submission at a time.
-    pub async fn deploy(&self, rpc: &Rpc, code: &[u8], value: U256) -> Result<B256> {
-        self.submit(rpc, TxKind::Create, code, value).await
+    /// Deploy a contract (the hook wrapper, §15.4) and wait for it to mine,
+    /// by the same path as [`TxSender::send`].
+    pub async fn deploy(&self, rpc: &Rpc, code: &[u8]) -> Result<TransactionReceipt> {
+        self.write(rpc, None, code, &mut |_| {}).await
     }
 
-    async fn submit(&self, rpc: &Rpc, to: TxKind, input: &[u8], value: U256) -> Result<B256> {
-        let _submitting = self.send_lock.lock().await;
-        let chain_id = rpc.chain_id().await?;
-        let nonce: U64 = rpc
-            .call(
-                "eth_getTransactionCount",
-                (self.wallet.address(), "pending"),
-            )
-            .await?;
-        let gas_limit = self.estimate_gas(rpc, to, input, value).await?;
-        let gas_price: U256 = rpc.call("eth_gasPrice", NO_PARAMS).await?;
-        let fee_history: alloy_rpc_types_eth::FeeHistory = rpc
-            .call(
-                "eth_feeHistory",
-                (U64::from(1), "latest", Vec::<f64>::new()),
-            )
-            .await?;
-        let latest_base = fee_history
-            .latest_block_base_fee()
-            .ok_or(Error::NoFeeData {
-                what: "eth_feeHistory latest base fee",
-            })?;
-        let next_base = fee_history.next_block_base_fee().ok_or(Error::NoFeeData {
-            what: "eth_feeHistory next base fee",
-        })?;
-        let (max_fee, priority_fee) = fee_cap(gas_price, latest_base, next_base)?;
-        let tx = TxEip1559 {
-            chain_id,
-            nonce: nonce.to::<u64>(),
-            gas_limit,
-            // The cap and tip are derived from the node's fee history and
-            // gas price; there is no invented headroom multiplier.
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: priority_fee,
-            to,
-            value,
-            input: Bytes::copy_from_slice(input),
-            access_list: Default::default(),
-        };
-        let signature = self.wallet.sign_digest(tx.signature_hash())?;
-        let raw = tx.into_signed(signature).encoded_2718();
-        let hash = rpc
-            .call("eth_sendRawTransaction", (Bytes::from(raw),))
-            .await?;
-        Ok(hash)
-    }
-
-    async fn estimate_gas(&self, rpc: &Rpc, to: TxKind, input: &[u8], value: U256) -> Result<u64> {
+    async fn write(
+        &self,
+        rpc: &Rpc,
+        to: Option<Address>,
+        input: &[u8],
+        on_sent: &mut (dyn FnMut(B256) + Send),
+    ) -> Result<TransactionReceipt> {
         let mut request = TransactionRequest::default()
             .from(self.wallet.address())
-            .input(input.to_vec().into())
-            .value(value);
-        if let TxKind::Call(to) = to {
+            .input(input.to_vec().into());
+        if let Some(to) = to {
             request = request.to(to);
         }
-        let estimate: U64 = rpc.call("eth_estimateGas", (request,)).await?;
-        // The node's estimate is the full transaction limit: it already
-        // includes the intrinsic gas and the call's own execution. A margin
-        // or an added 21,000 would be a number the node did not measure.
-        Ok(estimate.to::<u64>())
+        let sign = |request: &TransactionRequest| self.signed(request);
+        Ok(rpc.write_confirmed(request, diorama_anvil::Signer::Key(&sign), on_sent).await?)
+    }
+
+    /// The complete request as raw signed EIP-1559 bytes. A field the
+    /// signature covers that the write path did not set is a named refusal.
+    fn signed(&self, request: &TransactionRequest) -> diorama_anvil::Result<Bytes> {
+        let missing = |what: &str| diorama_anvil::Error::Unsigned { detail: format!("no {what}") };
+        let tx = TxEip1559 {
+            chain_id: request.chain_id.ok_or_else(|| missing("chain id"))?,
+            nonce: request.nonce.ok_or_else(|| missing("nonce"))?,
+            gas_limit: request.gas.ok_or_else(|| missing("gas"))?,
+            max_fee_per_gas: request.max_fee_per_gas.ok_or_else(|| missing("fee cap (a chain without a base fee)"))?,
+            max_priority_fee_per_gas: request.max_priority_fee_per_gas.unwrap_or_default(),
+            to: request.to.unwrap_or(TxKind::Create),
+            value: request.value.unwrap_or_default(),
+            input: request.input.input().cloned().unwrap_or_default(),
+            access_list: Default::default(),
+        };
+        let signature = self
+            .wallet
+            .sign_digest(tx.signature_hash())
+            .map_err(|error| diorama_anvil::Error::Unsigned { detail: error.to_string() })?;
+        Ok(tx.into_signed(signature).encoded_2718().into())
     }
 
     /// Whether the tx is still in the pool. `false` + no receipt = the tx was
-    /// dropped (an anvil restart loses its pool): the caller may re-send.
+    /// dropped (an anvil restart loses its pool, or a replacement at its
+    /// nonce took its place).
     pub async fn in_pool(&self, rpc: &Rpc, tx: B256) -> Result<bool> {
         let found: Option<Transaction> = rpc.call(crate::TX_BY_HASH, (tx,)).await?;
         Ok(found.is_some())
     }
+}
+
+/// The hash a write error names (`WriteReverted`, `WriteOutOfGas`,
+/// `WriteUnmined` carry it as the node printed it).
+pub fn named_hash(tx: &str) -> B256 {
+    tx.parse().unwrap_or_default()
 }
 
 /// One receipt read (`null` while the tx is pending).
@@ -1003,26 +967,8 @@ mod tests {
         assert_eq!(measured_fees(0, 0), None);
         assert_eq!(measured_fees(19, 19), None);
     }
-
-    /// Law: the cap is the writers' one rule, twice the latest base fee plus
-    /// the node's tip, so a mint mines while the source's base fee rises
-    /// above the node's own next-block figure.
-    #[test]
-    fn the_fee_cap_covers_a_rising_base_fee() {
-        // gas price 3 gwei, latest base 2 gwei -> tip 1 gwei; cap 2 x 2 + 1.
-        let gas_price = U256::from(3_000_000_000u64);
-        let (cap, tip) = fee_cap(gas_price, 2_000_000_000, 2_500_000_000).unwrap();
-        assert_eq!(tip, 1_000_000_000);
-        assert_eq!(cap, 5_000_000_000);
-
-        // A gas price below the base fee has no priority component; the cap
-        // is twice the latest base fee.
-        let (cap, tip) = fee_cap(U256::from(1u64), 2_000_000_000, 2_500_000_000).unwrap();
-        assert_eq!(tip, 0);
-        assert_eq!(cap, 4_000_000_000);
-
-        // A value the EIP-1559 field cannot carry is refused, not saturated.
-        let err = fee_cap(U256::MAX, 0, 0).unwrap_err();
-        assert!(matches!(err, Error::BadRequest { .. }), "{err}");
-    }
 }
+
+#[cfg(test)]
+#[path = "sender_tests.rs"]
+mod sender_tests;
