@@ -29,8 +29,10 @@ bridge does, never by a consumer's rules.
 | Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |
 | asset contexts | no `controlOwned`, `fundingOwned` | served while a scenario holds a price or funding |
 | a perp dex's `sendAsset` to a system address | unconfirmed | refused |
-| chain clocks | slot time | T trails the parent by about two blocks; `/admin/time` offsets |
-| `safe`, `finalized` | the chain's | anvil's: 32 and 64 blocks back (on V, about 32 s where HyperEVM is one block) |
+| chain clocks | slot time; one block a slot | T's blocks are stamped with the wall clock as they are made (`/admin/time` offsets it), one per parent block; T's state trails the parent by its follow lag (about two blocks). V's are anvil's one-second blocks |
+| `safe`, `finalized` | the chain's (HyperEVM: its head) | Ethereum: anvil's, 32 and 64 blocks back (the chain's are 33 and 65); HyperEVM: the head |
+| block gas limit, base fee | the chain's | T: the parent's, block by block. V: HyperEVM's big-block limit read at the fork's pin, and the source head's base fee; the small-block lane is not modelled (a tx over the small-block limit lands in the next one-second block instead of waiting for a big block, and needs no opt-in) |
+| HyperEVM read precompiles | `0x801` to `0x80c` answer natively for any address | `0x801` (spot balance), `0x803` (withdrawable) and `0x810` (core user exists) are stub contracts answering for the accounts the simulator holds (zero or false for any other); `0x806` (mark price), `0x807` (oracle price), `0x809` (L1 block number) and `0x80a` to `0x80c` have no code and return nothing |
 | chain-1 and chain-999 pools | real flow | the fork's state plus one arbitrageur per chain, keeping every pool `config/scenario.toml` names inside its own fee band of its venue's reference price (a pool quoted in another listed asset, WBTC/WETH, at the ratio of the two prices); a pool the table does not name is the fork's and does not follow |
 | chain-999 HIP-3 price feeds | none | `MirrorPriceFeed` prints (`print_sync`) |
 | Iris message fields | `message`, `attestation`, `status`, `eventNonce`, `decodedMessage`, `cctpVersion`, `delayReason`, … | `message`, `attestation`, `status`, and the mirror's `burnLogIndex` |
