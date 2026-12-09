@@ -35,6 +35,49 @@ pub struct Rules {
     pub admission: Admission,
     /// The replay rule a signer's nonces are held to.
     pub nonces: crate::signer::NonceRule,
+    /// How the venue holds an account's USDC: every amount booked to a
+    /// balance is held as [`Cash::held`] says.
+    pub cash: Cash,
+}
+
+/// How a venue holds an account's USDC balance. Every booking to a balance
+/// (funding, realized PnL, fees, transfers, margin moves) goes through
+/// [`crate::engine::account::credit_ledger`], which holds the new balance as
+/// this says; a venue's printed figures then are its balance, never a
+/// rounding of a finer one.
+///
+/// Decided 2026-12-09 for Lighter: its Core keeps collateral in USDC base
+/// units (asset 3, 6 decimals, tick size 1; docs, Lighter EVM, Token
+/// transfers) and floors funding to one ("rounds down to USDC base units,
+/// matching Core's rounding"; docs, Reading Core from EVM). Held at the
+/// engine's precision instead, its balance moved 20,040 micro at a funding
+/// hour while the printed `change` said 20,039, and a reconciler met a
+/// micro the venue never produces. Rejected: rounding the printed figures
+/// together (the balance would still not be the venue's). Proved wrong by a
+/// Lighter account whose printed collateral moves by other than the sum of
+/// its printed changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Cash {
+    /// At the engine's own decimal precision, nothing rounded (Hyperliquid:
+    /// its ledger's precision is not measured here).
+    #[default]
+    Exact,
+    /// In whole base units of `10^-places` USDC, each booking floored to one
+    /// (toward negative infinity, as Lighter's Core floors funding).
+    BaseUnits { places: u32 },
+}
+
+impl Cash {
+    /// `balance` as the venue holds it: itself, or floored to a whole base
+    /// unit. A balance kept whole stays whole, so flooring the balance after
+    /// a booking floors the booking. Pure.
+    #[must_use]
+    pub fn held(self, balance: Decimal) -> Decimal {
+        match self {
+            Cash::Exact => balance,
+            Cash::BaseUnits { places } => balance.round_dp_with_strategy(places, rust_decimal::RoundingStrategy::ToNegativeInfinity),
+        }
+    }
 }
 
 /// What a venue judges of a new order at its API, before its transaction
@@ -529,6 +572,21 @@ impl DeployerScale {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Law: Lighter's cash is held in whole micro-USDC, each booking floored
+    /// toward negative infinity as its Core floors funding: from a whole
+    /// balance, a payment of 0.0200395 pays 0.020040 and a receipt of it
+    /// gets 0.020039, so the balance's difference is the booked amount; a
+    /// whole balance stays whole; the exact rule changes nothing.
+    #[test]
+    fn lighter_cash_is_whole_micro_each_booking_floored() {
+        let lighter = Cash::BaseUnits { places: 6 };
+        let balance = dec("1000.000000");
+        assert_eq!(lighter.held(balance - dec("0.0200395")) - balance, dec("-0.020040"));
+        assert_eq!(lighter.held(balance + dec("0.0200395")) - balance, dec("0.020039"));
+        assert_eq!(lighter.held(balance), balance);
+        assert_eq!(Cash::Exact.held(balance + dec("0.0200395")), dec("1000.0200395"));
+    }
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()

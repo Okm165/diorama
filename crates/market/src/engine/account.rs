@@ -82,6 +82,12 @@ pub struct Account {
     pub spot: BTreeMap<u32, SpotEntry>,
     #[serde(default = "default_mode")]
     pub mode: AccountMode,
+    /// How its venue holds its USDC (the venue's [`crate::rules::Rules::cash`]),
+    /// read by every booking. Set by the sim as the account is created or
+    /// loaded ([`crate::engine::Sim::with_account`], `Sim::new`); never
+    /// persisted (it is the venue's rule, not the account's state).
+    #[serde(skip)]
+    pub cash: crate::rules::Cash,
     /// The fills this account made, oldest first, bounded (`userFills`).
     /// History only: no account figure reads it.
     #[serde(
@@ -144,14 +150,16 @@ fn default_mode() -> AccountMode {
 /// Credit (negative: debit) one dex's ledger in the ledger map itself, so a
 /// caller holding a borrow of the account's positions can still settle cash
 /// (a disjoint-field borrow, which a method on the whole account is not).
+/// The new balance is held as the venue holds cash ([`crate::rules::Cash`]:
+/// Lighter's whole base units, each booking floored); it is returned. Pure.
 pub fn credit_ledger(
     perps: &mut BTreeMap<Scope, DexLedger>,
     dex: &str,
-    amount: Decimal,
+    (amount, cash): (Decimal, crate::rules::Cash),
     what: &'static str,
 ) -> Result<Decimal> {
     let ledger = perps.entry(Scope::from(dex)).or_default();
-    ledger.balance = add(ledger.balance, amount, what)?;
+    ledger.balance = cash.held(add(ledger.balance, amount, what)?);
     Ok(ledger.balance)
 }
 
@@ -228,7 +236,7 @@ impl Account {
         amount: Decimal,
         what: &'static str,
     ) -> Result<Decimal> {
-        credit_ledger(&mut self.perps, dex, amount, what)
+        credit_ledger(&mut self.perps, dex, (amount, self.cash), what)
     }
 
     /// The unified account's **one balance per collateral token** (docs, account
@@ -1822,7 +1830,7 @@ pub fn apply_fill(
     } else {
         let closed = old.abs().min(fill.size);
         let realized = apply_reduction(position, old, fill)?;
-        credit_ledger(&mut account.perps, &dex, realized, "realized PnL")?;
+        credit_ledger(&mut account.perps, &dex, (realized, account.cash), "realized PnL")?;
         (closed, realized)
     };
     // An isolated position funds its own margin: the increase's initial margin
@@ -1831,7 +1839,7 @@ pub fn apply_fill(
         credit_ledger(
             &mut account.perps,
             &dex,
-            -allocated,
+            (-allocated, account.cash),
             "isolated margin allocation",
         )?;
     }
@@ -1839,12 +1847,12 @@ pub fn apply_fill(
     // on both sides of a trade, in the dex's collateral token — so a closing
     // fill pays it too.
     if !fill.fee.is_zero() {
-        credit_ledger(&mut account.perps, &dex, -fill.fee, "trading fee")?;
+        credit_ledger(&mut account.perps, &dex, (-fill.fee, account.cash), "trading fee")?;
     }
     // The builder fee rides on top of the trading fee (the order's `builder`),
     // debited from the same balance; the builder's credit is the caller's.
     if let Some(charge) = &fill.builder {
-        credit_ledger(&mut account.perps, &dex, -charge.amount, "builder fee")?;
+        credit_ledger(&mut account.perps, &dex, (-charge.amount, account.cash), "builder fee")?;
     }
     // The position's last use: the borrow ends here, so the release (which
     // re-looks the position up) can borrow the account whole.

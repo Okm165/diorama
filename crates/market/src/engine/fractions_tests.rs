@@ -81,6 +81,7 @@ pub(super) fn rules() -> Rules {
         funding: FundingRule::hourly(FundingSource::Published),
         admission: admission(),
         nonces: crate::signer::NonceRule::Sequential,
+        cash: crate::rules::Cash::Exact,
     }
 }
 

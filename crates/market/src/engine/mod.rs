@@ -261,6 +261,9 @@ impl Sim {
         clock: fn() -> u64,
     ) -> Self {
         state.migrate();
+        for account in state.accounts.values_mut() {
+            account.cash = rules.cash;
+        }
         let sim = Self {
             state: Locked(std::sync::Mutex::new(state)),
             store,
@@ -426,7 +429,8 @@ impl Sim {
     ) -> Result<T> {
         let address: AccountId = address.into();
         let mut state = self.state.lock()?;
-        f(state.accounts.entry(address).or_default())
+        let cash = self.rules.cash;
+        f(state.accounts.entry(address).or_insert_with(|| Account { cash, ..Account::default() }))
     }
 
     /// Run one critical section against the sim's state — the raw door, for
@@ -676,7 +680,7 @@ impl Sim {
                     )));
                 }
             }
-            account::credit_ledger(&mut account.perps, dex, -delta, "isolated margin move")?;
+            account::credit_ledger(&mut account.perps, dex, (-delta, account.cash), "isolated margin move")?;
             p.isolated_margin = next;
             p.leverage = MarginMode::Isolated;
             if !next.is_zero() {

@@ -53,6 +53,9 @@ pub(crate) fn rules() -> Rules {
             past_ms: 2 * 24 * 60 * 60 * 1_000,
             future_ms: 24 * 60 * 60 * 1_000,
         },
+        // Held at the engine's precision: the venue's ledger precision is
+        // not measured here (`diorama_market::rules::Cash`).
+        cash: diorama_market::rules::Cash::Exact,
     }
 }
 

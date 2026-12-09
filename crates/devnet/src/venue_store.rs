@@ -238,6 +238,7 @@ mod tests {
             funding: FundingRule::hourly(FundingSource::Published),
             admission: Admission::NONE,
             nonces: diorama_market::signer::NonceRule::Sequential,
+            cash: diorama_market::rules::Cash::Exact,
         }
     }
 

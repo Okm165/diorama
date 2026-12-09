@@ -26,7 +26,7 @@
 use diorama_market::id::AccountId;
 use diorama_market::rules::{
     Action, Adl, Admission, AdlPrice, AdlRank, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
-    FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung,
+    Cash, FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, OrderRules, Rates, Rules, Rung,
     Sequence, Share, TransferRule, VaultGuard,
 };
 use rust_decimal::Decimal;
@@ -96,6 +96,9 @@ pub fn rules(llp: AccountId) -> Rules {
         },
         // Per (account, API key), from 0, each exactly the next (`21104`).
         nonces: diorama_market::signer::NonceRule::Sequential,
+        // USDC in Core base units (asset 3: 6 decimals, tick size 1), each
+        // booking floored as Core floors funding (docs, Lighter EVM).
+        cash: Cash::BaseUnits { places: 6 },
     }
 }
 

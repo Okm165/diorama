@@ -760,3 +760,63 @@ async fn the_trade_records_refusals_are_the_venues() {
     assert_eq!(body, json!({"code": 21100, "message": "account not found: 999999999999"}));
 }
 
+
+/// The printed collateral and every printed funding `change` of `ACCOUNT`,
+/// as a client reads them: the account, and `positionFunding` page by page.
+async fn printed_funding(venue: &Arc<Venue>) -> (Decimal, Vec<Decimal>) {
+    let (_, account) = get(venue, "/api/v1/account?by=index&value=700").await;
+    let collateral = account["accounts"][0]["collateral"].as_str().expect("collateral").parse().expect("decimal");
+    let (mut changes, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let (_, page) = get(venue, &format!("/api/v1/positionFunding?account_index=700&limit=100{cursor}")).await;
+        let rows = page["position_fundings"].as_array().expect("rows");
+        changes.extend(rows.iter().map(|row| row["change"].as_str().expect("change").parse::<Decimal>().expect("decimal")));
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => return (collateral, changes),
+        }
+    }
+}
+
+/// Law: what Lighter prints of funding adds up, to the micro. Over 120
+/// funding hours, each with a random position (side, and a size on the
+/// market's 4 decimals up to 5 ETH), a random oracle price (2 decimals, 50
+/// to 5,000) and a random rate (6 decimals, up to ±0.0300 %), the printed
+/// funding `change`s sum exactly to the change of the printed collateral:
+/// the balance is held in whole base units (Lighter's USDC, 6 decimals,
+/// tick size 1) and each change is the balance's own difference, so a
+/// reconciler never meets a micro the venue would not produce.
+#[tokio::test]
+async fn printed_funding_changes_sum_to_the_printed_collateral_change() {
+    use diorama_market::engine::account::Position;
+    use diorama_market::id::AccountId;
+    use diorama_market::market::Market as _;
+    use diorama_market::mode::MarginMode;
+    const HOURS: u64 = 120;
+    let venue = deposited();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut draw = move |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        i64::try_from(seed % below).expect("small")
+    };
+    let start = (crate::now_ms() / 3_600_000 + 1) * 3_600_000;
+    let quote = |px: Decimal, rate: Decimal| diorama_market::plane::Quote { mark: px, oracle: px, funding: rate };
+    venue.market.plane().put_quote("ETH", quote(Decimal::from(100), Decimal::ZERO), start);
+    venue.sim.accrue_all(&*venue.market, start).unwrap();
+    let (before, none) = printed_funding(&venue).await;
+    assert!(none.is_empty());
+    for hour in 1..=HOURS {
+        let size = Decimal::new(draw(50_000) + 1, 4) * if draw(2) == 0 { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
+        let position = Position { szi: size, entry_px: Decimal::from(100), leverage: MarginMode::Cross, leverage_value: 10, margin_used: Decimal::ZERO, isolated_margin: Decimal::ZERO, funding_all_time: Decimal::ZERO, funding_since_open: Decimal::ZERO, funding_since_change: Decimal::ZERO };
+        venue.sim.with_account(AccountId::Index(ACCOUNT), |a| { a.positions.insert("ETH".into(), position); Ok(()) }).unwrap();
+        let (px, rate) = (Decimal::new(draw(495_001) + 5_000, 2), Decimal::new(draw(601) - 300, 6));
+        venue.market.plane().put_quote("ETH", quote(px, rate), start + hour * 3_600_000 - 1_000);
+        venue.sim.accrue_all(&*venue.market, start + hour * 3_600_000).unwrap();
+    }
+    let (after, changes) = printed_funding(&venue).await;
+    assert!(changes.len() >= 100, "most hours pay: {}", changes.len());
+    let paid: Decimal = changes.iter().sum();
+    assert_eq!(paid, after - before, "{} hours: Σ change {paid} against collateral {before} → {after}", changes.len());
+}
