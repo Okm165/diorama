@@ -227,6 +227,36 @@ fn instrument(detail: &MarketDetail) -> Option<Instrument> {
 pub(crate) mod tests {
     use super::*;
 
+    /// Law: the venue unit follows exactly what Lighter lists, as it lists
+    /// it. Each market of the tracked unit is in the recorded listing
+    /// (`fixtures/order-book-details.json`, 2026-12-09), with the market id,
+    /// lot (size decimals), tick (price decimals), minimums and maintenance
+    /// fraction the markets lane read from the same API.
+    #[test]
+    fn every_followed_market_is_listed_as_lighter_lists_it() {
+        let recorded: serde_json::Value = serde_json::from_str(include_str!("../fixtures/order-book-details.json")).unwrap();
+        let listing = Listing::parse(&recorded).unwrap();
+        let unit: toml::Value = toml::from_str(include_str!("../../../config/units/lighter/unit.toml")).unwrap();
+        let followed: Vec<&str> = unit["venue"]["source"]["markets"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+        assert_eq!(followed, ["ETH", "BTC", "SOL", "HYPE", "ZEC", "XRP", "DOGE"]);
+        let table = [
+            ("SOL", 2, 3, 3, "0.055", 240),
+            ("HYPE", 24, 2, 4, "0.07", 300),
+            ("ZEC", 90, 3, 3, "0.004", 300),
+            ("XRP", 7, 0, 6, "4", 300),
+            ("DOGE", 3, 0, 6, "65", 399),
+        ];
+        for (symbol, id, lot, tick, min_base, maintenance) in table {
+            let d = &listing.by_symbol(symbol).unwrap_or_else(|| panic!("{symbol} is not listed")).detail;
+            assert_eq!((d.market_id, d.size_decimals, d.price_decimals), (id, lot, tick), "{symbol}");
+            assert_eq!((d.min_base_amount.to_string(), d.min_quote_amount.normalize().to_string()), (min_base.to_string(), "10".to_string()), "{symbol}");
+            assert_eq!(d.margin.maintenance_margin_fraction, maintenance, "{symbol}");
+        }
+        for symbol in followed {
+            assert!(listing.by_symbol(symbol).is_some(), "{symbol}");
+        }
+    }
+
     /// The live ETH market's document (2026-12-05, trimmed of its chart).
     pub(crate) const ETH: &str = r#"{"symbol":"ETH","market_id":0,"market_type":"perp","base_asset_id":0,"quote_asset_id":0,"status":"active","taker_fee":"0.0000","is_taker_fee_enabled":true,"maker_fee":"0.0000","is_maker_fee_enabled":true,"liquidation_fee":"1.0000","min_base_amount":"0.0020","min_quote_amount":"10.000000","order_quote_limit":"281474976.710655","supported_size_decimals":4,"supported_price_decimals":2,"supported_quote_decimals":6,"size_decimals":4,"price_decimals":2,"quote_multiplier":1,"default_initial_margin_fraction":500,"min_initial_margin_fraction":200,"maintenance_margin_fraction":120,"closeout_margin_fraction":80,"mark_price":"1396.93","index_price":"1397.57","last_trade_price":1396.47,"open_interest":38133.3598,"market_config":{"market_margin_mode":0,"insurance_fund_account_index":281474976710655,"liquidation_mode":0,"force_reduce_only":false,"trading_hours":"","hidden":false,"rfq_enabled":true},"funding_premium_multiplier":100,"funding_clamp_small":"0.0500","funding_clamp_big":"4.0000","base_interest_rate":"0.0100"}"#;
 

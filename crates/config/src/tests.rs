@@ -142,6 +142,7 @@ withdrawal_delay_secs = 1537
 llp_account_index = 1
 llp_collateral_usd = 1
 book_seed = { best_bps = 5, step_bps = 5, levels = 10, size_usd = 250000 }
+source_requests_per_minute = 50
 "#;
 
 /// Every tracked unit loads over its host template, checks, and moves its

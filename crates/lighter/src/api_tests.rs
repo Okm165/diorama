@@ -415,6 +415,7 @@ async fn the_served_book_is_two_sided_around_the_mark() {
             size_usd: Decimal::from(250_000),
         },
         timeout: Duration::from_secs(1),
+        pace: Duration::ZERO,
     };
     let follow = Follow::new(venue.market.clone(), "http://127.0.0.1:1", policy).unwrap();
     follow.land(listing, vec![one_sided], crate::now_ms()).unwrap();

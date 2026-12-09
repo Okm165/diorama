@@ -36,7 +36,7 @@ rest = "@lighter_rest"
 ws = []
 poll_interval_ms = 2000
 timeout_secs = 10
-markets = ["ETH", "BTC"]
+markets = ["ETH", "BTC", "SOL", "HYPE", "ZEC", "XRP", "DOGE"]
 spot_markets = []
 
 [venue.adapter]
@@ -61,6 +61,14 @@ withdrawal_delay_secs = 1537
 # takeover.
 llp_account_index = 281474976710654
 llp_collateral_usd = 10000000
+# The live source's request budget: Lighter allows an unauthenticated reader
+# 60 requests a rolling minute per IP (docs: Rate Limits, "Standard
+# accounts"); the follow reads at most this many (each cycle the market
+# details, then each followed market's book), leaving room for the venue's
+# withdrawal-delay read (one a minute). At 7 markets a cycle is 8 requests,
+# 9.6 s: every book and mark is at most that old, under the 30 s a book may
+# age before an order against it is refused.
+source_requests_per_minute = 50
 
 # The served book is two-sided for every followed market: a side the source did
 # not send is seeded around that market's own mark through the same book the

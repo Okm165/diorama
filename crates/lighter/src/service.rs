@@ -44,7 +44,16 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     if let Some(seeded) = venue.seed_llp(params.llp_collateral_usd)? {
         tracing::info!(llp = params.llp_account_index, %seeded, "lighter: the LLP seeded with its collateral");
     }
-    tokio::spawn(Follow::new(market.clone(), row.source.rest.primary(), follow_policy(&params, row))?.run());
+    let policy = follow_policy(&params, row);
+    let cycle = crate::follow::cycle(row.source.markets.len(), policy.pace);
+    if cycle.as_millis() >= u128::from(diorama_market::plane::PricePlane::MAX_STALE_MS) * 2 / 3 {
+        tracing::warn!(
+            markets = row.source.markets.len(), cycle_ms = cycle.as_millis(), budget_per_minute = params.source_requests_per_minute,
+            "lighter follow: a cycle leaves a book close to the age at which orders against it are refused; follow fewer markets or raise the budget"
+        );
+    }
+    tracing::info!(markets = row.source.markets.len(), cycle_ms = cycle.as_millis(), budget_per_minute = params.source_requests_per_minute, "lighter follow: paced to the source's request budget");
+    tokio::spawn(Follow::new(market.clone(), row.source.rest.primary(), policy)?.run());
     tracing::info!(
         seconds = venue.withdrawal_delay_ms() / 1000,
         source = %venue.withdrawal_delay_source(),
@@ -101,6 +110,7 @@ fn follow_policy(params: &LighterParams, row: &VenueSection) -> FollowPolicy {
             size_usd: Decimal::from(params.book_seed.size_usd),
         },
         timeout: Duration::from_secs(row.source.timeout_secs),
+        pace: crate::follow::pace(params.source_requests_per_minute),
     }
 }
 

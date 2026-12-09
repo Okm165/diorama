@@ -38,3 +38,10 @@ with `&type=all` and `&type=liquidation`), recorded 2026-12-09T14:41:38Z:
 one `trade` and one `liquidation`, both of the public LLP account, as the
 venue answered them (`crate::trades` holds its rows to their shape). A zero
 field is omitted, as the venue documents.
+
+`order-book-details.json`: the rows of the seven perpetuals the venue unit
+follows (ETH, BTC, SOL, HYPE, ZEC, XRP, DOGE) from Lighter mainnet's public
+`GET /api/v1/orderBookDetails`, recorded 2026-12-09 (read about 15:50Z, the
+document otherwise as served): their ids, decimals, minimums and margin
+fractions are what the simulator serves and margins with
+(`crate::listing`'s tests hold the followed list to it).

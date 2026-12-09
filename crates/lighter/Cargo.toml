@@ -36,6 +36,8 @@ tracing = { workspace = true }
 # The API tests drive the router as a service and send sendTx's form.
 tower = { version = "0.5", default-features = false, features = ["util"] }
 serde_urlencoded = "0.7"
+# The listing's law reads the tracked venue unit as the loader does.
+toml = { workspace = true }
 
 [lints]
 workspace = true

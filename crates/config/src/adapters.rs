@@ -66,6 +66,10 @@ pub struct LighterParams {
     pub llp_collateral_usd: u64,
     /// How an empty book side is seeded around each followed market's mark.
     pub book_seed: BookSeed,
+    /// How many requests a minute the live source is read with: Lighter allows
+    /// an unauthenticated reader 60 a rolling minute per IP (docs: Rate
+    /// Limits, "Standard accounts"), which the venue's other reads share.
+    pub source_requests_per_minute: u32,
 }
 
 /// The two-sided book a venue serves when its source sends one side (or none).
