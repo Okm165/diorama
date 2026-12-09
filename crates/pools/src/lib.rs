@@ -62,6 +62,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let addr = format!("{}:{}", pools.control.addr, pools.control.port);
     let control = tokio::spawn(diorama_devnet::engine::serve_router::<Error>(
         "pool keeper control api",
+        diorama_config::served::Requests::Control,
         addr,
         api::router(arbitrageurs),
     ));

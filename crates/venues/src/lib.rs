@@ -50,7 +50,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     };
     let router = control::router(control).merge(started.routes.clone());
     let addr = format!("{}:{}", venue.control.addr, venue.control.port);
-    let listener = tokio::spawn(diorama_devnet::engine::serve_router::<Error>("venue control api", addr, router));
+    let listener = tokio::spawn(diorama_devnet::engine::serve_router::<Error>("venue control api", diorama_config::served::Requests::Control, addr, router));
     tracing::info!(venue = %name, protocol = ?venue.protocol, gateway = %venue.gateway, "venue running");
     boot::shutdown_signal().await;
     tracing::info!("shutdown signal received");

@@ -289,7 +289,7 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
 /// Serve one router on one listener (the bin's two ports): the spine's
 /// shared boundary — one bind fault, one listening line, one serve fault.
 pub async fn serve(addr: String, router: Router) -> Result<()> {
-    diorama_devnet::engine::serve_router("venue sim api", addr, router).await
+    diorama_devnet::engine::serve_router("hyperliquid api", diorama_config::served::Requests::Api, addr, router).await
 }
 
 // The HTTP mapping of the error taxonomy lives in the engine's `http` module

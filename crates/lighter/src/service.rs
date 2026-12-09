@@ -51,7 +51,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let addr = format!("{}:{}", row.api.addr, row.api.port);
     let router = crate::api::router(venue.clone());
     let api = tokio::spawn(async move {
-        if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", addr, router).await {
+        if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", diorama_config::served::Requests::Api, addr, router).await {
             tracing::error!(error = %e, "lighter api stopped");
         }
     });

@@ -17,6 +17,7 @@ use crate::scan::ScanWalk;
 use crate::spine::Mirror;
 use axum::response::IntoResponse;
 use diorama_anvil::Rpc;
+use diorama_config::served::Requests;
 use diorama_config::{Endpoints, EngineSection};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
@@ -653,21 +654,25 @@ pub async fn assert_chain<E: Engine>(
 /// torn down.
 pub async fn serve<E: Engine>(ctx: &E, router: axum::Router) -> crate::Result<(), E::Error> {
     let addr = format!("{}:{}", ctx.engine().http.addr, ctx.engine().http.port);
-    serve_router("engine http api", addr, router).await
+    serve_router("engine http api", Requests::Control, addr, router).await
 }
 
 /// Serve one router on one listener: the bind fault, the listening line and
 /// the serve fault in one place — every listener (the engines' HTTP api, the
 /// simulator's two ports, the bridge's) crosses the same boundary, and the
-/// label names the service in the log and in the fault.
+/// label names the service in the log and in the fault. Every request it
+/// answers is logged as `what` (`diorama_config::served`), as loud as its
+/// surface's `requests` say.
 pub async fn serve_router<E>(
     what: &'static str,
+    requests: Requests,
     addr: String,
     router: axum::Router,
 ) -> Result<(), E>
 where
     E: From<ShellFault>,
 {
+    let router = diorama_config::served::logged(what, requests, router);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|source| {

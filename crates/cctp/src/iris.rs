@@ -52,16 +52,18 @@ pub struct IrisState {
     pub fast_burn_allowance: f64,
 }
 
-/// The Iris router (8095).
+/// The Iris router (8095), every request it answers logged
+/// (`diorama_config::served`: a consumer's surface).
 pub fn router(state: Arc<IrisState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v2/publicKeys", get(public_keys))
         .route("/v2/burn/USDC/fees/{source}/{destination}", get(fees))
         .route("/v2/fastBurn/USDC/allowance", get(allowance))
         .route("/v2/messages/{source_domain}", get(messages))
         .route("/v2/reattest/{nonce}", post(reattest))
-        .with_state(state)
+        .with_state(state);
+    diorama_config::served::logged("iris", diorama_config::served::Requests::Api, router)
 }
 
 pub async fn healthz() -> &'static str {

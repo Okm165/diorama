@@ -45,15 +45,17 @@ pub struct ControlState {
     pub receipt_poll: Duration,
 }
 
-/// The control router (8096).
+/// The control router (8096), its mutations logged
+/// (`diorama_config::served`: a control surface).
 pub fn router(state: Arc<ControlState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/control/state", get(state_listing))
         .route("/control/transfer", post(transfer))
         .route("/control/relay", post(relay))
-        .with_state(state)
+        .with_state(state);
+    diorama_config::served::logged("cctp control", diorama_config::served::Requests::Control, router)
 }
 
 /// The HTTP mapping of the bridge's error taxonomy — the same classes the

@@ -235,7 +235,7 @@ where
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(forwarder);
-    crate::engine::serve_router("fork source", addr, router).await
+    crate::engine::serve_router("fork source", diorama_config::served::Requests::Forward, addr, router).await
 }
 
 #[cfg(test)]
