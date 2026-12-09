@@ -207,6 +207,31 @@ pub struct OrderState {
     pub market_symbol: String,
 }
 
+/// `PositionFundings` (`GET /api/v1/positionFunding`): an account's funding
+/// payments, newest first. `next_cursor` only on a full page: a short last
+/// page carries none (measured on mainnet, 2026-12-09).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PositionFundings {
+    pub code: i32,
+    pub position_fundings: Vec<PositionFunding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `PositionFunding`: one payment; `timestamp` in seconds, `change` what the
+/// account received (a long at a positive rate shows a negative change).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PositionFunding {
+    pub timestamp: u64,
+    pub market_id: u16,
+    pub funding_id: u64,
+    pub change: String,
+    pub rate: String,
+    pub position_size: String,
+    pub position_side: &'static str,
+    pub discount: String,
+}
+
 /// `OrderFills` (`GET /api/v1/accountOrderFills`).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct OrderFills {

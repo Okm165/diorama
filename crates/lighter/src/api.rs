@@ -14,6 +14,7 @@
 //! - `GET  /api/v1/accountActiveOrders?account_index=&market_id=`
 //! - `GET  /api/v1/accountOrders?account_index=&client_order_indexes=`
 //! - `GET  /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=&limit=`
+//! - `GET  /api/v1/positionFunding?account_index=&limit=&start_timestamp=&end_timestamp=&side=&market_ids=&cursor=`
 //! - `GET  /api/v1/tx?by=hash|sequence_index&value=`
 //! - `GET  /api/v1/nextNonce?account_index=&api_key_index=`
 //! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
@@ -27,8 +28,8 @@ use crate::render::{self, Live};
 use crate::state::{AccountRow, OrderRecord};
 use crate::venue::Venue;
 use crate::wire::{
-    Account, ApiKeyRow, ApiKeys, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, RespSendTx,
-    RespWithdrawalDelay, SimpleOrder, SubAccounts,
+    Account, ApiKeyRow, ApiKeys, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, PositionFundings,
+    RespSendTx, RespWithdrawalDelay, SimpleOrder, SubAccounts,
 };
 use alloy_primitives::Address;
 use axum::extract::{Form, Query, State};
@@ -47,6 +48,9 @@ type Params = Query<BTreeMap<String, String>>;
 /// The most client order indexes one `accountOrders` read may name (docs).
 const MAX_CLIENT_INDEXES: usize = 20;
 
+/// The most payments one `positionFunding` page holds (docs: `limit` 1 to 100).
+const MAX_FUNDINGS: usize = 100;
+
 /// The router over `venue`.
 pub fn router(venue: Arc<Venue>) -> Router {
     Router::new()
@@ -58,6 +62,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/accountActiveOrders", get(account_active_orders))
         .route("/api/v1/accountOrders", get(account_orders))
         .route("/api/v1/accountOrderFills", get(account_order_fills))
+        .route("/api/v1/positionFunding", get(position_funding))
         .route("/api/v1/tx", get(tx))
         .route("/api/v1/nextNonce", get(next_nonce))
         .route("/api/v1/apikeys", get(api_keys))
@@ -375,6 +380,71 @@ async fn account_order_fills(State(venue): State<Arc<Venue>>, headers: HeaderMap
         market_id: id,
         fills,
     }))
+}
+
+/// An account's funding payments: the engine's own ledger rows (the ones
+/// Hyperliquid serves as `userFunding`), newest first, in Lighter's shape and
+/// paging. `limit` is required, 1 to 100; `start_timestamp` (inclusive) and
+/// `end_timestamp` are milliseconds; `side` and `market_ids` (or the
+/// deprecated `market_id`, 255 every market) filter; `cursor` is the opaque
+/// `next_cursor` a full page returned (base64 of `{"index": n}`, as mainnet's
+/// reads), and the next page holds the payments after it. An unknown account
+/// is `21100`, a bad parameter `20001`, as on mainnet.
+async fn position_funding(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<PositionFundings>> {
+    let index = account_index(&venue, &params)?;
+    let limit: usize = parsed(&params, "limit")?;
+    if !(1..=MAX_FUNDINGS).contains(&limit) {
+        return Err(Error::rejected_with(INVALID_PARAM, "limit"));
+    }
+    let optional = |name: &str| params.get(name).map(|_| parsed::<u64>(&params, name)).transpose();
+    let (start, end) = (optional("start_timestamp")?.unwrap_or(0), optional("end_timestamp")?.unwrap_or(u64::MAX));
+    let side = match params.get("side").map(String::as_str) {
+        None | Some("all") => None,
+        Some("long") => Some(false),
+        Some("short") => Some(true),
+        Some(_) => return Err(Error::rejected_with(INVALID_PARAM, "side")),
+    };
+    let markets: Option<Vec<u16>> = match params.get("market_ids") {
+        Some(list) => Some(
+            list.split(',')
+                .map(|id| id.trim().parse().map_err(|_| Error::rejected_with(INVALID_PARAM, "market_ids")))
+                .collect::<Result<_>>()?,
+        ),
+        None => market_filter(&params)?.map(|id| vec![id]),
+    };
+    let after = params.get("cursor").map(|c| cursor_index(c)).transpose()?;
+    let listing = venue.market.listing().ok_or(diorama_market::Error::Warming)?;
+    let mut fundings: Vec<_> = venue
+        .sim
+        .user_fundings(AccountId::Index(index), start)
+        .unwrap_or_default()
+        .iter()
+        .filter(|f| f.time <= end && side.is_none_or(|short| f.szi.is_sign_negative() == short))
+        .filter_map(|f| listing.by_symbol(&f.coin).map(|m| render::position_funding(f, &m.detail)))
+        .filter(|p| markets.as_ref().is_none_or(|ids| ids.contains(&p.market_id)))
+        .filter(|p| after.is_none_or(|after| p.funding_id < after))
+        .collect();
+    fundings.sort_by_key(|p| std::cmp::Reverse(p.funding_id));
+    fundings.truncate(limit);
+    let next_cursor = (fundings.len() == limit).then(|| fundings.last().map(|p| cursor(p.funding_id))).flatten();
+    Ok(Json(PositionFundings { code: 200, position_fundings: fundings, next_cursor }))
+}
+
+/// A page's cursor: base64 of `{"index": n}`, mainnet's shape.
+fn cursor(index: u64) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(serde_json::json!({ "index": index }).to_string())
+}
+
+/// The index a cursor names, or Lighter's refusal.
+fn cursor_index(cursor: &str) -> Result<u64> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(cursor)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("index").and_then(serde_json::Value::as_u64))
+        .ok_or_else(|| Error::rejected_with(INVALID_PARAM, "cursor"))
 }
 
 async fn tx(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<crate::wire::EnrichedTx>> {

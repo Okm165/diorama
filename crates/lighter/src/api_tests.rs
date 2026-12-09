@@ -588,3 +588,62 @@ async fn the_root_answers_lighters_status_document() {
     assert_eq!(keys, ["network_id", "status", "timestamp"]);
 }
 
+
+/// The engine's funding payments are Lighter's `positionFunding`: a 1 ETH
+/// long at 100 paying 0.01 % over three hour boundaries reads back as three
+/// payments, each served once, newest first, two to a page with
+/// `next_cursor` and the last page short with none, in the fields a client
+/// reads (`market_id`, `timestamp` in seconds, `change` what the account
+/// received); `start_timestamp` (ms) and `side` filter; a limit out of 1-100
+/// is 20001 and an unknown account 21100, as on mainnet.
+#[tokio::test]
+async fn the_engines_funding_payments_are_served_once_newest_first_and_paged() {
+    use diorama_market::market::Market as _;
+    let venue = funded();
+    let (status, sent) = send(&venue, 14, &create_order(1, (42, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    // the venue publishes 0.01 % an hour; the first pass stamps the account's
+    // funding baseline, the next pays every boundary since, three hours on
+    let now = crate::now_ms();
+    let quote = diorama_market::plane::Quote { mark: Decimal::from(100), oracle: Decimal::from(100), funding: "0.0001".parse().unwrap() };
+    venue.market.plane().put_quote("ETH", quote, now);
+    venue.sim.accrue_all(&*venue.market, now).unwrap();
+    venue.sim.accrue_all(&*venue.market, now + 3 * 3_600_000).unwrap();
+    let paid = venue.sim.user_fundings(diorama_market::id::AccountId::Index(ACCOUNT), 0).unwrap();
+    assert_eq!(paid.len(), 3, "three hour boundaries: {paid:?}");
+
+    let base = "/api/v1/positionFunding?account_index=700";
+    let (status, first) = get(&venue, &format!("{base}&limit=2")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let page = first["position_fundings"].as_array().unwrap();
+    let times: Vec<u64> = page.iter().map(|p| p["timestamp"].as_u64().unwrap()).collect();
+    assert_eq!(times, vec![paid[2].time / 1000, paid[1].time / 1000], "newest first, in seconds");
+    let newest = &page[0];
+    assert_eq!(
+        (newest["market_id"].clone(), newest["change"].clone(), newest["rate"].clone()),
+        (json!(0), json!("-0.010000"), json!("0.000100")),
+        "1 × 100 × 0.01 %, paid by the long"
+    );
+    assert_eq!((newest["position_size"].clone(), newest["position_side"].clone()), (json!("1.0000"), json!("long")));
+    assert_eq!(newest["discount"], "0.000000");
+    let cursor = first["next_cursor"].as_str().expect("a full page names the next");
+    let (_, second) = get(&venue, &format!("{base}&limit=2&cursor={cursor}")).await;
+    let last = second["position_fundings"].as_array().unwrap();
+    assert_eq!(last.len(), 1, "{second}");
+    assert_eq!(last[0]["timestamp"].as_u64(), Some(paid[0].time / 1000));
+    assert!(second.get("next_cursor").is_none(), "a short last page names none: {second}");
+    let mut ids: Vec<u64> = page.iter().chain(last).map(|p| p["funding_id"].as_u64().unwrap()).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "each payment once across the pages");
+
+    let (_, since) = get(&venue, &format!("{base}&limit=100&start_timestamp={}", paid[1].time)).await;
+    assert_eq!(since["position_fundings"].as_array().unwrap().len(), 2, "start_timestamp is inclusive, in ms");
+    let (_, shorts) = get(&venue, &format!("{base}&limit=100&side=short")).await;
+    assert_eq!(shorts["position_fundings"], json!([]), "the account is long");
+    for limit in ["0", "101"] {
+        let (status, refused) = get(&venue, &format!("{base}&limit={limit}")).await;
+        assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(20_001)), "limit {limit}");
+    }
+    let (status, unknown) = get(&venue, "/api/v1/positionFunding?account_index=999&limit=5").await;
+    assert_eq!((status, unknown["code"].clone()), (StatusCode::BAD_REQUEST, json!(21_100)));
+}

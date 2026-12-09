@@ -13,10 +13,10 @@ use crate::state::{AccountRow, OrderRecord, TxRecord};
 use crate::venue::Venue;
 use crate::wire::{
     AccountAsset, AccountIdentity, AccountMargin, AccountPosition, DetailedAccount, EnrichedTx, Order, OrderFill,
-    OrderState, OrderWhat, SubAccountMetadata,
+    OrderState, OrderWhat, PositionFunding, SubAccountMetadata,
 };
 use diorama_market::engine::account::{self, Account, AccountView};
-use diorama_market::engine::ledger::UserFill;
+use diorama_market::engine::ledger::{UserFill, UserFunding};
 use diorama_market::engine::order::{RestingOrder, TerminalStatus};
 use diorama_market::id::AccountId;
 use diorama_market::mode::MarginMode;
@@ -326,6 +326,27 @@ pub fn fill(f: &UserFill, detail: &MarketDetail, records: &[OrderRecord]) -> Ord
         kind: kind.into(),
         order_id,
         trade_id: f.tid.to_string(),
+    }
+}
+
+/// A funding rate's served precision (mainnet's `rate`, e.g. `0.000012`).
+const RATE_PLACES: u32 = 6;
+
+/// One funding payment of the engine's ledger in Lighter's `PositionFunding`
+/// shape. Its id is the payment's own (its boundary and market: one payment
+/// per market a boundary), so it stays the same while the ledger holds the
+/// payment, and its order is mainnet's: newest boundary first, then the
+/// market's id, descending.
+pub fn position_funding(f: &UserFunding, detail: &MarketDetail) -> PositionFunding {
+    PositionFunding {
+        timestamp: f.time / 1000,
+        market_id: detail.market_id,
+        funding_id: (f.time / 1000).saturating_mul(1 << 16) + u64::from(detail.market_id),
+        change: usdc(f.usdc),
+        rate: fixed(f.funding_rate, RATE_PLACES),
+        position_size: fixed(f.szi.abs(), u32::from(detail.size_decimals)),
+        position_side: if f.szi.is_sign_negative() { "short" } else { "long" },
+        discount: usdc(Decimal::ZERO),
     }
 }
 
