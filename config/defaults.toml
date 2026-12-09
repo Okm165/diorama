@@ -214,9 +214,11 @@ expiration_blocks = 0
 # `scan_chunk_blocks` is the watcher's endpoint contract and lives in the
 # CCTP instance file. The client further splits any chunk above the endpoint
 # group's `max_log_range` (the public HyperEVM source pins 900).
-# How long a submitted tx may wait for a receipt inside one tick.
+# How long the attester's boot install waits for its setter after mining one
+# block on a chain whose head never moved (every other write waits by the
+# mirror's one write path).
 receipt_timeout_secs = 30
-# Receipt poll cadence while a submitted tx is pending.
+# Receipt poll cadence of that wait.
 receipt_poll_ms = 500
 # Node-side send refusals before a message is parked.
 max_send_attempts = 5

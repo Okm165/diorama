@@ -4,6 +4,9 @@
 //! (the mirror's block takes its source's base fee, above what the latest
 //! block reports), a same-nonce write replaces a pending one only for higher
 //! fees, and a second mint of one message reverts as `usedNonces` makes it.
+//! It takes key-signed writes (`eth_sendRawTransaction`) and node-signed
+//! ones (`eth_sendTransaction`), and `anvil_mine` mines one block whatever
+//! the fees (the attester's install reads it: `crate::attester`).
 use super::tests_support::sample_raw_message;
 use super::{receive_message_calldata, receipt, TxSender, Wallet};
 use alloy_eips::eip2718::Decodable2718;
@@ -15,10 +18,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const GWEI: u128 = 1_000_000_000;
+pub(crate) const GWEI: u128 = 1_000_000_000;
 
 /// One write in the node's pool.
-struct Pending {
+pub(crate) struct Pending {
     hash: B256,
     cap: u128,
     tip: u128,
@@ -27,31 +30,52 @@ struct Pending {
 
 /// A node with a pool, mining one key's writes in nonce order.
 #[derive(Default)]
-struct Node {
+pub(crate) struct Node {
     /// The base fee the latest block reports.
-    base: u128,
+    pub(crate) base: u128,
     /// The cap a write must offer to be mined.
-    floor: u128,
+    pub(crate) floor: u128,
     /// The key's nonce on chain.
-    nonce: u64,
+    pub(crate) nonce: u64,
     pool: BTreeMap<u64, Pending>,
     /// Mined writes: hash, nonce, status.
-    mined: Vec<(B256, u64, bool)>,
+    pub(crate) mined: Vec<(B256, u64, bool)>,
     /// Mints per message (the receive call's input): the first succeeds,
     /// any later one reverts.
     minted: HashMap<Bytes, u32>,
 }
 
 impl Node {
+    /// A node whose latest block reports `base` and whose next block takes
+    /// writes offering `floor`.
+    pub(crate) fn new(base: u128, floor: u128) -> Self {
+        Self { base, floor, ..Self::default() }
+    }
+
     /// Mine every write at the key's nonce that offers the floor.
     fn mine(&mut self) {
         while self.pool.get(&self.nonce).is_some_and(|p| p.cap >= self.floor) {
-            let pending = self.pool.remove(&self.nonce).expect("present");
-            let mints = self.minted.entry(pending.input).or_default();
-            *mints += 1;
-            self.mined.push((pending.hash, self.nonce, *mints == 1));
-            self.nonce += 1;
+            self.mine_next();
         }
+    }
+
+    /// Mine the write at the key's nonce, whatever it offers (`anvil_mine`).
+    fn mine_next(&mut self) {
+        let Some(pending) = self.pool.remove(&self.nonce) else { return };
+        let mints = self.minted.entry(pending.input).or_default();
+        *mints += 1;
+        self.mined.push((pending.hash, self.nonce, *mints == 1));
+        self.nonce += 1;
+    }
+
+    /// `eth_sendTransaction`: the node signs, the request as sent.
+    fn admit_request(&mut self, request: &Value) -> Result<Value, Value> {
+        let quantity = |name: &str| request[name].as_str().map(|hex| u128::from_str_radix(hex.trim_start_matches("0x"), 16).expect("quantity"));
+        let input: Bytes = request.get("input").or_else(|| request.get("data")).and_then(Value::as_str).unwrap_or("0x").parse().expect("input");
+        let nonce = u64::try_from(quantity("nonce").expect("a pinned nonce")).expect("nonce");
+        let hash = alloy_primitives::keccak256(request.to_string());
+        let pending = Pending { hash, cap: quantity("maxFeePerGas").expect("a cap"), tip: quantity("maxPriorityFeePerGas").unwrap_or_default(), input };
+        self.insert(nonce, pending)
     }
 
     /// `eth_sendRawTransaction`: a write at the key's nonce or later, a
@@ -61,16 +85,23 @@ impl Node {
         let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut bytes.as_slice()).expect("EIP-2718");
         let alloy_consensus::TxEnvelope::Eip1559(signed) = envelope else { panic!("an EIP-1559 write") };
         let (tx, hash) = (signed.tx(), *signed.hash());
-        if tx.nonce < self.nonce {
+        let pending = Pending { hash, cap: tx.max_fee_per_gas, tip: tx.max_priority_fee_per_gas, input: tx.input.clone() };
+        self.insert(tx.nonce, pending)
+    }
+
+    /// A write at the key's nonce or later; a pending one at its nonce is
+    /// replaced only for higher fees.
+    fn insert(&mut self, nonce: u64, pending: Pending) -> Result<Value, Value> {
+        if nonce < self.nonce {
             return Err(json!({"code": -32003, "message": "nonce too low"}));
         }
-        if let Some(old) = self.pool.get(&tx.nonce) {
-            if tx.max_fee_per_gas <= old.cap || tx.max_priority_fee_per_gas <= old.tip {
+        if let Some(old) = self.pool.get(&nonce) {
+            if pending.cap <= old.cap || pending.tip <= old.tip {
                 return Err(json!({"code": -32003, "message": "replacement transaction underpriced"}));
             }
         }
-        let pending = Pending { hash, cap: tx.max_fee_per_gas, tip: tx.max_priority_fee_per_gas, input: tx.input.clone() };
-        self.pool.insert(tx.nonce, pending);
+        let hash = pending.hash;
+        self.pool.insert(nonce, pending);
         Ok(json!(hash))
     }
 
@@ -108,6 +139,11 @@ impl Node {
                 json!({"pending": pending, "queued": {}})
             }
             "eth_sendRawTransaction" => return self.admit(params[0].as_str().expect("raw")),
+            "eth_sendTransaction" => return self.admit_request(&params[0]),
+            "anvil_mine" => {
+                self.mine_next();
+                Value::Null
+            }
             "eth_getTransactionReceipt" => self.receipt(params[0].as_str().expect("hash").parse().expect("hash")),
             "debug_traceTransaction" => json!({"type": "CALL", "error": "execution reverted"}),
             other => return Err(json!({"code": -32601, "message": format!("{other} is not served")})),
@@ -126,7 +162,7 @@ async fn rpc(State(node): State<Arc<Mutex<Node>>>, Json(call): Json<Value>) -> J
 
 /// The node served on a local port, and a write client of it whose attempts
 /// wait 400 ms each.
-async fn serve(node: Node) -> (Arc<Mutex<Node>>, diorama_anvil::Rpc) {
+pub(crate) async fn serve(node: Node) -> (Arc<Mutex<Node>>, diorama_anvil::Rpc) {
     let node = Arc::new(Mutex::new(node));
     let app = axum::Router::new().route("/", axum::routing::post(rpc)).with_state(Arc::clone(&node));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");

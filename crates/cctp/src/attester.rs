@@ -22,7 +22,7 @@
 use crate::error::{Error, Result};
 use crate::transfer::{wait_for_receipt, IMessageTransmitterV2, Wallet};
 use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_rpc_types_eth::{TransactionReceipt, TransactionRequest};
+use alloy_rpc_types_eth::TransactionRequest;
 use alloy_sol_types::SolCall;
 use diorama_anvil::Rpc;
 use std::time::Duration;
@@ -260,31 +260,32 @@ struct Impersonated<'a> {
 }
 
 impl Impersonated<'_> {
-    /// One impersonated `eth_sendTransaction`, waited to a mined receipt.
+    /// One impersonated write by the mirror's one write path
+    /// (`diorama_anvil::Rpc::send_transaction_confirmed`: the manager's
+    /// nonce on chain, a stuck write replaced at it), waited to a mined
+    /// receipt. Unmined after its replacements while no block was produced
+    /// at all, it is mined by one local block ([`Self::mine_if_frozen`]).
     async fn send(&self, input: Vec<u8>) -> Result<()> {
+        use diorama_anvil::Error::{WriteOutOfGas, WriteReverted, WriteUnmined};
         let tx = TransactionRequest::default()
             .from(self.from)
             .to(self.transmitter)
             .input(input.into());
-        let hash = self.rpc.send_transaction(tx).await?;
-        match self.wait_or_mine(hash).await? {
-            Some(receipt) if receipt.status() => Ok(()),
-            Some(_) => Err(Error::TxReverted {
+        let before = self.rpc.block_number().await?;
+        match self.rpc.send_transaction_confirmed(tx).await {
+            Ok(_) => Ok(()),
+            Err(WriteUnmined { tx, .. }) => self.mine_if_frozen(before, crate::transfer::named_hash(&tx)).await,
+            Err(WriteReverted { tx } | WriteOutOfGas { tx }) => Err(Error::TxReverted {
                 chain: self.chain,
-                tx: hash,
+                tx: crate::transfer::named_hash(&tx),
             }),
-            None => Err(Error::AttesterInstall {
-                chain: self.chain,
-                reason: format!(
-                    "tx {hash} was not mined within {}s (the chain's block producer owns mining)",
-                    self.timeout.as_secs()
-                ),
-            }),
+            Err(error) => Err(error.into()),
         }
     }
 
-    /// Wait for the receipt; if the chain's head never moved during the whole
-    /// install budget, mine one block and look again.
+    /// A setter still unmined after its replacements: if the chain's head
+    /// never moved during the whole wait, mine one block and wait for the
+    /// last attempt (`hash`, the one the pool holds at the nonce).
     ///
     /// The devnet's producer is the venue/mainnet engine. During the LAN-source
     /// outage at 2026-11-23T18:06:46Z the ethereum engine was down and this boot
@@ -294,29 +295,32 @@ impl Impersonated<'_> {
     /// empty block itself.
     ///
     /// Mining is safe **only** against a head that has not moved for the whole
-    /// budget ([`the_head_never_moved`]). While a producer is alive the head
+    /// wait ([`the_head_never_moved`]). While a producer is alive the head
     /// advances — 2 s on the venue chain, 12 s on the mirror — so this never
     /// mines and neither the venue cadence nor the BAL applier's one-block-per-
     /// source-block mapping is touched. A head that moved but carried no receipt
     /// is a real send failure and is still reported as one.
-    async fn wait_or_mine(&self, hash: B256) -> Result<Option<TransactionReceipt>> {
-        let before = self.rpc.block_number().await?;
-        if let Some(receipt) = wait_for_receipt(self.rpc, hash, self.timeout, self.poll).await? {
-            return Ok(Some(receipt));
-        }
+    async fn mine_if_frozen(&self, before: u64, hash: B256) -> Result<()> {
         let after = self.rpc.block_number().await?;
+        let unmined = |why: &str| Error::AttesterInstall {
+            chain: self.chain,
+            reason: format!("tx {hash} {why} (the chain's block producer owns mining)"),
+        };
         if !the_head_never_moved(before, after) {
-            return Ok(None);
+            return Err(unmined("was not mined with its replacements"));
         }
         tracing::warn!(
             chain = self.chain,
             %hash,
             head = after,
-            waited_s = self.timeout.as_secs(),
             "no block was produced while the attester setter waited — mining one block locally"
         );
         self.rpc.anvil_mine(1).await?;
-        wait_for_receipt(self.rpc, hash, self.timeout, self.poll).await
+        match wait_for_receipt(self.rpc, hash, self.timeout, self.poll).await? {
+            Some(receipt) if receipt.status() => Ok(()),
+            Some(_) => Err(Error::TxReverted { chain: self.chain, tx: hash }),
+            None => Err(unmined(&format!("was not mined within {} s of the local block", self.timeout.as_secs()))),
+        }
     }
 }
 
@@ -332,6 +336,31 @@ fn the_head_never_moved(before: u64, after: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Law: a setter sent while no block is produced (the chain's producer
+    /// down, 2026-11-23) goes the mirror's one write path: priced, replaced
+    /// at the manager's nonce, and only then, the head not having moved at
+    /// all, mined by one local block, landing once at nonce 0 as the last
+    /// attempt. With a live producer the setter mines on its own and no
+    /// block is mined locally.
+    #[tokio::test]
+    async fn a_setter_with_no_block_produced_lands_once_by_one_local_block() {
+        use crate::transfer::sender_tests::{serve, Node, GWEI};
+        let (node, rpc) = serve(Node::new(10 * GWEI, u128::MAX)).await;
+        let manager = Address::repeat_byte(0x4a);
+        let sender = Impersonated { rpc: &rpc, chain: "t", transmitter: Address::repeat_byte(0x81), from: manager, timeout: Duration::from_secs(2), poll: Duration::from_millis(50) };
+        let input = IMessageTransmitterV2::setSignatureThresholdCall { newSignatureThreshold: U256::ONE }.abi_encode();
+        sender.send(input).await.expect("mined by the local block");
+        {
+            let node = node.lock().unwrap();
+            assert_eq!(node.mined.len(), 1, "one write at nonce 0: {:?}", node.mined);
+            assert_eq!((node.mined[0].1, node.mined[0].2, node.nonce), (0, true, 1));
+        }
+        node.lock().unwrap().floor = 0;
+        let enable = IMessageTransmitterV2::enableAttesterCall { newAttester: Address::repeat_byte(0x2e) }.abi_encode();
+        sender.send(enable).await.expect("a live producer mines it");
+        assert_eq!(node.lock().unwrap().mined.len(), 2, "no local block: the next write mined on its own");
+    }
 
     /// Determinism: the same seed always derives the same key/address, and a
     /// hex seed is used verbatim.

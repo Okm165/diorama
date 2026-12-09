@@ -971,4 +971,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "sender_tests.rs"]
-mod sender_tests;
+pub(crate) mod sender_tests;

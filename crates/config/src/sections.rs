@@ -58,9 +58,11 @@ pub struct CctpSection {
     pub expiration_blocks: u64,
     /// `eth_getLogs` range per scan call.
     pub scan_chunk_blocks: u64,
-    /// How long a submitted tx may wait for a receipt inside one tick.
+    /// How long the attester's boot install waits for its setter after
+    /// mining one block on a chain whose head never moved (every other
+    /// write waits by the mirror's one write path, `diorama_anvil::WRITE_WAIT`).
     pub receipt_timeout_secs: u64,
-    /// Receipt poll cadence while a submitted tx is pending.
+    /// Receipt poll cadence of that wait.
     pub receipt_poll_ms: u64,
     /// Node-side send refusals before a message is parked.
     pub max_send_attempts: u32,
