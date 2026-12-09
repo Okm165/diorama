@@ -231,10 +231,16 @@ fn filter_account(
             slot: slot.slot,
         };
         if keep(watch, shadow, &key, stats) {
-            kept.storage_changes.push(SlotChanges::new(
-                slot.slot,
-                slot.changes.last().cloned().into_iter().collect(),
-            ));
+            // A declared total lands as the source's value plus the fork's
+            // own net change (`crate::ownership`); any other kept key as the
+            // source's.
+            let landed = slot.changes.last().cloned().map(|mut change| {
+                if let Some(value) = shadow.total_value(address, slot.slot, change.new_value) {
+                    change.new_value = value;
+                }
+                change
+            });
+            kept.storage_changes.push(SlotChanges::new(slot.slot, landed.into_iter().collect()));
         }
     }
     for (key, field) in account_fields(acct, address) {
@@ -314,6 +320,39 @@ mod tests {
                 ),
             ),
         )
+    }
+
+    /// Law: after the fork's own borrow, a parent block that moves the
+    /// debt token's scaled total lands as the source's value plus the fork's
+    /// net change; the fork's own per-account key is still skipped, and no
+    /// declared total is ever marked (k8s-6's freeze: a borrow marked the
+    /// reserve's totals and mainnet's later debt never landed).
+    #[test]
+    fn a_total_lands_as_the_source_plus_the_forks_net_change() {
+        let debt = address!("72E95b8931767C79bA4EeE721354d6E99a61D004");
+        let me = Address::repeat_byte(0x11);
+        let ownership = crate::ownership::Ownership::from_config(&diorama_config::OwnershipSection {
+            totals: vec![diorama_config::TotalSpec { name: "aave_usdc_scaled_debt".into(), contract: debt, slot: U256::from(0x3a), bits: None }],
+            accounts: vec![diorama_config::AccountMappingSpec { contract: debt, slot: U256::from(56), nested: false }],
+        });
+        let mut shadow = Shadow::default();
+        assert!(shadow.set_ownership(ownership).is_empty());
+        let mine = crate::ownership::mapping_key(me, U256::from(56));
+        // The fork's borrow, as recorded: the total 1,988,429,898,519,990 ->
+        // 1,988,430,690,270,759, the borrower's state 0 -> its scaled debt.
+        let total = |value: u64| diorama_anvil::Write::Storage { address: debt, slot: U256::from(0x3a), value: U256::from(value) };
+        shadow.record(&total(1_988_430_690_270_759), Some(U256::from(1_988_429_898_519_990u64)), &[me]);
+        shadow.record(&diorama_anvil::Write::Storage { address: debt, slot: mine, value: U256::from(7) }, Some(U256::ZERO), &[me]);
+        assert!(!shadow.is_shadowed_key(&Key::Storage { address: debt, slot: U256::from(0x3a) }), "a total is never marked");
+        assert_eq!(shadow.ownership_counts()[0], crate::shadow::OwnershipCount { contract: debt, owned: 1, following: 1, undeclared: 0 });
+        // Mainnet's debt then falls to 1,500,000,000,000,000 (others repaid).
+        let mut watch = WatchSet::default();
+        watch.accounts.insert(debt);
+        let bal: BlockAccessList = vec![storage(debt, 0x3a, 1_500_000_000_000_000)];
+        let (landed, stats) = filter_bal(&watch, &shadow, bal);
+        let value = landed[0].storage_changes[0].changes[0].new_value;
+        assert_eq!(value, U256::from(1_500_000_000_000_000u64 + 791_750_769), "mainnet's total plus our borrow");
+        assert_eq!(stats.skipped_shadowed, 0);
     }
 
     #[test]

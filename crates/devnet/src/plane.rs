@@ -198,12 +198,17 @@ impl Plane {
     /// Open the plane from the engine section's layout (state dir, journal
     /// dir/blocks, fixture addresses): the one convention both profiles use.
     pub fn from_engine(engine: &diorama_config::EngineSection) -> Result<Self> {
-        Self::open(
+        let plane = Self::open(
             &engine.state_dir,
             engine.journal.dir.clone(),
             engine.journal.blocks,
             &engine.fixture_addresses,
-        )
+        )?;
+        let ownership = crate::ownership::Ownership::from_config(&engine.ownership);
+        for name in plane.shadow.lock()?.set_ownership(ownership) {
+            tracing::warn!(total = %name, "ownership: a declared total the registry marked the fork's own is handed back to its source; its earlier net change was not recorded");
+        }
+        Ok(plane)
     }
 
     /// Publish the reset fact for a witnessable signal (a steady signal

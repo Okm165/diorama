@@ -10,6 +10,7 @@
 //! can be added explicitly through the admin API.
 use crate::error::{Error, Result};
 use crate::metrics::{Metrics, Registry};
+use crate::ownership::Ownership;
 use crate::shared::Shared;
 use crate::store;
 use alloy_primitives::{Address, Bytes, U256};
@@ -50,6 +51,30 @@ pub struct Shadow {
     /// key returns it to the follow.
     #[serde(skip)]
     pub own_whole: BTreeSet<Address>,
+    /// The unit's declared totals and per-account mappings
+    /// (`crate::ownership`): config, never persisted.
+    #[serde(skip)]
+    pub(crate) ownership: Ownership,
+    /// The fork's own net change to each declared total it has written
+    /// (within the total's bits), carried over every later source value.
+    #[serde(default)]
+    pub(crate) net: BTreeMap<Address, BTreeMap<U256, U256>>,
+    /// The marked keys that are per-account by declaration (the rest of a
+    /// contract's marks are shadowed undeclared).
+    #[serde(default)]
+    pub(crate) declared: BTreeMap<Address, BTreeSet<U256>>,
+}
+
+/// One contract's ownership, as `/status` serves it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OwnershipCount {
+    pub contract: Address,
+    /// Keys the fork owns by declaration (per-account, of accounts it acts for).
+    pub owned: usize,
+    /// Declared totals that follow the source plus the fork's net change.
+    pub following: usize,
+    /// Keys the fork owns that no declaration names.
+    pub undeclared: usize,
 }
 
 /// The recorded account fields of one shadowed account (any subset).
@@ -136,6 +161,70 @@ impl Shadow {
     /// `fixture_addresses`).
     pub fn set_fixtures(&mut self, fixtures: BTreeSet<Address>) {
         self.fixtures = fixtures;
+    }
+
+    /// Install the unit's ownership declarations, and hand back every declared
+    /// total a registry written before them still marks (its net change was
+    /// not recorded, so it follows the source from the next diff on).
+    /// Returns those totals' names.
+    pub fn set_ownership(&mut self, ownership: Ownership) -> Vec<String> {
+        let mut handed_back = Vec::new();
+        for ((contract, slot), total) in ownership.totals() {
+            if self.slots.get(contract).is_some_and(|s| s.contains(slot)) {
+                self.unmark_slot(*contract, *slot);
+                handed_back.push(total.name.clone());
+            }
+        }
+        self.ownership = ownership;
+        handed_back
+    }
+
+    /// Record one write a local transaction made (`pre`: the key's value
+    /// before it, `named`: the accounts the transaction names): a declared
+    /// total keeps its net change and stays unmarked; any other key is
+    /// marked, per-account by declaration when it is a declared mapping's
+    /// entry for a named account.
+    pub fn record(&mut self, w: &Write, pre: Option<U256>, named: &[Address]) {
+        if let Write::Storage { address, slot, value } = w {
+            if let Some(total) = self.ownership.total(*address, *slot) {
+                let change = total.change(pre.unwrap_or_default(), *value);
+                let net = self.net.entry(*address).or_default().entry(*slot).or_default();
+                *net = total.add(*net, change);
+                return;
+            }
+            if self.ownership.is_account_key(*address, *slot, named) {
+                self.declared.entry(*address).or_default().insert(*slot);
+            }
+        }
+        self.mark(w);
+    }
+
+    /// The fork's value of a declared total for the source's `value` (`None`:
+    /// not a declared total).
+    #[must_use]
+    pub fn total_value(&self, address: Address, slot: U256, value: U256) -> Option<U256> {
+        let total = self.ownership.total(address, slot)?;
+        let net = self.net.get(&address).and_then(|n| n.get(&slot)).copied().unwrap_or_default();
+        Some(total.apply(value, net))
+    }
+
+    /// Per contract: the keys owned by declaration, the totals following, the
+    /// keys owned undeclared (`/status`; the roll's check is "undeclared: 0
+    /// on every contract we act on").
+    #[must_use]
+    pub fn ownership_counts(&self) -> Vec<OwnershipCount> {
+        let mut counts: BTreeMap<Address, OwnershipCount> = BTreeMap::new();
+        let blank = |contract: Address| OwnershipCount { contract, ..Default::default() };
+        for (contract, slots) in &self.slots {
+            let owned = self.declared.get(contract).map_or(0, |d| d.intersection(slots).count());
+            let entry = counts.entry(*contract).or_insert_with(|| blank(*contract));
+            entry.owned = owned;
+            entry.undeclared = slots.len() - owned;
+        }
+        for ((contract, _), _) in self.ownership.totals() {
+            counts.entry(*contract).or_insert_with(|| blank(*contract)).following += 1;
+        }
+        counts.into_values().collect()
     }
 
     /// Install the contracts owned whole once written (boot: from the
@@ -448,6 +537,8 @@ impl Shadow {
         self.accounts.clear();
         self.values.clear();
         self.account_values.clear();
+        self.net.clear();
+        self.declared.clear();
         (slots, accounts)
     }
 

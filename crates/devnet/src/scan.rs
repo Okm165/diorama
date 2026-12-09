@@ -205,10 +205,21 @@ async fn mark_tx(target: &Rpc, shadow: &Shared<Shadow>, tx: &Transaction) -> Res
             shadow.lock()?.mark_account_fields(to);
         }
     }
-    // Storage writes come from the tx trace.
+    // Storage writes come from the tx trace, each recorded by the unit's
+    // ownership rule (`crate::ownership`): a declared total keeps its change,
+    // any other key is marked, per-account by declaration for an account the
+    // transaction names (its sender, its recipient, an account it touched).
     let trace = target.trace_tx_prestate(tx.tx_hash()).await?;
+    let sides = diorama_anvil::trace_sides(&trace);
+    let mut named = sides.touched.clone();
+    named.push(tx.from());
+    named.extend(tx.inner.to());
     for w in diorama_anvil::flatten_trace(&trace) {
-        shadow.lock()?.mark(&w);
+        let pre = match &w {
+            diorama_anvil::Write::Storage { address, slot, .. } => Some(sides.pre.get(&(*address, *slot)).copied().unwrap_or_default()),
+            _ => None,
+        };
+        shadow.lock()?.record(&w, pre, &named);
         marked += 1;
     }
     Ok(marked)

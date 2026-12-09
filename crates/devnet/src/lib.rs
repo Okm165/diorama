@@ -29,6 +29,7 @@ pub mod handlers;
 pub mod journal;
 pub mod metrics;
 pub mod named_feeds;
+pub mod ownership;
 pub mod pin;
 pub mod plane;
 pub mod probes;

@@ -153,7 +153,9 @@ async fn deal_one(
     let after = surface.target.call_latest(req.token, &data).await.ok();
     let ok = after.as_ref() == Some(&req.amount.to_be_bytes::<32>().into());
     if ok {
-        surface.plane.shadow.lock()?.mark(&write);
+        // The deal names its holder: a balance of a declared mapping is
+        // the fork's by declaration (`crate::ownership`).
+        surface.plane.shadow.lock()?.record(&write, None, &[req.to]);
         if let Before::Recorded(value) = before {
             undo.push(JournalEntry::Storage {
                 address: req.token,

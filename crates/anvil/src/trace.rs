@@ -247,6 +247,41 @@ pub fn flatten_trace(trace: &GethTrace) -> Vec<Write> {
     }
 }
 
+/// What a transaction's prestate trace says beside its writes: each storage
+/// key's value before the transaction (a key `pre` omits was zero), and every
+/// account it touched. The fork's ownership reads them: a declared total
+/// keeps the change a write made (`post - pre`), and a per-account key is the
+/// fork's by declaration for an account the transaction touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraceSides {
+    pub pre: std::collections::BTreeMap<(Address, U256), U256>,
+    pub touched: Vec<Address>,
+}
+
+/// [`TraceSides`] of one transaction's trace answer (empty for another frame).
+#[must_use]
+pub fn trace_sides(trace: &GethTrace) -> TraceSides {
+    let GethTrace::PreStateTracer(frame) = trace else {
+        return TraceSides::default();
+    };
+    let Some(diff) = frame.as_diff() else {
+        return TraceSides::default();
+    };
+    let mut touched: std::collections::BTreeSet<Address> = diff.pre.keys().copied().collect();
+    touched.extend(diff.post.keys().copied());
+    let pre = diff
+        .pre
+        .iter()
+        .flat_map(|(address, state)| {
+            state.storage.iter().map(move |(slot, value)| ((*address, U256::from_be_bytes(slot.0)), U256::from_be_bytes(value.0)))
+        })
+        .collect();
+    TraceSides {
+        pre,
+        touched: touched.into_iter().collect(),
+    }
+}
+
 /// Flatten a `debug_traceBlockByNumber` answer (`[{txHash, result}]`):
 /// the prestate frames of every successfully traced transaction, in order.
 /// A transaction the tracer could not process contributes no writes — the

@@ -140,6 +140,12 @@ max_gap_blocks = 900
 # No prepend rounds: mining drains the pool every pass.
 prepend_rounds = 0
 
+# What the fork owns once written, and what keeps following the source
+# (`[engine.ownership]`, see the Ethereum unit): nothing declared here.
+[engine.ownership]
+totals = []
+accounts = []
+
 [engine.verifier]
 probes = [
   { name = "usdc_total_supply", to = "0xb88339CB7199b77E23DB6E890353E22632Ba630f", data = "0x18160ddd" },

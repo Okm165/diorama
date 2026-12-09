@@ -83,6 +83,10 @@ mappings = []
 [engine.verifier]
 probes = []
 
+[engine.ownership]
+totals = []
+accounts = []
+
 [endpoints.anvil]
 http = ["http://anvil-t:8545"]
 "#;

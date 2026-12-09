@@ -358,6 +358,52 @@ pub struct EngineSection {
     /// The declared watch closures (the synthesizing composer's key
     /// derivation). Empty = watchlist account fields only.
     pub closures: ClosuresSection,
+    /// What the fork owns once it has written a key, and what keeps following
+    /// its source (`[engine.ownership]`).
+    pub ownership: OwnershipSection,
+}
+
+/// What the fork owns once it has written a key, and what keeps following
+/// its source. A key a local transaction writes is the fork's own (the
+/// copy-on-write rule), except a declared total, which keeps following the
+/// source plus the fork's own net change to it. A per-account key of a
+/// declared mapping, for an address the writing transaction names, is the
+/// fork's by declaration; any other key the fork writes is counted as
+/// shadowed undeclared (`/status`), so a gap shows instead of freezing
+/// silently.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipSection {
+    /// Keys that sum over accounts (`[[engine.ownership.totals]]`).
+    pub totals: Vec<TotalSpec>,
+    /// Mappings keyed by account (`[[engine.ownership.accounts]]`).
+    pub accounts: Vec<AccountMappingSpec>,
+}
+
+/// One total: `contract`'s storage key `slot`, or the bit range `bits`
+/// (`[low, high)`) of it when the slot packs other fields beside it. Its
+/// value on the fork is the source's plus the fork's own net change.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TotalSpec {
+    /// What it is, for the count and the log.
+    pub name: String,
+    pub contract: Address,
+    pub slot: U256,
+    #[serde(default)]
+    pub bits: Option<[u16; 2]>,
+}
+
+/// One mapping keyed by account: `contract`'s mapping at `slot`
+/// (`keccak(account . slot)`), or, `nested`, keyed by two accounts
+/// (`keccak(b . keccak(a . slot))`, an allowance).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccountMappingSpec {
+    pub contract: Address,
+    pub slot: U256,
+    #[serde(default)]
+    pub nested: bool,
 }
 
 /// `[engine.fork_source]`: the forwarder between an anvil and its

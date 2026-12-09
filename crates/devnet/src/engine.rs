@@ -597,6 +597,11 @@ pub struct SharedStatus {
     /// are copy-on-write, so these accounts are expected to differ from the
     /// parent chain — parity checks must skip them.
     pub shadowed: Vec<String>,
+    /// Per contract: the keys the fork owns by declaration, the declared
+    /// totals following the source plus its net change, and the keys it owns
+    /// that no declaration names (`crate::ownership`; a roll checks
+    /// `undeclared` is 0 on every contract the deployment acts on).
+    pub ownership: Vec<crate::shadow::OwnershipCount>,
     /// What the follow source declares it can serve (the audited capability
     /// matrix).
     pub capabilities: crate::source::Capabilities,
@@ -617,6 +622,7 @@ impl SharedStatus {
             shadowed_slots: shadow.slot_count(),
             shadowed_accounts: shadow.accounts.len(),
             shadowed: shadow.shadowed_addresses(),
+            ownership: shadow.ownership_counts(),
             capabilities: mirror.follow_source().capabilities(),
         })
     }
