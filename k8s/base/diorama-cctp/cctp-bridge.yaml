@@ -41,7 +41,11 @@ spec:
           image: localhost/diorama-cctp-bridge:5f44253
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
-          # No env: the configuration is the mounted specialization file
+          # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
+          # dependencies at info. EnvFilter matches a target by prefix, so `diorama` is every diorama_* crate.
+          env:
+            - { name: RUST_LOG, value: "info,diorama=debug" }
+          # No configuration in env: it is the mounted specialization file
           # (/etc/mirror/host.toml beside the unit file), which
           # carries the chain endpoints, the state root and the relay key. The
           # instance unit is a Secret (not a ConfigMap) because it carries that

@@ -187,6 +187,33 @@ def check_probes(rendered):
                                       f"(the convention: {', '.join(sorted(PATHS))})")
 
 
+# Every process of Diorama's own logs its crates at debug and their dependencies at info; a chain's anvil keeps
+# its own level (at debug a chain floods its log: one line per RPC method).
+LOGS = "info,diorama=debug"
+ANVIL_LOGS = {None, "warn"}
+
+
+def check_logs(rendered):
+    count = 0
+    for namespace, docs in rendered.items():
+        for d in docs:
+            if d["kind"] != "Deployment":
+                continue
+            for c in d["spec"]["template"]["spec"]["containers"]:
+                if not c["image"].startswith("localhost/diorama-"):
+                    continue
+                where = f"{namespace}/{d['metadata']['name']}/{c['name']}"
+                level = next((e.get("value") for e in c.get("env", []) if e["name"] == "RUST_LOG"), None)
+                if c["name"] == "anvil-env":
+                    if level not in ANVIL_LOGS:
+                        faults.append(f"{where}: an anvil logs at RUST_LOG={level} (it keeps its own level)")
+                elif level != LOGS:
+                    faults.append(f"{where}: RUST_LOG={level}, not {LOGS}")
+                else:
+                    count += 1
+    return count
+
+
 def main():
     instances = sorted(os.listdir(os.path.join(ROOT, "k8s/overlays")))
     rendered = {}
@@ -196,13 +223,15 @@ def main():
     check_chains(rendered)
     venues = check_venues(rendered)
     check_probes(rendered)
+    logs = check_logs(rendered)
     for fault in faults:
         print(f"kinds: {fault}", file=sys.stderr)
     if faults:
         return 1
     print(f"kinds: {len(units('chain'))} chain units one shape, their startup budget covers each boot wait, "
           f"every chain's Service publishes its fork, {venues} venue units one shape and one exposure, "
-          "every process keeps the probes' convention")
+          f"every process keeps the probes' convention, {logs} processes log Diorama's crates at debug, the anvils "
+          "their own level")
     return 0
 
 

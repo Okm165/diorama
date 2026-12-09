@@ -36,6 +36,10 @@ spec:
           image: localhost/diorama-pool-keeper:5f44253
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
+          # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
+          # dependencies at info. EnvFilter matches a target by prefix, so `diorama` is every diorama_* crate.
+          env:
+            - { name: RUST_LOG, value: "info,diorama=debug" }
           ports:
             - { name: control, containerPort: 8097 }
           volumeMounts:
