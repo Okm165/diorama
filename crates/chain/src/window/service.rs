@@ -96,6 +96,7 @@ impl diorama_devnet::engine::EngineService for Ctx {
                 diorama_devnet::engine::spawn_http(ctx, http::app(ctx.clone())),
                 tokio::spawn(driver::follow_loop(ctx.clone())),
                 tokio::spawn(driver::mine_loop(ctx.clone())),
+                tokio::spawn(driver::base_fee_loop(ctx.clone())),
                 tokio::spawn(crate::window::feeds::run(ctx.clone())),
             ];
             Ok(tasks)

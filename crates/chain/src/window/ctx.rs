@@ -79,6 +79,9 @@ pub struct Ctx {
     /// The named feeds `/admin/feed` serves and the holds a scenario has on
     /// them (the oracle words the follow mirrors, the simulator's prints).
     pub(crate) feeds: crate::window::feeds::NamedFeeds,
+    /// The source head's base fee as the follow last read it (wei; 0 until
+    /// a read): V's next block takes it (`driver::base_fee_loop`).
+    pub(crate) source_base_fee: std::sync::atomic::AtomicU64,
 }
 
 impl Ctx {
@@ -130,6 +133,7 @@ impl Ctx {
             uncovered_seen,
             source_turn: tokio::sync::Mutex::new(()),
             feeds,
+            source_base_fee: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

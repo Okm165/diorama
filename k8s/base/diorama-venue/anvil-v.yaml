@@ -171,6 +171,30 @@ spec:
                 i=$((i+1)); [ "$i" -lt 150 ] || { echo "anvil-v: the fork source at $EVM_FORK_URL did not answer in 5 minutes" >&2; exit 1; }
                 sleep 2
               done
+              # The block gas limit, read from the chain at the pin: HyperEVM
+              # makes small blocks (3M gas, one a second) and big ones (30M, one
+              # a minute, for an address that opted in with `evmUserModify`).
+              # One anvil block has one limit, so V's is the big blocks': the
+              # largest limit among the 70 blocks up to the pin (a minute holds
+              # one). A tx no real HyperEVM block can hold is refused here too;
+              # the small-block lane is not modelled: a tx over 3M lands in V's
+              # next one-second block, where HyperEVM would hold it for the next
+              # big block (a contract deploy over 3M gas needs that lane). A
+              # source that cannot be read keeps the value read last.
+              GAS_LIMIT=0
+              for i in $(seq 0 69); do
+                G=$(cast block $((PIN - i)) --field gasLimit --rpc-url "$EVM_FORK_URL" 2>/dev/null || echo 0)
+                [ "${G:-0}" -gt "$GAS_LIMIT" ] 2>/dev/null && GAS_LIMIT=$G
+              done
+              if [ "$GAS_LIMIT" -gt 0 ]; then
+                echo "$GAS_LIMIT" > /state/gas-limit
+              else
+                GAS_LIMIT=$(cat /state/gas-limit 2>/dev/null || echo 0)
+                [ "$GAS_LIMIT" -gt 0 ] || { echo "anvil-v: no block gas limit read from the fork source up to $PIN, and none read before" >&2; exit 1; }
+                echo "anvil-v: fork source unreadable; keeping the gas limit read before ($GAS_LIMIT)" >&2
+              fi
+              echo "anvil-v: block gas limit $GAS_LIMIT (HyperEVM's big blocks', read at the pin)"
+              # The gas limit read ends here.
               # Why these flags (the parity list):
               #   --block-time 1       V's declared block producer: one block a
               #                        second, HyperEVM's own small-block
@@ -190,11 +214,9 @@ spec:
               #                        address.
               #   --hardfork cancun    the real chain is Cancun-without-blobs;
               #                        pinning it is the faithful choice.
-              #   --gas-limit 3e8      pre-launch mirror override: unoptimized
-              #                        creation code needs ~106.4M gas for the
-              #                        largest deploy, above HyperEVM's 1e8
-              #                        block limit. Restore 1e8 with the
-              #                        optimized release build.
+              #   --gas-limit          HyperEVM's own, read at the pin (above).
+              #                        The 3e8 of the pre-launch override let a
+              #                        batch no real block holds pass here.
               #   --code-size-limit    their entrypoint's deliberate 99999: an
               #                        oversize deploy must not surface at run
               #                        time.
@@ -328,7 +350,7 @@ spec:
                 --fork-block-number "$PIN" \
                 --chain-id "$EVM_CHAIN_ID" \
                 --hardfork cancun \
-                --gas-limit 300000000 \
+                --gas-limit "$GAS_LIMIT" \
                 --code-size-limit 99999 \
                 --disable-pool-balance-checks \
                 --order fifo \

@@ -431,6 +431,9 @@ async fn advance_source_cursor(ctx: &Ctx, source_head: u64) -> Result<()> {
     ctx.plane
         .state
         .set_source_last(source_head, head_block.header.hash)?;
+    if let Some(fee) = head_block.header.base_fee_per_gas {
+        ctx.source_base_fee.store(fee, std::sync::atomic::Ordering::Relaxed);
+    }
     ctx.plane.save_state()?;
     Ok(())
 }

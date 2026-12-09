@@ -320,6 +320,10 @@ bash scripts/anvil-watch-test.sh || fail=1
 #     complete one boots, a torn one is parked and refused.
 bash scripts/anvil-boot-test.sh || fail=1
 
+# 12b. HyperEVM's anvil as rendered: its block gas limit is the chain's own,
+#      read at the pin (the big blocks'), kept through an unreadable source.
+bash scripts/anvil-chain-test.sh || fail=1
+
 # 13. The release's ramp: equal geometric steps from a held price back to its
 #     source, the last one the source (price-reset's walk back).
 bash scripts/price-ramp-test.sh || fail=1

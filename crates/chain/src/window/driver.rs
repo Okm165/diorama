@@ -70,6 +70,43 @@ pub(crate) async fn mine_loop(ctx: Arc<Ctx>) {
     }
 }
 
+/// How often V's next block is given the source's base fee: twice a block, so
+/// every one-second block V mines takes it.
+pub(crate) const BASE_FEE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// V's base fee is the source's: anvil prices each block by EIP-1559 from the
+/// last one, so V's mostly empty blocks decayed it to anvil's 7 wei floor
+/// while HyperEVM's head pays about 0.1 gwei (100.9 to 102.7 Mwei, measured
+/// 2026-12-09). Every [`BASE_FEE_EVERY`] the next block is given the source
+/// head's base fee as the follow last read it ([`next_base_fee`]); a block
+/// mined between two settings decays it by at most one step (12.5 %).
+pub(crate) async fn base_fee_loop(ctx: Arc<Ctx>) {
+    let mut failing = false;
+    loop {
+        tokio::time::sleep(BASE_FEE_EVERY).await;
+        let Some(fee) = next_base_fee(ctx.source_base_fee.load(std::sync::atomic::Ordering::Relaxed)) else {
+            continue;
+        };
+        match ctx.target_rpc.anvil_set_next_block_base_fee(fee).await {
+            Ok(()) if failing => {
+                failing = false;
+                tracing::info!(base_fee = fee, "V's base fee follows the source again");
+            }
+            Ok(()) => {}
+            Err(e) if !failing => {
+                failing = true;
+                tracing::warn!(base_fee = fee, error = %e, "V's base fee could not be set; its blocks decay toward anvil's floor until it can");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// The base fee V's next block is given: the source head's, once read.
+pub(crate) fn next_base_fee(source: u64) -> Option<u64> {
+    (source > 0).then_some(source)
+}
+
 /// The steady-state loop (boot has already run) — the venue's counterpart
 /// of the applier's `apply_loop`.
 pub(crate) async fn follow_loop(ctx: Arc<Ctx>) {
@@ -512,4 +549,15 @@ async fn count_probes(
         "at-pin probes complete"
     );
     Ok(probes)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Law: V's next block takes the source head's base fee once one was
+    /// read, never anvil's own decayed figure, and nothing before a read.
+    #[test]
+    fn the_next_block_takes_the_sources_base_fee() {
+        assert_eq!(super::next_base_fee(101_000_000), Some(101_000_000));
+        assert_eq!(super::next_base_fee(0), None);
+    }
 }

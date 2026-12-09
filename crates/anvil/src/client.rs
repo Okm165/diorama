@@ -1931,8 +1931,16 @@ impl Rpc {
         Ok(Mined::Block { pending })
     }
 
-    /// Set the next block's timestamp alone (the devnet prepend block: the
-    /// diffs' own context alignment follows separately).
+    /// Set the next block's base fee alone (V's blocks follow the source's
+    /// base fee; anvil keeps it for that one block).
+    pub async fn anvil_set_next_block_base_fee(&self, base_fee: u64) -> Result<()> {
+        self.ensure_write()?;
+        self.call_raw("anvil_setNextBlockBaseFeePerGas", (U256::from(base_fee),))
+            .await?;
+        Ok(())
+    }
+
+    /// Set the next block's timestamp alone.
     pub async fn anvil_set_next_block_timestamp(&self, timestamp: u64) -> Result<()> {
         self.ensure_write()?;
 
@@ -1942,7 +1950,9 @@ impl Rpc {
     }
 
     /// Align the next block's context fields T owns (timestamp/coinbase/
-    /// prevRandao/baseFee); the gas limit stays the devnet's own.
+    /// prevRandao/baseFee) and the block gas limit, the parent's: a batch
+    /// that cannot fit the real chain's block must not fit T's (the fork's
+    /// own 300M let it, against Ethereum's 60M, measured 2026-12-09).
     pub async fn set_next_block_context(&self, timestamp: u64, header: &Header) -> Result<()> {
         self.apply_env_calls(Self::context_calls(timestamp, header)?)
             .await
@@ -1954,6 +1964,9 @@ impl Rpc {
             call("anvil_setNextBlockTimestamp", (U64::from(timestamp),))?,
             call("anvil_setCoinbase", (header.beneficiary,))?,
             call("anvil_setNextBlockPrevRandao", (header.mix_hash,))?,
+            // Anvil keeps it for every later block (anvil 1.8.6:
+            // `anvil_setBlockGasLimit`, alias `evm_setBlockGasLimit`).
+            call("anvil_setBlockGasLimit", (U256::from(header.gas_limit),))?,
         ];
         if let Some(base_fee) = header.base_fee_per_gas {
             calls.push(call(
@@ -2244,6 +2257,25 @@ mod tests {
             Error::Rpc { payload, .. } => assert_eq!(payload.code, -32601),
             other => panic!("expected the Rpc class, got {other:?}"),
         }
+    }
+
+    /// Law: the next block's context is the parent's, its gas limit
+    /// included, at the timestamp given.
+    #[test]
+    fn the_block_context_carries_the_parents_gas_limit() {
+        let mut header: Header = Header::default();
+        header.inner.gas_limit = 60_000_000;
+        header.inner.base_fee_per_gas = Some(97_000_000);
+        let calls = Rpc::context_calls(1_765_274_400, &header).unwrap();
+        let named = |method: &str| {
+            calls
+                .iter()
+                .find(|c| c.meta.method == method)
+                .map(|c| c.params.get().to_string())
+        };
+        assert_eq!(named("anvil_setBlockGasLimit").as_deref(), Some(r#"["0x3938700"]"#));
+        assert_eq!(named("anvil_setNextBlockTimestamp").as_deref(), Some(r#"["0x6937f320"]"#));
+        assert_eq!(named("anvil_setNextBlockBaseFeePerGas").as_deref(), Some(r#"["0x5c81a40"]"#));
     }
 
     /// A gateway page on a 5xx is not an answer: the HTTP status classifies it.

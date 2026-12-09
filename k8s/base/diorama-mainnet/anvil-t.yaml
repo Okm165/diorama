@@ -213,9 +213,12 @@ spec:
               # (2026-11-02), and every one of them is re-serialized by each
               # state dump. T mines one block per source block, so 100000
               # blocks is ~14 days of receipts — longer than an epoch lives.
-              # Pre-launch mirror: the unoptimized creation code needs ~106.4M
-              # gas for the largest deploy, above the production 60M block
-              # limit. Raise the block limit until the optimized release build.
+              # No --gas-limit: anvil 1.8.6 takes the fork block's own (Ethereum's
+              # 60M at the pin), and the engine sets each block's to its parent's
+              # (`set_next_block_context`), so T's limit follows the chain's. The
+              # pre-launch 300M let a batch no real block holds pass here; and
+              # `--enable-tx-gas-limit` already caps a tx at EIP-7825's 2^24 gas,
+              # as the chain does.
               # The three fork-request flags, set against the forwarder's contract
               # (anvil 1.8.6 defaults: 45000 ms, 5, 1000 ms). The forwarder
               # answers a request - with the source's answer, or with 503 when
@@ -294,7 +297,6 @@ spec:
                 --fork-block-number "$PIN" \
                 --chain-id "$EVM_CHAIN_ID" \
                 --hardfork bpo2 \
-                --gas-limit 300000000 \
                 --enable-tx-gas-limit \
                 --code-size-limit 99999 \
                 --disable-pool-balance-checks \
