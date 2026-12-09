@@ -25,7 +25,23 @@
 //!   (`FILLED_GAS_RESERVE_VALUE`).
 //!
 //! The mirror's fork applies mainnet's storage changes for a watch-list and
-//! replays no transactions: the deposits it logs are the mirror's own.
+//! replays no transactions: the deposits it logs are the mirror's own. The
+//! blocks at or below the fork's pin are mainnet's own history (anvil answers
+//! their logs from its source), so they are never scanned.
+//!
+//! **Where a scan starts** ([`scan_start`]). The cursor is the last block
+//! scanned, kept with the engine across restarts, and it belongs to one chain
+//! instance. A cursor above the head means the chain is not the one it was
+//! taken on (a re-fork at a new epoch, a rewind): the scan starts again at
+//! the fork's pin, every deposit on this chain is seen, and each log is
+//! credited once. The cursor used to be trusted as it was: after the epoch of
+//! 2026-12-09 14:20Z it stood at the old fork's 26,599,826 over a new chain
+//! whose head was 26,593,319, every pass found "nothing new", and a deposit at
+//! 26,593,261 waited for a height 21 h away with no line in the log.
+//!
+//! Lighter documents a direct Ethereum deposit as credited "in a few minutes"
+//! (no fixed number of blocks or seconds); the gateway credits at its next
+//! pass after the deposit's block, every `gateway_poll_interval_ms`.
 use crate::error::{Error, Result};
 use crate::listing::USDC;
 use crate::state::Withdrawal;
@@ -44,6 +60,23 @@ sol! {
     function assetConfigs(uint16 assetIndex) external view returns (address tokenAddress, uint8 withdrawalsEnabled, uint56 extensionMultiplier, uint128 tickSize, uint64 depositCapTicks, uint64 minDepositTicks);
     /// `ZkLighter.getPendingBalance`.
     function getPendingBalance(address owner, uint16 assetIndex) external view returns (uint128);
+}
+
+/// The first block a scan reads, given the cursor (the last block scanned, 0
+/// before any), the chain's head and its fork pin (`None`: not known):
+/// `None` when there is nothing new. A cursor of 0 or above the head (another
+/// chain instance) starts again at the block after the pin; without a pin,
+/// at the head (a scan must never read the source's history). Never at or
+/// below the pin.
+#[must_use]
+pub fn scan_start(cursor: u64, head: u64, pin: Option<u64>) -> Option<u64> {
+    let start = match (cursor == 0 || cursor > head, pin) {
+        (true, Some(pin)) => pin + 1,
+        (true, None) => head,
+        (false, _) => cursor + 1,
+    };
+    let start = pin.map_or(start, |pin| start.max(pin + 1));
+    (start <= head).then_some(start)
 }
 
 /// `pendingAssetBalances`' storage slot in the `ZkLighter` proxy.
@@ -112,22 +145,22 @@ impl Gateway {
         Ok(())
     }
 
-    /// The deposit logs since the last scanned block (the first pass starts
-    /// at the head: a deposit made before the venue first ran is not
-    /// credited).
+    /// The deposit logs since the last scanned block ([`scan_start`]).
     async fn deposits(&self) -> Result<()> {
         let head = self.rpc.block_number().await?;
+        let pin = self.rpc.fork_block().await?;
         let last = self.venue.cursor.get();
-        if last == 0 {
-            self.venue.cursor.set(head);
-            self.venue.sim.mark_dirty()?;
+        let Some(from) = scan_start(last, head, pin) else {
             return Ok(());
-        }
-        if head <= last {
-            return Ok(());
+        };
+        if last > head {
+            tracing::warn!(
+                cursor = last, head, pin = ?pin, from,
+                "lighter gateway: the cursor is above the chain's head (a re-fork or a rewind): scanning this chain again from its pin; each deposit log is credited once"
+            );
         }
         let filter = Filter::new().address(self.zklighter).event_signature(Deposit::SIGNATURE_HASH);
-        let logs = self.rpc.logs_range(&filter, last + 1, head).await?;
+        let logs = self.rpc.logs_range(&filter, from, head).await?;
         let tick = if logs.is_empty() { 1 } else { self.tick_size(USDC).await? };
         for log in &logs {
             self.credit(log, tick)?;
@@ -137,22 +170,31 @@ impl Gateway {
         Ok(())
     }
 
-    /// Credit one deposit log.
+    /// Credit one deposit log: a line when it is seen, one when it is
+    /// credited (or why it is not).
     fn credit(&self, log: &Log, tick: u128) -> Result<()> {
+        let tx = log.transaction_hash.unwrap_or_default();
+        let (block, log_index) = (log.block_number.unwrap_or_default(), log.log_index.unwrap_or_default());
         let Ok(event) = Deposit::decode_log_data(log.data()) else {
-            tracing::warn!(tx = ?log.transaction_hash, "lighter gateway: a Deposit log did not decode");
+            tracing::warn!(%tx, block, log_index, "lighter gateway: a Deposit log did not decode; not credited");
             return Ok(());
         };
-        let asset = u32::from(event.assetIndex);
-        if asset != USDC || event.routeType != ROUTE_PERPS {
-            tracing::warn!(asset, route = event.routeType, to = %event.toAddress, "lighter gateway: deposit of an asset or route not simulated; not credited");
+        let index: u64 = event.toAccountIndex.to();
+        let (asset, route) = (u32::from(event.assetIndex), event.routeType);
+        tracing::info!(
+            %tx, block, log_index, account = index, to = %event.toAddress, asset, route, base_amount = %event.baseAmount,
+            "lighter gateway: deposit seen"
+        );
+        if asset != USDC || route != ROUTE_PERPS {
+            tracing::warn!(%tx, block, account = index, asset, route, "lighter gateway: deposit of an asset or route not simulated; not credited");
             return Ok(());
         }
-        let id = format!("{:?}:{}", log.transaction_hash.unwrap_or_default(), log.log_index.unwrap_or_default());
-        let index: u64 = event.toAccountIndex.to();
+        let id = format!("{tx:?}:{log_index}");
         let amount = event.baseAmount.saturating_mul(tick);
         if let Some(usdc) = self.venue.deposit(&id, (index, event.toAddress), amount)? {
-            tracing::info!(account = index, to = %event.toAddress, %usdc, "lighter gateway: deposit credited");
+            tracing::info!(%tx, block, account = index, to = %event.toAddress, %usdc, "lighter gateway: deposit credited");
+        } else {
+            tracing::debug!(%tx, block, account = index, "lighter gateway: deposit already credited");
         }
         Ok(())
     }
@@ -206,5 +248,21 @@ mod tests {
         assert_eq!(word.0[15], GAS_RESERVE, "the reserve byte sits just above the balance");
         assert_eq!(pending_balance(word), 25_000_000);
         assert_eq!(Deposit::SIGNATURE, "Deposit(uint48,address,uint16,uint8,uint128)");
+    }
+
+    /// Law: a scan never reads the source's history (at or below the pin),
+    /// resumes after its cursor, and starts again at the pin when the cursor
+    /// is above the head: the epoch of 2026-12-09 (cursor 26,599,826, head
+    /// 26,593,319, pin 26,593,062) scans 26,593,063 onward, so the deposit
+    /// at 26,593,261 is credited.
+    #[test]
+    fn a_scan_starts_after_its_cursor_or_again_at_the_pin() {
+        let (pin, head) = (Some(26_593_062), 26_593_319);
+        assert_eq!(scan_start(26_599_826, head, pin), Some(26_593_063), "another chain instance: from the pin");
+        assert_eq!(scan_start(26_593_200, head, pin), Some(26_593_201), "resumes after the cursor");
+        assert_eq!(scan_start(head, head, pin), None, "nothing new");
+        assert_eq!(scan_start(0, head, pin), Some(26_593_063), "first pass: every deposit on this fork");
+        assert_eq!(scan_start(26_000_000, head, pin), Some(26_593_063), "never the source's history");
+        assert_eq!(scan_start(0, head, None), Some(head), "no pin known: from the head only");
     }
 }
