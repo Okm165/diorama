@@ -232,7 +232,50 @@ async fn mark_tx(target: &Rpc, shadow: &Shared<Shadow>, tx: &Transaction) -> Res
         shadow.lock()?.record(&w, pre, &named);
         marked += 1;
     }
+    // A contract the transaction created is the fork's whole: nothing at
+    // the source to follow (`Shadow::ownership_counts` counts it apart).
+    shadow.lock()?.mark_created(sides.created.iter().copied());
     Ok(marked)
+}
+
+/// Name created by the fork every contract the registry recorded code for
+/// that the source does not have at the fork's pin (one a registry carries
+/// from before the scan named creations): its keys are then counted
+/// `created`, not undeclared. IO: one `eth_getCode` per candidate on the
+/// source, at the pin, or at the source's head when the source no longer
+/// serves the pin's state; then the registry is saved. A read that fails
+/// leaves the contract as it was (the count is a diagnostic) and is warned.
+/// Returns how many were named.
+pub async fn classify_created(plane: &Plane, target: &Rpc, source: &Rpc) -> Result<usize> {
+    let candidates = plane.shadow.lock()?.uncreated_with_code();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let pin = match target.fork_block().await? {
+        Some(pin) => pin,
+        None => source.block_number().await?,
+    };
+    let mut created = Vec::new();
+    for contract in candidates {
+        let code = match source.code_at(contract, pin).await {
+            Ok(code) => Ok(code),
+            Err(_) => match source.block_number().await {
+                Ok(head) => source.code_at(contract, head).await,
+                Err(error) => Err(error),
+            },
+        };
+        match code {
+            Ok(code) if code.is_empty() => created.push(contract),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%contract, %error, "ownership: could not read the source's code; the contract's keys stay counted as they were"),
+        }
+    }
+    let named = plane.shadow.lock()?.mark_created(created);
+    if named > 0 {
+        tracing::info!(named, pin, "ownership: contracts the fork created, named from the source's code");
+        plane.save_shadow()?;
+    }
+    Ok(named)
 }
 
 /// One block's scan outcome: marked writes, or a history-pruned refusal (the

@@ -17,6 +17,9 @@
 //!   the source lands as the source's plus that net change. Other accounts'
 //!   supply and debt therefore follow the source exactly, and the total still
 //!   carries the fork's own positions.
+//! - **A contract owned whole or created by the fork is the fork's** (a pool
+//!   the watch-list's `own_whole` hands the arbitrageur; a contract with no
+//!   code at the source), counted apart.
 //! - **Anything else the fork writes is shadowed undeclared**, counted per
 //!   contract ([`crate::shadow::Shadow::ownership_counts`], `/status`) so a
 //!   gap shows instead of freezing silently.

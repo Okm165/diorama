@@ -446,6 +446,9 @@ pub async fn boot_prefix<E: Engine>(
         }
     }
     crate::source::audit_capabilities(source_what, declared.clone(), ctx.source_rpc()).await?;
+    if let Err(error) = crate::scan::classify_created(ctx.plane(), ctx.target(), ctx.source_rpc()).await {
+        tracing::warn!(%error, "ownership: naming the contracts the fork created failed; their keys stay counted as they were");
+    }
     Ok(())
 }
 
@@ -598,8 +601,9 @@ pub struct SharedStatus {
     /// parent chain — parity checks must skip them.
     pub shadowed: Vec<String>,
     /// Per contract: the keys the fork owns by declaration, the declared
-    /// totals following the source plus its net change, and the keys it owns
-    /// that no declaration names (`crate::ownership`; a roll checks
+    /// totals following the source plus its net change, the keys of a
+    /// contract owned whole or created by the fork, and the keys it owns that
+    /// no declaration names (`crate::shadow::OwnershipCount`; a roll checks
     /// `undeclared` is 0 on every contract the deployment acts on).
     pub ownership: Vec<crate::shadow::OwnershipCount>,
     /// What the follow source declares it can serve (the audited capability

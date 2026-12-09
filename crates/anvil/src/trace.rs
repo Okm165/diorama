@@ -248,14 +248,19 @@ pub fn flatten_trace(trace: &GethTrace) -> Vec<Write> {
 }
 
 /// What a transaction's prestate trace says beside its writes: each storage
-/// key's value before the transaction (a key `pre` omits was zero), and every
-/// account it touched. The fork's ownership reads them: a declared total
-/// keeps the change a write made (`post - pre`), and a per-account key is the
-/// fork's by declaration for an account the transaction touched.
+/// key's value before the transaction (a key `pre` omits was zero), every
+/// account it touched, and every contract it created. The fork's ownership
+/// reads them: a declared total keeps the change a write made (`post -
+/// pre`), a per-account key is the fork's by declaration for an account the
+/// transaction touched, and a created contract is the fork's whole, with no
+/// source to follow.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceSides {
     pub pre: std::collections::BTreeMap<(Address, U256), U256>,
     pub touched: Vec<Address>,
+    /// Accounts with code after the transaction and none before it (anvil
+    /// 1.8's diff omits a created account from `pre`; measured 2026-12-09).
+    pub created: Vec<Address>,
 }
 
 /// [`TraceSides`] of one transaction's trace answer (empty for another frame).
@@ -276,9 +281,17 @@ pub fn trace_sides(trace: &GethTrace) -> TraceSides {
             state.storage.iter().map(move |(slot, value)| ((*address, U256::from_be_bytes(slot.0)), U256::from_be_bytes(value.0)))
         })
         .collect();
+    let has_code = |code: &Option<Bytes>| code.as_ref().is_some_and(|code| !code.is_empty());
+    let created = diff
+        .post
+        .iter()
+        .filter(|(address, after)| has_code(&after.code) && !diff.pre.get(*address).is_some_and(|before| has_code(&before.code)))
+        .map(|(address, _)| *address)
+        .collect();
     TraceSides {
         pre,
         touched: touched.into_iter().collect(),
+        created,
     }
 }
 
@@ -368,6 +381,26 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Law: a contract the transaction created (code after it, the account
+    /// absent before it: anvil 1.8.3's diff of a `CREATE`, measured
+    /// 2026-12-09) is named created; an account whose code was there before
+    /// is not, nor the sender whose nonce moved.
+    #[test]
+    fn a_created_contract_is_named_by_its_trace() {
+        let frame: PreStateFrame = serde_json::from_str(
+            r#"{"pre":{"0x0000000000000000000000000000000000000000":{"balance":"0x0"},
+                      "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266":{"balance":"0x21e19e0c9bab2400000"},
+                      "0x000000000000000000000000000000000000c0de":{"balance":"0x0","code":"0x60016000556000"}},
+                "post":{"0x0000000000000000000000000000000000000000":{"balance":"0xd3fa"},
+                       "0x5fbdb2315678afecb367f032d93f642f64180aa3":{"code":"0x6001600055","nonce":1},
+                       "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266":{"balance":"0x21e19e0985fe897e806","nonce":1},
+                       "0x000000000000000000000000000000000000c0de":{"code":"0x60016000556000"}}}"#,
+        )
+        .expect("frame");
+        let sides = trace_sides(&GethTrace::PreStateTracer(frame));
+        assert_eq!(sides.created, vec![Address::from(alloy_primitives::hex!("5fbdb2315678afecb367f032d93f642f64180aa3"))]);
     }
 
     #[test]

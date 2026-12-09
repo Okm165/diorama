@@ -63,9 +63,24 @@ pub struct Shadow {
     /// contract's marks are shadowed undeclared).
     #[serde(default)]
     pub(crate) declared: BTreeMap<Address, BTreeSet<U256>>,
+    /// Contracts the fork created (no code at the source at the pin): every
+    /// key of theirs is the fork's, with nothing to follow. Seen in a local
+    /// transaction's trace (`diorama_anvil::TraceSides::created`) or, for
+    /// one a registry carries from before, read at boot
+    /// (`crate::scan::classify_created`).
+    #[serde(default)]
+    pub(crate) created: BTreeSet<Address>,
 }
 
-/// One contract's ownership, as `/status` serves it.
+/// One contract's ownership, as `/status` serves it. Its marked keys are
+/// counted once each, by why the fork owns them: by declaration (`owned`),
+/// the contract owned whole by the watch-list (`whole`: a pool the
+/// arbitrageur holds to its reference), created by the fork (`created`:
+/// nothing at the source to follow), or none of these (`undeclared`: a
+/// gap, a key the fork froze that the source keeps moving). The roll's check
+/// is "undeclared: 0 on every contract we act on"; measured why on k8s-7,
+/// 2026-12-09: of 1,089 keys counted undeclared, 879 were two pools owned
+/// whole and 132 were eleven contracts the fork had created.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct OwnershipCount {
     pub contract: Address,
@@ -73,6 +88,10 @@ pub struct OwnershipCount {
     pub owned: usize,
     /// Declared totals that follow the source plus the fork's net change.
     pub following: usize,
+    /// Keys of a contract the watch-list has the fork own whole.
+    pub whole: usize,
+    /// Keys of a contract the fork created.
+    pub created: usize,
     /// Keys the fork owns that no declaration names.
     pub undeclared: usize,
 }
@@ -220,9 +239,9 @@ impl Shadow {
         Some(total.apply(value, net))
     }
 
-    /// Per contract: the keys owned by declaration, the totals following, the
-    /// keys owned undeclared (`/status`; the roll's check is "undeclared: 0
-    /// on every contract we act on").
+    /// Per contract: the keys owned by declaration, the totals following,
+    /// the keys of a contract owned whole or created, and the keys owned
+    /// undeclared ([`OwnershipCount`], `/status`).
     #[must_use]
     pub fn ownership_counts(&self) -> Vec<OwnershipCount> {
         let mut counts: BTreeMap<Address, OwnershipCount> = BTreeMap::new();
@@ -231,12 +250,37 @@ impl Shadow {
             let owned = self.declared.get(contract).map_or(0, |d| d.intersection(slots).count());
             let entry = counts.entry(*contract).or_insert_with(|| blank(*contract));
             entry.owned = owned;
-            entry.undeclared = slots.len() - owned;
+            let rest = slots.len() - owned;
+            if self.created.contains(contract) {
+                entry.created = rest;
+            } else if self.own_whole.contains(contract) {
+                entry.whole = rest;
+            } else {
+                entry.undeclared = rest;
+            }
         }
         for ((contract, _), _) in self.ownership.totals() {
             counts.entry(*contract).or_insert_with(|| blank(*contract)).following += 1;
         }
         counts.into_values().collect()
+    }
+
+    /// Name `contracts` created by the fork (see [`Shadow::created`]).
+    /// Returns how many were new.
+    pub fn mark_created(&mut self, contracts: impl IntoIterator<Item = Address>) -> usize {
+        contracts.into_iter().filter(|contract| self.created.insert(*contract)).count()
+    }
+
+    /// The accounts whose code the fork recorded and that are not yet named
+    /// created: what a boot asks the source about (no code there at the pin
+    /// = created by the fork).
+    #[must_use]
+    pub fn uncreated_with_code(&self) -> Vec<Address> {
+        self.account_values
+            .iter()
+            .filter(|(address, values)| values.code.is_some() && !self.created.contains(*address))
+            .map(|(address, _)| *address)
+            .collect()
     }
 
     /// Install the contracts owned whole once written (boot: from the

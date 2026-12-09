@@ -368,9 +368,10 @@ pub struct EngineSection {
 /// copy-on-write rule), except a declared total, which keeps following the
 /// source plus the fork's own net change to it. A per-account key of a
 /// declared mapping, for an address the writing transaction names, is the
-/// fork's by declaration; any other key the fork writes is counted as
-/// shadowed undeclared (`/status`), so a gap shows instead of freezing
-/// silently.
+/// fork's by declaration; a key of a contract owned whole (`own_whole`) or
+/// created by the fork is counted as such; any other key the fork writes is
+/// counted as shadowed undeclared (`/status`), so a gap shows instead of
+/// freezing silently.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OwnershipSection {

@@ -322,6 +322,44 @@ mod tests {
         )
     }
 
+    /// Law: `/status` counts each marked key once, by why the fork owns it:
+    /// a declared account's key `owned`, a pool the watch-list owns whole
+    /// `whole`, a contract the fork created (named by its trace, or found
+    /// with no source code at boot) `created`, and only the rest
+    /// `undeclared` (k8s-7, 2026-12-09: 879 pool keys and 132 created
+    /// contracts' keys were counted undeclared beside 78 real gaps).
+    #[test]
+    fn ownership_counts_keys_owned_whole_and_created_apart() {
+        let (token, pool, registry, other) = (Address::repeat_byte(0x7a), Address::repeat_byte(0x88), Address::repeat_byte(0xd2), Address::repeat_byte(0x3b));
+        let me = Address::repeat_byte(0x11);
+        let ownership = crate::ownership::Ownership::from_config(&diorama_config::OwnershipSection {
+            totals: Vec::new(),
+            accounts: vec![diorama_config::AccountMappingSpec { contract: token, slot: U256::from(9), nested: false }],
+            lenders: Vec::new(),
+        });
+        let mut shadow = Shadow::default();
+        shadow.set_ownership(ownership);
+        shadow.set_own_whole([pool].into_iter().collect());
+        let write = |address, slot: u64| diorama_anvil::Write::Storage { address, slot: U256::from(slot), value: U256::from(1) };
+        shadow.record(&diorama_anvil::Write::Storage { address: token, slot: crate::ownership::mapping_key(me, U256::from(9)), value: U256::from(5) }, Some(U256::ZERO), &[me]);
+        shadow.record(&write(token, 11), Some(U256::ZERO), &[me]);
+        for slot in 0..3 {
+            shadow.record(&write(pool, slot), Some(U256::ZERO), &[me]);
+            shadow.record(&write(registry, slot), Some(U256::ZERO), &[me]);
+        }
+        shadow.record(&write(other, 8), Some(U256::ZERO), &[me]);
+        shadow.mark(&diorama_anvil::Write::Code { address: registry, value: Bytes::from_static(&[0x60]) });
+        assert_eq!(shadow.uncreated_with_code(), vec![registry], "a boot asks the source about it");
+        assert_eq!(shadow.mark_created([registry]), 1);
+        assert!(shadow.uncreated_with_code().is_empty());
+        let counts: std::collections::BTreeMap<Address, crate::shadow::OwnershipCount> = shadow.ownership_counts().into_iter().map(|c| (c.contract, c)).collect();
+        let count = |contract, owned, whole, created, undeclared| crate::shadow::OwnershipCount { contract, owned, whole, created, undeclared, following: 0 };
+        assert_eq!(counts[&token], count(token, 1, 0, 0, 1));
+        assert_eq!(counts[&pool], count(pool, 0, 3, 0, 0));
+        assert_eq!(counts[&registry], count(registry, 0, 0, 3, 0));
+        assert_eq!(counts[&other], count(other, 0, 0, 0, 1));
+    }
+
     /// Law: after the fork's own borrow, a parent block that moves the
     /// debt token's scaled total lands as the source's value plus the fork's
     /// net change; the fork's own per-account key is still skipped, and no
@@ -345,7 +383,7 @@ mod tests {
         shadow.record(&total(1_988_430_690_270_759), Some(U256::from(1_988_429_898_519_990u64)), &[me]);
         shadow.record(&diorama_anvil::Write::Storage { address: debt, slot: mine, value: U256::from(7) }, Some(U256::ZERO), &[me]);
         assert!(!shadow.is_shadowed_key(&Key::Storage { address: debt, slot: U256::from(0x3a) }), "a total is never marked");
-        assert_eq!(shadow.ownership_counts()[0], crate::shadow::OwnershipCount { contract: debt, owned: 1, following: 1, undeclared: 0 });
+        assert_eq!(shadow.ownership_counts()[0], crate::shadow::OwnershipCount { contract: debt, owned: 1, following: 1, ..Default::default() });
         // Mainnet's debt then falls to 1,500,000,000,000,000 (others repaid).
         let mut watch = WatchSet::default();
         watch.accounts.insert(debt);
