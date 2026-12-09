@@ -378,6 +378,22 @@ pub struct OwnershipSection {
     pub totals: Vec<TotalSpec>,
     /// Mappings keyed by account (`[[engine.ownership.accounts]]`).
     pub accounts: Vec<AccountMappingSpec>,
+    /// Lender reserves whose rate the fork's own positions could move: a
+    /// warning when they move it more than 1 bp a year
+    /// (`[[engine.ownership.lenders]]`).
+    pub lenders: Vec<LenderSpec>,
+}
+
+/// One lender reserve (Aave v3's layout): `pool`'s reserve of `asset`, its
+/// data at `keccak(asset . reserves_slot)` (the aToken at +4, the debt
+/// token at +6, the rate strategy at +7, read from the chain).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LenderSpec {
+    pub name: String,
+    pub pool: Address,
+    pub asset: Address,
+    pub reserves_slot: U256,
 }
 
 /// One total: `contract`'s storage key `slot`, or the bit range `bits`

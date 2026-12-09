@@ -334,6 +334,7 @@ mod tests {
         let ownership = crate::ownership::Ownership::from_config(&diorama_config::OwnershipSection {
             totals: vec![diorama_config::TotalSpec { name: "aave_usdc_scaled_debt".into(), contract: debt, slot: U256::from(0x3a), bits: None }],
             accounts: vec![diorama_config::AccountMappingSpec { contract: debt, slot: U256::from(56), nested: false }],
+            lenders: Vec::new(),
         });
         let mut shadow = Shadow::default();
         assert!(shadow.set_ownership(ownership).is_empty());

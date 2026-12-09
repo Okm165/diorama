@@ -145,6 +145,7 @@ prepend_rounds = 0
 [engine.ownership]
 totals = []
 accounts = []
+lenders = []
 
 [engine.verifier]
 probes = [

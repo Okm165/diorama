@@ -47,7 +47,7 @@ pub use scenario::{
 pub use sections::{
     AccountMappingSpec, BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
     EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, ForkSourceSection, HttpSection,
-    JournalSection, LaneFee, LoopsSection, MappingSpec, OracleWord, OwnershipSection, PoolsSection, PrintFeed,
+    JournalSection, LaneFee, LenderSpec, LoopsSection, MappingSpec, OracleWord, OwnershipSection, PoolsSection, PrintFeed,
     PrintSyncSection, Probe, RelayerMode, SourceSyncSection, Sweep, TotalSpec, VenueSection, VenueSource,
     VerifierSection,
 };

@@ -23,7 +23,7 @@
 //!
 //! Measured why on 2026-12-09: a mirror user's Aave USDC borrow on the
 //! Ethereum fork marked the reserve's debt, cash and indices the fork's own;
-//! mainnet's debt then fell 795M while the fork's stood still, over a borrow
+//! the source's debt then fell 795M while the fork's stood still, over a borrow
 //! cap that kept following (3,287.9M against 2,900M), and every later borrow
 //! on the mirror was refused.
 use alloy_primitives::{keccak256, Address, U256};
@@ -123,6 +123,12 @@ impl Ownership {
         self.totals.iter()
     }
 
+    /// The slot of the first total declared on `contract`.
+    #[must_use]
+    pub fn total_on(&self, contract: Address) -> Option<U256> {
+        self.totals.keys().find(|(c, _)| *c == contract).map(|(_, slot)| *slot)
+    }
+
     /// Whether `slot` of `contract` is an entry of a declared per-account
     /// mapping keyed by one of `named` (or, nested, by two of them).
     #[must_use]
@@ -176,11 +182,11 @@ mod tests {
         );
         let ours = cash.change(pre, post);
         assert_eq!(ours, (U256::from(1) << 128) - U256::from(1_000_000_000u64), "-1e9 in the field's two's complement");
-        // Mainnet later: its cash 600,000 USDC more, its treasury accrued.
+        // The source later: its cash 600,000 USDC more, its treasury accrued.
         let source = (U256::from(508_485_482_738_749u64 + 600_000_000_000) << 128) | U256::from(10_100_000_000u64);
         let fork = cash.apply(source, ours);
-        assert_eq!(fork >> 128, U256::from(508_485_482_738_749u64 + 600_000_000_000 - 1_000_000_000), "mainnet's cash less our borrow");
-        assert_eq!(fork & ((U256::from(1) << 128) - U256::from(1)), U256::from(10_100_000_000u64), "the low half is mainnet's");
+        assert_eq!(fork >> 128, U256::from(508_485_482_738_749u64 + 600_000_000_000 - 1_000_000_000), "the source's cash less our borrow");
+        assert_eq!(fork & ((U256::from(1) << 128) - U256::from(1)), U256::from(10_100_000_000u64), "the low half is the source's");
         // Our repayment of the same 1,000 USDC cancels the net change.
         let repaid = cash.add(ours, cash.change(post, pre));
         assert_eq!(cash.apply(source, repaid), source);
@@ -212,6 +218,7 @@ mod tests {
                 diorama_config::AccountMappingSpec { contract: debt, slot: U256::from(56), nested: false },
                 diorama_config::AccountMappingSpec { contract: usdc, slot: U256::from(10), nested: true },
             ],
+            lenders: Vec::new(),
         });
         let me = Address::repeat_byte(0x11);
         let recorded = n("0xd9f18d9a4aeabe46c8d05191d465049ab6fd5191958d9d36d92e1950de7f141d");

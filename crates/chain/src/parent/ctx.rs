@@ -61,6 +61,9 @@ pub struct Ctx {
     /// Each probe's run of mismatched blocks across the applier's per-block
     /// runs: a lag up to `[engine.verifier] probe_lag_blocks` is an info line.
     pub(crate) probe_lags: diorama_devnet::probes::Lags,
+    /// The declared lender reserves and which are past the tolerated rate
+    /// gap (`crate::parent::reserves`).
+    pub(crate) lenders: crate::parent::reserves::Lenders,
     /// The feed bridge's counters (shared with the bridge task; /metrics
     /// renders them whether or not the bridge is configured).
     pub(crate) feed_bridge_metrics: Arc<crate::parent::feed::FeedBridgeMetrics>,
@@ -116,6 +119,7 @@ impl Ctx {
             evm_chain_id,
             source_chain_id,
             fork,
+            lenders: crate::parent::reserves::Lenders::new(engine.ownership.lenders.clone()),
             engine,
             target_rpc,
             source_rpc,

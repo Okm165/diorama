@@ -27,6 +27,7 @@ mod feed;
 mod http;
 mod metrics;
 mod profile;
+mod reserves;
 mod reset;
 mod selftest;
 pub(crate) mod service;

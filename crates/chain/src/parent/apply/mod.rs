@@ -203,6 +203,7 @@ pub(crate) async fn step(ctx: &Ctx, n: u64) -> Result<ApplyOutcome> {
 
     let t_latest = ctx.target_rpc.block_number().await?;
     let (sampled, sampled_ok) = parity_step(ctx, n, &plan.writes, t_latest).await?;
+    crate::parent::reserves::check(ctx).await;
 
     finalize(
         ctx,

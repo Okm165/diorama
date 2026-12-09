@@ -199,6 +199,18 @@ impl Shadow {
         self.mark(w);
     }
 
+    /// The fork's own net change to the first total declared on `contract`
+    /// (`None`: none declared), as a signed number of the total's units.
+    #[must_use]
+    pub fn net_on(&self, contract: Address) -> Option<i128> {
+        let slot = self.ownership.total_on(contract)?;
+        let net = self.net.get(&contract).and_then(|n| n.get(&slot)).copied().unwrap_or_default();
+        let negative = net.bit(255);
+        let magnitude = if negative { net.wrapping_neg() } else { net };
+        let magnitude = i128::try_from(magnitude).unwrap_or(i128::MAX);
+        Some(if negative { -magnitude } else { magnitude })
+    }
+
     /// The fork's value of a declared total for the source's `value` (`None`:
     /// not a declared total).
     #[must_use]

@@ -86,6 +86,7 @@ probes = []
 [engine.ownership]
 totals = []
 accounts = []
+lenders = []
 
 [endpoints.anvil]
 http = ["http://anvil-t:8545"]

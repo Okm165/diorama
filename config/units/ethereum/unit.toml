@@ -156,6 +156,11 @@ accounts = [
   { contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0x9" },
   { contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0xa", nested = true },
 ]
+# The reserve whose rate the fork's own borrowing could move (its rate stays
+# mainnet's until our share moves it more than 1 bp a year: a warning then).
+lenders = [
+  { name = "aave_usdc", pool = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", asset = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", reserves_slot = "0x34" },
+]
 
 [engine.verifier]
 probes = [
