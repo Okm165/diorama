@@ -691,13 +691,9 @@ async fn unmodelled_market_types_pass_through_and_unrouted_ones_are_422() {
         serde_json::json!({"type": "tokenDetails", "tokenId": "0x6d1e7cde53ba9467b783cb7c530ce054"}),
         serde_json::json!({"type": "perpDeployAuctionStatus"}),
         serde_json::json!({"type": "spotPairDeployAuctionStatus"}),
-        serde_json::json!({"type": "spotDeployState", "user": user}),
         serde_json::json!({"type": "outcomeMeta"}),
         serde_json::json!({"type": "allBorrowLendReserveStates"}),
         serde_json::json!({"type": "borrowLendReserveState", "token": 0}),
-        serde_json::json!({"type": "leadingVaults", "user": user}),
-        serde_json::json!({"type": "vaultDetails", "vaultAddress": vault}),
-        serde_json::json!({"type": "vaultDetails", "vaultAddress": vault, "user": user}),
     ];
     for request in forwarded {
         let (status, body) = info_raw(&state, request.clone()).await;
@@ -705,6 +701,15 @@ async fn unmodelled_market_types_pass_through_and_unrouted_ones_are_422() {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["forwarded"], request, "forwarded verbatim");
     }
+    // The market types that name an address are answered here: the mirror
+    // models no vaults, and the deploy state's gas auction is read for the
+    // neutral address, its states the account's own (none).
+    let local = |request: Value| info_json(&state, request);
+    assert_eq!(local(serde_json::json!({"type": "leadingVaults", "user": user})).await, serde_json::json!([]));
+    assert_eq!(local(serde_json::json!({"type": "vaultDetails", "vaultAddress": vault})).await, Value::Null);
+    assert_eq!(local(serde_json::json!({"type": "vaultDetails", "vaultAddress": vault, "user": user})).await, Value::Null);
+    let deploy = local(serde_json::json!({"type": "spotDeployState", "user": user})).await;
+    assert_eq!((deploy["forwarded"]["user"].as_str(), &deploy["states"]), (Some(super::fresh::NEUTRAL_USER), &serde_json::json!([])));
     // The annotations and categories are the venue's lists, never a string.
     for kind in ["perpConciseAnnotations", "perpCategories"] {
         let (status, body) = info_raw(&state, serde_json::json!({"type": kind})).await;
@@ -812,24 +817,90 @@ async fn account_types_without_a_typed_route_answer_for_a_simulated_account() {
         serde_json::json!({"type": "userFees", "user": user}),
     )
     .await;
-    assert_eq!(
-        fees["forwarded"]["user"],
-        "0x0000000000000000000000000000000000000001"
-    );
-    // Another user is the venue's, verbatim.
+    assert_eq!(fees["userCrossRate"], "0.00045", "a fresh account's, answered here: {fees}");
+    // Another user is a fresh account too, answered here.
     let stranger = "0x00000000000000000000000000000000000000bb";
     let theirs = info_json(
         &state,
         serde_json::json!({"type": "userFees", "user": stranger}),
     )
     .await;
-    assert_eq!(theirs["forwarded"]["user"], stranger);
+    assert_eq!(theirs, fees, "every address the sim holds no ledger for reads the same");
     let market = info_json(
         &state,
         serde_json::json!({"type": "recentTrades", "coin": "BTC"}),
     )
     .await;
     assert_eq!(market["forwarded"]["coin"], "BTC");
+}
+
+/// A venue stand-in that records every body it is sent and echoes it.
+async fn recording_venue() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().route(
+        "/info",
+        axum::routing::post(move |body: String| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(body.clone());
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                axum::Json(serde_json::json!({"forwarded": body}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), sent)
+}
+
+/// Law: no read that names an address leaves the sim. Every user-scoped info
+/// type, for an account the sim holds and for an address it never dealt, is
+/// answered here; the venue is sent no body naming either (only the neutral
+/// address, once, for the deploy state's market-wide gas auction).
+#[tokio::test]
+async fn no_read_naming_an_address_leaves_the_sim() {
+    let (venue, sent) = recording_venue().await;
+    let (state, held) = world_on(&venue);
+    let fresh: Address = "0x00000000000000000000000000000000000000bb".parse().unwrap();
+    for user in [held, fresh] {
+        let mut reads = vec![
+            serde_json::json!({"type": "clearinghouseState", "user": user}),
+            serde_json::json!({"type": "spotClearinghouseState", "user": user}),
+            serde_json::json!({"type": "userAbstraction", "user": user}),
+            serde_json::json!({"type": "openOrders", "user": user}),
+            serde_json::json!({"type": "frontendOpenOrders", "user": user}),
+            serde_json::json!({"type": "orderStatus", "user": user, "oid": 1}),
+            serde_json::json!({"type": "activeAssetData", "user": user, "coin": "ETH"}),
+            serde_json::json!({"type": "userFills", "user": user}),
+            serde_json::json!({"type": "userFunding", "user": user, "startTime": 0}),
+            serde_json::json!({"type": "userNonFundingLedgerUpdates", "user": user, "startTime": 0}),
+            serde_json::json!({"type": "maxBuilderFee", "user": user, "builder": fresh}),
+            serde_json::json!({"type": "preTransferCheck", "user": user, "source": held}),
+            serde_json::json!({"type": "userFillsByTime", "user": user, "startTime": 0}),
+            serde_json::json!({"type": "historicalOrders", "user": user}),
+            serde_json::json!({"type": "portfolio", "user": user}),
+            serde_json::json!({"type": "spotDeployState", "user": user}),
+            serde_json::json!({"type": "leadingVaults", "user": user}),
+            serde_json::json!({"type": "vaultDetails", "vaultAddress": user, "user": user}),
+        ];
+        for kind in [
+            "userRole", "subAccounts", "userVaultEquities", "delegations", "twapHistory", "userTwapSliceFills",
+            "extraAgents", "isVip", "userToMultiSigSigners", "userFees", "userRateLimit", "referral", "legalCheck",
+            "delegatorSummary",
+        ] {
+            reads.push(serde_json::json!({"type": kind, "user": user}));
+        }
+        for read in reads {
+            // An answer or a named refusal: what matters is what the venue was sent.
+            let _ = info::info(State(state.clone()), Bytes::from(read.to_string())).await;
+        }
+    }
+    let sent = sent.lock().unwrap().clone();
+    assert!(sent.iter().all(|body| !super::fresh::names_an_address(body.as_bytes())), "{sent:#?}");
+    assert_eq!(sent.len(), 2, "the deploy state's auction, once per address asked: {sent:#?}");
+    assert!(sent.iter().all(|body| body.contains("spotDeployState")), "{sent:#?}");
 }
 
 /// The venue's order of the two ledgers: fills newest first, funding oldest

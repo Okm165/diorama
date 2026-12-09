@@ -2,8 +2,9 @@
 //! venue's own control routes the process's control API (8091) carries.
 //!
 //! Two routers, one state ([`ApiState`]): the info router answers the venue's
-//! info types (simulated for touched accounts, passed through to the real
-//! venue for untouched ones), the control routes drive Hyperliquid's own
+//! info types (an account's from the sim, a fresh account's for an address
+//! it holds none for, never forwarded with the address: [`fresh`]; market
+//! data from the venue), the control routes drive Hyperliquid's own
 //! scenario surface. [`ApiState`] is also the venue's `VenueControl` (the
 //! process's venue-neutral routes: `venue`). The error mapping keeps the
 //! taxonomy's meaning on the wire: control refusals are 4xx, a warming market
@@ -12,6 +13,7 @@ pub(crate) mod candles;
 pub(crate) mod control;
 pub(crate) mod cors;
 pub(crate) mod exchange;
+pub(crate) mod fresh;
 pub(crate) mod info;
 #[cfg(test)]
 mod liquidation_parity;

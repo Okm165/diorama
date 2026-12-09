@@ -1,0 +1,268 @@
+{
+ "_comment": "The real venue's answers, recorded 2026-12-09T12:28Z from https://api.hyperliquid.xyz/info, for the neutral address 0x0000000000000000000000000000000000000001 (and `legalCheck:allowed` for the public HLP vault 0xdfc24b077bc1425ad1dea75bcb6f8158e10df303; `vaultDetails` for the neutral address as a vault). The neutral address is not a fresh account on the venue (it holds rewards and a value history), so these are the shapes, not the values, of a fresh account's answers.",
+ "answers": {
+  "userFees": {
+   "dailyUserVlm": [
+    {
+     "date": "2026-11-25",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "8062119335.2899999619"
+    },
+    {
+     "date": "2026-11-26",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "4184535024.4200000763"
+    },
+    {
+     "date": "2026-11-27",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "6982138697.029999733"
+    },
+    {
+     "date": "2026-11-28",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "2580827861.6100001335"
+    },
+    {
+     "date": "2026-11-29",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "6011575327.029999733"
+    },
+    {
+     "date": "2026-11-30",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "7501262239.9200000763"
+    },
+    {
+     "date": "2026-12-01",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "7837652908.3299999237"
+    },
+    {
+     "date": "2026-12-02",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "4763505749.8299999237"
+    },
+    {
+     "date": "2026-12-03",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "26748011670.5999984741"
+    },
+    {
+     "date": "2026-12-04",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "20471106480.7400016785"
+    },
+    {
+     "date": "2026-12-05",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "15562807850.2299995422"
+    },
+    {
+     "date": "2026-12-06",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "6888807562.5399999619"
+    },
+    {
+     "date": "2026-12-07",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "8717021488.8999996185"
+    },
+    {
+     "date": "2026-12-08",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "5073598526.6400003433"
+    },
+    {
+     "date": "2026-12-09",
+     "userCross": "0.0",
+     "userAdd": "0.0",
+     "exchange": "2360710048.0700001717"
+    }
+   ],
+   "feeSchedule": {
+    "cross": "0.00045",
+    "add": "0.00015",
+    "spotCross": "0.0007",
+    "spotAdd": "0.0004",
+    "tiers": {
+     "vip": [
+      {
+       "ntlCutoff": "5000000.0",
+       "cross": "0.0004",
+       "add": "0.00012",
+       "spotCross": "0.0006",
+       "spotAdd": "0.0003"
+      },
+      {
+       "ntlCutoff": "25000000.0",
+       "cross": "0.00035",
+       "add": "0.00008",
+       "spotCross": "0.0005",
+       "spotAdd": "0.0002"
+      },
+      {
+       "ntlCutoff": "100000000.0",
+       "cross": "0.0003",
+       "add": "0.00004",
+       "spotCross": "0.0004",
+       "spotAdd": "0.0001"
+      },
+      {
+       "ntlCutoff": "500000000.0",
+       "cross": "0.00028",
+       "add": "0.0",
+       "spotCross": "0.00035",
+       "spotAdd": "0.0"
+      },
+      {
+       "ntlCutoff": "2000000000.0",
+       "cross": "0.00026",
+       "add": "0.0",
+       "spotCross": "0.0003",
+       "spotAdd": "0.0"
+      },
+      {
+       "ntlCutoff": "7000000000.0",
+       "cross": "0.00024",
+       "add": "0.0",
+       "spotCross": "0.00025",
+       "spotAdd": "0.0"
+      }
+     ],
+     "mm": [
+      {
+       "makerFractionCutoff": "0.005",
+       "add": "-0.00001"
+      },
+      {
+       "makerFractionCutoff": "0.015",
+       "add": "-0.00002"
+      },
+      {
+       "makerFractionCutoff": "0.03",
+       "add": "-0.00003"
+      }
+     ]
+    },
+    "referralDiscount": "0.04",
+    "stakingDiscountTiers": [
+     {
+      "bpsOfMaxSupply": "0.0",
+      "discount": "0.0"
+     },
+     {
+      "bpsOfMaxSupply": "0.0001",
+      "discount": "0.05"
+     },
+     {
+      "bpsOfMaxSupply": "0.001",
+      "discount": "0.1"
+     },
+     {
+      "bpsOfMaxSupply": "0.01",
+      "discount": "0.15"
+     },
+     {
+      "bpsOfMaxSupply": "0.1",
+      "discount": "0.2"
+     },
+     {
+      "bpsOfMaxSupply": "1.0",
+      "discount": "0.3"
+     },
+     {
+      "bpsOfMaxSupply": "5.0",
+      "discount": "0.4"
+     }
+    ]
+   },
+   "userCrossRate": "0.00045",
+   "userAddRate": "0.00015",
+   "userSpotCrossRate": "0.0007",
+   "userSpotAddRate": "0.0004",
+   "activeReferralDiscount": "0.0",
+   "trial": null,
+   "feeTrialEscrow": "0.0",
+   "nextTrialAvailableTimestamp": null,
+   "stakingLink": null,
+   "activeStakingDiscount": {
+    "bpsOfMaxSupply": "0.0",
+    "discount": "0.0"
+   }
+  },
+  "userRateLimit": {
+   "cumVlm": "0.0",
+   "nRequestsUsed": 0,
+   "nRequestsCap": 10000,
+   "nRequestsSurplus": 0
+  },
+  "referral": {
+   "referredBy": null,
+   "cumVlm": "0.0",
+   "unclaimedRewards": "0.01066967",
+   "claimedRewards": "0.0",
+   "builderRewards": "0.01066967",
+   "referrerState": {
+    "stage": "needToTrade",
+    "data": {
+     "required": "10000.0"
+    }
+   },
+   "rewardHistory": [],
+   "tokenToState": [
+    [
+     0,
+     {
+      "cumVlm": "0.0",
+      "unclaimedRewards": "0.01066967",
+      "claimedRewards": "0.0",
+      "builderRewards": "0.01066967"
+     }
+    ]
+   ]
+  },
+  "legalCheck": {
+   "acceptedTerms": false,
+   "userAllowed": false,
+   "restrictions": "o"
+  },
+  "delegatorSummary": {
+   "delegated": "0.0",
+   "undelegated": "0.0",
+   "totalPendingWithdrawal": "0.0",
+   "nPendingWithdrawals": 0
+  },
+  "spotDeployState": {
+   "states": [],
+   "gasAuction": {
+    "startTimeSeconds": 1796760000,
+    "durationSeconds": 111600,
+    "startGas": "500.0",
+    "currentGas": "500.0",
+    "endGas": null
+   }
+  },
+  "leadingVaults": [],
+  "vaultDetails": null,
+  "legalCheck:allowed": {
+   "acceptedTerms": true,
+   "userAllowed": true,
+   "restrictions": "o"
+  }
+ }
+}

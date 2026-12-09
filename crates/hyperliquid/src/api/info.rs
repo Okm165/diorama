@@ -151,12 +151,11 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
         | InfoRequest::TokenDetails { .. }
         | InfoRequest::PerpDeployAuctionStatus
         | InfoRequest::SpotPairDeployAuctionStatus
-        | InfoRequest::SpotDeployState { .. }
         | InfoRequest::OutcomeMeta
         | InfoRequest::AllBorrowLendReserveStates
-        | InfoRequest::BorrowLendReserveState { .. }
-        | InfoRequest::LeadingVaults { .. }
-        | InfoRequest::VaultDetails { .. } => pass_through(&state, &body).await,
+        | InfoRequest::BorrowLendReserveState { .. } => pass_through(&state, &body).await,
+        // Market types that name an address: answered here (`super::fresh`).
+        named @ (InfoRequest::LeadingVaults { .. } | InfoRequest::VaultDetails { .. } | InfoRequest::SpotDeployState { .. }) => addressed_market(&state, &named).await,
         InfoRequest::UserFills { user, .. } => user_fills(&state, body, user).await,
         InfoRequest::UserFunding {
             user,
@@ -337,20 +336,42 @@ async fn ledger_updates(
 /// The hash the venue stamps on funding ledger rows (they have no transaction).
 const ZERO_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
-/// The real API's answer to a request it cannot deserialize (an unknown
-/// `type`, a missing field): HTTP 422, plain text.
-/// The neutral address the venue is asked about for a simulated account's
-/// figures the sim holds no ledger for (fee tier, rate limit, referral): a
-/// fresh account with no volume, which is what a sim account is.
-const NEUTRAL_USER: &str = "0x0000000000000000000000000000000000000001";
+/// A market type that names an address, answered here, never forwarded with
+/// it (`super::fresh`): the mirror leads and details no vault, and the deploy
+/// state is the account's own (none) beside the venue's gas auction.
+async fn addressed_market(state: &ApiState, request: &InfoRequest) -> Result<Response> {
+    let kind = match request {
+        InfoRequest::SpotDeployState { .. } => return spot_deploy_state(state).await,
+        InfoRequest::LeadingVaults { .. } => "leadingVaults",
+        _ => "vaultDetails",
+    };
+    Ok(Json(super::fresh::answer(kind, crate::now_ms()).unwrap_or(serde_json::Value::Null)).into_response())
+}
+
+/// `spotDeployState`: the account deploys nothing here (`states` empty);
+/// the gas auction beside it is market-wide, read from the venue for the
+/// neutral address, so no address of ours leaves (`super::fresh`).
+async fn spot_deploy_state(state: &ApiState) -> Result<Response> {
+    let neutral = serde_json::json!({"type": "spotDeployState", "user": super::fresh::NEUTRAL_USER});
+    let venue = pass_through(state, &Bytes::from(neutral.to_string())).await?;
+    let (parts, body) = venue.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    let Ok(mut answer) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(Response::from_parts(parts, axum::body::Body::from(bytes)));
+    };
+    if let Some(fields) = answer.as_object_mut() {
+        fields.insert("states".into(), serde_json::json!([]));
+    }
+    Ok((parts.status, Json(answer)).into_response())
+}
 
 /// The types the sim has no typed route for. The venue serves them, so the
 /// sim must too (a 422 for a type the venue knows would read as the sim being
 /// broken): the venue's market-wide ones are forwarded; `userFillsByTime` and
 /// `historicalOrders` are the account's own ledgers; the rest of the
-/// account-scoped ones answer for a simulated account like a fresh venue
-/// account (empty lists, or the venue's own answer for a neutral account) and
-/// are forwarded for any other user. A type the venue does not know is its 422.
+/// account-scoped ones answer for every address as the sim's account, a
+/// fresh one where it holds none (`super::fresh`): none is forwarded. A type
+/// the venue does not know is its 422.
 #[allow(clippy::too_many_lines)] // one table of account-scoped info types
 async fn unrouted(state: &ApiState, body: Bytes) -> Result<Response> {
     let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
@@ -412,14 +433,11 @@ async fn unrouted(state: &ApiState, body: Bytes) -> Result<Response> {
 }
 
 /// `portfolio`: the venue's account-value/PnL history. The sim prices every
-/// read from live state and keeps no history, so for a simulated account it
-/// refuses by name instead of forwarding the read to the real venue with a
-/// neutral user (that served a stranger's balances and PnL). A real account's
-/// read still passes through.
-async fn portfolio(state: &ApiState, body: &Bytes, user: Address) -> Result<Response> {
-    if state.sim.account(user)?.is_none() {
-        return pass_through(state, body).await;
-    }
+/// read from live state and keeps no history, so it refuses by name, for
+/// every address, instead of forwarding the read (with a neutral user it
+/// served a stranger's balances and PnL; with the caller's it sent the
+/// address out).
+async fn portfolio(_state: &ApiState, _body: &Bytes, _user: Address) -> Result<Response> {
     Ok((
         StatusCode::UNPROCESSABLE_ENTITY,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -429,18 +447,16 @@ async fn portfolio(state: &ApiState, body: &Bytes, user: Address) -> Result<Resp
         .into_response())
 }
 
-/// An account-scoped read the sim holds no ledger for: a simulated account is
-/// a fresh venue account.
+/// An account-scoped read the sim holds no ledger for: every address is the
+/// sim's account, and the sim's accounts are fresh venue accounts for these
+/// types (`super::fresh`).
 async fn fresh_account_read(
     state: &ApiState,
-    body: &Bytes,
+    _body: &Bytes,
     kind: &str,
     user: Address,
-    request: &serde_json::Value,
+    _request: &serde_json::Value,
 ) -> Result<Response> {
-    if state.sim.account(user)?.is_none() {
-        return pass_through(state, body).await;
-    }
     let fixed = match kind {
         "userRole" => Some(serde_json::json!({"role": "user"})),
         "subAccounts" | "userToMultiSigSigners" => Some(serde_json::Value::Null),
@@ -465,12 +481,10 @@ async fn fresh_account_read(
             .collect::<Vec<_>>())),
         _ => None,
     };
-    if let Some(answer) = fixed {
-        return Ok(Json(answer).into_response());
+    match fixed.or_else(|| super::fresh::answer(kind, crate::now_ms())) {
+        Some(answer) => Ok(Json(answer).into_response()),
+        None => Ok(deserialize_failure()),
     }
-    let mut neutral = request.clone();
-    neutral["user"] = serde_json::Value::String(NEUTRAL_USER.to_string());
-    pass_through(state, &Bytes::from(neutral.to_string())).await
 }
 
 /// `historicalOrders`: the account's open orders and its terminal history,
@@ -953,7 +967,8 @@ async fn order_status(
     })
 }
 
-/// `activeAssetData`: the sim's derived row, or the venue's verbatim.
+/// `activeAssetData`: the sim's derived row; for an address the sim never
+/// dealt, its named refusal (`active_asset_data`), never the venue's.
 async fn active_asset(
     state: &ApiState,
     body: Bytes,
@@ -1408,21 +1423,35 @@ async fn served(
     }
 }
 
-/// The venue's own answer for an untouched account (verbatim passthrough):
-/// the types whose empty shape this mirror does not model.
+/// The read computed on the account, or on an empty one for an address the
+/// sim never touched (the compute names what an untouched account answers):
+/// never forwarded, so the address stays here (`super::fresh`).
 async fn simulated(
     state: &ApiState,
-    body: &Bytes,
+    _body: &Bytes,
     user: Address,
     compute: impl FnOnce(&crate::sim::account::Account) -> Result<Response>,
 ) -> Result<Response> {
     match state.sim.account(user)? {
         Some(account) => compute(&account),
-        None => pass_through(state, body).await,
+        None => compute(&crate::sim::account::Account::default()),
     }
 }
 
+/// A market-wide read forwarded to the venue verbatim. A body that names an
+/// address (but the neutral one) is never sent: it is refused here, by name
+/// (`super::fresh::names_an_address`); every route that reads an account
+/// answers it before this.
 async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
+    if super::fresh::names_an_address(body) {
+        tracing::warn!(body = %String::from_utf8_lossy(body), "hyperliquid info: a read naming an address reached the pass-through; refused, never sent to the venue");
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "venue-sim: a read that names an address is answered by the sim and never forwarded to the venue",
+        )
+            .into_response());
+    }
     // Budget accounting: a pass-through is an outbound venue
     // read, so it spends the conservative heavy weight (most info types weigh
     // 20; clearinghouseState/l2Book/allMids weigh 2) — the poller backs off
