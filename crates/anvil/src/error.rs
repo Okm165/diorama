@@ -242,6 +242,11 @@ pub enum Error {
     #[error("{tx}: the write mined as a revert")]
     WriteReverted { tx: String },
 
+    /// A write mined as a revert because a frame of it ran out of gas (its
+    /// call trace says so): the gas it was given, not what it asked, failed.
+    #[error("{tx}: the write mined as a revert, a call frame out of gas")]
+    WriteOutOfGas { tx: String },
+
     /// A submitted write never mined inside the wait bound: the pool
     /// displaced it (a same-nonce sender), or the node stalled. The caller
     /// may retry; the state it assumed is not on chain.
@@ -369,6 +374,7 @@ impl Error {
             | Error::PooledWrite
             | Error::LogRangeTooWide { .. }
             | Error::WriteReverted { .. }
+            | Error::WriteOutOfGas { .. }
             | Error::WriteUnmined { .. } => "<local>",
             Error::NotReady { what, .. } => what,
             Error::Transport { endpoint, .. }

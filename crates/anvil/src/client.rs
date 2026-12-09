@@ -2135,12 +2135,12 @@ impl Rpc {
             Some(turn) => Some(turn.lock().await),
             None => None,
         };
-        let mut tx = self.priced(self.pinned(tx).await?).await?;
+        let mut tx = self.gassed(self.priced(self.pinned(tx).await?).await?).await?;
         let mut sent = Vec::new();
         for attempt in 0..=REPLACEMENTS {
             sent.push(self.send_transaction(tx.clone()).await?);
             if let Some((hash, receipt)) = self.first_receipt(&sent, WAIT_MS).await? {
-                return if receipt.status() { Ok(receipt) } else { Err(Error::WriteReverted { tx: hash.to_string() }) };
+                return if receipt.status() { Ok(receipt) } else { Err(self.revert_of(hash).await) };
             }
             if attempt < REPLACEMENTS {
                 let latest = self.block_by_number(self.block_number().await?, Txs::Hashes).await?;
@@ -2155,6 +2155,30 @@ impl Rpc {
             tx: sent[sent.len() - 1].to_string(),
             timeout_ms: WAIT_MS * u64::from(REPLACEMENTS + 1),
         })
+    }
+
+    /// `tx` with its gas, when it names none: the node's estimate plus a fifth,
+    /// at most the latest block's limit ([`gas_with_margin`]).
+    async fn gassed(&self, mut tx: TransactionRequest) -> Result<TransactionRequest> {
+        if tx.gas.is_none() {
+            let estimate: U64 = self.call("eth_estimateGas", (tx.clone(),)).await?;
+            let latest = self.block_by_number(self.block_number().await?, Txs::Hashes).await?;
+            tx.gas = Some(gas_with_margin(estimate.to(), latest.header.gas_limit));
+        }
+        Ok(tx)
+    }
+
+    /// A mined revert, named by its call trace: a frame out of gas is
+    /// [`Error::WriteOutOfGas`], anything else (or a trace the node cannot
+    /// give) [`Error::WriteReverted`].
+    async fn revert_of(&self, hash: B256) -> Error {
+        let options = serde_json::json!({"tracer": "callTracer"});
+        let trace: Result<serde_json::Value> = self.call("debug_traceTransaction", (hash, options)).await;
+        if trace.is_ok_and(|frame| ran_out_of_gas(&frame)) {
+            Error::WriteOutOfGas { tx: hash.to_string() }
+        } else {
+            Error::WriteReverted { tx: hash.to_string() }
+        }
     }
 
     /// The sender's turn (see [`Self::send_transaction_confirmed`]).
@@ -2220,6 +2244,34 @@ pub fn with_fees(mut tx: TransactionRequest, base_fee: u64, tip: u128) -> Transa
     tx.max_priority_fee_per_gas = Some(tip);
     tx.max_fee_per_gas = Some(fee_cap(u128::from(base_fee), tip));
     tx
+}
+
+/// A write's gas: the node's estimate plus a fifth, never more than the
+/// block's gas limit nor less than the estimate. The node's estimate is the
+/// least gas at which the call succeeded in the state it was estimated on;
+/// the block it lands in can run it on another (the slot's parent diffs, a
+/// new timestamp), and an inner call is given only 63/64 of what is left
+/// (EIP-150), so a frame that needs a little more runs out of gas while the
+/// outer call reverts: six of the pool keeper's swaps on k8s-7 (2026-12-09
+/// 16:21Z, 151,649 gas given, 149,783 used) and an Aave borrow. A fifth is
+/// the margin the consumer's own sender adds: one rule on both sides.
+#[must_use]
+pub fn gas_with_margin(estimate: u64, block_gas_limit: u64) -> u64 {
+    estimate.saturating_add(estimate / 5).min(block_gas_limit).max(estimate)
+}
+
+/// Whether a call-tracer frame, or any frame inside it, ran out of gas
+/// (anvil 1.8's wording: `"error": "out of gas"`).
+#[must_use]
+pub fn ran_out_of_gas(frame: &serde_json::Value) -> bool {
+    let own = frame
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|e| e.to_ascii_lowercase().replace(' ', "").contains("outofgas"));
+    own || frame
+        .get("calls")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|calls| calls.iter().any(ran_out_of_gas))
 }
 
 /// How many times a write that has not mined is replaced at its nonce
@@ -2359,6 +2411,35 @@ mod tests {
             Error::Rpc { payload, .. } => assert_eq!(payload.code, -32601),
             other => panic!("expected the Rpc class, got {other:?}"),
         }
+    }
+
+    /// A real swap (WETH to USDC through Uniswap's router, a local fork of
+    /// mainnet, 2026-12-09) sent at 97 % of its estimate, 119,319 of 123,010
+    /// gas: the outer call reverted, the pool's frame inside it ran out of
+    /// gas (anvil 1.8's callTracer, trimmed to the fields read).
+    const RECORDED_OOG_TRACE: &str = r#"{"type":"CALL","to":"0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45","gas":"0x1791f","gasUsed":"0x1ccc7","error":"execution reverted","calls":[{"type":"CALL","to":"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640","gas":"0x1583d","gasUsed":"0x1583d","error":"out of gas","calls":[{"type":"CALL","to":"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","gas":"0xd0b6","gasUsed":"0x5c00","calls":[{"type":"DELEGATECALL","to":"0x43506849d7c04f9138d1a2050bbf3a0c054402dd","gas":"0xb198","gasUsed":"0x3f87"}]},{"type":"STATICCALL","to":"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2","gas":"0x6923","gasUsed":"0x9e6"},{"type":"CALL","to":"0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45","gas":"0x5c4f","gasUsed":"0x50bf","calls":[{"type":"CALL","to":"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2","gas":"0x4c3f","gasUsed":"0x40a4"}]},{"type":"STATICCALL","to":"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2","gas":"0xa5b","gasUsed":"0x216"}]}]}"#;
+
+    /// Law: a write is given the estimate plus a fifth (capped at the block's
+    /// limit), so a call whose inner frame needs more than 63/64 of what the
+    /// estimate leaves it still mines: at the recorded swap's 97 % the pool's
+    /// frame got 88,125 gas and ran out, at the estimate it sufficed, and the
+    /// margin gives it 63/64 of a fifth of the estimate more than that; a
+    /// mined revert with a starved frame is named for it.
+    #[test]
+    fn a_write_has_a_fifth_over_its_estimate_and_a_starved_frame_is_named() {
+        assert_eq!(gas_with_margin(151_649, 60_000_000), 181_978);
+        assert_eq!(gas_with_margin(151_649, 160_000), 160_000, "never past the block's limit");
+        assert_eq!(gas_with_margin(151_649, 100_000), 151_649, "never under the estimate");
+        let (estimate, starved_limit, starved_frame) = (123_010u64, 119_319u64, 88_125u64);
+        let at_estimate = starved_frame + (estimate - starved_limit) * 63 / 64;
+        let with_margin = starved_frame + (gas_with_margin(estimate, 60_000_000) - starved_limit) * 63 / 64;
+        assert!(with_margin >= at_estimate + (estimate / 5) * 63 / 64, "{with_margin} against {at_estimate}");
+        let trace: serde_json::Value = serde_json::from_str(RECORDED_OOG_TRACE).unwrap();
+        assert_eq!(trace["error"], "execution reverted", "the outer frame only reverts");
+        assert!(ran_out_of_gas(&trace), "the pool's frame inside ran out of gas");
+        let mut plain = trace.clone();
+        plain["calls"] = serde_json::json!([]);
+        assert!(!ran_out_of_gas(&plain), "a revert with no starved frame is a plain revert");
     }
 
     /// Law: a replacement keeps its nonce and raises both fees by at least an

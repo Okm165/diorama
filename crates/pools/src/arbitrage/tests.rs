@@ -686,7 +686,9 @@ async fn a_write_that_does_not_mine_keeps_its_step() {
     assert!(at_reference(world.whype_gap("61.932").await), "and the pool reaches the reference");
     let unmined: Error = diorama_anvil::Error::WriteUnmined { tx: "0x".into(), timeout_ms: 1 }.into();
     let reverted: Error = diorama_anvil::Error::WriteReverted { tx: "0x".into() }.into();
+    let starved: Error = diorama_anvil::Error::WriteOutOfGas { tx: "0x".into() }.into();
     assert!(!super::size_refused(&unmined) && super::size_refused(&reverted) && super::size_refused(&self::reverted()));
+    assert!(!super::size_refused(&starved), "out of gas is the gas given, not the size asked");
 }
 
 #[tokio::test]

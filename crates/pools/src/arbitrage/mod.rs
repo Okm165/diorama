@@ -89,9 +89,10 @@ fn target_with(pool: &Pool, reference: impl Fn(&VenueMarket) -> Option<Decimal>)
 /// short. A write that did not mine (after the shared sender's replacements
 /// at its nonce, `diorama_anvil::Rpc::send_transaction_confirmed`), a
 /// transport fault or anything else says nothing about size: the step is
-/// kept, and the next pass sends it again. Measured 2026-12-09 on k8s-7:
-/// timeouts of writes priced under the base fee halved the WETH pool's step
-/// from 5,000 bps to 9.
+/// kept, and the next pass sends it again. Neither does a revert whose call
+/// ran out of gas (`WriteOutOfGas`): the gas it was given failed, not its
+/// size. Measured 2026-12-09 on k8s-7: timeouts of writes priced under the
+/// base fee halved the WETH pool's step from 5,000 bps to 9.
 fn size_refused(refusal: &Error) -> bool {
     match refusal {
         Error::Rpc(diorama_anvil::Error::WriteReverted { .. } | diorama_anvil::Error::Rpc { .. }) | Error::BadRequest { .. } => true,
