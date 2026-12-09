@@ -38,3 +38,5 @@ workspace = true
 
 [dev-dependencies]
 alloy-json-rpc = { workspace = true }
+# The tracked Ethereum unit's ownership rows read as the engine reads them.
+toml = { workspace = true }

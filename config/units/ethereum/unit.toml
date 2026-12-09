@@ -141,6 +141,19 @@ mappings = []
 #   mapping 56.
 # - USDC 0xA0b8…: `totalSupply_` at slot 11, balances mapping 9 (the aToken's
 #   balance is the reserve's real cash: a total), allowances mapping 10.
+# The WETH reserve, the collateral the fork's lender accounts supply, read
+# the same way against the source's own views at block 26,594,532
+# (2026-12-09): the reserve's struct at keccak(WETH . 52) = 0xf81d…1ebf, +8
+# high bits `getVirtualUnderlyingBalance(WETH)`; aEthWETH 0x4d5F…'s slot
+# 0x36 and variableDebtEthWETH 0xeA51…'s slot 0x3a `scaledTotalSupply()`;
+# WETH 0xC02a… balances mapping 3 (aEthWETH's: the reserve's cash),
+# allowances mapping 4. WETH's own supply is its ETH balance, an account
+# field no storage row declares: it stays the fork's after a wrap.
+# - WBTC 0x2260…: balances mapping 0, allowances mapping 2 (`balanceOf` of
+#   the WBTC/WETH pool read back from mapping 0).
+# Permit2's six keys the fork wrote (2026-12-09) are its signature nonces,
+# `nonceBitmap[owner][word]`: the word is a nonce's, not an address, so no
+# row over the accounts a transaction names declares them.
 [engine.ownership]
 totals = [
   { name = "aave_usdc_virtual_balance", contract = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", slot = "0xed960c71bd5fa1333658850f076b35ec5565086b606556c3dd36a916b43ddf28", bits = [128, 256] },
@@ -148,6 +161,10 @@ totals = [
   { name = "aave_usdc_scaled_debt", contract = "0x72E95b8931767C79bA4EeE721354d6E99a61D004", slot = "0x3a" },
   { name = "usdc_total_supply", contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0xb" },
   { name = "aave_usdc_cash", contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0x368c3f5f03e5634b3e4381c9c3caac98f4d254c7027fd14b53436c90d060fef4" },
+  { name = "aave_weth_virtual_balance", contract = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", slot = "0xf81d8d79f42adb4c73cc3aa0c78e25d3343882d0313c0b80ece3d3a103ef1ec7", bits = [128, 256] },
+  { name = "aave_weth_scaled_supply", contract = "0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8", slot = "0x36" },
+  { name = "aave_weth_scaled_debt", contract = "0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE", slot = "0x3a" },
+  { name = "aave_weth_cash", contract = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", slot = "0xb064600732a82908427d092d333e607598a6238a59aeb45e1288cb0bac7161cf" },
 ]
 accounts = [
   { contract = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", slot = "0x35" },
@@ -155,6 +172,12 @@ accounts = [
   { contract = "0x72E95b8931767C79bA4EeE721354d6E99a61D004", slot = "0x38" },
   { contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0x9" },
   { contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0xa", nested = true },
+  { contract = "0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8", slot = "0x34" },
+  { contract = "0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE", slot = "0x38" },
+  { contract = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", slot = "0x3" },
+  { contract = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", slot = "0x4", nested = true },
+  { contract = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", slot = "0x0" },
+  { contract = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", slot = "0x2", nested = true },
 ]
 # The reserve whose rate the fork's own borrowing could move (its rate stays
 # mainnet's until our share moves it more than 1 bp a year: a warning then).
@@ -257,6 +280,13 @@ own_whole = true
 [[watchlist]]
 address = "0x3416cF6C708Da44DB2624D63ea0AAef7113527C6"
 note = "UniV3 USDT/USDC 0.01% (swap-rate feed; the executor's USDT sale)"
+own_whole = true
+
+# A route through it swapped it on the fork (24 keys, 2026-12-09): owned
+# whole from that write, adopted without the source's ticks.
+[[watchlist]]
+address = "0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"
+note = "UniV3 WBTC/WETH 0.3% (a swap route's middle pool)"
 own_whole = true
 
 # The two wstETH pools the swap-rate feeds still poll. Since the consumer

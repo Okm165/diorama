@@ -182,6 +182,44 @@ pub fn mapping_key(account: Address, base: U256) -> U256 {
 mod tests {
     use super::*;
 
+    /// Law: the tracked Ethereum unit's rows declare what chain 1's fork
+    /// wrote on k8s-7 (2026-12-09, 17:03Z) and counted undeclared: each key
+    /// below is its literal hash, the account it is keyed by the one its
+    /// transaction named; the WETH reserve's four words are totals; the
+    /// WBTC/WETH pool is owned whole. Permit2's nonce words are not
+    /// declarable (the unit's note), so none is listed.
+    #[test]
+    fn the_tracked_unit_declares_what_k8s_7_counted_undeclared() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/units/ethereum/unit.toml")).unwrap();
+        let unit: toml::Table = toml::from_str(&text).unwrap();
+        let section: OwnershipSection = unit["engine"]["ownership"].clone().try_into().unwrap();
+        let ownership = Ownership::from_config(&section);
+        let a = |hex: &str| hex.parse::<Address>().unwrap();
+        let (weth, wbtc, a_weth, v_weth, pool) = (a("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"), a("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"), a("0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8"), a("0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE"), a("0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"));
+        let (tester, keeper, lender, permit2) = (a("0x5f0d543b0b492c9de192dfe15f6b6f4a77c2a39d"), a("0x00000000000000000000000000000000005ce0a1"), a("0x71b6198705d7f075b7c071db4ccaf9301f0a6a8f"), a("0x000000000022d473030f116ddee9f6b43ac78ba3"));
+        let measured = [
+            (weth, "0x91573dd4abdee5dc76741d55c2be4ab90c6aa1a302df3130ad64f69cb22c2559", vec![tester]),
+            (weth, "0x56bc8aff1cedd8ebf92f9319c412150cc72f70d3304350ae57a4f18b2eb704c0", vec![keeper]),
+            (weth, "0x7f0eed2649bc99a8e445442b735ef6bfa15dd035b7be5c034ae616ae69dc4b89", vec![lender]),
+            (weth, "0x99b379172bc0f67f3c8446248259be48d35b07f6b6fff8b5b7d134bec7046db3", vec![tester, permit2]),
+            (weth, "0x6976d07317951432774f31aaf51ed11f0ba5f2971485eefa4b7c2d883e90aadc", vec![lender, pool]),
+            (wbtc, "0x606526c7df1e301e572a0ecf0442e4a100442df4bc5f66659ba8e56b83cff4cd", vec![tester]),
+            (wbtc, "0xb62e1c02598c07ddda6a0d79819188f6879f420e1d5520e9ab51cb6920df6d8d", vec![keeper]),
+            (wbtc, "0x26ba6a93dfcdd21c91132cd411dadf5e3fb89791a79b366e3241b98721423a4c", vec![tester, permit2]),
+            (a_weth, "0xf9a16de64379b5e0b5d4a62b5054528b6cfc44c6bb88fce2d88cb9da2b0d37cb", vec![lender]),
+        ];
+        for (contract, key, named) in &measured {
+            assert!(ownership.is_account_key(*contract, key.parse().unwrap(), named), "{contract} {key}");
+            assert!(!ownership.is_account_key(*contract, key.parse().unwrap(), &[Address::repeat_byte(0x99)]), "only for the account named");
+        }
+        let totals = [(pool, "0xf81d8d79f42adb4c73cc3aa0c78e25d3343882d0313c0b80ece3d3a103ef1ec7"), (a_weth, "0x36"), (v_weth, "0x3a"), (weth, "0xb064600732a82908427d092d333e607598a6238a59aeb45e1288cb0bac7161cf")];
+        for (contract, slot) in totals {
+            assert!(ownership.total(contract, U256::from_str_radix(slot.trim_start_matches("0x"), 16).unwrap()).is_some(), "{contract} {slot}");
+        }
+        let whole: Vec<diorama_config::WatchEntry> = unit["watchlist"].clone().try_into().unwrap();
+        assert!(whole.iter().any(|w| w.address == a("0xCBCdF9626bC03E24f779434178A73a0B4bad62eD") && w.own_whole), "the WBTC/WETH pool owned whole");
+    }
+
     fn n(value: &str) -> U256 {
         value.parse().unwrap()
     }
