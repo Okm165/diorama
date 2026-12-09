@@ -1615,12 +1615,14 @@ name = "diorama-config"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axum",
  "clap",
  "diorama-anvil",
  "serde",
  "thiserror",
  "tokio",
  "toml",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

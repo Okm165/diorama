@@ -30,6 +30,7 @@ mod export;
 mod resolve;
 mod scenario;
 mod sections;
+pub mod served;
 pub mod shape;
 mod unit;
 

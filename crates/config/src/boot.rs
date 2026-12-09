@@ -24,22 +24,91 @@ pub(crate) const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// (a compile-time fact, not a runtime test).
 const _: () = assert!(WORKER_STACK_SIZE >= 8 * 1024 * 1024);
 
+/// The filter when `RUST_LOG` is unset (or does not parse): every Diorama
+/// crate at debug, their dependencies at info. `EnvFilter` matches a target
+/// by prefix, so `diorama` is every `diorama_*` crate.
+pub const DEFAULT_LOG_FILTER: &str = "info,diorama=debug";
+
+/// `RUST_LOG`'s filter, or [`DEFAULT_LOG_FILTER`].
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
 /// Install the tracing subscriber. `DIORAMA_LOG_JSON` selects the JSON form
-/// (any value but `0`); `RUST_LOG` filters (default `info`).
+/// (any value but `0`); `RUST_LOG` filters (default [`DEFAULT_LOG_FILTER`]).
 ///
 /// This is the one env read outside the config loader — a *logging* concern,
 /// not configuration — and it lives here because every binary must read it
 /// the same way (the loader's rule, applied to the boot step).
 pub fn init_logging() {
-    use tracing_subscriber::{fmt, EnvFilter};
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    use tracing_subscriber::fmt;
     let json = std::env::var("DIORAMA_LOG_JSON")
         .map(|v| v != "0")
         .unwrap_or(false);
     if json {
-        fmt().with_env_filter(filter).json().init();
+        fmt().with_env_filter(log_filter()).json().init();
     } else {
-        fmt().with_env_filter(filter).init();
+        fmt().with_env_filter(log_filter()).init();
+    }
+}
+
+/// What the code under a test logged, line for line as a process prints it
+/// (the plain form, without the time), for the laws a log line states. The
+/// capture holds for the current thread (a `#[tokio::test]` runtime's) until
+/// it is dropped.
+pub struct Captured {
+    text: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+/// One write into a [`Captured`] buffer.
+struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut text) = self.0.lock() {
+            text.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// Capture what `filter` (an `EnvFilter` directive, `"debug"`) lets through.
+    #[must_use]
+    pub fn start(filter: &str) -> Self {
+        let text = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = text.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(move || CapturedWriter(writer.clone()))
+            .finish();
+        Self {
+            text,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// Everything captured so far.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.text
+            .lock()
+            .map(|text| String::from_utf8_lossy(&text).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// The captured lines that contain `needle`.
+    #[must_use]
+    pub fn lines(&self, needle: &str) -> Vec<String> {
+        self.text().lines().filter(|line| line.contains(needle)).map(str::to_string).collect()
     }
 }
 
@@ -233,6 +302,20 @@ pub use diorama_anvil::now_ms;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Law: with `RUST_LOG` unset every Diorama crate logs at debug (its
+    /// payload lines) while a dependency stays at info.
+    #[test]
+    fn the_default_filter_is_debug_for_every_diorama_crate_only() {
+        let logs = Captured::start(DEFAULT_LOG_FILTER);
+        tracing::debug!(target: "diorama_lighter::gateway", "a diorama payload");
+        tracing::debug!(target: "diorama_cctp", "a bridge payload");
+        tracing::debug!(target: "hyper::proto", "a dependency's chatter");
+        tracing::info!(target: "hyper::proto", "a dependency's info");
+        let text = logs.text();
+        assert!(text.contains("a diorama payload") && text.contains("a bridge payload"), "{text}");
+        assert!(!text.contains("chatter") && text.contains("a dependency's info"), "{text}");
+    }
 
     #[test]
     fn report_error_walks_the_whole_chain() {

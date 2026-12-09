@@ -21,6 +21,13 @@ tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 # The diorama-config CLI.
 clap = { workspace = true }
+# served::logged: the one request log every HTTP surface is wrapped in (a
+# logging convention, beside init_logging; the bridge reaches it too).
+axum = { workspace = true }
+
+[dev-dependencies]
+# The request log's laws drive a router as a service.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints]
 workspace = true
