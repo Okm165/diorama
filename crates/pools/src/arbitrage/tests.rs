@@ -98,6 +98,11 @@ struct FakeState {
     /// The next this many reads of a pool's facts fail as a chain still
     /// starting does (`eth_call: transport`).
     failing_facts: u32,
+    /// The next this many swaps are sent and never mine (the shared sender's
+    /// replacements spent).
+    unmined_swaps: u32,
+    /// The sizes (bps of price) the swaps were sent at, mined or not.
+    sent_steps: Vec<u32>,
 }
 
 /// A pool whose liquidity is constant across the range a test moves it, a
@@ -251,6 +256,14 @@ impl Chain for FakeChain {
 
     fn swap(&self, leg: Leg, amount_in: U256, target: U256) -> BoxFuture<'_, Result<()>> {
         let mut state = self.state();
+        let bps = math::gap(math::price_at(state.pools[&leg.pool].sqrt, WHYPE_ORIENTATION).unwrap_or_default(), math::price_at(target, WHYPE_ORIENTATION).unwrap_or_default())
+            .map_or(0, |gap| u32::try_from((gap.abs() * Decimal::from(10_000)).round().mantissa()).unwrap_or(u32::MAX));
+        state.sent_steps.push(bps);
+        if state.unmined_swaps > 0 {
+            state.unmined_swaps -= 1;
+            let unmined = diorama_anvil::Error::WriteUnmined { tx: "0xc70e".into(), timeout_ms: 90_000 };
+            return Box::pin(async move { Err(unmined.into()) });
+        }
         if state.revert_beyond_bps.is_some_and(|bps| beyond(state.pools[&leg.pool].sqrt, target, bps)) {
             return Box::pin(async move { Err(reverted()) });
         }
@@ -655,6 +668,27 @@ async fn a_faucet_that_does_not_deal_is_a_fault_and_nothing_is_sent() {
 /// only what the quote asked for: the swap spends all of it and ends short,
 /// a refused step; the next, smaller step starts from where the pool is,
 /// refills the stock and reaches the reference.
+/// Law: a write that does not mine says nothing about its size: the step is
+/// kept, the pass ends, and the next pass sends the same step again (k8s-7,
+/// 2026-12-09: each timeout halved the WETH pool's step, 5,000 bps to 9). A
+/// revert, a refused request and a short quote are what shrink a step.
+#[tokio::test]
+async fn a_write_that_does_not_mine_keeps_its_step() {
+    let world = World::new("60.70", "61.932");
+    world.chain.state().unmined_swaps = 1;
+    world.arbitrageur.pass(NOW).await;
+    let first = world.chain.state().sent_steps.clone();
+    assert_eq!(first.len(), 1, "one send, no halving after it: {first:?}");
+    assert!(!at_reference(world.whype_gap("61.932").await), "not moved yet");
+    world.arbitrageur.pass(NOW).await;
+    let steps = world.chain.state().sent_steps.clone();
+    assert_eq!(steps[1], steps[0], "the next pass sends the same step: {steps:?}");
+    assert!(at_reference(world.whype_gap("61.932").await), "and the pool reaches the reference");
+    let unmined: Error = diorama_anvil::Error::WriteUnmined { tx: "0x".into(), timeout_ms: 1 }.into();
+    let reverted: Error = diorama_anvil::Error::WriteReverted { tx: "0x".into() }.into();
+    assert!(!super::size_refused(&unmined) && super::size_refused(&reverted) && super::size_refused(&self::reverted()));
+}
+
 #[tokio::test]
 async fn a_swap_that_falls_short_is_continued_by_a_smaller_step() {
     let world = World::new("61.210960", "61.9995");

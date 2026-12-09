@@ -83,6 +83,23 @@ fn target_with(pool: &Pool, reference: impl Fn(&VenueMarket) -> Option<Decimal>)
     }
 }
 
+/// Whether a refused step was refused for its size, so a smaller step may
+/// get past: a revert (mined, or the node's own at its estimate or quote), a
+/// refused request, a quote short of the limit, a swap the limit stopped
+/// short. A write that did not mine (after the shared sender's replacements
+/// at its nonce, `diorama_anvil::Rpc::send_transaction_confirmed`), a
+/// transport fault or anything else says nothing about size: the step is
+/// kept, and the next pass sends it again. Measured 2026-12-09 on k8s-7:
+/// timeouts of writes priced under the base fee halved the WETH pool's step
+/// from 5,000 bps to 9.
+fn size_refused(refusal: &Error) -> bool {
+    match refusal {
+        Error::Rpc(diorama_anvil::Error::WriteReverted { .. } | diorama_anvil::Error::Rpc { .. }) | Error::BadRequest { .. } => true,
+        Error::Arbitrage(fault) => matches!(**fault, Fault::Shallow { .. } | Fault::StoppedShort { .. }),
+        _ => false,
+    }
+}
+
 /// The smallest step a refused move is cut to (one basis point of price).
 const MIN_STEP_BPS: u32 = 1;
 
@@ -637,22 +654,35 @@ impl Arbitrageur {
                     );
                 }
                 Err(_) if self.at_price(pool, (before, goal), target).await? => break,
-                Err(refusal) if step_bps > MIN_STEP_BPS => {
-                    tracing::warn!(
-                        chain = %self.chain_id, asset = %pool.row.asset, pool = %pool.row.pool, step_bps,
-                        error = %refusal, "arbitrageur: step refused; halving it"
-                    );
-                    step_bps = (step_bps / 2).max(MIN_STEP_BPS);
-                    last_refusal = Some(refusal);
-                }
                 Err(refusal) => {
+                    let next = self.after_refusal(pool, step_bps, &refusal);
                     last_refusal = Some(refusal);
-                    break;
+                    match next {
+                        Some(halved) => step_bps = halved,
+                        None => break,
+                    }
                 }
             }
         }
         let now = self.chain.sqrt_price(pool.row.pool).await?;
         settled(pool, target, (before, goal, now), (token_in, spent, steps), last_refusal)
+    }
+
+    /// The step after a refused one: half of it when it was refused for its
+    /// size ([`size_refused`]) and can still shrink; `None` ends the pass,
+    /// the step kept for the next one (a write that did not mine) or at its
+    /// floor. Each is a warn line.
+    fn after_refusal(&self, pool: &Pool, step_bps: u32, refusal: &Error) -> Option<u32> {
+        let (chain, asset, address) = (&self.chain_id, &pool.row.asset, pool.row.pool);
+        if !size_refused(refusal) {
+            tracing::warn!(chain = %chain, asset = %asset, pool = %address, step_bps, error = %refusal, "arbitrageur: the step was not refused for its size; kept, the next pass continues");
+            return None;
+        }
+        if step_bps <= MIN_STEP_BPS {
+            return None;
+        }
+        tracing::warn!(chain = %chain, asset = %asset, pool = %address, step_bps, error = %refusal, "arbitrageur: step refused; halving it");
+        Some((step_bps / 2).max(MIN_STEP_BPS))
     }
 
     /// After a refused step: is the pool at or past the target now (another

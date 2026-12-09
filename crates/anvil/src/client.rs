@@ -366,6 +366,10 @@ pub struct Rpc {
     /// not a write surface: a post-send timeout would be ambiguous and a
     /// failover would duplicate the write.
     write: bool,
+    /// One turn per sender: a confirmed write holds its sender's turn from
+    /// its nonce to its receipt, so one sender has one write in flight and
+    /// its nonces stay in order (shared by every clone of this client).
+    senders: Arc<std::sync::Mutex<std::collections::HashMap<Address, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl Clone for Rpc {
@@ -375,6 +379,7 @@ impl Clone for Rpc {
             pool: Arc::clone(&self.pool),
             next_id: AtomicU64::new(1),
             write: self.write,
+            senders: Arc::clone(&self.senders),
         }
     }
 }
@@ -455,6 +460,7 @@ impl Rpc {
             pool: Arc::new(pool),
             next_id: AtomicU64::new(1),
             write,
+            senders: Arc::default(),
         })
     }
 
@@ -2097,53 +2103,88 @@ impl Rpc {
         Ok(with_fees(tx, base_fee, tip.saturating_to()))
     }
 
-    /// Send, then WAIT FOR THE RECEIPT and demand a success status.
+    /// Send, then WAIT FOR THE RECEIPT and demand a success status: the one
+    /// path every node-signed writer of the mirror's chains takes (the pool
+    /// keeper's swaps, the Hyperliquid bridge's completions).
     ///
     /// `send_transaction` proves admission; on an interval-mining anvil a tx
     /// that reverts still mines with status `0x0`, so the hash alone cannot
-    /// tell "landed" from "reverted". Every write whose caller draws a
-    /// conclusion from its success (the feed bridge's pending state, the
-    /// venue projection cache, the CCTP attester's cursor) goes through
-    /// this, so a revert surfaces as a named error instead of a state
-    /// machine quietly running on a value the chain refused.
+    /// tell "landed" from "reverted": a revert is [`Error::WriteReverted`].
     ///
-    /// The wait bound also catches pool displacement: a same-nonce sender
-    /// replaces our tx, the pool mines *theirs*, and our hash never gets a
-    /// receipt — exactly the measured shape that used to wedge a feed's
-    /// `pending` forever. A timeout names the tx; the caller may retry.
+    /// **One sender, its nonces in order.** The write holds its sender's turn
+    /// (one write in flight per sender in this process) and is sent at the
+    /// sender's nonce on chain. A write that does not mine within the wait is
+    /// **replaced**, never stacked behind: re-sent at the same nonce with its
+    /// fees raised ([`replacement`]), at most [`REPLACEMENTS`] times, every
+    /// earlier hash still accepted if it mines first. Only then is it
+    /// [`Error::WriteUnmined`]: the caller keeps what it asked for and tries
+    /// again later; it says nothing about the write's size. Measured
+    /// 2026-12-09 on k8s-7: a keeper's swap priced under a rising base fee
+    /// sat unmined, and its caller halved the swap on each timeout, 5,000
+    /// bps down to 9, for a fault no size causes.
     pub async fn send_transaction_confirmed(
         &self,
         tx: TransactionRequest,
     ) -> Result<TransactionReceipt> {
         // The wait bound must exceed the target chain's block cadence: the
-        // mirror's is 11-14 s (the engine composes on the source's windows),
-        // so a 10 s bound timed out on every feed publish structurally
-        // (measured 2026-11-19: 37 of 151 failures in 11 minutes were this,
-        // not a chain refusal). 30 s covers two mirror blocks and still sits
-        // well inside the feed bridge's 120 s confirm window.
+        // mirror's is 12 s (one block per source slot), so 30 s covers two
+        // blocks and stays inside the feed bridge's 120 s confirm window.
         const WAIT_MS: u64 = 30_000;
+        let turn = tx.from.map(|from| self.sender_turn(from));
+        let _held = match &turn {
+            Some(turn) => Some(turn.lock().await),
+            None => None,
+        };
+        let mut tx = self.priced(self.pinned(tx).await?).await?;
+        let mut sent = Vec::new();
+        for attempt in 0..=REPLACEMENTS {
+            sent.push(self.send_transaction(tx.clone()).await?);
+            if let Some((hash, receipt)) = self.first_receipt(&sent, WAIT_MS).await? {
+                return if receipt.status() { Ok(receipt) } else { Err(Error::WriteReverted { tx: hash.to_string() }) };
+            }
+            if attempt < REPLACEMENTS {
+                let latest = self.block_by_number(self.block_number().await?, Txs::Hashes).await?;
+                tx = replacement(tx, latest.header.base_fee_per_gas.unwrap_or_default());
+                tracing::warn!(
+                    tx = %sent[sent.len() - 1], nonce = ?tx.nonce, replacement = attempt + 1, max_fee = ?tx.max_fee_per_gas,
+                    "a write did not mine; replacing it at its nonce with higher fees"
+                );
+            }
+        }
+        Err(Error::WriteUnmined {
+            tx: sent[sent.len() - 1].to_string(),
+            timeout_ms: WAIT_MS * u64::from(REPLACEMENTS + 1),
+        })
+    }
+
+    /// The sender's turn (see [`Self::send_transaction_confirmed`]).
+    fn sender_turn(&self, from: Address) -> Arc<tokio::sync::Mutex<()>> {
+        let mut senders = self.senders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(senders.entry(from).or_default())
+    }
+
+    /// `tx` at its sender's nonce on chain, when it names none: a write of
+    /// this sender still in the pool is replaced, not queued behind.
+    async fn pinned(&self, mut tx: TransactionRequest) -> Result<TransactionRequest> {
+        if let (None, Some(from)) = (tx.nonce, tx.from) {
+            let count: U64 = self.call("eth_getTransactionCount", (from, BlockNumberOrTag::Latest)).await?;
+            tx.nonce = Some(count.to());
+        }
+        Ok(tx)
+    }
+
+    /// The first of `sent` (one nonce's attempts) to mine within `wait_ms`.
+    async fn first_receipt(&self, sent: &[B256], wait_ms: u64) -> Result<Option<(B256, TransactionReceipt)>> {
         const POLL_MS: u64 = 250;
-        let hash = self.send_transaction(tx).await?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(WAIT_MS);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            if let Some(receipt) = self
-                .call_opt::<TransactionReceipt>("eth_getTransactionReceipt", (hash,))
-                .await?
-            {
-                // The receipt's status is the only on-chain verdict; 0x0 is
-                // a mined revert, not a landed write.
-                if receipt.status() {
-                    return Ok(receipt);
+            for hash in sent.iter().rev() {
+                if let Some(receipt) = self.call_opt::<TransactionReceipt>("eth_getTransactionReceipt", (hash,)).await? {
+                    return Ok(Some((*hash, receipt)));
                 }
-                return Err(Error::WriteReverted {
-                    tx: hash.to_string(),
-                });
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(Error::WriteUnmined {
-                    tx: hash.to_string(),
-                    timeout_ms: WAIT_MS,
-                });
+                return Ok(None);
             }
             tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
         }
@@ -2178,6 +2219,24 @@ pub fn with_fees(mut tx: TransactionRequest, base_fee: u64, tip: u128) -> Transa
     let tip = tx.max_priority_fee_per_gas.unwrap_or(tip);
     tx.max_priority_fee_per_gas = Some(tip);
     tx.max_fee_per_gas = Some(fee_cap(u128::from(base_fee), tip));
+    tx
+}
+
+/// How many times a write that has not mined is replaced at its nonce
+/// before it is reported unmined ([`Rpc::send_transaction_confirmed`]).
+pub const REPLACEMENTS: u32 = 2;
+
+/// A replacement of a write that did not mine: the same nonce, the tip and
+/// the cap each raised by at least an eighth (a node takes a same-nonce
+/// write only for higher fees; EIP-1559's largest base-fee rise is an
+/// eighth too), the cap at least [`fee_cap`] of the latest base fee.
+#[must_use]
+pub fn replacement(mut tx: TransactionRequest, latest_base_fee: u64) -> TransactionRequest {
+    let raise = |fee: u128| fee.saturating_add(fee / 8).saturating_add(1);
+    let tip = raise(tx.max_priority_fee_per_gas.unwrap_or_default());
+    let cap = raise(tx.max_fee_per_gas.unwrap_or_default()).max(fee_cap(u128::from(latest_base_fee), tip));
+    tx.max_priority_fee_per_gas = Some(tip);
+    tx.max_fee_per_gas = Some(cap.max(tip));
     tx
 }
 
@@ -2300,6 +2359,22 @@ mod tests {
             Error::Rpc { payload, .. } => assert_eq!(payload.code, -32601),
             other => panic!("expected the Rpc class, got {other:?}"),
         }
+    }
+
+    /// Law: a replacement keeps its nonce and raises both fees by at least an
+    /// eighth, to at least the cap a risen base fee needs: k8s-7's stuck
+    /// swap (cap 36.35 gwei, tip 1 gwei) under a base fee of 40.40 gwei is
+    /// re-sent at the same nonce with a tip of 1.125 gwei and a cap of 81.93
+    /// gwei; an unchanged base fee still raises the cap by an eighth.
+    #[test]
+    fn a_replacement_keeps_its_nonce_and_outbids_the_stuck_write() {
+        let stuck = TransactionRequest { nonce: Some(109), max_fee_per_gas: Some(36_350_472_769), max_priority_fee_per_gas: Some(1_000_000_000), ..Default::default() };
+        let next = replacement(stuck.clone(), 40_400_540_307);
+        assert_eq!(next.nonce, Some(109));
+        assert_eq!(next.max_priority_fee_per_gas, Some(1_125_000_001));
+        assert_eq!(next.max_fee_per_gas, Some(81_926_080_615));
+        let calm = replacement(next.clone(), 1_000_000_000);
+        assert!(calm.max_fee_per_gas.unwrap() > next.max_fee_per_gas.unwrap() * 9 / 8, "an eighth more at least");
     }
 
     /// Law: a write that names no fee is priced to mine through a rising
