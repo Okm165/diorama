@@ -177,12 +177,14 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
 /// `meta`, `metaAndAssetCtxs`, `clearinghouseState`, `openOrders`,
 /// `frontendOpenOrders`, `perpsAtOpenInterestCap`).
 fn unknown_dex() -> Response {
-    (
+    let response = (
         StatusCode::INTERNAL_SERVER_ERROR,
         [(header::CONTENT_TYPE, diorama_anvil::JSON_CONTENT_TYPE)],
         "null",
     )
-        .into_response()
+        .into_response();
+    // The venue's own answer for a name it does not list, not a fault here.
+    diorama_config::served::refusal(response, diorama_config::served::Refusal::Answer)
 }
 
 /// The dex scope for an **account-scoped** read.

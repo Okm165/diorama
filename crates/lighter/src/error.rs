@@ -140,6 +140,35 @@ impl IntoResponse for Error {
             Error::Rejected { message, .. } => message,
             other => other.to_string(),
         };
-        (status, axum::Json(ResultCode { code, message })).into_response()
+        let response = (status, axum::Json(ResultCode { code, message })).into_response();
+        if ANSWERS.contains(&code) {
+            diorama_config::served::refusal(response, diorama_config::served::Refusal::Answer)
+        } else {
+            response
+        }
+    }
+}
+
+/// The codes that are Lighter's normal answer to what was asked, not a wrong
+/// request: what does not exist (yet), and an amount below the venue's
+/// minimum. The request log reads them at debug (`diorama_config::served`):
+/// a client polls `account?by=l1_address` until its first deposit creates
+/// the account.
+const ANSWERS: [u32; 4] = [ACCOUNT_NOT_FOUND.code, TX_NOT_FOUND.code, WITHDRAWAL_TOO_LOW.code, INVALID_ORDER_AMOUNT.code];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diorama_config::served::Refusal;
+
+    /// Law: Lighter's normal answers (an account not found, an amount below
+    /// the minimum) reach the request log as answers, a wrong request does
+    /// not: one is debug, the other info.
+    #[test]
+    fn an_account_not_found_is_an_answer_and_a_bad_nonce_is_not() {
+        let kind = |e: Error| e.into_response().extensions().get::<Refusal>().copied();
+        assert_eq!(kind(Error::rejected_with(ACCOUNT_NOT_FOUND, "700")), Some(Refusal::Answer));
+        assert_eq!(kind(Error::rejected(WITHDRAWAL_TOO_LOW)), Some(Refusal::Answer));
+        assert_eq!(kind(Error::rejected(INVALID_NONCE)), None);
     }
 }

@@ -17,14 +17,25 @@
 //!   every mutation (any method but `GET`/`HEAD`) on a control surface
 //!   ([`Requests::Control`]);
 //! - **debug**: the payload behind a line whose body was too long to ride it
-//!   (a signed order, a `sendTx` form);
-//! - **warn**: a 4xx answer, with the answer's body (the refusal's own
-//!   words), and a probe that did not answer 2xx (why the pod is not ready);
-//! - **error**: a 5xx answer, with its body;
+//!   (a signed order, a `sendTx` form), and a 4xx that is the API's normal
+//!   answer to what was asked (`request answered`: an account not found, an
+//!   amount below a minimum), with the answer's body;
+//! - **info**: a 4xx for a request that was itself wrong (`request refused`:
+//!   malformed, unauthenticated, a stale nonce), with the answer's body;
+//! - **warn**: a 503 (`request failed`: warming, not ready) and a probe that
+//!   did not answer 2xx (why the pod is not ready), with its body;
+//! - **error**: any other 5xx, with its body;
 //! - **trace**: a probe that answered 2xx (`/livez`, `/readyz`, `/healthz`,
 //!   `/health`, `/metrics`), a read on a control surface (the processes' own
 //!   polling), and every success of a forwarder ([`Requests::Forward`]: the
 //!   fork source answers its anvil's every cache miss).
+//!
+//! Which 4xx is an answer is [`Refusal`], one rule for every server: the
+//! handler that wrote the response may mark it ([`refusal`]); unmarked, a
+//! 404 or 410 is an answer and any other 4xx a wrong request. A client that
+//! polls for an account until it exists meets the not-found answer every few
+//! seconds (269 lines an hour from one simulator, 2026-12-09), which is the
+//! API working, not a reader's business.
 //!
 //! A body is logged as sent, with the whitespace outside its strings removed
 //! (no number is re-parsed, so none is rounded) and cut at [`LOGGED_BODY`]
@@ -51,6 +62,22 @@ pub const READ_LIMIT: usize = 1024 * 1024;
 
 /// The paths the orchestrator and the processes probe on every port.
 const PROBES: [&str; 5] = ["/livez", "/readyz", "/healthz", "/health", "/metrics"];
+
+/// What a 4xx is, as the handler that wrote it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The API's normal answer to what was asked: not found, below a minimum.
+    Answer,
+    /// The request itself was wrong: malformed, unauthenticated, stale.
+    Malformed,
+}
+
+/// `response`, marked as a refusal of `kind` (read by the layer for its level).
+#[must_use]
+pub fn refusal(mut response: Response, kind: Refusal) -> Response {
+    response.extensions_mut().insert(kind);
+    response
+}
 
 /// Which requests of a surface are worth an info line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,18 +108,29 @@ pub fn logged(server: &'static str, requests: Requests, router: Router) -> Route
 enum Loudness {
     Quiet,
     Served,
+    /// A 4xx that is the API's normal answer (debug).
+    Answered,
+    /// A 4xx for a wrong request (info).
     Refused,
+    /// A 503 or a probe not ready (warn).
+    Unready,
+    /// Any other 5xx (error).
     Failed,
 }
 
-fn loudness(surface: Surface, method: &Method, path: &str, status: axum::http::StatusCode) -> Loudness {
+fn loudness(surface: Surface, (method, path): (&Method, &str), status: axum::http::StatusCode, marked: Option<Refusal>) -> Loudness {
+    use axum::http::StatusCode;
     let probe = PROBES.contains(&path);
-    // A probe's 503 is "not ready yet" (what is missing or stale), not a fault.
-    if status.is_client_error() || (probe && !status.is_success()) {
-        return Loudness::Refused;
+    if (probe && !status.is_success()) || status == StatusCode::SERVICE_UNAVAILABLE {
+        return Loudness::Unready;
     }
-    if status.is_server_error() {
-        return Loudness::Failed;
+    if status.is_client_error() || status.is_server_error() {
+        let answer = marked.map_or(matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE), |kind| kind == Refusal::Answer);
+        return match (answer, status.is_server_error()) {
+            (true, _) => Loudness::Answered,
+            (false, false) => Loudness::Refused,
+            (false, true) => Loudness::Failed,
+        };
     }
     let read = method == Method::GET || method == Method::HEAD;
     let quiet = probe
@@ -123,7 +161,8 @@ async fn answer(surface: Surface, request: Request, next: Next) -> Response {
     let status = response.status();
     let ms = started.elapsed().as_millis();
     let (server, path) = (surface.server, uri.path());
-    match loudness(surface, &method, path, status) {
+    let marked = response.extensions().get::<Refusal>().copied();
+    match loudness(surface, (&method, path), status, marked) {
         Loudness::Quiet => {
             tracing::trace!(server, %method, %uri, status = status.as_u16(), ms, "request served");
             response
@@ -142,16 +181,16 @@ async fn answer(surface: Surface, request: Request, next: Next) -> Response {
             }
             response
         }
-        loud @ (Loudness::Refused | Loudness::Failed) => {
-            let failed = loud == Loudness::Failed;
+        loud => {
             let (response, answer) = read_response(response).await;
             let body = one_line(&body, LOGGED_BODY);
             let answer = one_line(&answer, LOGGED_BODY);
             let status = status.as_u16();
-            if failed {
-                tracing::error!(server, %method, %uri, %body, status, %answer, ms, "request failed");
-            } else {
-                tracing::warn!(server, %method, %uri, %body, status, %answer, ms, "request refused");
+            match loud {
+                Loudness::Answered => tracing::debug!(server, %method, %uri, %body, status, %answer, ms, "request answered"),
+                Loudness::Refused => tracing::info!(server, %method, %uri, %body, status, %answer, ms, "request refused"),
+                Loudness::Unready => tracing::warn!(server, %method, %uri, %body, status, %answer, ms, "request failed"),
+                _ => tracing::error!(server, %method, %uri, %body, status, %answer, ms, "request failed"),
             }
             response
         }
@@ -235,6 +274,7 @@ mod tests {
     use super::*;
     use crate::boot::Captured;
     use axum::http::StatusCode;
+    use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use tower::ServiceExt;
 
@@ -242,6 +282,12 @@ mod tests {
         let router = Router::new()
             .route("/info", post(|body: String| async move { body }))
             .route("/refuse", post(|| async { (StatusCode::BAD_REQUEST, r#"{"code":21104,"message":"invalid nonce"}"#) }))
+            .route("/absent", get(|| async {
+                let response = (StatusCode::BAD_REQUEST, r#"{"code":21100,"message":"account not found"}"#).into_response();
+                refusal(response, Refusal::Answer)
+            }))
+            .route("/missing", get(|| async { (StatusCode::NOT_FOUND, "Message not found") }))
+            .route("/warming", get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "the market plane is warming up") }))
             .route("/fail", get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "store wedged") }))
             .route("/readyz", get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "no live price for WHYPE") }))
             .route("/livez", get(|| async { "ok" }))
@@ -305,19 +351,28 @@ mod tests {
         assert!(payload[0].contains("DEBUG") && payload[0].contains(&body), "{payload:?}");
     }
 
-    /// Law: a refusal is a warn carrying the answer's own words, a failure an
-    /// error, and a probe that is not ready a warn naming why.
+    /// Law: one rule for every server's refusals. The API's normal answer
+    /// (a 4xx its handler marks as one, or a 404) is debug; a wrong request
+    /// (any other 4xx) is info; a 503 or a probe not ready is a warn; any
+    /// other 5xx an error; each carries the answer's own words.
     #[tokio::test]
-    async fn refusals_warn_and_failures_error_with_the_answer() {
-        let logs = Captured::start("info");
+    async fn a_normal_answer_is_debug_a_wrong_request_info_a_fault_warn_or_error() {
+        let logs = Captured::start("debug");
+        call(Requests::Api, "GET", "/absent", "").await;
+        call(Requests::Api, "GET", "/missing", "").await;
         call(Requests::Api, "POST", "/refuse", "tx_type=14").await;
-        call(Requests::Api, "GET", "/fail", "").await;
+        call(Requests::Api, "GET", "/warming", "").await;
         call(Requests::Api, "GET", "/readyz", "").await;
+        call(Requests::Api, "GET", "/fail", "").await;
+        let answered = logs.lines("request answered");
+        assert!(answered.len() == 2 && answered.iter().all(|l| l.contains("DEBUG")), "{answered:?}");
+        assert!(answered[0].contains(r#"answer={"code":21100,"message":"account not found"}"#), "{answered:?}");
         let refused = logs.lines("request refused");
-        assert!(refused[0].contains("WARN") && refused[0].contains(r#"body=tx_type=14 status=400 answer={"code":21104,"message":"invalid nonce"}"#), "{refused:?}");
-        assert!(refused[1].contains(r#"uri=/readyz body= status=503 answer="no live price for WHYPE""#), "{refused:?}");
+        assert!(refused[0].contains(" INFO ") && refused[0].contains(r#"body=tx_type=14 status=400 answer={"code":21104,"message":"invalid nonce"}"#), "{refused:?}");
         let failed = logs.lines("request failed");
-        assert!(failed[0].contains("ERROR") && failed[0].contains(r#"status=500 answer="store wedged""#), "{failed:?}");
+        assert!(failed[0].contains(" WARN ") && failed[0].contains(r#"status=503 answer="the market plane is warming up""#), "{failed:?}");
+        assert!(failed[1].contains(" WARN ") && failed[1].contains(r#"uri=/readyz body= status=503 answer="no live price for WHYPE""#), "{failed:?}");
+        assert!(failed[2].contains("ERROR") && failed[2].contains(r#"status=500 answer="store wedged""#), "{failed:?}");
     }
 
     /// Law: nothing idle is louder than trace: a ready probe, a control
