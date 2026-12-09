@@ -3,6 +3,7 @@
 //! the gateway on its chain and the served API. The returned venue is what
 //! the process's control API serves (`VenueControl`); Lighter has no control
 //! routes of its own.
+use crate::delay::DelaySource;
 use crate::error::Result;
 use crate::follow::{Follow, FollowPolicy};
 use crate::gateway::Gateway;
@@ -44,6 +45,13 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         tracing::info!(llp = params.llp_account_index, %seeded, "lighter: the LLP seeded with its collateral");
     }
     tokio::spawn(Follow::new(market.clone(), row.source.rest.primary(), follow_policy(&params, row))?.run());
+    tracing::info!(
+        seconds = venue.withdrawal_delay_ms() / 1000,
+        source = %venue.withdrawal_delay_source(),
+        "lighter: withdrawal delay in force at boot; the venue's own is read every minute"
+    );
+    let delay = DelaySource::new(row.source.rest.primary(), Duration::from_secs(row.source.timeout_secs))?;
+    tokio::spawn(crate::delay::follow(venue.clone(), delay));
     spawn_tick(venue.clone(), Duration::from_millis(row.tick_interval_ms));
     let rpc = diorama_anvil::Rpc::new(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs))?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
@@ -65,12 +73,12 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     Ok(Running { control: venue, api })
 }
 
-/// The venue's deployment figures: its LLP, its batch interval, its memory
-/// bound and how it verifies signatures.
+/// The venue's deployment figures: its LLP, its recorded withdrawal delay,
+/// its memory bound and how it verifies signatures.
 fn settings(params: &LighterParams, row: &VenueSection) -> Settings {
     Settings {
         llp: params.llp_account_index,
-        batch_interval_ms: params.batch_interval_secs.saturating_mul(1000),
+        withdrawal_delay_ms: params.withdrawal_delay_secs.saturating_mul(1000),
         terminal_orders: row.terminal_orders,
         signatures: Signatures {
             verify: row.verify_signatures,

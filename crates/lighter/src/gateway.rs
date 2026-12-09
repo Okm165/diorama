@@ -10,7 +10,8 @@
 //!   (asset 3) to the perps route (0), `baseAmount × tickSize` of the asset's
 //!   `assetConfigs` in exchange units. Another asset or route is named in the
 //!   log and not credited.
-//! - **Secure withdrawals.** Once a withdrawal's L1 batch interval has passed
+//! - **Secure withdrawals.** Once a withdrawal's delay (the real venue's
+//!   `withdrawalDelay` in force when it was requested, `crate::delay`) has passed
 //!   the gateway adds it to `pendingAssetBalances[asset][account]` in the
 //!   proxy's storage — what Lighter's batch execution does through
 //!   `increaseBalanceToWithdraw` — and reads it back through

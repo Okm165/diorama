@@ -31,8 +31,10 @@ const STATE: &str = "lighter venue state";
 pub struct Settings {
     /// The LLP's account index.
     pub llp: u64,
-    /// How long a secure withdrawal waits for its L1 batch (ms).
-    pub batch_interval_ms: u64,
+    /// How long a secure withdrawal waits before it is claimable on L1 (ms)
+    /// while the real venue's own delay has never been read
+    /// ([`Venue::withdrawal_delay_ms`]).
+    pub withdrawal_delay_ms: u64,
     /// The engine's bound on its terminal-order history.
     pub terminal_orders: usize,
     /// Whether and at which chain id signatures are verified.
@@ -120,6 +122,41 @@ impl Venue {
             store,
             settings,
         }
+    }
+
+    /// How long a secure withdrawal requested now waits before it is
+    /// claimable on L1 (ms): the real venue's `withdrawalDelay` as last read,
+    /// else the deployment's recorded value.
+    #[must_use]
+    pub fn withdrawal_delay_ms(&self) -> u64 {
+        self.read_state(|s| s.withdrawal_delay)
+            .map_or(self.settings.withdrawal_delay_ms, |read| read.seconds.saturating_mul(1000))
+    }
+
+    /// Where the delay in force comes from, for the boot line: the last read
+    /// of the venue and when, or the deployment's recorded value.
+    #[must_use]
+    pub fn withdrawal_delay_source(&self) -> String {
+        match self.read_state(|s| s.withdrawal_delay) {
+            Some(read) => format!("the venue's, read at {} ms", read.read_at_ms),
+            None => "the deployment's recorded value, until the venue's own is read".to_string(),
+        }
+    }
+
+    /// Keep `seconds`, the real venue's `withdrawalDelay` read at `now`, as
+    /// the delay in force (persisted). A change is an info line.
+    pub fn read_withdrawal_delay(&self, seconds: u64, now: u64) -> Result<()> {
+        let was = self.withdrawal_delay_ms() / 1000;
+        self.with_state(|s| {
+            s.withdrawal_delay = Some(crate::state::DelayRead { seconds, read_at_ms: now });
+            Ok(())
+        })?;
+        if was == seconds {
+            tracing::debug!(seconds, "lighter: withdrawal delay read from the venue, unchanged");
+        } else {
+            tracing::info!(seconds, was, "lighter: withdrawal delay now the venue's");
+        }
+        Ok(())
     }
 
     /// Read the state.
@@ -243,7 +280,7 @@ pub(crate) mod tests {
     pub(crate) fn settings(signatures: Signatures) -> Settings {
         Settings {
             llp: 1,
-            batch_interval_ms: 60_000,
+            withdrawal_delay_ms: 60_000,
             terminal_orders: 1024,
             signatures,
         }
@@ -285,6 +322,22 @@ pub(crate) mod tests {
         assert!(!std::fs::read_to_string(dir.join("lighter.json")).unwrap().contains("gateway_block"));
         let resumed = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
         assert_eq!(resumed.cursor.get(), 777, "from the engine's file");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Law: before the venue's delay was ever read the deployment's recorded
+    /// value is in force; once read, the venue's is, and a restart keeps it.
+    #[test]
+    fn the_venues_withdrawal_delay_is_kept_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("diorama-lighter-delay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let market = || Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
+        let venue = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
+        assert_eq!(venue.withdrawal_delay_ms(), 60_000, "the deployment's value until a read");
+        venue.read_withdrawal_delay(1537, 7).unwrap();
+        let resumed = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
+        assert_eq!(resumed.withdrawal_delay_ms(), 1_537_000, "the venue's, kept");
+        assert!(resumed.withdrawal_delay_source().contains("read at 7 ms"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

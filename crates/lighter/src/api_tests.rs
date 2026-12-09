@@ -282,6 +282,24 @@ async fn a_secure_withdrawal_waits_for_the_batch() {
     assert_eq!(subs["sub_accounts"][0]["index"], 700);
 }
 
+/// Law: a secure withdrawal waits the real venue's delay, read from its
+/// recorded `withdrawalDelay` answer, and the mirror serves that delay: not
+/// claimable a second before it, claimable from it on.
+#[tokio::test]
+async fn a_withdrawal_waits_the_real_venues_delay() {
+    let venue = funded();
+    let seconds = crate::delay::parse(br#"{"seconds":1537}"#).unwrap();
+    venue.read_withdrawal_delay(seconds, crate::now_ms()).unwrap();
+    assert_eq!(get(&venue, "/api/v1/withdrawalDelay").await.1, json!({"seconds": 1537}));
+    let requested = crate::now_ms();
+    let (status, sent) = send(&venue, 13, &withdraw(1, 100_000_000)).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let queued = venue.read_state(|s| s.withdrawals[0].clone());
+    assert!(queued.claimable_at_ms >= requested + 1_537_000, "{queued:?}");
+    assert!(venue.due_withdrawals(requested + 1_536_000).is_empty(), "not before the venue's delay");
+    assert_eq!(venue.due_withdrawals(queued.claimable_at_ms).len(), 1);
+}
+
 /// The served `orderBookDetails` is the source's document with the plane's
 /// prices: a scenario's held price is what a client reads.
 #[tokio::test]

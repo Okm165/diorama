@@ -20,9 +20,11 @@
 //!   reference gives them (<https://docs.lighter.xyz/api>), served;
 //! - [`control`]: the venue as its process's control API drives it (the
 //!   core's [`diorama_market::control::VenueControl`]);
+//! - [`delay`]: the secure withdrawal's delay, the real venue's
+//!   `withdrawalDelay` read and kept;
 //! - [`gateway`]: the Ethereum boundary on the fork — `ZkLighter.deposit`
 //!   credits an account, a secure withdrawal becomes a pending balance
-//!   `withdrawPendingBalance` pays after the L1 batch interval
+//!   `withdrawPendingBalance` pays after the venue's withdrawal delay
 //!   (<https://github.com/elliottech/lighter-contracts>).
 //!
 //! What Lighter's docs leave unsaid is named in `docs/market-core.md`
@@ -31,6 +33,7 @@ pub mod api;
 pub mod control;
 #[cfg(test)]
 mod api_tests;
+pub mod delay;
 pub mod ecgfp5;
 pub mod error;
 pub mod follow;

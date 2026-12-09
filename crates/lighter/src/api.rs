@@ -458,7 +458,7 @@ async fn tx(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Js
         _ => return Err(Error::rejected_with(INVALID_PARAM, "by")),
     };
     let record = record.ok_or_else(|| Error::rejected(TX_NOT_FOUND))?;
-    Ok(Json(render::tx(&record, venue.settings.batch_interval_ms)))
+    Ok(Json(render::tx(&record, venue.withdrawal_delay_ms())))
 }
 
 async fn next_nonce(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<NextNonce>> {
@@ -507,7 +507,6 @@ async fn send_tx(State(venue): State<Arc<Venue>>, Form(form): Form<BTreeMap<Stri
     }))
 }
 
-/// The secure withdrawal's delay: the L1 batch interval.
 /// Lighter mainnet's network id, as its status document names it.
 const NETWORK_ID: u32 = 1;
 
@@ -522,8 +521,10 @@ async fn status() -> Json<serde_json::Value> {
     }))
 }
 
+/// The secure withdrawal's delay: the real venue's, as last read
+/// ([`Venue::withdrawal_delay_ms`]), the one a withdrawal requested now waits.
 async fn withdrawal_delay(State(venue): State<Arc<Venue>>) -> Json<RespWithdrawalDelay> {
     Json(RespWithdrawalDelay {
-        seconds: i64::try_from(venue.settings.batch_interval_ms / 1000).unwrap_or(i64::MAX),
+        seconds: i64::try_from(venue.withdrawal_delay_ms() / 1000).unwrap_or(i64::MAX),
     })
 }

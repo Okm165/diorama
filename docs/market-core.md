@@ -288,7 +288,7 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 | `realized_pnl`, `total_funding_paid_out` of a position | the market's realized pnl over the account's fills; the funding since the position opened, positive when paid |
 | `liquidation_price` of a position that has none | `"0"` |
 | `event_info` of a transaction | the venue's own JSON of what it did (the order's index, client index, status and filled amounts; the canceled count; the withdrawal) |
-| the L1 batch interval | the deployment's `batch_interval_secs` (minutes on the mirror) |
+| the L1 batch interval (a secure withdrawal's wait, a transaction's `verified_at`) | the real venue's `withdrawalDelay`, read every minute and kept across restarts (`crate::delay`); a withdrawal waits the value in force when it is requested. Before the first read, the deployment's `withdrawal_delay_secs`, a value the venue served (1537 s on 2026-12-09) |
 | which account the LLP is | mainnet's 281474976710654 ("Lighter Liquidity Provider (LLP)"; a market's `insurance_fund_account_index` is it or nil); account 1 is the insurance fund's operator |
 
 ### The served API
@@ -349,8 +349,8 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
   The gateway credits that account `baseAmount × tickSize` (USDC: tick 1,
   6 decimals) once per log. It starts at the head it first sees: a deposit
   made before the venue first ran is not credited.
-- A secure withdrawal is debited on the exchange at once and, once
-  `batch_interval_secs` have passed, added to
+- A secure withdrawal is debited on the exchange at once and, once the
+  venue's withdrawal delay in force when it was requested has passed, added to
   `pendingAssetBalances[3][account]` (storage slot 498 of the proxy; the
   layout checked on mainnet against `assetConfigs` at 496 and
   `coreMessaging` at 500), read back through `getPendingBalance`. The owner
@@ -370,7 +370,7 @@ chain its cash moves through, a `[chains]` row: `ethereum`),
 `gateway_poll_interval_ms`, `verify_signatures`, the `source` (`rest`, `ws` empty: it
 polls, `poll_interval_ms`, `timeout_secs`, `markets`, `spot_markets`) — and its
 `adapter` table: `chain_id`, `book_depth`, `impact_notional_usd`, `zklighter`,
-`batch_interval_secs`, `llp_account_index`, `llp_collateral_usd`, and the
+`withdrawal_delay_secs`, `llp_account_index`, `llp_collateral_usd`, and the
 `book_seed` table (`best_bps`, `step_bps`, `levels`, `size_usd`). The
 venue's files live in its own `state_dir` (its claim, `lighter-state`): `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the credited deposit logs),

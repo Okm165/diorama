@@ -17,7 +17,8 @@ namespace = "diorama-mainnet"
 # Lighter: it follows Lighter's public REST market data for the listed
 # markets, serves Lighter's REST API, and credits
 # `ZkLighter.deposit` on its Ethereum gateway, making a secure withdrawal
-# claimable through `withdrawPendingBalance` after `batch_interval_secs`.
+# claimable through `withdrawPendingBalance` after the real venue's own
+# `withdrawalDelay`.
 [venue]
 protocol = "lighter"
 gateway = "ethereum"
@@ -48,9 +49,12 @@ book_depth = 50
 impact_notional_usd = 10000
 # The `ZkLighter` proxy on the gateway chain.
 zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
-# How long a secure withdrawal waits for its L1 batch before it is claimable
-# (minutes on the mirror; hours on mainnet).
-batch_interval_secs = 300
+# How long a secure withdrawal waits before it is claimable on L1. The venue
+# serves and honours the real venue's `withdrawalDelay`, read once a minute and
+# kept across restarts; this value is in force only until the first read. It
+# is the real venue's own answer, `{"seconds":1537}` at 2026-12-09T10:09:47Z
+# (it has read 1607, 1796 and 5929 s on other days), never a shorter one.
+withdrawal_delay_secs = 1537
 # The LLP is mainnet's account (its index), seeded once with
 # `llp_collateral_usd` (mainnet holds $74M there): it takes positions over only
 # while it keeps its initial margin, so an empty LLP would refuse every

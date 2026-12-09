@@ -479,7 +479,8 @@ impl Venue {
     }
 
     /// A secure withdrawal (USDC, from the perps route): debited now, paid on
-    /// L1 to the account's owner once the batch interval has passed. Less
+    /// L1 to the account's owner once the withdrawal delay in force now (the
+    /// real venue's, [`Venue::withdrawal_delay_ms`]) has passed. Less
     /// than 1 USDC, or more than the served `available_balance` (and the
     /// collateral itself: unrealized gains stay), are Lighter's refusals.
     fn withdraw(&self, tx: &Withdraw, signer: Signer, row: AccountRow, sent: ((u8, &str), [u8; 40])) -> Result<Sent> {
@@ -504,7 +505,17 @@ impl Venue {
             event: json!({ "asset_index": tx.asset_index, "amount": tx.amount, "to": row.l1_address }),
         };
         let out = self.commit(sent, signer, row, &executed)?;
-        let claimable_at_ms = out.executed_at.saturating_add(self.settings.batch_interval_ms);
+        let delay_ms = self.withdrawal_delay_ms();
+        let claimable_at_ms = out.executed_at.saturating_add(delay_ms);
+        tracing::info!(
+            tx_hash = %out.tx_hash,
+            account = signer.account,
+            owner = %row.l1_address,
+            amount = tx.amount,
+            delay_secs = delay_ms / 1000,
+            claimable_at_ms,
+            "lighter: secure withdrawal queued; claimable on L1 after the venue's withdrawal delay"
+        );
         self.with_state(|s| {
             s.withdrawals.push(Withdrawal {
                 account_index: signer.account,

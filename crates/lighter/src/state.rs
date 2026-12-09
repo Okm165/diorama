@@ -55,6 +55,19 @@ pub struct LighterState {
     /// credits one twice.
     #[serde(default)]
     pub deposits: VecDeque<String>,
+    /// The real venue's `withdrawalDelay` as last read (`crate::delay`): the
+    /// delay in force, kept across restarts and through an upstream that
+    /// cannot be read; `None` until the first read.
+    #[serde(default)]
+    pub withdrawal_delay: Option<DelayRead>,
+}
+
+/// One read of the real venue's `withdrawalDelay`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelayRead {
+    pub seconds: u64,
+    /// When it was read (ms).
+    pub read_at_ms: u64,
 }
 
 /// One account: the L1 address that owns it and when it was created.
@@ -118,8 +131,8 @@ pub struct OrderRecord {
 }
 
 /// One secure withdrawal: debited on the exchange, claimable on L1 once the
-/// batch interval has passed (the gateway then writes it into ZkLighter's
-/// pending balance).
+/// withdrawal delay in force when it was requested has passed (the gateway
+/// then writes it into ZkLighter's pending balance).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Withdrawal {
     pub account_index: u64,

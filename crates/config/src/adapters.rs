@@ -52,9 +52,11 @@ pub struct LighterParams {
     pub impact_notional_usd: u64,
     /// The `ZkLighter` proxy on the gateway chain.
     pub zklighter: Address,
-    /// How long a secure withdrawal waits for its L1 batch before it is
-    /// claimable (minutes on the mirror; hours on mainnet).
-    pub batch_interval_secs: u64,
+    /// How long a secure withdrawal waits before it is claimable on L1 while
+    /// the real venue's own `withdrawalDelay` has never been read: a value the
+    /// venue served (recorded), never a shorter one. Once the venue's value
+    /// is read it is the one in force, and it is kept across restarts.
+    pub withdrawal_delay_secs: u64,
     /// The LLP's account index (mainnet: 281474976710654, "Lighter Liquidity
     /// Provider (LLP)").
     pub llp_account_index: u64,

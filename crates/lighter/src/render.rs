@@ -357,11 +357,11 @@ fn client_hex(client_order_index: i64) -> Option<String> {
 
 /// One executed transaction in Lighter's shape. The sequence index is its
 /// block and its position; it is committed when it executes and verified
-/// once the L1 batch interval has passed.
+/// once `delay_ms` (the venue's withdrawal delay: its L1 batch) has passed.
 #[must_use]
-pub fn tx(record: &TxRecord, batch_interval_ms: u64) -> EnrichedTx {
+pub fn tx(record: &TxRecord, delay_ms: u64) -> EnrichedTx {
     let at = i64::try_from(record.at_ms).unwrap_or(i64::MAX);
-    let verified = record.at_ms.saturating_add(batch_interval_ms);
+    let verified = record.at_ms.saturating_add(delay_ms);
     let sequence = i64::try_from(record.sequence_index).unwrap_or(i64::MAX);
     EnrichedTx {
         code: 200,

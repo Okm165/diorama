@@ -97,7 +97,7 @@ fn lighter() -> Arc<Venue> {
     market.plane().put_book(book(px), now);
     let settings = Settings {
         llp: 1,
-        batch_interval_ms: 60_000,
+        withdrawal_delay_ms: 60_000,
         terminal_orders: 1024,
         // The keyless shape: this law is about the two venues' rules.
         signatures: diorama_lighter::venue::Signatures::unverified(),
