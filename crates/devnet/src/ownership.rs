@@ -149,6 +149,23 @@ impl Ownership {
     }
 }
 
+/// The accounts a transaction's logs name: each log's emitter and every
+/// indexed topic that is an address (its top twelve bytes zero), the
+/// recipient of a `Transfer` among them (a mint's recipient is in no trace).
+#[must_use]
+pub fn named_in_logs(logs: &[alloy_rpc_types_eth::Log]) -> Vec<Address> {
+    let mut named = Vec::new();
+    for log in logs {
+        named.push(log.address());
+        for topic in log.topics().iter().skip(1) {
+            if topic.0[..12].iter().all(|b| *b == 0) {
+                named.push(Address::from_word(*topic));
+            }
+        }
+    }
+    named
+}
+
 /// Solidity's `mapping(address => …)` key at `base`: `keccak(account . base)`.
 #[must_use]
 pub fn mapping_key(account: Address, base: U256) -> U256 {
@@ -202,6 +219,25 @@ mod tests {
         assert_eq!(ours, U256::from(791_750_769u64));
         let source = n("1500000000000000");
         assert_eq!(debt.apply(source, ours), source + U256::from(791_750_769u64));
+    }
+
+    /// Law: a log names its emitter and its address topics: a USDC mint's
+    /// `Transfer(0x0, recipient, value)` names the recipient, whom no trace
+    /// touches; a topic that is not an address names nobody.
+    #[test]
+    fn a_transfer_log_names_its_recipient() {
+        use alloy_primitives::{LogData, B256};
+        let usdc = Address::repeat_byte(0xa0);
+        let recipient = Address::repeat_byte(0x42);
+        let transfer = B256::repeat_byte(0xdd);
+        let log = alloy_rpc_types_eth::Log {
+            inner: alloy_primitives::Log {
+                address: usdc,
+                data: LogData::new_unchecked(vec![transfer, B256::ZERO, recipient.into_word(), B256::repeat_byte(0xff)], Default::default()),
+            },
+            ..Default::default()
+        };
+        assert_eq!(named_in_logs(&[log]), vec![usdc, Address::ZERO, recipient]);
     }
 
     /// Law: an entry of a declared mapping is per-account only for an address

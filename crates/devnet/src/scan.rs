@@ -214,6 +214,16 @@ async fn mark_tx(target: &Rpc, shadow: &Shared<Shadow>, tx: &Transaction) -> Res
     let mut named = sides.touched.clone();
     named.push(tx.from());
     named.extend(tx.inner.to());
+    // A log names accounts no trace touches (a mint's recipient); a receipt
+    // that cannot be read only narrows what counts as declared.
+    let receipt = target
+        .call_opt::<alloy_rpc_types_eth::TransactionReceipt>("eth_getTransactionReceipt", (tx.tx_hash(),))
+        .await
+        .ok()
+        .flatten();
+    if let Some(receipt) = receipt {
+        named.extend(crate::ownership::named_in_logs(receipt.inner.logs()));
+    }
     for w in diorama_anvil::flatten_trace(&trace) {
         let pre = match &w {
             diorama_anvil::Write::Storage { address, slot, .. } => Some(sides.pre.get(&(*address, *slot)).copied().unwrap_or_default()),
