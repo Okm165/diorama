@@ -40,6 +40,7 @@ bridge does, never by a consumer's rules.
 | CCTP attester | Circle's | a devnet key in the real transmitter's attester set; verification real |
 | Lighter signatures | Schnorr keys on mainnet (`ChangePubKey`, 8), ECDSA keys on testnet (`ChangeECDSAPubKey`, 54); each verified | both verified as Lighter verifies them (`21120`, `21504`, `20013`), held to lighter-go v1.0.14's outputs; `verify_signatures = false` turns verification off for a keyless harness |
 | Lighter order checks | the market's minimums, the 5 % fat-finger band, a mark filter (`21734`), pre-liquidation (`21111`) | the minimums, the band and pre-liquidation; no mark filter (its threshold is not published) |
+| Lighter `trades` | every fill of the exchange, its two owners named | each account's fills, the venue's shape and record types (`trade`, `liquidation`, `deleverage`, `market-settlement`); the other side of a fill against the book is account 0, the simulator's one maker; a liquidation names the liquidated account and the LLP; the entry quote and margin fraction before a fill are not served |
 | Lighter, the rest | | `docs/market-core.md`, "What is not" |
 
 ## Endpoints

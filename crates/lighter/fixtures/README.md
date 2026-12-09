@@ -31,3 +31,10 @@ everything else is the same. Made again from an empty directory holding
     go mod init vectors && go get github.com/elliottech/lighter-go@2d0bde55ac924128ed2e530c80ab8a48c1ac895b \
       && go mod tidy && go run .
 
+
+`trades.json`: two rows of Lighter mainnet's public `GET /api/v1/trades`
+(`https://mainnet.zklighter.elliot.ai/api/v1/trades?account_index=281474976710654&sort_by=timestamp&limit=2`,
+with `&type=all` and `&type=liquidation`), recorded 2026-12-09T14:41:38Z:
+one `trade` and one `liquidation`, both of the public LLP account, as the
+venue answered them (`crate::trades` holds its rows to their shape). A zero
+field is omitted, as the venue documents.

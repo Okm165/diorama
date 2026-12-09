@@ -15,6 +15,8 @@
 //! - `GET  /api/v1/accountOrders?account_index=&client_order_indexes=`
 //! - `GET  /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=&limit=`
 //! - `GET  /api/v1/positionFunding?account_index=&limit=&start_timestamp=&end_timestamp=&side=&market_ids=&cursor=`
+//! - `GET  /api/v1/trades?sort_by=&limit=&account_index=&market_id=&type=&role=&ask_filter=&order_index=&from=&cursor=`
+//!   (public: no auth token; `crate::trades`)
 //! - `GET  /api/v1/tx?by=hash|sequence_index&value=`
 //! - `GET  /api/v1/nextNonce?account_index=&api_key_index=`
 //! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
@@ -64,6 +66,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/accountOrderFills", get(account_order_fills))
         .route("/api/v1/positionFunding", get(position_funding))
         .route("/api/v1/tx", get(tx))
+        .route("/api/v1/trades", get(crate::trades::trades))
         .route("/api/v1/nextNonce", get(next_nonce))
         .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/sendTx", post(send_tx))
@@ -431,13 +434,13 @@ async fn position_funding(State(venue): State<Arc<Venue>>, Query(params): Params
 }
 
 /// A page's cursor: base64 of `{"index": n}`, mainnet's shape.
-fn cursor(index: u64) -> String {
+pub(crate) fn cursor(index: u64) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(serde_json::json!({ "index": index }).to_string())
 }
 
 /// The index a cursor names, or Lighter's refusal.
-fn cursor_index(cursor: &str) -> Result<u64> {
+pub(crate) fn cursor_index(cursor: &str) -> Result<u64> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD
         .decode(cursor)

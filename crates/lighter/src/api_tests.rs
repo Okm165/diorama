@@ -665,3 +665,97 @@ async fn the_engines_funding_payments_are_served_once_newest_first_and_paged() {
     let (status, unknown) = get(&venue, "/api/v1/positionFunding?account_index=999&limit=5").await;
     assert_eq!((status, unknown["code"].clone()), (StatusCode::BAD_REQUEST, json!(21_100)));
 }
+
+/// The venue's recorded `trades` rows (`fixtures/trades.json`).
+fn recorded_trades() -> Value {
+    serde_json::from_str(include_str!("../fixtures/trades.json")).expect("the recorded trades")
+}
+
+/// `Trade`'s documented fields and the ones it requires (docs.lighter.xyz,
+/// "trades").
+const TRADE_FIELDS: [&str; 51] = [
+    "trade_id", "tx_hash", "type", "market_id", "size", "price", "usd_amount", "ask_id", "bid_id", "ask_account_id",
+    "bid_account_id", "is_maker_ask", "block_height", "timestamp", "taker_fee", "taker_position_size_before",
+    "taker_entry_quote_before", "taker_initial_margin_fraction_before", "taker_position_sign_changed", "maker_fee",
+    "maker_position_size_before", "maker_entry_quote_before", "maker_initial_margin_fraction_before",
+    "maker_position_sign_changed", "transaction_time", "bid_account_pnl", "ask_account_pnl", "ask_client_id",
+    "bid_client_id", "ask_client_id_str", "bid_client_id_str", "ask_id_str", "bid_id_str", "trade_id_str",
+    "integrator_maker_fee", "integrator_maker_fee_collector_index", "integrator_taker_fee",
+    "integrator_taker_fee_collector_index", "taker_allocated_margin_usdc_before",
+    "taker_allocated_margin_usdc_after", "maker_allocated_margin_usdc_before", "maker_allocated_margin_usdc_after",
+    "bid_order_version", "ask_order_version", "market_symbol", "market_kind", "code", "message", "next_cursor",
+    "trades", "type",
+];
+const TRADE_REQUIRED: [&str; 24] = [
+    "trade_id", "trade_id_str", "tx_hash", "type", "market_id", "market_symbol", "size", "price", "usd_amount",
+    "ask_id", "bid_id", "ask_client_id", "ask_client_id_str", "bid_client_id", "bid_client_id_str", "ask_account_id",
+    "bid_account_id", "is_maker_ask", "block_height", "timestamp", "transaction_time", "ask_order_version",
+    "bid_order_version", "market_kind",
+];
+
+/// A served row has the venue's shape: every key documented, every required
+/// key present, and each value of the kind the recorded rows carry.
+fn venue_shaped(row: &Value) {
+    let recorded = recorded_trades();
+    let fields = row.as_object().expect("a trade is an object");
+    for key in fields.keys() {
+        assert!(TRADE_FIELDS.contains(&key.as_str()), "`{key}` is not a field of the venue's Trade");
+    }
+    for key in TRADE_REQUIRED {
+        assert!(fields.contains_key(key), "the venue requires `{key}`: {row}");
+    }
+    for sample in [&recorded["trade"], &recorded["liquidation"]] {
+        for (key, value) in fields {
+            if let Some(theirs) = sample.get(key) {
+                let kind = |v: &Value| (v.is_string(), v.is_boolean(), v.is_number());
+                assert_eq!(kind(value), kind(theirs), "`{key}`: {value} against the venue's {theirs}");
+            }
+        }
+    }
+}
+
+/// Law: the public trade record shows what was done to an account, in the
+/// venue's shape. 10 USDC, 1 ETH bought at 100.1 (an order: `trade`, the
+/// account on the bid, its client index and its `sendTx` hash); the mark
+/// falls to 85, the account is under water and the LLP takes the position
+/// over (a `liquidation`: the account on the ask, the LLP on the bid).
+/// `type=liquidation` selects the one, newest first, without an auth token.
+#[tokio::test]
+async fn the_trade_record_shows_an_order_and_a_liquidation_in_the_venues_shape() {
+    let venue = funded_with(10_000_000);
+    venue.seed_llp(1_000_000).unwrap();
+    let (status, sent) = send(&venue, 14, &create_order(1, (7, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    crate::venue::tests::quote(&venue.market, "85");
+    venue.tick().unwrap();
+    let (status, page) = get(&venue, "/api/v1/trades?account_index=700&sort_by=timestamp&limit=10").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let rows = page["trades"].as_array().expect("trades");
+    assert_eq!(rows.len(), 2, "{page}");
+    let (liquidation, order) = (&rows[0], &rows[1]);
+    assert_eq!((liquidation["type"].as_str(), liquidation["ask_account_id"].as_u64()), (Some("liquidation"), Some(ACCOUNT)));
+    assert_eq!((liquidation["bid_account_id"].as_u64(), liquidation["size"].as_str()), (Some(venue.settings.llp), Some("1.0000")));
+    assert_eq!((order["type"].as_str(), order["bid_account_id"].as_u64(), order["bid_client_id"].as_i64()), (Some("trade"), Some(ACCOUNT), Some(7)));
+    assert_eq!(order["tx_hash"], sent["tx_hash"], "the order's own transaction");
+    assert_eq!((order["is_maker_ask"].as_bool(), order["taker_position_size_before"].as_str()), (Some(true), Some("0.0000")));
+    for row in rows {
+        venue_shaped(row);
+    }
+    let (_, liquidations) = get(&venue, "/api/v1/trades?account_index=700&sort_by=trade_id&limit=10&type=liquidation").await;
+    assert_eq!(liquidations["trades"].as_array().map(Vec::len), Some(1), "{liquidations}");
+}
+
+/// Law: the trade record's refusals are the venue's (recorded 2026-12-09):
+/// no `sort_by`, or a `limit` over 100, is `20001 invalid param `; an account
+/// the venue does not hold is `21100 account not found: <index>`.
+#[tokio::test]
+async fn the_trade_records_refusals_are_the_venues() {
+    let venue = funded();
+    let (status, body) = get(&venue, "/api/v1/trades?account_index=700&limit=2").await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST, json!({"code": 20001, "message": "invalid param "})));
+    let (_, body) = get(&venue, "/api/v1/trades?account_index=700&sort_by=timestamp&limit=101").await;
+    assert_eq!(body, json!({"code": 20001, "message": "invalid param "}));
+    let (_, body) = get(&venue, "/api/v1/trades?account_index=999999999999&sort_by=timestamp&limit=2").await;
+    assert_eq!(body, json!({"code": 21100, "message": "account not found: 999999999999"}));
+}
+

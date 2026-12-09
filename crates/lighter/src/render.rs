@@ -38,11 +38,11 @@ pub struct Figures {
 }
 
 /// Decimal text at `places`.
-fn fixed(value: Decimal, places: u32) -> String {
+pub(crate) fn fixed(value: Decimal, places: u32) -> String {
     format!("{:.*}", places as usize, value.round_dp(places))
 }
 
-fn usdc(value: Decimal) -> String {
+pub(crate) fn usdc(value: Decimal) -> String {
     fixed(value, USDC_PLACES)
 }
 

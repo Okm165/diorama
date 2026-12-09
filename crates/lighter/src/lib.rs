@@ -16,6 +16,8 @@
 //!   (<https://docs.lighter.xyz/trading/funding>);
 //! - [`state`], [`tx`], [`venue`]: the accounts Lighter keys by index, their
 //!   nonces, the transactions `sendTx` executes and the orders they placed;
+//! - [`trades`]: the public trade record (`GET /api/v1/trades`), a
+//!   liquidation's included;
 //! - [`wire`], [`render`], [`api`]: Lighter's REST shapes as its API
 //!   reference gives them (<https://docs.lighter.xyz/api>), served;
 //! - [`control`]: the venue as its process's control API drives it (the
@@ -46,6 +48,7 @@ pub mod rules;
 pub mod service;
 pub mod signature;
 pub mod state;
+pub mod trades;
 pub mod tx;
 pub mod venue;
 pub mod wire;

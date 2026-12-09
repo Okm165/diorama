@@ -255,6 +255,87 @@ pub struct OrderFill {
     pub trade_id: String,
 }
 
+/// `Trades` (`GET /api/v1/trades`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Trades {
+    pub code: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub trades: Vec<Trade>,
+}
+
+/// `Trade`: one fill of the exchange, its two sides named (`ask_*`, `bid_*`)
+/// and its taker's and maker's figures. A zero or empty field is omitted, as
+/// the venue documents ("Fields with zero or empty values may be omitted").
+/// The sides and the figures are their own parts, flattened into the one
+/// object the venue sends.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Trade {
+    pub trade_id: u64,
+    pub trade_id_str: String,
+    pub tx_hash: String,
+    /// `trade`, `liquidation`, `deleverage` or `market-settlement`.
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub market_id: u16,
+    pub market_symbol: String,
+    /// `perps` (the wire's value, not `OrderBook.market_type`'s).
+    pub market_kind: &'static str,
+    pub size: String,
+    pub price: String,
+    pub usd_amount: String,
+    #[serde(flatten)]
+    pub sides: TradeSides,
+    pub is_maker_ask: bool,
+    pub block_height: u64,
+    /// Milliseconds.
+    pub timestamp: u64,
+    #[serde(flatten)]
+    pub figures: TradeFigures,
+    /// Microseconds.
+    pub transaction_time: u64,
+    pub ask_order_version: u64,
+    pub bid_order_version: u64,
+}
+
+/// A trade's two sides: each one's order index, client index and account.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TradeSides {
+    pub ask_id: i64,
+    pub ask_id_str: String,
+    pub bid_id: i64,
+    pub bid_id_str: String,
+    pub ask_client_id: i64,
+    pub ask_client_id_str: String,
+    pub bid_client_id: i64,
+    pub bid_client_id_str: String,
+    pub ask_account_id: u64,
+    pub bid_account_id: u64,
+}
+
+/// A trade's figures by role: fee rates (millionths), the position before
+/// and whether it changed sign, and the realized PnL by side; each omitted
+/// when zero or unknown.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct TradeFigures {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_fee: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_position_size_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_position_sign_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker_fee: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker_position_size_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker_position_sign_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_account_pnl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_account_pnl: Option<String>,
+}
+
 /// `EnrichedTx` (`GET /api/v1/tx`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct EnrichedTx {
