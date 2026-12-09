@@ -51,10 +51,16 @@ ramp_case() { # ramp_case <fail at step|0> -> "<status> <sleeps...>"
     eval "$(declare -f apply_price | sed "s/\$1\\//$1\\//")"
     ramp WETH >/dev/null 2>&1; echo "$? $(cat "$tmp/sleeps.$1" 2>/dev/null | tr '\n' ' ')" )
 }
+# each sleep is the step's 60 s less its 50 s of work: at most 10, and less by
+# the wall seconds the case itself took under load (bash's SECONDS keeps
+# ticking), never the whole 60
+short() { local s; for s in $1; do [ "$s" -le 10 ] && [ "$s" -gt 0 ] || return 1; done; }
 read -r code sleeps <<<"$(ramp_case 0)"
-[ "$code" = 0 ] && [ "$sleeps" = "10 10" ] || fail "a whole ramp: status $code, sleeps '$sleeps' (want 0, '10 10': 60 s a step less its 50 s of work)"
+[ "$code" = 0 ] && [ "$(echo $sleeps | wc -w)" = 2 ] && short "$sleeps" \
+  || fail "a whole ramp: status $code, sleeps '$sleeps' (want 0 and two sleeps of at most 10: 60 s a step less its 50 s of work)"
 read -r code sleeps <<<"$(ramp_case 2)"
-[ "$code" = 0 ] && [ "$sleeps" = "10" ] || fail "a failing step: status $code, sleeps '$sleeps' (want 0 at step 2, after one sleep)"
+[ "$code" = 0 ] && [ "$(echo $sleeps | wc -w)" = 1 ] && short "$sleeps" \
+  || fail "a failing step: status $code, sleeps '$sleeps' (want 0 at step 2, after one sleep)"
 
 # A reset cut short hands back before it ends: TERM in the middle of the ramp
 # releases every asset at once.
