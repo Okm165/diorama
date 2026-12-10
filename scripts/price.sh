@@ -14,6 +14,8 @@
 #   make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]
 #                                           keep the pool away from the venue's price
 #   make price-status [ASSET=WHYPE]         every plane's price, read-only
+#   make price-path FILE=config/paths/<f>.toml [DRY=1] [MODE=owned|market]
+#                                           a real fall's shape, step by step (below)
 #
 # The real market keeps a venue, its feeds and its pools together by
 # arbitrage, so one invocation moves all of them to one number, seconds
@@ -68,11 +70,16 @@
 # writer and nothing restates the round, so it ages past its heartbeat.
 # `price-reset` resumes it.
 #
-# Chain 1's pools are not moved, and the output says so on every run: they are
-# forked mainnet pools the engine mirrors from the source at each block, so a
-# swap big enough to move one would leave a pool that is partly the scenario's
-# and partly mainnet's. On chain 1 a scenario moves the feed and the venue;
-# a sale there still executes at the real market price.
+# The path verb walks one asset along a file's steps (scripts/price_path.py:
+# a real fall's minute closes, cut into small steps) and moves only the planes
+# the file names: the asset's venue markets (every venue that lists them), the
+# feeds it lists, and the pools that follow the venue; the pools it lists are
+# held still. Each step writes the feeds, waits for chain 1's next block (the
+# fork shows a write in its next block), then moves the venues, so a reader of
+# both never sees them further apart than one step. DRY=1 prints the steps and
+# the checks and moves nothing; an interrupt stops at the last step, every
+# plane held there; `price-reset` walks back over the same planes (the file is
+# read back from the hold's reason) and releases the pools it held.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -207,6 +214,11 @@ resolve() { # resolve <asset>: fills the plane variables
     MARKETS="$asset"; HOME_VENUE="$PRINTS_VENUE"; FEED_1=""; FEED_999="$asset"; POOL_999=""
   else
     die "unknown asset '$asset': not in $CONF and not a chain-999 feed name"
+  fi
+  # A path's scenario moves only the feeds its file lists.
+  if [ -n "${PATH_FILE:-}" ] && [ "$(path_plan | jq -r .asset)" = "$asset" ]; then
+    FEED_1=$(path_plan | jq -r '[.feeds[] | select(startswith("1 ")) | .[2:]] | join(", ")')
+    FEED_999=$(path_plan | jq -r '[.feeds[] | select(startswith("999 ")) | .[4:]] | join(", ")')
   fi
 }
 
@@ -515,6 +527,90 @@ for i in range(1, steps + 1):
   status_asset "$asset"
 }
 
+# ---- the path ---------------------------------------------------------------
+
+PATH_FILE="${PATH_FILE:-}"
+PATH_PLAN=""
+path_plan() { # the path file's steps and planes, as JSON (read once)
+  [ -n "$PATH_PLAN" ] || PATH_PLAN=$(python3 -I scripts/price_path.py "$PATH_FILE" --json) || die "the path file $PATH_FILE: $PATH_PLAN"
+  printf '%s\n' "$PATH_PLAN"
+}
+t_head() { http "$T_NS" engine localhost:8080/status | jq -r '.head // 0'; }
+
+# One step: the feeds, then chain 1's next block (the fork shows a feed write
+# in its next block), then the venues, so the venue never leads the oracle.
+path_step() { # path_step <asset> <price> <mode> <reason>
+  local asset="$1" price="$2" mode="$3" reason="$4" chain name row answer n0 i coin
+  while read -r chain name; do
+    row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
+    answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "$price" "$(echo "$row" | jq -r .decimals)")
+    feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
+    printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
+  done < <(feeds)
+  if [ -n "$FEED_1" ]; then
+    n0=$(t_head); i=0
+    until [ "$(t_head)" -gt "$n0" ]; do
+      i=$((i + 1)); [ "$i" -le 60 ] || die "chain 1 mined no block in 60 s after the feed write: the venues were not moved (the feed is held at $price)"
+      sleep 1
+    done
+  fi
+  for coin in $MARKETS; do
+    printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "$price" "$mode" asset "$reason")"
+  done
+}
+
+path() { # path <file> <mode> <dry>
+  local mode="${2:-market}" dry="${3:-}" asset ref n total i=0 offset pct p last="" pool t0 left lowest
+  PATH_FILE="$1"
+  [ -n "$PATH_FILE" ] && [ -f "$PATH_FILE" ] || die "give FILE=<a path file> (config/paths/)"
+  check_mode "$mode"
+  asset=$(path_plan | jq -r .asset)
+  resolve "$asset"
+  [ -n "$MARKETS" ] && [ -n "$HOME_VENUE" ] || die "$asset has no venue market: a path moves the venue first"
+  if [ "$mode" = market ]; then need_scenarios "MODE=market"; else scenarios; fi
+  [ -z "$(held_row "${MARKETS%% *}")" ] || die "${MARKETS%% *} is already held by a scenario: make price-reset ASSET=$asset first"
+  drop_unseeded
+  ref=$(reference)
+  local steps
+  steps=$(path_plan | jq -r '.steps[] | "\(.[0]) \(.[1])"' | while read -r offset pct; do
+    echo "$offset $pct $(py 'import sys
+from decimal import Decimal, getcontext
+getcontext().prec = 50
+print(format((Decimal(sys.argv[1]) * (1 + Decimal(sys.argv[2]) / 100)).quantize(Decimal("0.00000001")).normalize(), "f"))' "$ref" "$pct")"
+  done)
+  n=$(echo "$steps" | wc -l); total=$(echo "$steps" | tail -1 | awk '{print $1}')
+  lowest=$(echo "$steps" | sort -g -k3 | head -1 | awk '{print $3}')
+  echo "== $(now)  $asset along $PATH_FILE: from $ref to $(echo "$steps" | tail -1 | awk '{print $3}') ($(path_plan | jq -r .to_pct) %) in $((n - 1)) steps over $total s, MODE=$mode"
+  echo "  moved: venue ${MARKETS} (every venue that lists it); feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; the pools that follow ${MARKETS%% *}"
+  echo "  held still: $(path_plan | jq -r '.hold_pools | join(", ")')"
+  check_move "$lowest"
+  if [ -n "$dry" ]; then
+    echo "$steps" | awk '{ printf "  step %2d  +%4d s  %8.4f %%  %s\n", NR - 1, $1, $2, $3 }'
+    echo "  dry run: nothing was moved"
+    return 0
+  fi
+  [ "$mode" = owned ] || market_caveat "$asset"
+  for pool in $(path_plan | jq -r '.hold_pools[]'); do
+    keeper_control arbitrage/hold "$(jq -cn --arg p "$pool" --argjson s $((total + ${RAMP_SECS:-0} + 3600)) \
+      --arg r "make price-path FILE=$PATH_FILE" '{pool: $p, seconds: $s, reason: $r}')" >/dev/null
+    printf '  %s  pool   %s  held still (the arbitrageur leaves it; the reset releases it)\n' "$(now)" "$pool"
+  done
+  trap 'trap - INT TERM HUP; echo "  $(now)  the path was interrupted after step $i of $n: every plane it moved is held at ${last:-the start}; make price-reset ASSET=$asset walks them back" >&2; exit 130' INT TERM HUP
+  t0=$SECONDS
+  while read -r offset pct p; do
+    left=$((offset - (SECONDS - t0)))
+    # waited on, not slept in the foreground: an interrupt reaches the trap at once
+    [ "$left" -le 0 ] || { sleep "$left" & wait $!; }
+    echo "  step $i/$((n - 1))  +$((SECONDS - t0)) s (planned +$offset)  $pct %  $p"
+    path_step "$asset" "$p" "$mode" "make price-path FILE=$PATH_FILE step $i/$((n - 1))"
+    last=$p; i=$((i + 1))
+  done <<< "$steps"
+  trap - INT TERM HUP
+  pools_settled
+  scenarios
+  status_asset "$asset"
+}
+
 market_caveat() {
   echo "  market mode: the venue is served WITHOUT controlOwned, so the market data does not mark this move."
   echo "  It is journaled as a scenario (GET /control/scenarios, make price-status, make substrate-attest);"
@@ -636,6 +732,29 @@ release() { # release <asset>: back to the sources
   fi
 }
 
+# A path's hold names its file in its reason: the reset walks back over the
+# file's planes only, and releases the pools it held.
+path_of_hold() { # path_of_hold [asset]
+  local reason
+  [ -z "$PATH_FILE" ] || return 0
+  scenarios
+  [ -n "$SCENARIOS" ] || return 0
+  reason=$(echo "$SCENARIOS" | jq -r '[.held[].reason // "" | select(startswith("make price-path FILE="))][0] // ""')
+  [ -n "$reason" ] || return 0
+  PATH_FILE=$(echo "$reason" | sed -E 's/^make price-path FILE=([^ ]+).*/\1/')
+  [ -f "$PATH_FILE" ] || die "the held price came from $PATH_FILE, which this checkout does not have: its planes are unknown"
+  echo "  the held price came from $PATH_FILE: its planes only are walked back"
+}
+release_path_pools() {
+  local pool
+  [ -n "$PATH_FILE" ] || return 0
+  for pool in $(path_plan | jq -r '.hold_pools[]'); do
+    if [ "$(keeper_control arbitrage/release "$(jq -cn --arg p "$pool" '{pool: $p}')" | jq -r .released)" = true ]; then
+      printf '  %s  pool   %s  hold released\n' "$(now)" "$pool"
+    fi
+  done
+}
+
 reset() { # reset [asset]
   local asset="$1" chain held
   # A reset that is cut short (its caller's timeout, a closed terminal) hands
@@ -643,9 +762,11 @@ reset() { # reset [asset]
   trap 'trap - TERM INT HUP; echo "  $(now)  the reset was interrupted: handing back at once" >&2
     for held in ${asset:-$(assets)}; do (release "$held") || true; done; exit 1' TERM INT HUP
   echo "== $(now)  release ${asset:-every scenario}"
-  if [ -n "$asset" ]; then ramp "$asset"; release "$asset"; status_asset "$asset"; return 0; fi
+  path_of_hold "$asset"
+  if [ -n "$asset" ]; then ramp "$asset"; release "$asset"; release_path_pools; status_asset "$asset"; return 0; fi
   ramp $(assets)
   for asset in $(assets); do release "$asset"; done
+  release_path_pools
   # Whatever else is held by name (a simulator print, a feed outside the table).
   for chain in 999 1; do
     feed_list "$chain" | jq -r '.[] | select(.owner == "scenario") | .name' | while IFS= read -r held; do
@@ -730,5 +851,6 @@ case "${1:-}" in
   outage) outage "${2:-}" ;;
   hold)   hold "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
   status) status "${2:-}" ;;
-  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] [owned|market] | basis <asset> <bp> [steps] [step_secs] [owned|market] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset]" ;;
+  path)   path "${2:-}" "${3:-}" "${4:-}" ;;
+  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] [owned|market] | basis <asset> <bp> [steps] [step_secs] [owned|market] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset] | path <file> [owned|market] [dry]" ;;
 esac

@@ -357,6 +357,11 @@ bash scripts/anvil-chain-test.sh || fail=1
 #     source, the last one the source (price-reset's walk back).
 bash scripts/price-ramp-test.sh || fail=1
 
+# 13b. The path verb: every tracked path keeps its real fall's shape in steps
+#      under its cap, and a step writes only its file's feeds, then waits for
+#      chain 1's next block, then moves the venues.
+bash scripts/price-path-test.sh || fail=1
+
 # 14. One kind, one shape: the chain units render one engine and fork-source
 #     (k8s/kinds/chain), the startup budget covers every boot wait, every
 #     chain's Service publishes its fork, every process keeps the probes'

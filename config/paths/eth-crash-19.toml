@@ -1,0 +1,35 @@
+# A 19 % ETH fall shaped as a real one, for `make price-path FILE=config/paths/eth-crash-19.toml`
+# (scripts/price.sh `path`; scripts/price_path.py turns it into steps).
+#
+# The shape: ETH's fastest 19 % fall on the stress days the consumer's risk keeps (Binance spot ETHUSDT
+# one-minute closes, read 2026-12-10 from the public archive): 12 Mar 2020 10:36-10:47Z, 159.55 -> 128.77
+# in 11 minutes, with its bounce at 10:39. The other real one, 19 May 2021 12:47-12:53Z, took 6 minutes.
+# Each minute's close is kept, scaled so the fall ends at `to_pct` exactly; within a minute the move is
+# cut into equal steps of at most `max_step` each (relative), at least `min_step_secs` apart, and a
+# minute that needs more steps than fit is stretched (here the 10:44 and 10:46 minutes: the path takes
+# about 12.6 minutes, not 11).
+#
+# Why these caps: the consumer reads a token's spot only while its two sources agree within its spread
+# bound (WETH 0.71 %: the Hyperliquid print against the lender's oracle), and the fork shows the oracle
+# one block (12 s) after it is written. Each step writes the feeds, waits for the fork's next block,
+# then moves the venues, so the two never stand further apart than one step, and 0.5 % is the deviation
+# at which the real Chainlink feed would publish a round (feeds-mainnet.json: threshold 0.5, heartbeat
+# 3600). Faster than this the mirror would show the consumer an unconfirmed spot that mainnet's own
+# lag would show too, but for a different reason.
+asset = "WETH"
+to_pct = -19.0
+max_step = 0.005
+min_step_secs = 12
+minute_secs = 60
+# The minute closes, in % of the first.
+path = [0.0, -2.18, -4.10, -3.05, -4.73, -6.35, -8.05, -8.62, -9.65, -13.24, -14.25, -19.29]
+
+# The planes the consumer reads, and only those: the venues' ETH markets (every venue that lists ETH:
+# Hyperliquid and Lighter), the feed the lender's oracle reads (Aave's ETH/USD on chain 1, its source
+# 10), and the pools that follow the venue's price (the arbitrageur keeps chain 1's USDC/WETH pool, its
+# sale route, in its fee band). The asset's other feeds (`WETH/USD (guard)` on chain 1, `ETH/USD` on
+# chain 999) are read by nothing of the consumer's and stay on their sources.
+feeds = ["1 ETH/USD (Aave)"]
+# Pools the arbitrageur would move with ETH that the consumer does not read: held still for the
+# scenario and its walk back (WBTC/WETH, kept at the ratio of the two prices), released by the reset.
+hold_pools = ["0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"]
