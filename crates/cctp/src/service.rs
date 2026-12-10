@@ -314,6 +314,7 @@ impl Bridge {
                 finality_delay: source_finality(&source, self.section.finality_delay_secs),
                 expiration_blocks: self.section.expiration_blocks,
                 fees: lane.fee_table().unwrap_or_default(),
+                fast_allowance: usdc_base_units(self.section.iris.fast_burn_allowance),
                 clamp_warned: std::sync::atomic::AtomicU64::new(0),
                 metrics: self.metrics.clone(),
             };
@@ -741,6 +742,16 @@ pub(crate) async fn fund_relayer(
     Ok(())
 }
 
+/// A USDC figure (Iris serves the allowance in whole USDC, to 6 decimals) in
+/// base units, rounded to the unit; negative or not a number is 0. Pure.
+pub(crate) fn usdc_base_units(usdc: f64) -> u64 {
+    if usdc.is_finite() && usdc > 0.0 {
+        (usdc * 1_000_000.0).round() as u64
+    } else {
+        0
+    }
+}
+
 /// The attestation delay of a burn on `source`: that chain's own finality as
 /// Circle waits for it before signing a Standard transfer (its
 /// `finality_delay_secs` row), or the bridge's `global` delay when the chain
@@ -755,12 +766,14 @@ mod tests {
     use crate::chains::fixtures::DOMAIN_ETHEREUM;
     use crate::transfer::tests_support::sample_wallet;
 
-    /// A burn is attested after its own source chain's finality, as Circle
-    /// signs a Standard transfer: the tracked unit's Ethereum row waits 1020 s
-    /// (Circle: ~65 blocks, 15-19 min) and its HyperEVM row 5 s (1 block); a
-    /// chain stating none waits the bridge's global delay.
+    /// A burn waits Circle's confirmations from its source, in the fork's own
+    /// blocks (developers.circle.com/cctp/required-block-confirmations, read
+    /// 2026-12-10): from Ethereum, Standard ~65 and Fast 2; from HyperEVM,
+    /// Standard 1 and no Fast (it is not in Circle's Fast table). The tracked
+    /// unit states them so, and no seconds rule either chain; a chain stating
+    /// no count waits the bridge's global delay.
     #[test]
-    fn a_burn_waits_its_source_chains_finality() {
+    fn a_burn_waits_its_source_chains_confirmations() {
         #[derive(serde::Deserialize)]
         struct Unit {
             bridge: Bridge,
@@ -770,15 +783,11 @@ mod tests {
             chains: Vec<diorama_config::CctpChain>,
         }
         let unit: Unit = toml::from_str(include_str!("../../../config/units/cctp/unit.toml")).unwrap();
-        let delay = |name: &str, global: u64| {
-            let row = unit.bridge.chains.iter().find(|c| c.chain == name).unwrap();
-            let policy = diorama_anvil::PoolPolicy::default();
-            let mut source = crate::chains::Chain::ethereum("http://127.0.0.1:1", Duration::from_secs(1), policy).unwrap();
-            source.finality_delay_secs = row.finality_delay_secs;
-            source_finality(&source, global)
-        };
-        assert_eq!(delay("ethereum", 0), Duration::from_secs(1020), "Ethereum: Circle's 15-19 min");
-        assert_eq!(delay("hyperevm", 0), Duration::from_secs(5), "HyperEVM: one block");
+        let row = |name: &str| unit.bridge.chains.iter().find(|c| c.chain == name).unwrap().clone();
+        let (ethereum, hyperevm) = (row("ethereum"), row("hyperevm"));
+        assert_eq!((ethereum.finality_confirmations, ethereum.fast_confirmations), (Some(65), Some(2)), "Ethereum: ~65 and 2");
+        assert_eq!((hyperevm.finality_confirmations, hyperevm.fast_confirmations), (Some(1), None), "HyperEVM: 1, no Fast");
+        assert_eq!((ethereum.finality_delay_secs, hyperevm.finality_delay_secs), (None, None), "blocks, not seconds");
         let policy = diorama_anvil::PoolPolicy::default();
         let silent = crate::chains::Chain::ethereum("http://127.0.0.1:1", Duration::from_secs(1), policy).unwrap();
         assert_eq!(source_finality(&silent, 7), Duration::from_secs(7), "no row: the global delay");

@@ -270,6 +270,15 @@ fn word_at(raw: &[u8], at: usize) -> B256 {
 /// more than the sender's `maxFee`; Circle deducts it at the mint and leaves
 /// the rest of the cap to the recipient. A table with no entry for the
 /// threshold charges nothing (for USDC, "Standard Transfers are free").
+/// The schedule's fee for `amount` at `threshold`, uncapped (`None`: the
+/// schedule has no row for it). Pure.
+pub(crate) fn fee_at(table: &[crate::iris::FeeEntry], threshold: u32, amount: U256) -> Option<U256> {
+    table
+        .iter()
+        .find(|entry| entry.finality_threshold == threshold)
+        .map(|entry| amount.saturating_mul(U256::from(entry.minimum_fee)) / U256::from(10_000u64))
+}
+
 pub(crate) fn fee_executed(
     table: &[crate::iris::FeeEntry],
     threshold: u32,

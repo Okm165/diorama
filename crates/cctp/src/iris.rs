@@ -16,9 +16,11 @@
 //! - `GET /v2/burn/USDC/fees/{source}/{destination}` — the lane's configured
 //!   fee table, else the measured pair (`0→19` = `[{1000,1},{2000,0}]`,
 //!   `19→0` = `[{1000,0},{2000,0}]`); a configured lane with neither 404s.
-//! - `GET /v2/fastBurn/USDC/allowance?sourceDomain=` — `{allowance,
-//!   lastUpdated}` (the instance's configured figure; the shape is what
-//!   clients read).
+//! - `GET /v2/fastBurn/USDC/allowance` — `{allowance, lastUpdated}`: the one
+//!   global Fast Transfer allowance remaining, as Circle serves it (with or
+//!   without a `sourceDomain`, which it ignores: measured 2026-12-10 against
+//!   iris-api.circle.com). The unit's starting figure (or the control set
+//!   point) less the Fast burns not yet final.
 //!
 //! This module owns only the Iris vocabulary: the store's faults map to 500s
 //! here, and the exact 404 body lives in one place ([`IrisError::not_found`]).
@@ -47,8 +49,9 @@ pub struct IrisState {
     /// The configured expiration window (0 = no expiry; the same value the
     /// watcher signs with).
     pub expiration_blocks: u64,
-    /// The fast-burn allowance served for a configured source domain: a
-    /// deployment fact, not a code constant (Circle's live figure rolls).
+    /// The Fast Transfer allowance the bridge starts from (USDC): a deployment
+    /// fact, not a code constant (Circle's live figure rolls); the store's set
+    /// point replaces it and its Fast burns are taken from it.
     pub fast_burn_allowance: f64,
 }
 
@@ -233,26 +236,16 @@ async fn fees(
     Ok(Json(entries))
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct AllowanceQuery {
-    #[serde(rename = "sourceDomain")]
-    pub source_domain: Option<Domain>,
-}
-
-async fn allowance(
-    State(state): State<Arc<IrisState>>,
-    Query(query): Query<AllowanceQuery>,
-) -> Result<Json<AllowanceResponse>, IrisError> {
-    let Some(source) = query.source_domain else {
-        return Err(IrisError::bad_request("sourceDomain is required"));
-    };
-    if !state.chains.iter().any(|chain| chain.domain == source) {
-        return Err(IrisError::not_found_what(format!(
-            "no allowance for sourceDomain {source}"
-        )));
-    }
+/// A query (`sourceDomain`) is accepted and ignored, as Circle's is: the pool
+/// is global.
+async fn allowance(State(state): State<Arc<IrisState>>) -> Result<Json<AllowanceResponse>, IrisError> {
+    let configured = crate::service::usdc_base_units(state.fast_burn_allowance);
+    let remaining = state
+        .store
+        .with(|s| Ok(s.fast_allowance(configured)))
+        .map_err(|e| IrisError::internal(&e))?;
     Ok(Json(AllowanceResponse {
-        allowance: state.fast_burn_allowance,
+        allowance: remaining as f64 / 1_000_000.0,
         last_updated: iso8601_ms(crate::now_ms())?,
     }))
 }
@@ -471,6 +464,8 @@ mod tests {
             },
             created_ms: 0,
             attest_after_ms: 0,
+            attest_at_block: None,
+            fast: None,
             relay_tx: None,
             relayed_ms: None,
             attempts: 0,
@@ -641,15 +636,27 @@ mod tests {
             expiration_blocks: 0,
             fast_burn_allowance: 42.5,
         });
-        let served = allowance(
-            State(state),
-            Query(AllowanceQuery {
-                source_domain: Some(Domain(0)),
-            }),
-        )
-        .await
-        .expect("a configured source domain is served");
-        assert_eq!(served.0.allowance, 42.5);
+        let served = allowance(State(state.clone())).await.expect("served without a query, as Circle's");
+        assert_eq!(served.0.allowance, 42.5, "nothing in flight: the unit's figure");
+        // A Fast burn in flight holds its amount until its finality returns it.
+        let mut fast = record(true);
+        fast.fast = Some(crate::store::FastTerms { debit: 2_500_000, credit_at_block: 100, credited: false });
+        state
+            .store
+            .with(|s| {
+                s.messages.push(fast);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(allowance(State(state.clone())).await.unwrap().0.allowance, 40.0, "42.5 less the 2.5 in flight");
+        state
+            .store
+            .with(|s| {
+                s.messages.iter_mut().filter_map(|m| m.fast.as_mut()).for_each(|f| f.credited = true);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(allowance(State(state)).await.unwrap().0.allowance, 42.5, "its finality credits it back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

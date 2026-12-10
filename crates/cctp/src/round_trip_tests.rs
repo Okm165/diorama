@@ -104,7 +104,7 @@ async fn a_round_trip_ethereum_to_hyperevm_and_back_is_watched_attested_and_serv
     let out_tx = B256::repeat_byte(0x01);
     assert_eq!(back.absorb(&burn_log(out_tx, &burn), U256::ZERO).unwrap(), 0, "not the V lane's");
     assert_eq!(out.absorb(&burn_log(out_tx, &burn), U256::ZERO).unwrap(), 1);
-    assert_eq!(out.sign_due().unwrap(), 1);
+    assert_eq!(out.sign_due(None).unwrap(), 1);
     let there = served(&out, Domain(0), out_tx).await;
     assert_eq!((there.header.source_domain, there.header.destination_domain), (Domain(0), Domain(19)));
     assert_eq!(there.body.burn_token, USDC_ETHEREUM.into_word());
@@ -122,7 +122,7 @@ async fn a_round_trip_ethereum_to_hyperevm_and_back_is_watched_attested_and_serv
     let back_tx = B256::repeat_byte(0x02);
     assert_eq!(out.absorb(&burn_log(back_tx, &reverse), U256::ZERO).unwrap(), 0, "not the T lane's");
     assert_eq!(back.absorb(&burn_log(back_tx, &reverse), U256::ZERO).unwrap(), 1);
-    assert_eq!(back.sign_due().unwrap(), 1);
+    assert_eq!(back.sign_due(None).unwrap(), 1);
     let home = served(&back, Domain(19), back_tx).await;
     assert_eq!((home.header.source_domain, home.header.destination_domain), (Domain(19), Domain(0)));
     assert_eq!(home.body.burn_token, USDC_HYPER_EVM.into_word());

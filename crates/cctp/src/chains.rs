@@ -37,8 +37,7 @@ impl std::fmt::Display for Domain {
 #[cfg(test)]
 const FINALITY_THRESHOLD_MIN: u32 = 500;
 /// Confirmed / Fast (FinalityThresholds.sol).
-#[cfg(test)]
-const FINALITY_THRESHOLD_CONFIRMED: u32 = 1000;
+pub(crate) const FINALITY_THRESHOLD_CONFIRMED: u32 = 1000;
 /// Finalized / Standard (FinalityThresholds.sol).
 pub(crate) const FINALITY_THRESHOLD_FINALIZED: u32 = 2000;
 /// `BaseTokenMessenger.MIN_FEE_MULTIPLIER`: `minFee` is in 1/1000 bps.
@@ -83,6 +82,13 @@ pub struct Chain {
     /// chain's own finality, Circle's average); `None` = the bridge's global
     /// `finality_delay_secs`.
     pub finality_delay_secs: Option<u64>,
+    /// The block confirmations of a Fast Transfer from this chain (Circle's
+    /// table); `None`: no Fast source, every burn attested at finality.
+    pub fast_confirmations: Option<u64>,
+    /// The block confirmations of this chain's finality (a Standard
+    /// transfer's wait, and when a Fast one's allowance debit returns);
+    /// `None`: `finality_delay_secs`.
+    pub finality_confirmations: Option<u64>,
 }
 
 impl std::fmt::Debug for Chain {
@@ -124,6 +130,8 @@ impl Chain {
             token_minter: chain.token_minter,
             start_block: chain.start_block,
             finality_delay_secs: chain.finality_delay_secs,
+            fast_confirmations: chain.fast_confirmations,
+            finality_confirmations: chain.finality_confirmations,
         })
     }
 
@@ -370,6 +378,8 @@ mod tests {
                 token_minter: Some(TOKEN_MINTER_V2),
                 start_block: None,
                 finality_delay_secs: None,
+                fast_confirmations: None,
+                finality_confirmations: None,
             },
             Chain {
                 name: "hyper_evm",
@@ -383,6 +393,8 @@ mod tests {
                 token_minter: Some(TOKEN_MINTER_V2),
                 start_block: None,
                 finality_delay_secs: None,
+                fast_confirmations: None,
+                finality_confirmations: None,
             },
         ];
         assert_eq!(by_domain(&chains, Domain(0)).unwrap().name, "ethereum");
@@ -453,6 +465,8 @@ pub(crate) mod fixtures {
             token_minter: Some(TOKEN_MINTER_V2),
             start_block: None,
             finality_delay_secs: None,
+            fast_confirmations: None,
+            finality_confirmations: None,
         })
     }
 
@@ -470,6 +484,8 @@ pub(crate) mod fixtures {
             token_minter: Some(TOKEN_MINTER_V2),
             start_block: None,
             finality_delay_secs: None,
+            fast_confirmations: None,
+            finality_confirmations: None,
         })
     }
 

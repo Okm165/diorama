@@ -52,6 +52,7 @@ pub fn router(state: Arc<ControlState>) -> Router {
         .route("/control/state", get(state_listing))
         .route("/control/transfer", post(transfer))
         .route("/control/relay", post(relay))
+        .route("/control/fast-allowance", post(fast_allowance))
         .with_state(state);
     diorama_config::served::logged("cctp control", diorama_config::served::Requests::Control, router)
 }
@@ -257,6 +258,44 @@ pub(crate) async fn relay(
     }
     let confirmed = state.relayer.relay_now(RelayNow::of(request.nonce)).await?;
     Ok(Json(RelayResponse { confirmed }))
+}
+
+// ---- the Fast Transfer allowance -------------------------------------------
+
+/// `POST /control/fast-allowance` — `{"allowance": <USDC>}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FastAllowanceRequest {
+    pub allowance: f64,
+}
+
+/// What remains after the set: Iris's own shape's figure.
+#[derive(Debug, Serialize)]
+pub(crate) struct FastAllowanceResponse {
+    pub allowance: f64,
+}
+
+/// Set what remains of the Fast Transfer allowance now (a mirror lever: a
+/// test drives it below a burn to see the burn attested at finality). The
+/// Fast burns still in flight keep their debits, so the base becomes the
+/// figure plus them, and their finality returns them on top of it as on
+/// Circle's. IO: the store.
+pub(crate) async fn fast_allowance(
+    State(state): State<Arc<ControlState>>,
+    Json(request): Json<FastAllowanceRequest>,
+) -> Result<Json<FastAllowanceResponse>> {
+    if !request.allowance.is_finite() || request.allowance < 0.0 {
+        return Err(Error::bad_request("allowance is a USDC figure, 0 or more"));
+    }
+    let wanted = crate::service::usdc_base_units(request.allowance);
+    let now = crate::now_ms();
+    state.store.with(|s| {
+        s.fast_allowance = Some(crate::store::AllowanceBase { base: wanted.saturating_add(s.active_debits()), set_ms: now });
+        Ok(())
+    })?;
+    state.store.save()?;
+    tracing::warn!(allowance = request.allowance, "cctp fast allowance set by the control API");
+    Ok(Json(FastAllowanceResponse { allowance: wanted as f64 / 1_000_000.0 }))
 }
 
 // ---- transfer --------------------------------------------------------------
@@ -564,6 +603,8 @@ mod tests {
             state: RelayState::Signed,
             created_ms: 0,
             attest_after_ms: 0,
+            attest_at_block: None,
+            fast: None,
             relay_tx: None,
             relayed_ms: None,
             attempts: 0,

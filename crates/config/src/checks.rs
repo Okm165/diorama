@@ -373,8 +373,29 @@ fn check_cctp_chain_list(unit: &Unit, cctp: &CctpSection, issues: &mut Vec<Strin
                 "{key}.token_minter must not be the zero address when present"
             ));
         }
+        check_cctp_confirmations(&key, chain, issues);
     }
     ids
+}
+
+/// A chain's attestation waits in blocks: each count at least one (the burn's
+/// own block), and a Fast source states its finality count too (it returns
+/// the allowance debits), Fast's under it.
+fn check_cctp_confirmations(key: &str, chain: &crate::sections::CctpChain, issues: &mut Vec<String>) {
+    for (field, count) in [("finality_confirmations", chain.finality_confirmations), ("fast_confirmations", chain.fast_confirmations)] {
+        if count == Some(0) {
+            issues.push(format!("{key}.{field} must be at least 1 (the burn's own block)"));
+        }
+    }
+    match (chain.fast_confirmations, chain.finality_confirmations) {
+        (Some(_), None) => issues.push(format!(
+            "{key}.fast_confirmations needs finality_confirmations: a Fast burn's allowance debit returns at its finality"
+        )),
+        (Some(fast), Some(finality)) if fast > finality => issues.push(format!(
+            "{key}.fast_confirmations {fast} is above finality_confirmations {finality}"
+        )),
+        _ => {}
+    }
 }
 
 /// The directed lanes: both endpoints declared, no self-lane, no duplicate.

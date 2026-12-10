@@ -17,10 +17,15 @@
 //! Every log is deduplicated by `(chain_id, tx_hash, log_index)` before it is
 //! decoded, so a burn delivered by both lanes is processed once. Each log is
 //! decoded into a [`MessageRecord`], the attester fields are patched (`nonce =
-//! keccak256(burn-tx ‖ log-index)`, `finalityThresholdExecuted = 2000`,
-//! `feeExecuted` = the lane's fee schedule at that threshold, at most
-//! `maxFee`, `expirationBlock = configured`, §15.3), and every record whose
-//! emulated PENDING window has elapsed is signed.
+//! keccak256(burn-tx ‖ log-index)`, `finalityThresholdExecuted` as Circle
+//! decides it ([`threshold_executed`]: 1000, Fast, for a burn asking <= 1000
+//! from a Fast source whose `maxFee` covers the Fast fee and whose amount
+//! fits the global allowance; else 2000), `feeExecuted` = the lane's fee
+//! schedule at that threshold, at most `maxFee`, `expirationBlock =
+//! configured`, §15.3), and every record whose source chain has reached its
+//! confirmations (Fast's, else its finality's; seconds for a chain that
+//! states no block count) is signed. A Fast burn debits the allowance until
+//! its source reaches finality.
 //!
 //! **Restart backfill**: the first HTTP scan of every run starts at
 //! `start_block` — a burn awaiting attestation across a restart is re-read
@@ -36,10 +41,10 @@
 //! watched burns. The records survive; an operator clears the state dir (or
 //! sets a fresh start block) when a reset should drop history.
 use crate::attester::Attester;
-use crate::chains::{Chain, Domain, FINALITY_THRESHOLD_FINALIZED};
+use crate::chains::{Chain, Domain, FINALITY_THRESHOLD_CONFIRMED, FINALITY_THRESHOLD_FINALIZED};
 use crate::error::{Error, Result};
 use crate::metrics::CctpMetrics;
-use crate::store::{MessageRecord, RelayState, Store};
+use crate::store::{FastTerms, MessageRecord, RelayState, Store};
 use crate::transfer::{IMessageTransmitterV2, Message};
 use crate::ws_logs::{WsHealth, WsLogs, WsLogsConfig};
 use alloy_primitives::{Bytes, B256, U256};
@@ -92,6 +97,9 @@ pub struct Watcher {
     /// the one Iris serves: `feeExecuted` is its fee at the executed
     /// threshold.
     pub(crate) fees: Vec<crate::iris::FeeEntry>,
+    /// The Fast Transfer allowance the bridge starts from (USDC base units;
+    /// the unit's `fast_burn_allowance`), less what the store holds.
+    pub fast_allowance: u64,
     /// The last fork base the below-pin warning named (0 = none yet): the
     /// scan runs every tick, but the clamp is a fact about the config, not
     /// per-pass news.
@@ -178,7 +186,8 @@ impl Watcher {
     async fn reconcile(&self, dedup: &mut LogDedup, health: &WatcherHealth) -> Result<usize> {
         let seen = self.scan_with(dedup).await?;
         health.record_http_scan(self.scanned_upto.load(Ordering::Relaxed), crate::now_ms());
-        let signed = self.sign_due()?;
+        let head = self.chain.rpc.block_number().await.ok();
+        let signed = self.sign_due(head)?;
         if seen > 0 || signed > 0 {
             self.store.save()?;
         }
@@ -202,7 +211,8 @@ impl Watcher {
         if let Some(max_block) = logs.iter().filter_map(|log| log.block_number).max() {
             health.observe_wss(max_block);
         }
-        let signed = self.sign_due()?;
+        let head = self.chain.rpc.block_number().await.ok();
+        let signed = self.sign_due(head)?;
         if seen > 0 || signed > 0 {
             self.store.save()?;
         }
@@ -224,7 +234,8 @@ impl Watcher {
     /// moved.
     pub async fn tick(&self) -> Result<usize> {
         let seen = self.scan().await?;
-        let signed = self.sign_due()?;
+        let head = self.chain.rpc.block_number().await.ok();
+        let signed = self.sign_due(head)?;
         if seen > 0 || signed > 0 {
             self.store.save()?;
         }
@@ -454,30 +465,33 @@ impl Watcher {
             );
             return Ok(None);
         }
-        Ok(Some(self.record_of(sent, &parsed, expiration)))
+        // One watcher decides its burns one at a time, and only a Fast
+        // source's watcher debits: reading the allowance, then inserting, is
+        // not raced by another Fast decision.
+        let remaining = self.store.with(|state| Ok(state.fast_allowance(self.fast_allowance)))?;
+        Ok(Some(self.record_of(sent, &parsed, expiration, remaining)))
     }
 
     /// The record one in-lane message makes: the deterministic nonce is
     /// `keccak256(burn_tx ‖ log_index)`, unique per burn even when one
     /// transaction emits several messages; the raw event message carries
     /// `EMPTY_NONCE` and the served artifact fills it.
-    fn record_of(&self, sent: MessageSent, parsed: &Message, expiration: U256) -> MessageRecord {
+    fn record_of(&self, sent: MessageSent, parsed: &Message, expiration: U256, remaining: u64) -> MessageRecord {
         let burn_tx = sent.burn_tx;
         let nonce = burn_nonce(burn_tx, sent.log_index);
+        let (amount, max_fee) = (parsed.body.amount, parsed.body.max_fee);
+        let fast_fee = crate::transfer::fee_at(&self.fees, FINALITY_THRESHOLD_CONFIRMED, amount);
+        let threshold = threshold_executed(
+            parsed.header.min_finality_threshold,
+            self.chain.fast_confirmations,
+            (fast_fee, max_fee),
+            (amount, remaining),
+        );
         // Circle charges its schedule's fee for the threshold it executes, at
         // most the sender's cap, and the mint leaves the rest to the recipient.
-        let fee_executed = crate::transfer::fee_executed(
-            &self.fees,
-            FINALITY_THRESHOLD_FINALIZED,
-            parsed.body.amount,
-            parsed.body.max_fee,
-        );
-        let served = parsed.with_attester_fields(
-            nonce,
-            FINALITY_THRESHOLD_FINALIZED,
-            fee_executed,
-            expiration,
-        );
+        let fee_executed = crate::transfer::fee_executed(&self.fees, threshold, amount, max_fee);
+        let served = parsed.with_attester_fields(nonce, threshold, fee_executed, expiration);
+        let (attest_at_block, fast) = self.waits(threshold, sent.burn_block, amount);
         let now = crate::now_ms();
         MessageRecord {
             source_domain: parsed.header.source_domain,
@@ -493,11 +507,30 @@ impl Watcher {
             state: RelayState::Pending,
             created_ms: now,
             attest_after_ms: now + self.finality_delay.as_millis() as u64,
+            attest_at_block,
+            fast,
             relay_tx: None,
             relayed_ms: None,
             attempts: 0,
             park_reason: None,
             source_gone_observations: 0,
+        }
+    }
+
+    /// The block a burn at `threshold` is attested at, and a Fast burn's
+    /// allowance debit: confirmations counted from the burn's own block, as
+    /// Circle counts them (Fast: the chain's Fast confirmations; Standard: its
+    /// finality's, which also return a Fast debit). A chain stating no
+    /// finality count leaves the wait to `attest_after_ms`. Pure.
+    fn waits(&self, threshold: u32, burn_block: u64, amount: U256) -> (Option<u64>, Option<FastTerms>) {
+        let at = |confirmations: u64| burn_block.saturating_add(confirmations.saturating_sub(1));
+        let finality = self.chain.finality_confirmations.map(at);
+        match (threshold, self.chain.fast_confirmations, finality) {
+            (FINALITY_THRESHOLD_CONFIRMED, Some(fast), Some(credit_at_block)) => (
+                Some(at(fast)),
+                Some(FastTerms { debit: amount.saturating_to::<u64>(), credit_at_block, credited: false }),
+            ),
+            _ => (finality, None),
         }
     }
 
@@ -597,14 +630,19 @@ impl Watcher {
         Ok(seen)
     }
 
-    /// Sign every PENDING record whose window elapsed (the PENDING → SIGNED
-    /// transition); returns how many moved.
-    fn sign_due(&self) -> Result<usize> {
+    /// Sign every PENDING record whose wait is over (the PENDING → SIGNED
+    /// transition), and return the allowance debit of every Fast burn of this
+    /// chain whose finality `head` has reached; returns how many were signed.
+    /// A block-counted wait is judged only by its own source chain's watcher
+    /// (`head` is this chain's; unknown, it waits).
+    fn sign_due(&self, head: Option<u64>) -> Result<usize> {
         let now = crate::now_ms();
         let mut signed = 0usize;
+        let domain = self.chain.domain;
         self.store.with(|state| {
             for record in state.messages.iter_mut() {
-                if record.state != RelayState::Pending || now < record.attest_after_ms {
+                credit_if_final(record, domain, head);
+                if record.state != RelayState::Pending || !wait_over(record, domain, head, now) {
                     continue;
                 }
                 record.attestation = Some(self.attester.sign(&record.message)?);
@@ -624,6 +662,53 @@ impl Watcher {
                 .fetch_add(signed as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(signed)
+    }
+}
+
+/// The finality threshold Circle executes a burn at: 1000 (Fast) when it asks
+/// for 1000 or less (Circle treats anything below 1000 as 1000 and anything
+/// above as 2000), its source offers Fast, its `maxFee` covers the Fast fee
+/// (else Circle degrades it to Standard), and its amount fits the remaining
+/// global allowance (else Fast is unavailable and the burn is attested once
+/// final, which still meets its minimum); 2000 otherwise. Pure.
+pub(crate) fn threshold_executed(
+    min_threshold: u32,
+    fast_confirmations: Option<u64>,
+    (fast_fee, max_fee): (Option<U256>, U256),
+    (amount, remaining): (U256, u64),
+) -> u32 {
+    let fast = min_threshold <= FINALITY_THRESHOLD_CONFIRMED
+        && fast_confirmations.is_some()
+        && fast_fee.is_some_and(|fee| fee <= max_fee)
+        && amount <= U256::from(remaining);
+    if fast {
+        FINALITY_THRESHOLD_CONFIRMED
+    } else {
+        FINALITY_THRESHOLD_FINALIZED
+    }
+}
+
+/// Whether a record's attestation wait is over: by its source chain's head
+/// when it counts blocks (only that chain's `head` can say), else by time.
+/// Pure.
+fn wait_over(record: &MessageRecord, domain: Domain, head: Option<u64>, now_ms: u64) -> bool {
+    match record.attest_at_block {
+        Some(at) => record.source_domain == domain && head.is_some_and(|head| head >= at),
+        None => now_ms >= record.attest_after_ms,
+    }
+}
+
+/// Return a Fast burn's allowance debit once its source chain (`domain`, at
+/// `head`) reaches the burn's finality. Pure but for the record.
+fn credit_if_final(record: &mut MessageRecord, domain: Domain, head: Option<u64>) {
+    if record.source_domain != domain {
+        return;
+    }
+    if let (Some(fast), Some(head)) = (record.fast.as_mut(), head) {
+        if !fast.credited && head >= fast.credit_at_block {
+            fast.credited = true;
+            tracing::info!(nonce = %record.nonce, debit = fast.debit, "cctp fast allowance credited back (the burn is final)");
+        }
     }
 }
 
@@ -925,6 +1010,10 @@ pub(crate) fn cursor_off_base(cursor: u64, head: u64, pin: Option<u64>) -> bool 
 }
 
 #[cfg(test)]
+#[path = "watcher_fast_tests.rs"]
+mod fast_tests;
+
+#[cfg(test)]
 #[path = "round_trip_tests.rs"]
 mod round_trip_tests;
 
@@ -990,7 +1079,7 @@ mod tests {
         };
         let sent = decode_message_sent(&log).unwrap();
         let parsed = Message::decode(&sent.raw_message).unwrap();
-        let record = w.record_of(sent, &parsed, U256::from(100u64));
+        let record = w.record_of(sent, &parsed, U256::from(100u64), u64::MAX);
         Message::decode(&record.message).unwrap().body.fee_executed
     }
 
@@ -1045,6 +1134,7 @@ mod tests {
             finality_delay,
             expiration_blocks: 0,
             fees: Vec::new(),
+            fast_allowance: u64::MAX,
             clamp_warned: std::sync::atomic::AtomicU64::new(0),
             metrics: Arc::new(CctpMetrics::default()),
         }
@@ -1052,7 +1142,7 @@ mod tests {
 
     /// A synthetic `MessageSent` log carrying the sample raw message with the
     /// given lane and log index.
-    fn log_at(tx: B256, log_index: u64, source: u32, destination: u32) -> Log {
+    pub(super) fn log_at(tx: B256, log_index: u64, source: u32, destination: u32) -> Log {
         let mut message = Message::decode(&sample_raw_message()).unwrap();
         message.header.source_domain = Domain(source);
         message.header.destination_domain = Domain(destination);
@@ -1301,7 +1391,7 @@ mod tests {
             "the raw event message is not the served one"
         );
 
-        assert_eq!(watcher.sign_due().unwrap(), 1);
+        assert_eq!(watcher.sign_due(None).unwrap(), 1);
         let record = watcher.store.with(|s| Ok(s.messages[0].clone())).unwrap();
         assert_eq!(record.state, RelayState::Signed);
         let attestation = record.attestation.unwrap();
@@ -1387,7 +1477,7 @@ mod tests {
         watcher
             .absorb(&log(B256::repeat_byte(3), 0, 19), U256::ZERO)
             .unwrap();
-        assert_eq!(watcher.sign_due().unwrap(), 0, "window still open");
+        assert_eq!(watcher.sign_due(None).unwrap(), 0, "window still open");
         assert_eq!(
             watcher.store.with(|s| Ok(s.messages[0].state)).unwrap(),
             RelayState::Pending
@@ -1400,7 +1490,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(watcher.sign_due().unwrap(), 1);
+        assert_eq!(watcher.sign_due(None).unwrap(), 1);
         assert_eq!(
             watcher.store.with(|s| Ok(s.messages[0].state)).unwrap(),
             RelayState::Signed

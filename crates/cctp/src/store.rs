@@ -98,6 +98,59 @@ pub(crate) struct MessageRecord {
     /// never see the second one. Reset whenever the burn exists again.
     #[serde(default)]
     pub source_gone_observations: u32,
+    /// The source block at which the burn has the confirmations its
+    /// attestation waits for (the burn's own block is the first): Fast's at
+    /// the confirmed level, else its chain's finality. `None`: the chain
+    /// states no block count, and `attest_after_ms` rules.
+    #[serde(default)]
+    pub attest_at_block: Option<u64>,
+    /// A Fast Transfer's allowance debit, decided once when the burn is first
+    /// watched (a re-scan keeps the first record). `None`: attested at
+    /// finality, no debit.
+    #[serde(default)]
+    pub fast: Option<FastTerms>,
+}
+
+/// One Fast Transfer's hold on the global allowance, as Circle's: its amount
+/// debited when it is attested at the confirmed level, credited back once its
+/// burn reaches hard finality on its source (`credit_at_block`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FastTerms {
+    /// The allowance it holds, USDC base units (its amount).
+    pub debit: u64,
+    /// The source block of its hard finality (its chain's finality count).
+    pub credit_at_block: u64,
+    /// Whether the watcher has seen its source reach `credit_at_block`.
+    pub credited: bool,
+}
+
+/// The allowance's set point: what remained when `POST
+/// /control/fast-allowance` last set it, as the base the active debits are
+/// taken from (`None`: the unit's `fast_burn_allowance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowanceBase {
+    pub base: u64,
+    pub set_ms: u64,
+}
+
+impl CctpState {
+    /// The Fast Transfer allowance remaining, USDC base units: the base (the
+    /// set point, else `configured`) less every fast burn's debit not yet
+    /// credited back by its hard finality. Pure.
+    pub(crate) fn fast_allowance(&self, configured: u64) -> u64 {
+        let base = self.fast_allowance.map_or(configured, |set| set.base);
+        base.saturating_sub(self.active_debits())
+    }
+
+    /// The debits of fast burns not yet past their hard finality. Pure.
+    pub(crate) fn active_debits(&self) -> u64 {
+        self.messages
+            .iter()
+            .filter_map(|m| m.fast)
+            .filter(|fast| !fast.credited)
+            .map(|fast| fast.debit)
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 impl MessageRecord {
@@ -134,6 +187,9 @@ pub struct CctpState {
     /// `serde(default)` keeps pre-hook state files loadable.
     #[serde(default)]
     pub hooks: std::collections::BTreeMap<Domain, Address>,
+    /// The Fast Transfer allowance's set point (`None`: the unit's figure).
+    #[serde(default)]
+    pub fast_allowance: Option<AllowanceBase>,
 }
 
 /// Per-state counts (the `/health` and `/metrics` diagnostics).
@@ -350,6 +406,8 @@ mod tests {
             state: RelayState::Pending,
             created_ms: 1,
             attest_after_ms: 1,
+            attest_at_block: None,
+            fast: None,
             relay_tx: None,
             relayed_ms: None,
             attempts: 0,

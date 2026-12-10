@@ -17,9 +17,11 @@ attester_seed = "diorama-cctp-devnet-attester"
 # client's relay path was never exercised (it dropped every burn, 2026-11-25)
 # and the two would race. `POST /control/relay` still drives a relay by hand.
 relayer = "manual"
-# Circle's live fast-burn allowance is a rolling figure (measured 2026-10-31:
-# 56,854,459.08 USDC). This deployment pins the measured value; there is no
-# safe generic fallback.
+# The Fast Transfer allowance the bridge starts from. Circle's is one global
+# pool, a rolling figure (measured 2026-10-31: 56,854,459.08 USDC; 2026-12-10:
+# 53,896,645.56): each Fast attestation debits it and the burn's finality
+# credits it back. This deployment pins the measured value; `POST
+# /control/fast-allowance` sets what remains (a test drives a burn above it).
 fast_burn_allowance = 56854459.08
 # The watcher scans the mirror anvils. The 2,000 figure is a RESULT cap
 # (re-measured 2026-11-17), not a block-range cap: a filtered scan over a
@@ -45,11 +47,14 @@ usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
 message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
 token_minter = "0xfd78EE919681417d192449715b2594ab58f5D002"
-# A Standard transfer (the finalized threshold, 2000) from Ethereum is attested
-# once the burn's block is final: Circle documents ~65 blocks, 15-19 minutes
-# on average (developers.circle.com/cctp/required-block-confirmations); 17
-# minutes, the middle of that.
-finality_delay_secs = 1020
+# Circle's attestation waits, in the fork's own blocks so they follow its block
+# time as the real ones follow Ethereum's (developers.circle.com/cctp/
+# required-block-confirmations, read 2026-12-10): a Standard transfer (2000)
+# after ~65 block confirmations (~15-19 minutes), a Fast one (1000) after 2
+# (~20 seconds). The 65 also return a Fast burn's allowance debit (its hard
+# finality). The burn's own block is the first confirmation.
+finality_confirmations = 65
+fast_confirmations = 2
 
 [[bridge.chains]]
 chain = "hyperevm"
@@ -58,8 +63,10 @@ usdc = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
 token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
 message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
 token_minter = "0xfd78EE919681417d192449715b2594ab58f5D002"
-# From HyperEVM: 1 block, ~5 seconds (the same table).
-finality_delay_secs = 5
+# From HyperEVM: Standard after 1 block confirmation, ~5 seconds (the same
+# table). HyperEVM is no Fast source (it is not in Circle's Fast table): a burn
+# asking for Fast is attested at finality, as Circle does.
+finality_confirmations = 1
 
 [[bridge.lanes]]
 source = "ethereum"

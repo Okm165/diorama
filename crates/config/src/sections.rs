@@ -82,9 +82,10 @@ pub struct CctpSection {
 pub struct CctpIris {
     /// The client-facing Iris API (8095).
     pub iris: HttpSection,
-    /// The Iris fast-burn allowance served for a configured source domain
-    /// (USDC). Circle's live service publishes a rolling figure; a deployment
-    /// pins its own (the default is the measured 2026-10-31 value).
+    /// The Fast Transfer allowance (USDC) the bridge starts from: Circle's is
+    /// one global pool that each fast attestation debits and the burn's hard
+    /// finality credits back. A deployment pins its starting figure (Circle's
+    /// live one rolls); `POST /control/fast-allowance` sets what remains.
     pub fast_burn_allowance: f64,
 }
 
@@ -129,12 +130,26 @@ pub struct CctpChain {
     /// First block the watcher scans on this chain (absent = 0).
     #[serde(default)]
     pub start_block: Option<u64>,
-    /// How long after a burn **on this chain** its attestation is served: the
-    /// source chain's finality as Circle waits for it before signing a
-    /// Standard transfer (its documented average). Absent = the bridge's
-    /// `finality_delay_secs`.
+    /// The block confirmations of this chain's finality, which Circle waits
+    /// for before signing a Standard transfer from it (its
+    /// required-block-confirmations table): counted in the fork's own blocks,
+    /// so the wait follows the fork's block time as the real one follows the
+    /// chain's. Absent: `finality_delay_secs`.
+    #[serde(default)]
+    pub finality_confirmations: Option<u64>,
+    /// The same wait in seconds, only for a chain that states no
+    /// `finality_confirmations`. Absent too: the bridge's `finality_delay_secs`.
     #[serde(default)]
     pub finality_delay_secs: Option<u64>,
+    /// Circle's Fast Transfer from this chain: the block confirmations after
+    /// which a burn with `minFinalityThreshold` <= 1000 is attested at the
+    /// confirmed level (Circle's required-block-confirmations table). Absent:
+    /// the chain is no Fast source, as Circle disables Fast Transfer for
+    /// sources whose standard attestation is already fast, and every burn
+    /// from it is attested at finality. A Fast source states its
+    /// `finality_confirmations` too: they return its allowance debits.
+    #[serde(default)]
+    pub fast_confirmations: Option<u64>,
 }
 
 /// One directed CCTP lane: a burn on `source` is attested and minted on

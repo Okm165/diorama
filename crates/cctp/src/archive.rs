@@ -163,6 +163,8 @@ mod tests {
             state,
             created_ms: 1,
             attest_after_ms: 1,
+            attest_at_block: None,
+            fast: None,
             relay_tx: None,
             relayed_ms: None,
             attempts: 0,
