@@ -116,7 +116,7 @@ fn sample_verdict<E: std::fmt::Display>(
         // shape if that ever changes.
         return true;
     };
-    match (word_of(t), word_of(r)) {
+    match (word_of(t), word_of(r).map(|b| expected_of(ctx, *address, *slot, b))) {
         (Ok(a), Ok(b)) if a == b => true,
         (Ok(a), Ok(b)) => {
             if full {
@@ -140,6 +140,35 @@ fn sample_verdict<E: std::fmt::Display>(
             false
         }
     }
+}
+
+/// The word T holds for a sampled key when it follows the source: the
+/// source's own, or for a declared total the source's value plus the fork's
+/// net change to it ([`expected_word`]). A registry it cannot lock compares
+/// the source's word.
+fn expected_of(ctx: &Ctx, address: alloy_primitives::Address, slot: alloy_primitives::U256, source: alloy_primitives::B256) -> alloy_primitives::B256 {
+    match ctx.plane.shadow.lock() {
+        Ok(shadow) => expected_word(&shadow, address, slot, source),
+        Err(_) => source,
+    }
+}
+
+/// The word T should hold for `(address, slot)` given the source's word: the
+/// source's own, or, for a declared total, the source's value moved by the
+/// fork's own net change (`Shadow::total_value`, within the total's bits),
+/// the divergence the fork made itself, never drift. Measured why on
+/// 2026-12-10: USDC's `totalSupply` sat 6.864 USDC below the source's (the
+/// mirror's own CCTP burns) and the Aave USDC reserve's virtual balance
+/// differed by the fork's borrow, a WARN every sample (7 an hour). Pure.
+pub(super) fn expected_word(
+    shadow: &diorama_devnet::shadow::Shadow,
+    address: alloy_primitives::Address,
+    slot: alloy_primitives::U256,
+    source: alloy_primitives::B256,
+) -> alloy_primitives::B256 {
+    shadow
+        .total_value(address, slot, alloy_primitives::U256::from_be_bytes(source.0))
+        .map_or(source, |word| alloy_primitives::B256::from(word.to_be_bytes::<32>()))
 }
 
 /// One `eth_getStorageAt` answer, decoded: a null or a non-word answer is a
@@ -194,6 +223,37 @@ mod tests {
     /// Only storage writes are sampled (the drift lens); account-field writes
     /// carry no storage key (the venue's live parity re-reads the composed
     /// BAL's storage keys the same way).
+    /// Law: the drift lens expects a declared total to hold the source's
+    /// value plus the fork's own net change, so the fork's own writes are no
+    /// drift (2026-12-10: USDC's supply 6,864,000 below the source's, our
+    /// CCTP burns, a WARN every sample); only the rest of the word follows
+    /// the source as it is (a total in the high 128 bits leaves the low ones
+    /// the source's); a key that is no total expects the source's word.
+    #[test]
+    fn the_drift_lens_expects_a_total_to_carry_the_forks_net_change() {
+        use alloy_primitives::B256;
+        let usdc = Address::repeat_byte(0xa0);
+        let pool = Address::repeat_byte(0x87);
+        let mut shadow = diorama_devnet::shadow::Shadow::default();
+        shadow.set_ownership(diorama_devnet::ownership::Ownership::from_config(&diorama_config::OwnershipSection {
+            totals: vec![
+                diorama_config::TotalSpec { name: "usdc_total_supply".into(), contract: usdc, slot: U256::from(11), bits: None },
+                diorama_config::TotalSpec { name: "virtual_balance".into(), contract: pool, slot: U256::from(8), bits: Some([128, 256]) },
+            ],
+            accounts: Vec::new(),
+            lenders: Vec::new(),
+        }));
+        let write = |address, slot: u64, value: U256| Write::Storage { address, slot: U256::from(slot), value };
+        shadow.record(&write(usdc, 11, U256::from(46_000_000_000_000u64 - 6_864_000)), Some(U256::from(46_000_000_000_000u64)), &[]);
+        shadow.record(&write(pool, 8, U256::from(800u64) << 128), Some(U256::from(1_000u64) << 128), &[]);
+        let word = |value: U256| B256::from(value.to_be_bytes::<32>());
+        let source_supply = U256::from(46_147_778_890_666_267u64);
+        assert_eq!(super::expected_word(&shadow, usdc, U256::from(11), word(source_supply)), word(source_supply - U256::from(6_864_000)));
+        let source_reserve = (U256::from(5_000u64) << 128) | U256::from(77);
+        assert_eq!(super::expected_word(&shadow, pool, U256::from(8), word(source_reserve)), word((U256::from(4_800u64) << 128) | U256::from(77)));
+        assert_eq!(super::expected_word(&shadow, usdc, U256::from(9), word(source_supply)), word(source_supply), "no total: the source's word");
+    }
+
     #[test]
     fn the_parity_lens_samples_only_storage_writes() {
         let address = Address::repeat_byte(0x11);
