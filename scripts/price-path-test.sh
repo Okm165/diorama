@@ -7,7 +7,7 @@
 #      target), end at its target exactly, keep its bounces, and no asset's
 #      step is larger than half its spread bound (a file stating a step is
 #      refused) or nearer than `min_step_secs` to the one before;
-#   2. one step of several assets writes only their files' feeds, then swaps
+#   2. one step of several assets writes exactly their files' feeds, then swaps
 #      exactly their stepped pools to each asset's price, then waits for
 #      chain 1's next block, then moves their venues: no venue or sale route
 #      leads or trails its oracle by a step, no asset leads another, and no
@@ -97,7 +97,9 @@ first_venue=$(grep -n '^venue ' "$log" | head -1 | cut -d: -f1)
 [ "$last_feed" -lt "$first_pool" ] && [ "$last_pool" -lt "$first_venue" ] || fail "the order is not all feeds, all pools, all venues: $(tr '\n' ';' < "$log")"
 heads=$(head -n "$first_venue" "$log" | grep -c '^head read' || true)
 [ "$heads" -ge 3 ] || fail "the venues moved before chain 1's next block ($heads head reads): $(tr '\n' ';' < "$log")"
-! grep -q 'guard' "$log" || fail "a feed the file does not list was written: $(tr '\n' ';' < "$log")"
+written=$(grep '^feed ' "$log" | sed -E 's/^feed ([0-9]+) .*"name":"([^"]*)".*/\1 \2/' | sort | tr '\n' ';')
+listed=$(echo "$plan" | jq -r '.assets[].feeds[]' | sort | tr '\n' ';')
+[ "$written" = "$listed" ] || fail "the feeds written ($written) are not the file's ($listed)"
 [ "$(grep -c '^venue ' "$log")" -ge "$(echo "$plan" | jq '.assets | length')" ] || fail "an asset's venue was not moved: $(tr '\n' ';' < "$log")"
 
 # 3. The walk back of the joint path's reset.

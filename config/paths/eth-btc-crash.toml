@@ -26,27 +26,29 @@ path = [0.0, -2.18, -4.10, -3.05, -4.73, -6.35, -8.05, -8.62, -9.65, -13.24, -14
 # reset.
 hold_pools = ["0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"]
 
-# The planes the consumer reads, and only those: the venues' ETH markets (every venue that lists ETH:
+# The planes the consumer reads: the venues' ETH markets (every venue that lists ETH:
 # Hyperliquid and Lighter), the feed the lender's oracle reads (Aave's ETH/USD on chain 1, its source
 # 10), and the pool it sells WETH through (chain 1's USDC/WETH), swapped inside each step and mined in
 # the block that shows its feed write (left to the arbitrageur's 12 s cycle it trailed by up to three
-# steps: 1.055 %, 75 of 459 samples over the 0.71 % bound, the 2026-12-10 20:15Z run). The asset's
-# other feeds (`WETH/USD (guard)` on chain 1, `ETH/USD` on chain 999) are read by nothing of the
-# consumer's and stay on their sources.
+# steps: 1.055 %, 75 of 459 samples over the 0.71 % bound, the 2026-12-10 20:15Z run). Every other
+# feed of ETH moves with them (`WETH/USD (guard)` on chain 1, `ETH/USD` on chain 999): the consumer
+# reads none of them, but on mainnet every feed of a falling asset falls, and one left still would be
+# a difference only the mirror has (ruled 2026-12-10).
 [[asset]]
 name = "WETH"
 to_pct = -19.0
 spread_bound = 0.0071
-feeds = ["1 ETH/USD (Aave)"]
+feeds = ["1 ETH/USD (Aave)", "1 WETH/USD (guard)", "999 ETH/USD"]
 step_pools = ["0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"]
 
 # BTC by a slightly smaller fraction over the same steps (the integrator's crash set, 2026-12-10): its
 # venues' BTC markets, the feed the lender's oracle reads for WBTC (Aave's BTC/USD on chain 1, source
 # 10; Aave prices WBTC as WBTC/BTC times it), and the pool the consumer sells WBTC through (chain 1's
-# WBTC/USDC). Its spread bound is its own confirmation row's (0.70 %).
+# WBTC/USDC), and every other feed of BTC as for ETH (`WBTC/USD (guard)` on chain 1, `BTC/USD` on
+# chain 999). Its spread bound is its own confirmation row's (0.70 %).
 [[asset]]
 name = "WBTC"
 to_pct = -15.0
 spread_bound = 0.0070
-feeds = ["1 BTC/USD (Aave)"]
+feeds = ["1 BTC/USD (Aave)", "1 WBTC/USD (guard)", "999 BTC/USD"]
 step_pools = ["0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35"]
