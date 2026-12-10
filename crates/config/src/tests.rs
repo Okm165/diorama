@@ -53,6 +53,11 @@ fork_offset = 128
 stop_at_percent = 85
 check_secs = 15
 
+[chain.endpoint_guard]
+addr = "0.0.0.0"
+port = 8546
+upstream = "http://127.0.0.1:8545"
+
 [engine]
 boot_timeout_secs = 900
 fixture_addresses = []

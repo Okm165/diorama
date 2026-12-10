@@ -32,6 +32,16 @@ fork_offset = 0
 stop_at_percent = 85
 check_secs = 15
 
+# The endpoint guard, the anvil pod's other container: the chain's Service
+# port 8545 targets it, and it forwards to anvil on the pod's loopback,
+# refusing a log range wider than the chain's (its `[chains]` row's
+# `max_block_range`) as the real endpoint does
+# (`crates/devnet/src/endpoint_guard.rs`).
+[chain.endpoint_guard]
+addr = "0.0.0.0"
+port = 8546
+upstream = "http://127.0.0.1:8545"
+
 [engine]
 # The boot wait for the fork: this is the *anvil's* budget, not the engine's.
 # A fork-mode anvil loads its state dump and materializes source state on

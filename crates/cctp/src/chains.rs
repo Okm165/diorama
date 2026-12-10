@@ -108,6 +108,9 @@ impl Chain {
     ) -> Result<Self> {
         let mut spec = EndpointSpec::url(row.rpc.clone());
         spec.chain_id = Some(row.evm_chain_id);
+        // The chain's endpoint refuses a wider log range (its guard, as the
+        // real endpoint does): the watcher's scans split under it.
+        spec.max_log_range = row.max_block_range;
         let pool = EndpointPool::from_specs([spec], Scheme::Http, policy)?;
         Ok(Self {
             name: Box::leak(chain.chain.clone().into_boxed_str()),

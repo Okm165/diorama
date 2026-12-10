@@ -104,10 +104,17 @@ pub struct ChainRow {
     /// on the chain it mirrors. The anvil pod reads it (`anvil-env`) and
     /// refuses to start without it.
     pub evm_chain_id: u64,
-    /// The chain unit's fork, in-cluster.
+    /// The chain unit's fork, in-cluster: its `endpoint-guard`, the fork as
+    /// the real chain's endpoint serves it.
     pub rpc: String,
     /// The chain unit's engine admin API, in-cluster.
     pub admin: String,
+    /// The real endpoint's widest `eth_getLogs`, as `to - from` (reth's
+    /// `max_blocks_per_filter`): the chain's `endpoint-guard` refuses a
+    /// wider range as that endpoint does, and every client of the row that
+    /// reads log ranges (the CCTP watcher, a venue's gateway) splits its
+    /// scans under it.
+    pub max_block_range: u64,
 }
 
 /// `[chain]`: how a chain unit's fork follows its source.
@@ -133,6 +140,8 @@ pub struct ChainSection {
     pub fork_pin: Option<u64>,
     /// When the anvil stops itself cleanly before its pod's memory limit.
     pub memory_watch: MemoryWatch,
+    /// The `endpoint-guard` in front of the anvil, in its pod.
+    pub endpoint_guard: crate::sections::EndpointGuardSection,
 }
 
 /// `[chain.memory_watch]`: the anvil container's watcher. Above

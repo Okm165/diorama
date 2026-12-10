@@ -448,6 +448,44 @@ spec:
             # flight; 85 % of 10 GiB is 8.5 GiB, 2.2 GiB above the reload.
             requests: { cpu: "100m", memory: 6Gi }
             limits: { memory: 10Gi }
+        # The chain's endpoint as its clients reach it: the Service's port 8545
+        # targets this container, which refuses an `eth_getLogs` wider than the
+        # chain's `max_block_range` as the real endpoint does (reth's -32602
+        # "query exceeds max block range N") and forwards everything else,
+        # WebSocket subscriptions included, to anvil on the pod's loopback
+        # (`crates/devnet/src/endpoint_guard.rs`), so a client meets here the
+        # refusal it would meet on the chain.
+        - name: endpoint-guard
+          image: localhost/diorama-chain-engine:1b4c55a
+          imagePullPolicy: IfNotPresent
+          args: ["endpoint-guard", "--config", "/etc/mirror/unit.toml"]
+          # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
+          # dependencies at info. EnvFilter matches a target by prefix, so `diorama` is every diorama_* crate.
+          env:
+            - { name: RUST_LOG, value: "info,diorama=debug" }
+          ports:
+            - { name: guard, containerPort: 8546 }
+          volumeMounts:
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+          startupProbe:
+            httpGet: { path: /healthz, port: 8546 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8546 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8546 }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            # It keeps nothing; a request and its answer are in memory while
+            # they pass (a log range at the cap, the engine's write batches).
+            requests: { cpu: "10m", memory: 32Mi }
+            limits: { memory: 256Mi }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }
@@ -473,6 +511,7 @@ spec:
   # the liveness probe still restarts a dead process.
   publishNotReadyAddresses: true
   ports:
-    # anvil serves WebSocket upgrades on the same port as HTTP (the plan's A18:
-    # "delivery is event-driven" - eth_subscribe over ws://...:8545).
-    - { name: http, port: 8545, targetPort: 8545 }
+    # The endpoint guard (anvil's own port stays the pod's loopback): it
+    # forwards WebSocket upgrades too (the plan's A18: "delivery is
+    # event-driven" - eth_subscribe over ws://...:8545).
+    - { name: http, port: 8545, targetPort: guard }

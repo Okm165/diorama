@@ -1,7 +1,7 @@
 //! The chain engine's CLI: one binary for every chain unit. `run`,
 //! `selftest` and `rewind` go to the follower the unit's rows name
-//! (`[engine.bundle] driver`); `fork-source` and `anvil-env` are the same for
-//! every chain.
+//! (`[engine.bundle] driver`); `fork-source`, `endpoint-guard` and
+//! `anvil-env` are the same for every chain.
 use clap::{Parser, Subcommand};
 use diorama_config::bundle::FollowDriver;
 use diorama_config::Unit;
@@ -52,6 +52,13 @@ enum Cmd {
     /// Run the forwarder the unit's anvil forks through (bounded attempts,
     /// failover between the unit's fork sources).
     ForkSource {
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
+        config: PathBuf,
+    },
+    /// Serve the chain's endpoint in front of the unit's anvil: the real
+    /// endpoint's refusals where anvil would not refuse (a log range wider
+    /// than the chain's), everything else forwarded.
+    EndpointGuard {
         #[arg(long, default_value = diorama_config::boot::DEFAULT_UNIT_PATH)]
         config: PathBuf,
     },
@@ -112,6 +119,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<(), Error> {
             FollowDriver::Window => Ok(crate::window::service::run(config).await?),
         },
         Cmd::ForkSource { config } => diorama_devnet::fork_source::run(&config).await,
+        Cmd::EndpointGuard { config } => diorama_devnet::endpoint_guard::run(&config).await,
         Cmd::AnvilEnv { config, out } => Ok(diorama_config::boot::write_anvil_env(&config, &out)?),
         Cmd::Selftest {
             rpc,

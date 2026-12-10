@@ -62,7 +62,9 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let delay = DelaySource::new(row.source.rest.primary(), Duration::from_secs(row.source.timeout_secs))?;
     tokio::spawn(crate::delay::follow(venue.clone(), delay));
     spawn_tick(venue.clone(), Duration::from_millis(row.tick_interval_ms));
-    let rpc = diorama_anvil::Rpc::new(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs))?;
+    // The gateway's log reads split under its chain's range (the endpoint
+    // refuses a wider one, as the real one does).
+    let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
     tokio::spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
     let addr = format!("{}:{}", row.api.addr, row.api.port);

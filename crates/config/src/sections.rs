@@ -446,6 +446,26 @@ pub struct ForkSourceSection {
     pub other_timeouts_ms: Vec<u64>,
 }
 
+/// `[chain.endpoint_guard]`: the chain's endpoint as its clients reach it.
+/// It stands in front of the unit's anvil (a container of the anvil's pod;
+/// the chain's Service points at it) and answers as the real chain's
+/// endpoint does where anvil would not: an `eth_getLogs` wider than the
+/// chain's `max_block_range` (its `[chains]` row) is refused with reth's
+/// error, never reaching anvil. Everything else is forwarded verbatim.
+///
+/// Why: the real endpoint refuses such a range at once (rpc.hyperliquid.xyz/
+/// evm above `to - from` 1,000, measured 2026-12-10), and anvil answers
+/// any; a client that never meets the refusal here would first meet it on
+/// the chain.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointGuardSection {
+    pub addr: String,
+    pub port: u16,
+    /// The anvil it fronts (the pod's own loopback).
+    pub upstream: String,
+}
+
 /// One named oracle word of a RedStone multi-feed adapter: the packed
 /// `(value, blockTimestamp, dataTimestamp)` word the follow mirrors from the
 /// source through a fixed closure, and the `/admin/feed` routes script by

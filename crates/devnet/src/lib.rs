@@ -19,6 +19,7 @@ pub mod confirm;
 pub mod cow;
 pub mod deal;
 pub mod drift;
+pub mod endpoint_guard;
 pub mod engine;
 pub mod epoch;
 pub mod error;

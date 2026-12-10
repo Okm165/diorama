@@ -445,6 +445,19 @@ impl Rpc {
         Self::with_pool_inner(pool, timeout, true)
     }
 
+    /// A write client of one endpoint whose `eth_getLogs` cap is
+    /// `max_log_range` blocks (a chain's `[chains]` row's range): its range
+    /// reads split under it ([`Self::logs_range`]).
+    pub fn new_capped(url: &str, timeout: Duration, max_log_range: u64) -> Result<Self> {
+        let mut spec = crate::pool::EndpointSpec::url(url);
+        spec.max_log_range = max_log_range;
+        let policy = PoolPolicy {
+            rounds: 1,
+            ..PoolPolicy::default()
+        };
+        Self::with_pool_inner(EndpointPool::from_specs([spec], Scheme::Http, policy)?, timeout, true)
+    }
+
     /// Build a **read pool** over `urls`. Each request starts at a random
     /// healthy endpoint and fails over to the next one; the first success
     /// wins, and a failed endpoint is cooled down by the shared pool. Used by

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "A chain unit's engine binary: its fork follower, its fork-source forwarder, its anvil start values"
+description = "A chain unit's engine binary: its fork follower, its fork-source forwarder, its endpoint guard, its anvil start values"
 
 [dependencies]
 diorama-config = { path = "../../crates/config" }
