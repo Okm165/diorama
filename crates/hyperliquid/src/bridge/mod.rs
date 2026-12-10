@@ -117,7 +117,28 @@ pub struct Bridge {
     /// Whether a callTracer fault is already spoken (the warn rides its
     /// transition; a per-block fault must not warn once a block for hours).
     trace_fault_spoken: std::sync::atomic::AtomicBool,
+    /// The largest backlog of the current episode behind the chain's head (0:
+    /// not behind); the warn and the recovery ride its transitions.
+    behind_peak: std::sync::atomic::AtomicU64,
     pub metrics: Arc<BridgeMetrics>,
+}
+
+/// The backlog, in blocks behind the chain's head at a pass's start, from
+/// which the bridge is behind: its credits, CoreWriter actions and precompile
+/// answers lag the chain by that many blocks (HyperEVM's small blocks come
+/// about every second: 10 is about ten seconds).
+const BEHIND_BLOCKS: u64 = 10;
+
+/// What a pass's starting backlog does to the episode: the new peak, and
+/// whether the bridge just fell behind (`Some(true)`) or caught up
+/// (`Some(false)`, at most one block behind). Pure.
+fn backlog_transition(peak: u64, backlog: u64) -> (u64, Option<bool>) {
+    match (peak, backlog) {
+        (0, b) if b >= BEHIND_BLOCKS => (b, Some(true)),
+        (p, b) if p > 0 && b <= 1 => (0, Some(false)),
+        (p, b) if p > 0 => (p.max(b), None),
+        _ => (0, None),
+    }
 }
 
 impl Bridge {
@@ -138,6 +159,7 @@ impl Bridge {
             cursor,
             mirrored: std::sync::Mutex::default(),
             trace_fault_spoken: std::sync::atomic::AtomicBool::new(false),
+            behind_peak: std::sync::atomic::AtomicU64::new(0),
             metrics,
         }
     }
@@ -199,30 +221,57 @@ impl Bridge {
             self.sim.touch();
             tracing::info!(block = anchor, pin, head, "venue bridge anchored");
         }
+        self.note_backlog(head.saturating_sub(from), head);
+        let mut mock_ready = false;
         for n in (from + 1)..=head {
-            self.scan_block(n).await?;
+            let applied = self.scan_block(n).await?;
             self.cursor.set(n);
             self.sim.touch();
             // One atomic write per block: the cursor and the block's effects
             // land together, so a crash mid-block re-scans instead of
             // half-applying (a duplicate credit is a silent balance lie).
             self.sim.save_if_dirty()?;
+            // What the block did is on the chain's reads by its next block, as
+            // on the real chain: an account a transfer created exists there,
+            // never only once a long pass ends (2026-12-10 19:48-19:50Z: 38
+            // activation sends read `coreUserExists` false for a whole pass).
+            if applied {
+                self.publish_answers(n, &mut mock_ready).await;
+            }
         }
-        self.metrics
-            .set_lag_blocks(head.saturating_sub(self.cursor.get()));
         // The L1 read precompiles follow the sim (trades move them too, not
-        // only the chain's blocks); a failure here never stalls the scan.
-        if let Err(e) = self.mirror_precompiles(head).await {
+        // only the chain's blocks).
+        self.publish_answers(head, &mut mock_ready).await;
+        Ok(())
+    }
+
+    /// The pass's starting backlog: the lag gauge, and the episode's warn
+    /// and recovery, each once.
+    fn note_backlog(&self, backlog: u64, head: u64) {
+        self.metrics.set_lag_blocks(backlog);
+        let (peak, change) = backlog_transition(self.behind_peak.load(Ordering::Relaxed), backlog);
+        self.behind_peak.store(peak, Ordering::Relaxed);
+        match change {
+            Some(true) => tracing::warn!(backlog, head, "venue bridge behind the chain's head: its credits, CoreWriter actions and precompile answers lag by that many blocks"),
+            Some(false) => tracing::info!(backlog, head, "venue bridge caught up with the chain's head"),
+            None if peak > 0 => tracing::debug!(backlog, peak, head, "venue bridge still behind"),
+            None => {}
+        }
+    }
+
+    /// Publish the precompile answers now; a failure is spoken and retried
+    /// at the next block or pass, never stalls the scan.
+    async fn publish_answers(&self, head: u64, mock_ready: &mut bool) {
+        if let Err(e) = self.mirror_precompiles(head, mock_ready).await {
             tracing::warn!(error = %e, "venue bridge: precompile mirror failed; will retry");
         }
-        Ok(())
     }
 
     /// Keep V's L1 read precompiles (`precompiles` module docs) equal to the
     /// sim's Core state: install the mock where it is missing (first pass, a
     /// chain reset, a re-install by someone else), then write only the answers
     /// that changed and clear the ones that are gone.
-    async fn mirror_precompiles(&self, head: u64) -> Result<()> {
+    async fn mirror_precompiles(&self, head: u64, mock_ready: &mut bool) -> Result<()> {
         let Some(spot) = self.feed.spot_meta() else {
             return Ok(());
         };
@@ -235,18 +284,16 @@ impl Bridge {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        if self
-            .target_rpc
-            .code_at(precompiles::SPOT_BALANCE, head)
-            .await?
-            != code
-        {
+        // The mocks are checked once a pass (a reset or a re-install is a
+        // pass-scale event), not once per block.
+        if !*mock_ready && self.target_rpc.code_at(precompiles::SPOT_BALANCE, head).await? != code {
             for address in precompiles::MIRRORED {
                 self.set_code(address, code.clone()).await?;
             }
             mirrored.clear();
             tracing::info!("venue bridge: L1 read precompile mocks installed");
         }
+        *mock_ready = true;
         let mut wanted = std::collections::HashMap::new();
         for user in self.sim.account_addresses()?.into_iter().filter_map(AccountId::evm) {
             let Some(account) = self.sim.account(user)? else {
@@ -330,14 +377,15 @@ impl Bridge {
         Ok(())
     }
 
-    /// Decode one block's boundary activity and apply it.
-    async fn scan_block(&self, n: u64) -> Result<()> {
+    /// Decode one block's boundary activity and apply it; returns whether
+    /// the block had any to apply (a block of no transactions has none).
+    async fn scan_block(&self, n: u64) -> Result<bool> {
         let block = self
             .target_rpc
             .block_by_number(n, diorama_anvil::Txs::Full)
             .await?;
         if block.transactions.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(spot) = self.feed.spot_meta() else {
             // Warm-up: the pass is retried; the block is not lost.
@@ -384,7 +432,7 @@ impl Bridge {
         for (caller, action) in calls {
             self.apply_action(caller, action, &tokens).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The block's EVM→Core side (the docs' intra-block step 3: "EVM -> Core
@@ -1334,6 +1382,10 @@ fn core_order(
         trigger: None,
     })
 }
+
+#[cfg(test)]
+#[path = "pass_tests.rs"]
+mod pass_tests;
 
 #[cfg(test)]
 mod tests {

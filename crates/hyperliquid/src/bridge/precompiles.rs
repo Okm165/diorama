@@ -59,7 +59,7 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
-    fn new(target: Address, calldata: Vec<u8>, returned: Vec<u8>) -> Self {
+    pub(crate) fn new(target: Address, calldata: Vec<u8>, returned: Vec<u8>) -> Self {
         Self {
             target,
             calldata,
