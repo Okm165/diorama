@@ -255,24 +255,32 @@ const CAPABILITY_REFUSALS: [&str; 9] = [
     "state is not available",
 ];
 
+/// The measured `-32602` spellings of "this endpoint will not serve that
+/// request" for a request another pool member serves: the endpoint's
+/// difference, not the call's answer, so the pool fails over and cools it.
+/// - `invalid block range` (2026-11-12, pocket.network): `eth_getLogs`
+///   ranges under the pool's declared 900, its per-request result cap; the
+///   same window composed via the official endpoint.
+/// - `missing required field 'address'` (2026-11-24, pocket.network): an
+///   address-less filter, the driver's whole-block `logs(n)`; 30 passes in
+///   30 minutes failed on it.
+/// - `block view, or use eth_getlogs` (2026-12-10, pocket.network, 6 venue
+///   passes an hour): a hashes-only `eth_getBlockByNumber` refused (`invalid
+///   argument 0: request a ... block view, or use eth_getLogs with an
+///   'address' filter`) that the next member serves and it answers itself on
+///   a retry; the read already asks the light view (hashes, `false`).
+const PARAM_REFUSALS: [&str; 3] = [
+    "invalid block range",
+    "missing required field 'address'",
+    "block view, or use eth_getlogs",
+];
+
 fn endpoint_capability_refusal(text: &str) -> bool {
     fn refusal(code: i64, message: &str) -> bool {
         let message = message.to_ascii_lowercase();
         let needle = |n: &str| message.contains(n);
         (code == -32000 && CAPABILITY_REFUSALS.iter().any(|n| needle(n)))
-            // Measured 2026-11-12: hyperliquid.api.pocket.network refuses
-            // `eth_getLogs` ranges the other pool members serve (`-32602
-            // invalid block range`) — its per-request result cap sits below
-            // the pool's declared 900, and the same window composed fine via
-            // the official endpoint. A range refusal is the endpoint's
-            // difference, not the call's answer: fail over and cool it.
-            || (code == -32602 && needle("invalid block range"))
-            // Measured 2026-11-24: pocket.network also refuses an
-            // address-less filter (`-32602 missing required field 'address'
-            // for log filter`) — the driver's whole-block `logs(n)` read that
-            // every other pool member serves. 30 driver passes in 30 minutes
-            // failed on this answer instead of failing over.
-            || (code == -32602 && needle("missing required field 'address'"))
+            || (code == -32602 && PARAM_REFUSALS.iter().any(|n| needle(n)))
     }
 
     let trimmed = text.trim_start();
@@ -2834,6 +2842,12 @@ mod tests {
         ));
         assert!(!endpoint_capability_refusal(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params: expected a string"}}"#
+        ));
+        // Measured 2026-12-10: pocket.network refuses a hashes-only block
+        // read the next pool member serves (6 venue passes an hour failed on
+        // it as the node's answer).
+        assert!(endpoint_capability_refusal(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: request a lighter block view, or use eth_getLogs with an 'address' filter"}}"#
         ));
         assert!(endpoint_fault(
             reqwest::StatusCode::OK,
