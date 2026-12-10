@@ -73,10 +73,10 @@
 # The path verb walks one asset along a file's steps (scripts/price_path.py:
 # a real fall's minute closes, cut into small steps) and moves only the planes
 # the file names: the asset's venue markets (every venue that lists them), the
-# feeds it lists, and the pools that follow the venue; the pools it lists are
-# held still. Each step writes the feeds, waits for chain 1's next block (the
-# fork shows a write in its next block), then moves the venues, so a reader of
-# both never sees them further apart than one step. DRY=1 prints the steps and
+# feeds and the pools it steps; the pools it holds stay still. Each step writes
+# the feeds, swaps the stepped pools (mined in the fork's next block, the one
+# that shows the feed write), waits for that block, then moves the venues, so a
+# reader of any two never sees them further apart than one step. DRY=1 prints the steps and
 # the checks and moves nothing; an interrupt stops at the last step, every
 # plane held there; `price-reset` walks back over the same planes (the file is
 # read back from the hold's reason) and releases the pools it held.
@@ -537,20 +537,26 @@ path_plan() { # the path file's steps and planes, as JSON (read once)
 }
 t_head() { http "$T_NS" engine localhost:8080/status | jq -r '.head // 0'; }
 
-# One step: the feeds, then chain 1's next block (the fork shows a feed write
-# in its next block), then the venues, so the venue never leads the oracle.
+# One step: the feeds, the stepped pools (their swaps mined in chain 1's next
+# block, the one that shows the feed write), that block, then the venues, so
+# neither the venue nor the sale route leads or trails the oracle by a step.
 path_step() { # path_step <asset> <price> <mode> <reason>
-  local asset="$1" price="$2" mode="$3" reason="$4" chain name row answer n0 i coin
+  local asset="$1" price="$2" mode="$3" reason="$4" chain name row answer n0="" i coin pool pools
   while read -r chain name; do
     row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
     answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "$price" "$(echo "$row" | jq -r .decimals)")
     feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
     printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
   done < <(feeds)
-  if [ -n "$FEED_1" ]; then
-    n0=$(t_head); i=0
+  pools=$(path_plan | jq -r '.step_pools[]')
+  [ -z "$FEED_1$pools" ] || n0=$(t_head)
+  for pool in $pools; do
+    printf '  %s  pool   %s  %s\n' "$(now)" "$pool" "$(pool_step "$pool" "$price")"
+  done
+  if [ -n "$n0" ]; then
+    i=0
     until [ "$(t_head)" -gt "$n0" ]; do
-      i=$((i + 1)); [ "$i" -le 60 ] || die "chain 1 mined no block in 60 s after the feed write: the venues were not moved (the feed is held at $price)"
+      i=$((i + 1)); [ "$i" -le 60 ] || die "chain 1 mined no block in 60 s after the feed write: the venues were not moved (the feed and pools are at $price)"
       sleep 1
     done
   fi
@@ -581,7 +587,7 @@ print(format((Decimal(sys.argv[1]) * (1 + Decimal(sys.argv[2]) / 100)).quantize(
   n=$(echo "$steps" | wc -l); total=$(echo "$steps" | tail -1 | awk '{print $1}')
   lowest=$(echo "$steps" | sort -g -k3 | head -1 | awk '{print $3}')
   echo "== $(now)  $asset along $PATH_FILE: from $ref to $(echo "$steps" | tail -1 | awk '{print $3}') ($(path_plan | jq -r .to_pct) %) in $((n - 1)) steps over $total s, MODE=$mode"
-  echo "  moved: venue ${MARKETS} (every venue that lists it); feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; the pools that follow ${MARKETS%% *}"
+  echo "  moved: venue ${MARKETS} (every venue that lists it); feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped with them: $(path_plan | jq -r '.step_pools | join(", ")')"
   echo "  held still: $(path_plan | jq -r '.hold_pools | join(", ")')"
   check_move "$lowest"
   if [ -n "$dry" ]; then

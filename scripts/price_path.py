@@ -21,7 +21,7 @@ def load(path):
         spec = tomllib.load(f)
     if "max_step" in spec:
         sys.exit(f"{path}: `max_step` is derived (half `spread_bound`), never stated")
-    for key in ("asset", "to_pct", "spread_bound", "min_step_secs", "minute_secs", "path", "feeds", "hold_pools"):
+    for key in ("asset", "to_pct", "spread_bound", "min_step_secs", "minute_secs", "path", "feeds", "step_pools", "hold_pools"):
         if key not in spec:
             sys.exit(f"{path}: no `{key}`")
     if not 0 < spec["spread_bound"] < 0.1:
@@ -31,6 +31,8 @@ def load(path):
         sys.exit(f"{path}: `path` starts at 0 and ends away from it")
     if spec["min_step_secs"] < 1 or spec["minute_secs"] < spec["min_step_secs"]:
         sys.exit(f"{path}: min_step_secs >= 1, minute_secs >= min_step_secs")
+    if set(map(str.lower, spec["step_pools"])) & set(map(str.lower, spec["hold_pools"])):
+        sys.exit(f"{path}: a pool is both stepped and held")
     for feed in spec["feeds"]:
         if feed.split(" ", 1)[0] not in ("1", "999") or " " not in feed:
             sys.exit(f"{path}: a feed is `<chain 1|999> <name>`, not `{feed}`")
@@ -76,7 +78,8 @@ if __name__ == "__main__":
     plan = steps(spec)
     if "--json" in sys.argv[2:]:
         print(json.dumps({"asset": spec["asset"], "to_pct": spec["to_pct"], "feeds": spec["feeds"],
-                          "max_step": spec["max_step"], "hold_pools": spec["hold_pools"], "steps": plan}))
+                          "max_step": spec["max_step"], "step_pools": spec["step_pools"],
+                          "hold_pools": spec["hold_pools"], "steps": plan}))
     else:
         for offset, pct in plan:
             print(offset, pct)

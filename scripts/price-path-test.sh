@@ -6,9 +6,10 @@
 #      pass every minute's close (scaled), end at `to_pct` exactly, keep its
 #      bounces, and no step is larger than `max_step` or nearer than
 #      `min_step_secs` to the one before;
-#   2. one step moves only the file's feeds, then waits for chain 1's next
-#      block, then the venues: the venue never leads the lender's oracle, and
-#      no feed the file does not list is written;
+#   2. one step writes only the file's feeds, then swaps only the file's
+#      stepped pools to the step's price, then waits for chain 1's next block,
+#      then moves the venues: neither the venue nor the sale route leads or
+#      trails the lender's oracle by a step, and no other feed or pool moves;
 #   3. the step is derived, half the file's spread bound (a file stating one is
 #      refused), and a path's reset walks back in the path's own step and
 #      order: from the held bottom to the source, no step over half the bound,
@@ -64,6 +65,7 @@ log="$tmp/calls"
   echo 0 > "$tmp/reads"
   t_head() { local n; n=$(( $(cat "$tmp/reads") + 1 )); echo "$n" > "$tmp/reads"; echo "head read" >> "$log"; [ "$n" -lt 3 ] && echo 100 || echo 101; }
   venue_hold() { echo "venue $1 $2" >> "$log"; }
+  pool_step() { echo "pool $1 $2" >> "$log"; echo "swapped"; }
   resolve "$(path_plan | jq -r .asset)"
   path_step "$(path_plan | jq -r .asset)" 1200 market test > /dev/null
 ) || fail "the step did not run: $(cat "$log" 2>/dev/null)"
@@ -76,6 +78,13 @@ heads=$(head -n "${first_venue:-0}" "$log" | grep -c '^head read' || true)
 [ -n "$first_venue" ] && [ "$last_feed" -lt "$first_venue" ] || fail "the venue moved before the feed: $(tr '\n' ';' < "$log")"
 [ "$heads" -ge 3 ] || fail "the venue moved before chain 1's next block ($heads head reads): $(tr '\n' ';' < "$log")"
 grep -q 'ETH/USD (Aave)' "$log" && ! grep -q 'guard' "$log" || fail "a feed the file does not list was written: $(tr '\n' ';' < "$log")"
+want_pools=$(python3 -I scripts/price_path.py "${files[0]}" --json | jq -r '.step_pools | sort | join(" ")')
+[ "$(grep '^pool ' "$log" | awk '{print $2}' | sort | tr '\n' ' ' | sed 's/ $//')" = "$want_pools" ] \
+  || fail "pools stepped: $(grep '^pool ' "$log" | tr '\n' ';') (the file steps: $want_pools)"
+grep -q '^pool .* 1200$' "$log" || fail "a pool was not stepped to the step's price: $(grep '^pool ' "$log" | tr '\n' ';')"
+first_pool=$(grep -n '^pool ' "$log" | head -1 | cut -d: -f1)
+[ "$last_feed" -lt "$first_pool" ] && [ "$first_pool" -lt "$first_venue" ] \
+  || fail "the order is not feeds, pools, venues: $(tr '\n' ';' < "$log")"
 # 3. A file that states its step is refused; the walk back of a path's reset.
 printf 'max_step = 0.005\n' | cat "${files[0]}" - > "$tmp/stated.toml"
 if python3 -I scripts/price_path.py "$tmp/stated.toml" >/dev/null 2>&1; then fail "a file stating max_step was read"; fi
@@ -107,4 +116,4 @@ assert all(b > a for a, b in zip(prices, prices[1:])), "the walk back does not o
 print(f"  walk back: {len(prices) - 1} steps, the largest {worst:.4%}")
 PY
 
-echo "price path: ${#files[@]} path file(s) keep their real fall's shape in steps under their cap; a step writes only its file's feeds, then waits a chain-1 block, then moves the venues; the step is half the spread bound, and a path's reset walks back in that step and order"
+echo "price path: ${#files[@]} path file(s) keep their real fall's shape in steps under their cap; a step writes only its file's feeds, then steps its pools, waits a chain-1 block, then moves the venues; the step is half the spread bound, and a path's reset walks back in that step and order"
