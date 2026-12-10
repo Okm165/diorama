@@ -40,7 +40,7 @@ spec:
         # The unit's start values, read by the chain's own loader (the engine
         # image's `anvil-env`) into a file the containers below source.
         - name: anvil-env
-          image: localhost/diorama-chain-engine:1b4c55a
+          image: localhost/diorama-chain-engine:5db54d3
           imagePullPolicy: IfNotPresent
           args: ["anvil-env", "--config", "/etc/mirror/unit.toml", "--out", "/run/anvil/anvil.env"]
           resources:
@@ -474,7 +474,7 @@ spec:
         # (`crates/devnet/src/endpoint_guard.rs`), so a client meets here the
         # refusal it would meet on the chain.
         - name: endpoint-guard
-          image: localhost/diorama-chain-engine:1b4c55a
+          image: localhost/diorama-chain-engine:5db54d3
           imagePullPolicy: IfNotPresent
           args: ["endpoint-guard", "--config", "/etc/mirror/unit.toml"]
           # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
