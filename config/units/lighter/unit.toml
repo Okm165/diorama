@@ -22,14 +22,6 @@ namespace = "diorama-mainnet"
 [venue]
 protocol = "lighter"
 gateway = "ethereum"
-# The mirror moment: this venue shows its real venue as of the oldest
-# source-block time these chains' engines have applied (their `/applied`),
-# never newer, so a consumer comparing this venue's mark with a chain's oracle
-# compares one moment, as on the real deployment, where no such hold exists
-# (measured 2026-12-10: the Ethereum fork applies its source 27-31 s behind it,
-# a venue sim followed its venue within seconds). Every chain the mirror
-# follows is named: the moment is the oldest of them.
-clock = ["ethereum", "hyperevm"]
 gateway_poll_interval_ms = 2000
 # Signatures are verified as Lighter verifies them: a transaction's against the
 # key its account registered (Schnorr on mainnet, ECDSA on testnet), a key
