@@ -444,6 +444,10 @@ pub struct ForkSourceSection {
     /// The same for every other request (a log range, a trace, a batch):
     /// they can be slow and right, so their attempts are fewer and longer.
     pub other_timeouts_ms: Vec<u64>,
+    /// A fetch slower than this is a WARN line naming its method and its
+    /// duration (every fetch is a DEBUG line): anvil serves nothing while a
+    /// fork read is outstanding, so a stall names its cause here.
+    pub slow_fetch_ms: u64,
 }
 
 /// `[chain.endpoint_guard]`: the chain's endpoint as its clients reach it.

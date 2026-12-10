@@ -100,6 +100,11 @@ port = 8544
 point_read_timeouts_ms = [4000, 5000, 6000]
 # Anything else (a log range, a trace, a batch) may be slow and right.
 other_timeouts_ms = [9000, 9000]
+# Every fetch is a DEBUG line (method, source, duration, outcome); one over
+# this is a WARN. anvil serves and mines nothing while a fork read is out,
+# so a stall names its cause here: 1 s is twice the slowest answer of the
+# 150 measured (p99 481 ms) bar one.
+slow_fetch_ms = 1000
 
 [engine.anvil]
 # The fork the engine drives: the `anvil` endpoint group every chain unit

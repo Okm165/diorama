@@ -43,3 +43,5 @@ workspace = true
 alloy-json-rpc = { workspace = true }
 # The tracked Ethereum unit's ownership rows read as the engine reads them.
 toml = { workspace = true }
+# The forwarder's timing law reads the lines it logs.
+tracing-subscriber = { workspace = true }

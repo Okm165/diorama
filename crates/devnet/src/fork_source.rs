@@ -94,6 +94,16 @@ fn budgets<'a>(section: &'a ForkSourceSection, body: &[u8]) -> &'a [u64] {
     }
 }
 
+/// What a request asks, for its log lines: its method, a batch's size, or
+/// `?`. Pure.
+fn asked(body: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Array(calls)) => format!("batch of {}", calls.len()),
+        Ok(call) => call.get("method").and_then(serde_json::Value::as_str).unwrap_or("?").to_owned(),
+        Err(_) => "?".to_owned(),
+    }
+}
+
 /// Whether an HTTP answer means "ask again elsewhere": the source refused for
 /// load (429) or failed on its side (5xx). Anything else is its answer.
 fn try_elsewhere(status: StatusCode) -> bool {
@@ -122,14 +132,34 @@ impl Forwarder {
         Ok((status, bytes))
     }
 
+    /// One fetch's DEBUG line (method, source, duration, outcome), and a
+    /// WARN when it took over `slow_fetch_ms`: anvil serves and mines
+    /// nothing while a fork read is outstanding, so a stall names its cause
+    /// here. Pure but for the log.
+    fn timed(&self, method: &str, source: &str, took: Duration, fetched: &Result<(StatusCode, Bytes), String>) {
+        let outcome = match fetched {
+            Ok((status, _)) => format!("HTTP {}", status.as_u16()),
+            Err(fault) => fault.clone(),
+        };
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        tracing::debug!(method, source, ms, outcome, "fork source: fetched");
+        if ms > self.section.slow_fetch_ms {
+            tracing::warn!(method, source, ms, outcome, slow_ms = self.section.slow_fetch_ms, "fork source: a fetch was slow");
+        }
+    }
+
     async fn forward(&self, body: Bytes) -> Response {
         let preferred = self.preferred.load(Ordering::Relaxed);
         let mut last = String::from("no attempt was made");
+        let method = asked(&body);
         for (attempt, budget_ms) in budgets(&self.section, &body).iter().enumerate() {
             let index = upstream_for(preferred, attempt, self.upstreams.len());
             let upstream = &self.upstreams[index];
             let budget = Duration::from_millis(*budget_ms);
-            match self.attempt(upstream, body.clone(), budget).await {
+            let started = std::time::Instant::now();
+            let fetched = self.attempt(upstream, body.clone(), budget).await;
+            self.timed(&method, &upstream.host, started.elapsed(), &fetched);
+            match fetched {
                 Ok((status, bytes)) if !try_elsewhere(status) => {
                     if index != preferred {
                         self.preferred.store(index, Ordering::Relaxed);
@@ -248,6 +278,7 @@ mod tests {
             port: 0,
             point_read_timeouts_ms: vec![4000, 5000, 6000],
             other_timeouts_ms: vec![9000, 9000],
+            slow_fetch_ms: 1000,
         }
     }
 
@@ -284,6 +315,68 @@ mod tests {
         assert!(!try_elsewhere(StatusCode::OK));
         assert!(!try_elsewhere(StatusCode::BAD_REQUEST));
         assert!(!try_elsewhere(StatusCode::NOT_FOUND));
+    }
+
+    /// The log lines a closure writes, as text (a fmt subscriber at DEBUG,
+    /// for this thread only).
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A source answering `eth_getBalance` after `delay_ms`, and the
+    /// forwarder in front of it.
+    async fn forwarder_over(delay_ms: u64) -> Forwarder {
+        let source = Router::new().route("/", post(move || async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, source).await });
+        Forwarder {
+            upstreams: vec![Upstream { url, host: "source.test".into() }],
+            section: section(),
+            client: client().unwrap(),
+            preferred: AtomicUsize::new(0),
+        }
+    }
+
+    /// Law: every fetch is a DEBUG line naming its method, source, duration
+    /// and outcome, and one over `slow_fetch_ms` (1 s) is also a WARN with
+    /// its method and duration, so the next stall of a fork names its cause:
+    /// a source answering in 1.2 s yields the WARN, one answering at once
+    /// only the DEBUG line.
+    #[tokio::test]
+    async fn a_slow_upstream_fetch_is_a_warn_naming_its_method_and_duration() {
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&written);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || Captured(std::sync::Arc::clone(&sink)))
+            .finish();
+        let _scope = tracing::subscriber::set_default(subscriber);
+        let read = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00","latest"]}"#);
+        let text = || String::from_utf8(written.lock().unwrap().clone()).unwrap();
+
+        forwarder_over(0).await.forward(read.clone()).await;
+        assert!(text().contains("fork source: fetched method=\"eth_getBalance\" source=\"source.test\""), "{}", text());
+        assert!(!text().contains("WARN"), "a fast fetch is no WARN: {}", text());
+
+        forwarder_over(1200).await.forward(read).await;
+        let warn = text().lines().find(|l| l.contains("WARN")).map(str::to_owned).unwrap_or_default();
+        assert!(warn.contains("fork source: a fetch was slow") && warn.contains("method=\"eth_getBalance\""), "{warn}");
+        let ms: u64 = warn.split("ms=").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+        assert!((1200..4000).contains(&ms), "its duration, {ms} ms: {warn}");
+        assert!(warn.contains("outcome=\"HTTP 200\""), "{warn}");
     }
 
     /// The attempts walk the sources from the preferred one, wrapping; a
