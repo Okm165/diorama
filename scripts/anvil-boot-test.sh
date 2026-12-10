@@ -73,4 +73,18 @@ for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
     rm -rf "$dir"
   done
 done
-echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one, refuse one their run outlived"
+# 5. No periodic dump: anvil dumps every 60 s when `--state` comes without
+#    `--state-interval` (its DEFAULT_DUMP_INTERVAL), so each anvil states an
+#    interval no run reaches (a year or more).
+for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
+  overlay=${pair%:*} deploy=${pair#*:}
+  every=$(kubectl kustomize "k8s/overlays/$overlay" | python3 -I -c '
+import re, sys, yaml
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d["kind"] == "Deployment" and d["metadata"]["name"] == sys.argv[1]:
+        found = re.findall(r"--state-interval (\d+)", d["spec"]["template"]["spec"]["containers"][0]["args"][0])
+        print(found[0] if len(found) == 1 else "")
+' "$deploy")
+  [ -n "$every" ] && [ "$every" -ge 31536000 ] || fail "$deploy dumps while running: --state-interval '${every}' (anvil's default is 60 s)"
+done
+echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one, refuse one their run outlived, and dump at exit only"

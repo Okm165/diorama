@@ -290,6 +290,11 @@ spec:
               # avg60 10 %, memory and cpu pressure 0); 84 % of the file was
               # the call traces' copies of contract bytecode, 90 % of those the
               # mirror's own arbitrage swaps. A real endpoint never stalls so.
+              # `--state-interval` is one year: anvil's own default when `--state`
+              # is given without it is a dump every 60 s (`DEFAULT_DUMP_INTERVAL`,
+              # crates/anvil/src/cmd.rs, 1.8.6; measured 2026-12-10 13:18-13:22Z:
+              # T re-dumped every minute, stalling up to 24 s). A year never comes
+              # within a run, so the dump is the exit's alone.
               # (A periodic dump was also retained in RSS: at 300 s V grew
               # ~268 MB/min, one 1.6 GB dump per interval.)
               #
@@ -422,6 +427,7 @@ spec:
                 --prune-history 500 \
                 --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
+                --state-interval 31536000 \
                 --timeout 20000 \
                 --retries 1 \
                 --fork-retry-backoff 1000 \
