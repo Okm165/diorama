@@ -16,24 +16,24 @@
 # moves the venues, so for up to a block the two sources stand one step apart; half the bound leaves
 # the other half for the offset the two keep between them in calm markets. Faster than this the mirror
 # would show the reader an unconfirmed price the fall alone did not cause.
-asset = "WETH"
-to_pct = -19.0
-spread_bound = 0.0071
 min_step_secs = 12
 minute_secs = 60
 # The minute closes, in % of the first.
 path = [0.0, -2.18, -4.10, -3.05, -4.73, -6.35, -8.05, -8.62, -9.65, -13.24, -14.25, -19.29]
-
-# The planes the consumer reads, and only those: the venues' ETH markets (every venue that lists ETH:
-# Hyperliquid and Lighter), the feed the lender's oracle reads (Aave's ETH/USD on chain 1, its source
-# 10), and the pool it sells WETH through (chain 1's USDC/WETH). The asset's other feeds (`WETH/USD
-# (guard)` on chain 1, `ETH/USD` on chain 999) are read by nothing of the consumer's and stay on their
-# sources.
-feeds = ["1 ETH/USD (Aave)"]
-# Pools swapped to each step's price inside the step, mined in the block that shows its feed write:
-# left to the arbitrageur's 12 s cycle, the sale route trailed the oracle by up to three steps (1.055 %,
-# 75 of 459 samples over the 0.71 % bound, the 2026-12-10 20:15Z run).
-step_pools = ["0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"]
 # Pools the arbitrageur would move with ETH that the consumer does not read: held still for the
 # scenario and its walk back (WBTC/WETH, kept at the ratio of the two prices), released by the reset.
 hold_pools = ["0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"]
+
+# The planes the consumer reads, and only those: the venues' ETH markets (every venue that lists ETH:
+# Hyperliquid and Lighter), the feed the lender's oracle reads (Aave's ETH/USD on chain 1, its source
+# 10), and the pool it sells WETH through (chain 1's USDC/WETH), swapped inside each step and mined in
+# the block that shows its feed write (left to the arbitrageur's 12 s cycle it trailed by up to three
+# steps: 1.055 %, 75 of 459 samples over the 0.71 % bound, the 2026-12-10 20:15Z run). The asset's
+# other feeds (`WETH/USD (guard)` on chain 1, `ETH/USD` on chain 999) are read by nothing of the
+# consumer's and stay on their sources.
+[[asset]]
+name = "WETH"
+to_pct = -19.0
+spread_bound = 0.0071
+feeds = ["1 ETH/USD (Aave)"]
+step_pools = ["0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"]

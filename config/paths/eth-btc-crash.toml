@@ -1,0 +1,52 @@
+# ETH and BTC falling together, 19 % and 15 %, shaped as a real fall, for
+# `make price-path FILE=config/paths/eth-btc-crash.toml`
+# (scripts/price.sh `path`; scripts/price_path.py turns it into steps).
+#
+# The shape: ETH's fastest 19 % fall on the stress days the consumer's risk keeps (Binance spot ETHUSDT
+# one-minute closes, read 2026-12-10 from the public archive): 12 Mar 2020 10:36-10:47Z, 159.55 -> 128.77
+# in 11 minutes, with its bounce at 10:39. The other real one, 19 May 2021 12:47-12:53Z, took 6 minutes.
+# Each minute's close is kept, scaled so the fall ends at `to_pct` exactly; within a minute the move is
+# cut into equal relative steps of at most half `spread_bound`, at least `min_step_secs` apart, and a
+# minute that needs more steps than fit is stretched. The walk back (`make price-reset`) takes the same
+# step, in the same order.
+#
+# Why half the spread bound: a reader of this mirror reads the token's price only while two of its
+# sources agree within `spread_bound` (here 0.71 %: the largest offset of the Hyperliquid print to the
+# lender's oracle over an hour, measured 9 Dec 2026, the reader's own confirmation row). Each step
+# writes the feeds, waits for the fork's next block (the fork shows a write in its next block), then
+# moves the venues, so for up to a block the two sources stand one step apart; half the bound leaves
+# the other half for the offset the two keep between them in calm markets. Faster than this the mirror
+# would show the reader an unconfirmed price the fall alone did not cause.
+min_step_secs = 12
+minute_secs = 60
+# The minute closes, in % of the first.
+path = [0.0, -2.18, -4.10, -3.05, -4.73, -6.35, -8.05, -8.62, -9.65, -13.24, -14.25, -19.29]
+# Pools the arbitrageur would move with ETH and BTC that the consumer does not read: held still for
+# the scenario and its walk back (WBTC/WETH, kept at the ratio of the two prices), released by the
+# reset.
+hold_pools = ["0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"]
+
+# The planes the consumer reads, and only those: the venues' ETH markets (every venue that lists ETH:
+# Hyperliquid and Lighter), the feed the lender's oracle reads (Aave's ETH/USD on chain 1, its source
+# 10), and the pool it sells WETH through (chain 1's USDC/WETH), swapped inside each step and mined in
+# the block that shows its feed write (left to the arbitrageur's 12 s cycle it trailed by up to three
+# steps: 1.055 %, 75 of 459 samples over the 0.71 % bound, the 2026-12-10 20:15Z run). The asset's
+# other feeds (`WETH/USD (guard)` on chain 1, `ETH/USD` on chain 999) are read by nothing of the
+# consumer's and stay on their sources.
+[[asset]]
+name = "WETH"
+to_pct = -19.0
+spread_bound = 0.0071
+feeds = ["1 ETH/USD (Aave)"]
+step_pools = ["0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"]
+
+# BTC by a slightly smaller fraction over the same steps (the integrator's crash set, 2026-12-10): its
+# venues' BTC markets, the feed the lender's oracle reads for WBTC (Aave's BTC/USD on chain 1, source
+# 10; Aave prices WBTC as WBTC/BTC times it), and the pool the consumer sells WBTC through (chain 1's
+# WBTC/USDC). Its spread bound is its own confirmation row's (0.70 %).
+[[asset]]
+name = "WBTC"
+to_pct = -15.0
+spread_bound = 0.0070
+feeds = ["1 BTC/USD (Aave)"]
+step_pools = ["0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35"]

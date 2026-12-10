@@ -215,10 +215,10 @@ resolve() { # resolve <asset>: fills the plane variables
   else
     die "unknown asset '$asset': not in $CONF and not a chain-999 feed name"
   fi
-  # A path's scenario moves only the feeds its file lists.
-  if [ -n "${PATH_FILE:-}" ] && [ "$(path_plan | jq -r .asset)" = "$asset" ]; then
-    FEED_1=$(path_plan | jq -r '[.feeds[] | select(startswith("1 ")) | .[2:]] | join(", ")')
-    FEED_999=$(path_plan | jq -r '[.feeds[] | select(startswith("999 ")) | .[4:]] | join(", ")')
+  # A path's scenario moves only the feeds its file lists for the asset.
+  if [ -n "${PATH_FILE:-}" ] && path_assets | grep -qxF "$asset"; then
+    FEED_1=$(path_asset "$asset" | jq -r '[.feeds[] | select(startswith("1 ")) | .[2:]] | join(", ")')
+    FEED_999=$(path_asset "$asset" | jq -r '[.feeds[] | select(startswith("999 ")) | .[4:]] | join(", ")')
   fi
 }
 
@@ -536,86 +536,105 @@ path_plan() { # the path file's steps and planes, as JSON (read once)
   printf '%s\n' "$PATH_PLAN"
 }
 t_head() { http "$T_NS" engine localhost:8080/status | jq -r '.head // 0'; }
+path_assets() { path_plan | jq -r '.assets[].name'; }
+path_asset() { path_plan | jq -c --arg a "$1" '.assets[] | select(.name == $a)'; }
 
-# One step: the feeds, the stepped pools (their swaps mined in chain 1's next
-# block, the one that shows the feed write), that block, then the venues, so
-# neither the venue nor the sale route leads or trails the oracle by a step.
-path_step() { # path_step <asset> <price> <mode> <reason>
-  local asset="$1" price="$2" mode="$3" reason="$4" chain name row answer n0="" i coin pool pools
-  while read -r chain name; do
-    row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
-    answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "$price" "$(echo "$row" | jq -r .decimals)")
-    feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
-    printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
-  done < <(feeds)
-  pools=$(path_plan | jq -r '.step_pools[]')
-  [ -z "$FEED_1$pools" ] || n0=$(t_head)
-  for pool in $pools; do
-    printf '  %s  pool   %s  %s\n' "$(now)" "$pool" "$(pool_step "$pool" "$price")"
+# One step of every asset together: all their feeds, then all their stepped
+# pools (swaps mined in chain 1's next block, the one that shows the feed
+# writes), that block, then all their venue markets, so no venue and no sale
+# route leads or trails its oracle by a step, and no asset leads another.
+path_step_all() { # path_step_all <mode> <reason> <asset> <price> [<asset> <price>...]
+  local mode="$1" reason="$2" n0="" i j coin pool asset price chain name row answer moved=""
+  shift 2
+  local -a pairs=("$@")
+  for ((j = 0; j < ${#pairs[@]}; j += 2)); do
+    asset=${pairs[j]}; price=${pairs[j + 1]}; resolve "$asset"
+    while read -r chain name; do
+      row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
+      answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "$price" "$(echo "$row" | jq -r .decimals)")
+      feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
+      printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
+    done < <(feeds)
+    moved="$moved$FEED_1$(path_asset "$asset" | jq -r '.step_pools | join("")')"
+  done
+  [ -z "$moved" ] || n0=$(t_head)
+  for ((j = 0; j < ${#pairs[@]}; j += 2)); do
+    for pool in $(path_asset "${pairs[j]}" | jq -r '.step_pools[]'); do
+      printf '  %s  pool   %s  %s\n' "$(now)" "$pool" "$(pool_step "$pool" "${pairs[j + 1]}")"
+    done
   done
   if [ -n "$n0" ]; then
     i=0
     until [ "$(t_head)" -gt "$n0" ]; do
-      i=$((i + 1)); [ "$i" -le 60 ] || die "chain 1 mined no block in 60 s after the feed write: the venues were not moved (the feed and pools are at $price)"
+      i=$((i + 1)); [ "$i" -le 60 ] || die "chain 1 mined no block in 60 s after the feed writes: the venues were not moved (the feeds and pools are at this step)"
       sleep 1
     done
   fi
-  for coin in $MARKETS; do
-    printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "$price" "$mode" asset "$reason")"
+  for ((j = 0; j < ${#pairs[@]}; j += 2)); do
+    resolve "${pairs[j]}"
+    for coin in $MARKETS; do
+      printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "${pairs[j + 1]}" "$mode" asset "$reason")"
+    done
   done
 }
+# One asset's step (the walk back of a one-asset path, the tests).
+path_step() { path_step_all "$3" "$4" "$1" "$2"; }
 
 path() { # path <file> <mode> <dry>
-  local mode="${2:-market}" dry="${3:-}" asset ref n total i=0 offset pct p last="" pool t0 left lowest
+  local mode="${2:-market}" dry="${3:-}" asset n total i=0 offset rest last="" pool t0 left col
+  local -a assets refs pairs cells
   PATH_FILE="$1"
   [ -n "$PATH_FILE" ] && [ -f "$PATH_FILE" ] || die "give FILE=<a path file> (config/paths/)"
   check_mode "$mode"
-  asset=$(path_plan | jq -r .asset)
-  resolve "$asset"
-  [ -n "$MARKETS" ] && [ -n "$HOME_VENUE" ] || die "$asset has no venue market: a path moves the venue first"
+  mapfile -t assets < <(path_assets)
   if [ "$mode" = market ]; then need_scenarios "MODE=market"; else scenarios; fi
-  [ -z "$(held_row "${MARKETS%% *}")" ] || die "${MARKETS%% *} is already held by a scenario: make price-reset ASSET=$asset first"
-  drop_unseeded
-  ref=$(reference)
+  for asset in "${assets[@]}"; do
+    resolve "$asset"
+    [ -n "$MARKETS" ] && [ -n "$HOME_VENUE" ] || die "$asset has no venue market: a path moves the venue first"
+    [ -z "$(held_row "${MARKETS%% *}")" ] || die "${MARKETS%% *} is already held by a scenario: make price-reset ASSET=$asset first"
+    refs+=("$(reference)")
+  done
   local steps
-  steps=$(path_plan | jq -r '.steps[] | "\(.[0]) \(.[1])"' | while read -r offset pct; do
-    echo "$offset $pct $(py 'import sys
-from decimal import Decimal, getcontext
-getcontext().prec = 50
-print(format((Decimal(sys.argv[1]) * (1 + Decimal(sys.argv[2]) / 100)).quantize(Decimal("0.00000001")).normalize(), "f"))' "$ref" "$pct")"
-  done)
+  steps=$(python3 -I scripts/price_path.py "$PATH_FILE" --targets "${refs[@]}") || die "the path's steps: $steps"
   n=$(echo "$steps" | wc -l); total=$(echo "$steps" | tail -1 | awk '{print $1}')
-  lowest=$(echo "$steps" | sort -g -k3 | head -1 | awk '{print $3}')
-  echo "== $(now)  $asset along $PATH_FILE: from $ref to $(echo "$steps" | tail -1 | awk '{print $3}') ($(path_plan | jq -r .to_pct) %) in $((n - 1)) steps over $total s, MODE=$mode"
-  echo "  moved: venue ${MARKETS} (every venue that lists it); feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped with them: $(path_plan | jq -r '.step_pools | join(", ")')"
+  echo "== $(now)  ${assets[*]} along $PATH_FILE in $((n - 1)) steps over $total s, MODE=$mode"
+  for ((col = 0; col < ${#assets[@]}; col++)); do
+    asset=${assets[col]}; resolve "$asset"
+    echo "  $asset: from ${refs[col]} to $(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}') ($(path_asset "$asset" | jq -r .to_pct) %, steps of at most $(path_asset "$asset" | jq -r '.max_step * 100000 | round / 1000') %); venue ${MARKETS}; feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped: $(path_asset "$asset" | jq -r '.step_pools | join(", ")')"
+    check_move "$(echo "$steps" | awk -v c=$((col * 2 + 3)) '{print $c}' | sort -g | head -1)"
+  done
   echo "  held still: $(path_plan | jq -r '.hold_pools | join(", ")')"
-  check_move "$lowest"
   if [ -n "$dry" ]; then
-    echo "$steps" | awk '{ printf "  step %2d  +%4d s  %8.4f %%  %s\n", NR - 1, $1, $2, $3 }'
-    echo "  back (make price-reset ASSET=$asset): $(python3 -I scripts/price_path.py "$PATH_FILE" --back "$(echo "$steps" | tail -1 | awk '{print $3}')" "$ref" "${RAMP_STEPS:-1}") steps over ${RAMP_SECS:-0} s, at most $(path_plan | jq -r '.max_step * 100000 | round / 1000') % each, in this order, if the source is still $ref"
+    echo "$steps" | awk '{ printf "  step %2d  +%4d s", NR - 1, $1; for (c = 2; c <= NF; c += 2) printf "  %8.4f %% %s", $c, $(c + 1); printf "\n" }'
+    local back=()
+    for ((col = 0; col < ${#assets[@]}; col++)); do back+=("$(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}')" "${refs[col]}"); done
+    echo "  back (make price-reset ASSET=${assets[0]}, every asset of the path): $(python3 -I scripts/price_path.py "$PATH_FILE" --back "${RAMP_STEPS:-1}" "${back[@]}") steps over ${RAMP_SECS:-0} s, in this order, if the sources are still ${refs[*]}"
     echo "  dry run: nothing was moved"
     return 0
   fi
-  [ "$mode" = owned ] || market_caveat "$asset"
+  [ "$mode" = owned ] || market_caveat "${assets[0]}"
   for pool in $(path_plan | jq -r '.hold_pools[]'); do
     keeper_control arbitrage/hold "$(jq -cn --arg p "$pool" --argjson s $((total + ${RAMP_SECS:-0} + 3600)) \
       --arg r "make price-path FILE=$PATH_FILE" '{pool: $p, seconds: $s, reason: $r}')" >/dev/null
     printf '  %s  pool   %s  held still (the arbitrageur leaves it; the reset releases it)\n' "$(now)" "$pool"
   done
-  trap 'trap - INT TERM HUP; echo "  $(now)  the path was interrupted after step $i of $n: every plane it moved is held at ${last:-the start}; make price-reset ASSET=$asset walks them back" >&2; exit 130' INT TERM HUP
+  trap 'trap - INT TERM HUP; echo "  $(now)  the path was interrupted after step $i of $n: every plane it moved is held at ${last:-the start}; make price-reset ASSET=${assets[0]} walks them all back" >&2; exit 130' INT TERM HUP
   t0=$SECONDS
-  while read -r offset pct p; do
+  while read -r offset rest; do
     left=$((offset - (SECONDS - t0)))
     # waited on, not slept in the foreground: an interrupt reaches the trap at once
     [ "$left" -le 0 ] || { sleep "$left" & wait $!; }
-    echo "  step $i/$((n - 1))  +$((SECONDS - t0)) s (planned +$offset)  $pct %  $p"
-    path_step "$asset" "$p" "$mode" "make price-path FILE=$PATH_FILE step $i/$((n - 1))"
-    last=$p; i=$((i + 1))
+    echo "  step $i/$((n - 1))  +$((SECONDS - t0)) s (planned +$offset)  $rest"
+    read -r -a cells <<< "$rest"
+    pairs=()
+    for ((col = 0; col < ${#assets[@]}; col++)); do pairs+=("${assets[col]}" "${cells[col * 2 + 1]}"); done
+    path_step_all "$mode" "make price-path FILE=$PATH_FILE step $i/$((n - 1))" "${pairs[@]}"
+    last=$rest; i=$((i + 1))
   done <<< "$steps"
   trap - INT TERM HUP
   pools_settled
   scenarios
-  status_asset "$asset"
+  for asset in "${assets[@]}"; do status_asset "$asset"; done
 }
 
 market_caveat() {
@@ -683,7 +702,7 @@ print(format((held * (source / held) ** (Decimal(i) / Decimal(n))).quantize(Deci
 # instead of leaving every plane held where that step left it. Each step's own
 # work counts against its share of RAMP_SECS, so the ramp lasts RAMP_SECS.
 ramp() {
-  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left step
+  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left
   local -A start=()
   [ "${INSTANT:-}" != 1 ] && [ "$steps" -gt 1 ] || return 0
   scenarios
@@ -696,29 +715,36 @@ ramp() {
   # A path's walk back takes the path's own step (half its spread bound, so
   # more steps than the release's when the gap needs them) and its order.
   if [ -n "${PATH_FILE:-}" ]; then
-    for asset in "${!start[@]}"; do
+    local -a back=()
+    for asset in $(path_assets); do
+      [ -n "${start[$asset]:-}" ] || continue
       resolve "$asset"; row=$(held_row "${MARKETS%% *}")
-      steps=$(python3 -I scripts/price_path.py "$PATH_FILE" --back "${start[$asset]}" "$(echo "$row" | jq -r .live_oracle)" "$steps") \
-        || die "the walk back's steps from $PATH_FILE"
+      back+=("${start[$asset]}" "$(echo "$row" | jq -r .live_oracle)")
     done
-    echo "  ramp: in $PATH_FILE's order (feeds, chain 1's next block, venues), steps of at most $(path_plan | jq -r '.max_step * 100000 | round / 1000') %"
+    steps=$(python3 -I scripts/price_path.py "$PATH_FILE" --back "$steps" "${back[@]}") || die "the walk back's steps from $PATH_FILE"
+    echo "  ramp: in $PATH_FILE's order (feeds, pools, chain 1's next block, venues), every asset of it in each step, each step at most half its spread bound"
   fi
   echo "  ramp: ${!start[*]} back to the source in $steps steps over ${RAMP_SECS} s (INSTANT=1 hands back at once)"
   for i in $(seq 1 $((steps - 1))); do
     t0=$SECONDS
     scenarios
+    local -a pairs=()
     for asset in "${!start[@]}"; do
       resolve "$asset"; row=$(held_row "${MARKETS%% *}")
       [ -n "$row" ] || continue
       live=$(echo "$row" | jq -r .live_oracle); mode=$(echo "$row" | jq -r .posture)
       p=$(ramp_price "${start[$asset]}" "$live" "$i" "$steps")
       echo "  ramp $i/$steps  $asset  ${start[$asset]} -> $p (source $live)"
-      if [ -n "${PATH_FILE:-}" ]; then step=path_step; else step=apply_price; fi
-      if ! ("$step" "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"); then
+      if [ -n "${PATH_FILE:-}" ]; then pairs+=("$asset" "$p"); continue; fi
+      if ! (apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"); then
         echo "  ramp $i/$steps  $asset: the step failed; the release follows now, not the rest of the ramp" >&2
         return 0
       fi
     done
+    if [ "${#pairs[@]}" -gt 0 ] && ! (path_step_all "$mode" "make price-reset ramp $i/$steps" "${pairs[@]}"); then
+      echo "  ramp $i/$steps: the step failed; the release follows now, not the rest of the ramp" >&2
+      return 0
+    fi
     left=$((RAMP_SECS / steps - (SECONDS - t0)))
     # waited on, not slept in the foreground: an interrupt reaches the reset's trap at once
     [ "$left" -le 0 ] || { sleep "$left" & wait $!; }
@@ -781,6 +807,16 @@ reset() { # reset [asset]
     for held in ${asset:-$(assets)}; do (release "$held") || true; done; exit 1' TERM INT HUP
   echo "== $(now)  release ${asset:-every scenario}"
   path_of_hold "$asset"
+  if [ -n "$asset" ] && [ -n "$PATH_FILE" ]; then
+    # A path moved its assets together: they walk back together.
+    local -a all; mapfile -t all < <(path_assets)
+    echo "  $PATH_FILE moved ${all[*]}: every one of them is walked back together"
+    ramp "${all[@]}"
+    for asset in "${all[@]}"; do release "$asset"; done
+    release_path_pools
+    for asset in "${all[@]}"; do status_asset "$asset"; done
+    return 0
+  fi
   if [ -n "$asset" ]; then ramp "$asset"; release "$asset"; release_path_pools; status_asset "$asset"; return 0; fi
   ramp $(assets)
   for asset in $(assets); do release "$asset"; done
