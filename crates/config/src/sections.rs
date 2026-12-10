@@ -451,8 +451,8 @@ pub struct ForkSourceSection {
 }
 
 /// `[chain.endpoint_guard]`: the chain's endpoint as its clients reach it.
-/// It stands in front of the unit's anvil (a container of the anvil's pod;
-/// the chain's Service points at it) and answers as the real chain's
+/// It stands in front of the unit's anvil (its own rolling Deployment; the
+/// chain's Service points at it) and answers as the real chain's
 /// endpoint does where anvil would not: an `eth_getLogs` wider than the
 /// chain's `max_block_range` (its `[chains]` row) is refused with reth's
 /// error, never reaching anvil. Everything else is forwarded verbatim.
@@ -466,7 +466,7 @@ pub struct ForkSourceSection {
 pub struct EndpointGuardSection {
     pub addr: String,
     pub port: u16,
-    /// The anvil it fronts (the pod's own loopback).
+    /// The anvil it fronts (the chain's node Service, `anvil-<label>-node`).
     pub upstream: String,
 }
 

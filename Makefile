@@ -136,12 +136,34 @@ up: spec-present build secrets $(if $(SKIP_SNAPSHOT),,snapshot-$(INSTANCE)) appl
 	@echo "   host reach: make port-forward INSTANCE=$(INSTANCE)"
 	@echo "   endpoints:  make endpoints INSTANCE=$(INSTANCE)"
 
-apply: spec-present secrets ## Apply the selected instance's stack
+# `apply` compiles nothing: everything it needs is a file, a built image or
+# the cluster (2026-12-10: its old last step, `make endpoints`, ran cargo in a
+# fresh export for 25 minutes and failed on a full disk, mid-roll). The harness
+# env is `make endpoints`, run on its own.
+apply: spec-present secrets anvil-env ## Apply the selected instance's stack (compiles nothing)
 	$(KUBECTL) apply -k $(OVERLAY)
-	@$(MAKE) --no-print-directory endpoints INSTANCE=$(INSTANCE)
 
-diff: spec-present ## Show what `make apply` would change
+diff: spec-present anvil-env ## Show what `make apply` would change
 	$(KUBECTL) diff -k $(OVERLAY) || true
+
+# The anvil pod's start values for each chain unit of the instance
+# (config/units/<chain>/anvil.env, gitignored: it carries the host's pin), by
+# the chain's own loader - the `anvil-env` of the engine image the manifests
+# run, so nothing compiles and the values are the deployed code's. The unit's
+# kustomization makes them a hash-named ConfigMap, the only unit input of the
+# anvil pod.
+ANVIL_ENV_IMAGE = $(shell grep -m1 -oE 'localhost/diorama-chain-engine:[0-9a-f]+' k8s/kinds/chain/engine.yaml)
+anvil-env: spec-present ## Render each chain unit's anvil start values from the engine image (compiles nothing)
+	@for u in $(INSTANCE_UNITS); do \
+	  grep -q '^\[chain\]' config/units/$$u/unit.toml || continue; \
+	  $(RUNTIME) image exists "$(ANVIL_ENV_IMAGE)" \
+	    || { echo "$(ANVIL_ENV_IMAGE) is not in $(RUNTIME)'s store: make images (or load it) first" >&2; exit 1; }; \
+	  tar -C config -cf - . | $(RUNTIME) run --rm -i --network none --entrypoint /bin/sh "$(ANVIL_ENV_IMAGE)" -c \
+	    'mkdir -p /tmp/c && tar -xf - -C /tmp/c && /usr/local/bin/entrypoint anvil-env --config /tmp/c/units/'"$$u"'/unit.toml --out /tmp/anvil.env >&2 && cat /tmp/anvil.env' \
+	    > config/units/$$u/anvil.env.new || { rm -f config/units/$$u/anvil.env.new; exit 1; }; \
+	  mv config/units/$$u/anvil.env.new config/units/$$u/anvil.env; \
+	  echo "  config/units/$$u/anvil.env: $$(tr '\n' ' ' < config/units/$$u/anvil.env)"; \
+	done
 
 delete: ## Delete the namespace (data survives: the StorageClass is Retain)
 	$(KUBECTL) delete namespace $(NS) --ignore-not-found

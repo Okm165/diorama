@@ -12,8 +12,9 @@
 //!
 //! What it does
 //! ------------
-//! It stands in front of the unit's anvil (a container of the anvil's pod;
-//! the chain's Service port points at it) and refuses, as reth does, an
+//! It stands in front of the unit's anvil (its own rolling Deployment,
+//! `k8s/kinds/chain/endpoint-guard.yaml`, reaching anvil through the chain's
+//! node Service; the chain's Service port points at it) and refuses, as reth does, an
 //! `eth_getLogs` whose `to - from` exceeds the chain's `max_block_range` (its
 //! `[chains]` row): reth's `QueryExceedsMaxBlocks`, -32602, "query exceeds
 //! max block range N", HTTP 200, the call's own id. A refused range never

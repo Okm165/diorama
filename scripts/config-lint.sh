@@ -70,6 +70,18 @@ while read -r ref; do
     bad "a Secret volume other than the generated reth-jwt or a unit's <unit>-unit: $ref"
 done < <(grep -rhoE 'secretName: [a-z0-9-]+' k8s/ --include="*.yaml" | sort -u)
 
+# 2b. Each chain unit's anvil start values (config/units/<chain>/anvil.env,
+#     gitignored): `make anvil-env` renders them from the engine image at apply
+#     time; a checkout that has none gets them here from the same loader, so the
+#     overlays below build.
+for d in config/units/*/; do
+    grep -q '^\[chain\]' "$d/unit.toml" 2>/dev/null || continue
+    [ -f "$d/anvil.env" ] && continue
+    [ -f "$d/host.toml" ] || continue
+    cargo run -q -p diorama-config -- export-env "$d/unit.toml" --section anvil > "$d/anvil.env.new" \
+        && mv "$d/anvil.env.new" "$d/anvil.env" || { rm -f "$d/anvil.env.new"; bad "$d: no anvil start values (export-env --section anvil)"; }
+done
+
 # 3. Every overlay builds from its units' files; a missing host file fails.
 command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1 || bad "no kubectl on PATH; the build gates cannot run"
 if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
@@ -85,6 +97,10 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
     done
     for d in "$tmpdir"/config/units/*/; do
         [ -f "$d/host.toml" ] || cp "$d/host.example.toml" "$d/host.toml"
+        if grep -q '^\[chain\]' "$d/unit.toml" && [ ! -f "$d/anvil.env" ]; then
+            cargo run -q -p diorama-config -- export-env "$d/unit.toml" --section anvil > "$d/anvil.env" \
+                || bad "$d: no anvil start values from the template host file"
+        fi
     done
     for inst in "${instances[@]}"; do
         if "${KUBECTL:-kubectl}" kustomize "$tmpdir/k8s/overlays/$inst" > "$tmpdir/$inst.yaml" 2>"$tmpdir/$inst.err"; then
@@ -164,6 +180,17 @@ for f in kustomization.yaml pvcs.yaml limits.yaml; do
 done
 for tgt in up apply diff delete secrets deps build snapshot status logs smoke port-forward endpoints; do
     grep -qE "^$tgt[^:]*:" Makefile || bad "Makefile has no instance-parameterized target: $tgt"
+done
+# 4b. `make apply` and `make diff` compile nothing (their recipes, as `make -n`
+#     prints them with every prerequisite's): an apply is files, built images
+#     and the cluster. 2026-12-10: its old last step ran cargo in a fresh export
+#     for 25 minutes and failed on a full disk mid-roll.
+for inst in "${instances[@]}"; do
+    for tgt in apply diff; do
+        if make -n --no-print-directory "$tgt" INSTANCE="$inst" 2>/dev/null | grep -qE '(^|[^-[:alnum:]])cargo '; then
+            bad "make $tgt INSTANCE=$inst compiles (cargo in its recipe)"
+        fi
+    done
 done
 
 # 5. No machine-specific literal in a tracked manifest; templates bootstrap
@@ -336,5 +363,5 @@ bash scripts/price-ramp-test.sh || fail=1
 #     convention.
 python3 -I scripts/kinds-check.py "$ROOT" || fail=1
 
-[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter, the anvils' memory watch and boot check hold, the release ramps, every kind one shape"
+[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter, the anvils' memory watch, boot check and flags hold, apply compiles nothing, the release ramps, every kind one shape"
 exit "$fail"

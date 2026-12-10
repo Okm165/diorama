@@ -73,18 +73,31 @@ for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
     rm -rf "$dir"
   done
 done
-# 5. No periodic dump: anvil dumps every 60 s when `--state` comes without
-#    `--state-interval` (its DEFAULT_DUMP_INTERVAL), so each anvil states an
-#    interval no run reaches (a year or more).
+# 5. Every flag each anvil relies on is stated, and only those: a flag left
+#    out falls back to anvil's default, never to "off" (58d25e4 dropped
+#    `--state-interval`; anvil then dumped every 60 s, its DEFAULT_DUMP_INTERVAL,
+#    and stalled the chain up to 24 s a minute). The interval is a year: no run
+#    reaches it, so the only dump is the exit's.
+COMMON="--color never|--host 0.0.0.0|--port 8545|--fork-block-number \"\$PIN\"|--chain-id \"\$EVM_CHAIN_ID\"|--code-size-limit 99999|--disable-pool-balance-checks|--order fifo|--auto-impersonate|--transaction-block-keeper 100000|--state /state/anvil-state.json|--state-interval 31536000|--timeout 20000|--retries 1|--fork-retry-backoff 1000|--no-rate-limit|--no-request-size-limit|--no-fork-node-info"
+declare -A FLAGS=(
+  [anvil-t]="$COMMON|--fork-url \"\$EVM_URL\"|--hardfork bpo2|--enable-tx-gas-limit|--no-mining|--prune-history 32"
+  [anvil-v]="$COMMON|--fork-url \"\$EVM_FORK_URL\"|--hardfork cancun|--gas-limit \"\$GAS_LIMIT\"|--slots-in-an-epoch 0|--block-time 1|--prune-history 500"
+)
 for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
   overlay=${pair%:*} deploy=${pair#*:}
-  every=$(kubectl kustomize "k8s/overlays/$overlay" | python3 -I -c '
+  kubectl kustomize "k8s/overlays/$overlay" | python3 -I -c '
 import re, sys, yaml
+want = set(sys.argv[2].split("|"))
 for d in yaml.safe_load_all(sys.stdin):
     if d and d["kind"] == "Deployment" and d["metadata"]["name"] == sys.argv[1]:
-        found = re.findall(r"--state-interval (\d+)", d["spec"]["template"]["spec"]["containers"][0]["args"][0])
-        print(found[0] if len(found) == 1 else "")
-' "$deploy")
-  [ -n "$every" ] && [ "$every" -ge 31536000 ] || fail "$deploy dumps while running: --state-interval '${every}' (anvil's default is 60 s)"
+        body = d["spec"]["template"]["spec"]["containers"][0]["args"][0]
+        cmd = body[body.index("\n              anvil \\\n") if False else body.index("anvil \\\n"):body.index("> \"$LOG_FIFO\"")]
+        have = set(f.strip() for f in re.findall(r"--[a-z-]+(?: (?!--)[^\s\\]+)?", cmd))
+        missing, extra = sorted(want - have), sorted(have - want)
+        if missing or extra:
+            sys.exit(f"{sys.argv[1]} flags differ from the stated set: missing {missing} (each falls back to anvil default), unstated {extra}")
+        sys.exit(0)
+sys.exit(f"{sys.argv[1]}: no Deployment rendered")
+' "$deploy" "${FLAGS[$deploy]}" || fail "the flags of $deploy"
 done
-echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one, refuse one their run outlived, and dump at exit only"
+echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one, refuse one their run outlived, and state every flag they rely on"

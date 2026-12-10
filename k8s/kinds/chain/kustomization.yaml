@@ -1,6 +1,7 @@
-# The `chain` kind's template: one forked chain's engine and the forwarder its
-# anvil forks through. Every chain unit (config/units/<chain>/kustomization.yaml)
-# takes this base and points both pods at its own unit Secret: `chain-unit`
+# The `chain` kind's template: one forked chain's engine, the forwarder its
+# anvil forks through, and the endpoint guard its clients reach it by. Every
+# chain unit (config/units/<chain>/kustomization.yaml) takes this base and
+# points the three pods at its own unit Secret: `chain-unit`
 # becomes `<chain>-unit`. Nothing here names a chain: which one runs, its
 # driver and its sources are the unit file's. The anvil itself stays in the
 # instance's base (k8s/base/<instance>/anvil-*.yaml): its flags (mining,
@@ -11,3 +12,4 @@ kind: Kustomization
 resources:
   - engine.yaml
   - fork-source.yaml
+  - endpoint-guard.yaml

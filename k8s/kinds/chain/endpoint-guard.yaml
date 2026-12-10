@@ -1,0 +1,86 @@
+# endpoint-guard - the chain's endpoint as its clients reach it.
+#
+# The chain's Service (`anvil-t`, `anvil-v`: the one each client names)
+# targets these pods. Each refuses an `eth_getLogs` wider than the chain's
+# `max_block_range` as the real endpoint does (reth's -32602 "query exceeds
+# max block range N") and forwards everything else, WebSocket subscriptions
+# included, to anvil through the unit's `[chain.endpoint_guard] upstream`
+# (`crates/devnet/src/endpoint_guard.rs`), so a client meets here the refusal
+# it would meet on the chain.
+#
+# Its own Deployment, one process per pod: it was a container of anvil's pod,
+# so every engine image roll restarted anvil (a Recreate of one state file),
+# and a guard that ignored SIGTERM held that pod to its 600 s grace (2026-12-10:
+# Ethereum down 11:42:03-11:52:52Z and 13:07:50-13:18:11Z, HyperEVM
+# 12:21:47-12:35:24Z). It keeps nothing, so it rolls with no gap: the new pod is
+# Ready (its node answers) before the old one stops, and the old one leaves
+# the Service before it exits.
+#
+# Each chain unit takes this base and points the pod at its own unit Secret
+# (`chain-unit` here, named by the unit's kustomization), as it does the
+# engine and the fork source.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: endpoint-guard
+  labels:
+    app.kubernetes.io/name: endpoint-guard
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: endpoint-guard
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: endpoint-guard
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: endpoint-guard
+          image: localhost/diorama-chain-engine:b06ce85
+          imagePullPolicy: IfNotPresent
+          args: ["endpoint-guard", "--config", "/etc/mirror/unit.toml"]
+          # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
+          # dependencies at info. EnvFilter matches a target by prefix, so `diorama` is every diorama_* crate.
+          env:
+            - { name: RUST_LOG, value: "info,diorama=debug" }
+          ports:
+            - { name: guard, containerPort: 8546 }
+          volumeMounts:
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+          # The old pod leaves the Service's endpoints before it stops: the guard
+          # exits at SIGTERM (b06ce85), and calls still routed to it would meet a
+          # closed port for the moment the endpoint takes to drop.
+          lifecycle:
+            preStop:
+              sleep: { seconds: 5 }
+          startupProbe:
+            # The process alone: the node behind it may still be loading.
+            httpGet: { path: /livez, port: 8546 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            # Ready only while the anvil behind it answers: a guard with no node
+            # is no endpoint of the chain (it could only answer 502).
+            httpGet: { path: /healthz, port: 8546 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /livez, port: 8546 }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            # It keeps nothing; a request and its answer are in memory while
+            # they pass (a log range at the cap, the engine's write batches).
+            requests: { cpu: "10m", memory: 32Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: instance
+          secret: { secretName: chain-unit, defaultMode: 288 }

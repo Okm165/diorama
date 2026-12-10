@@ -23,7 +23,7 @@ labels:
     includeTemplates: true
 
 patches:
-  - target: { kind: Deployment, name: "^(engine|fork-source)$" }
+  - target: { kind: Deployment, name: "^(engine|fork-source|endpoint-guard)$" }
     patch: |-
       - { op: replace, path: /spec/template/spec/volumes/0/secret/secretName, value: hyperevm-unit }
 
@@ -32,3 +32,14 @@ secretGenerator:
     files:
       - unit.toml=unit.toml
       - host.toml=host.toml
+
+# The anvil pod's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, the memory
+# watch's, `FORK_PIN` when the host pins the epoch), rendered beside host.toml
+# by the chain's own loader (`make anvil-env`, gitignored: it carries the host's
+# pin). The anvil pod mounts nothing else of the unit, so the hash suffix
+# restarts anvil when these values change and never for an engine image or any
+# other unit setting.
+configMapGenerator:
+  - name: anvil-env
+    files:
+      - anvil.env=anvil.env

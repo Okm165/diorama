@@ -12,6 +12,10 @@ here) and refuses:
     any chain unit's `[engine] boot_timeout_secs` plus five minutes;
   * a chain's anvil with other than one Service, or one that drops the fork
     while it is not Ready (`publishNotReadyAddresses`: every chain alike);
+  * a chain whose client Service (named as its anvil) does not select its
+    endpoint guard, or whose anvil pod changes when an image of ours is
+    rolled or a unit setting other than anvil's start values changes (the
+    guard is its own Deployment: an engine roll must never restart anvil);
   * two venue units whose Deployment differs in anything but names, a venue
     without exactly one NodePort Service publishing its API (8090) alone on a
     fixed node port, or a venue whose API and control (8090, 8091) the
@@ -25,6 +29,9 @@ Usage: scripts/kinds-check.py [repo root]. Exit 1 with one line per fault.
 """
 import copy
 import os
+import re
+import shutil
+import tempfile
 import subprocess
 import sys
 import tomllib
@@ -38,8 +45,8 @@ PATHS = {"/livez", "/healthz", "/readyz"}
 faults = []
 
 
-def render(instance):
-    out = subprocess.run([KUBECTL, "kustomize", os.path.join(ROOT, "k8s/overlays", instance)],
+def render(instance, root=None):
+    out = subprocess.run([KUBECTL, "kustomize", os.path.join(root or ROOT, "k8s/overlays", instance)],
                          capture_output=True, text=True, check=False)
     if out.returncode != 0:
         faults.append(f"{instance}: the overlay does not build: {out.stderr.strip()[:200]}")
@@ -77,7 +84,7 @@ def check_chains(rendered):
     shapes = {}
     for name, unit in chains:
         docs = rendered.get(unit["unit"]["namespace"], [])
-        for workload in ("engine", "fork-source"):
+        for workload in ("engine", "fork-source", "endpoint-guard"):
             found = [d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == workload]
             if len(found) != 1:
                 faults.append(f"chain {name}: {len(found)} {workload} Deployments (the chain kind has one)")
@@ -100,6 +107,10 @@ def check_chains(rendered):
             services = [d for d in docs if d["kind"] == "Service" and d["spec"].get("selector") == label]
             if len(services) != 1:
                 faults.append(f"chain {name}: {len(services)} Services for {anvil['metadata']['name']} (one per chain)")
+            client = [d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == anvil["metadata"]["name"]]
+            if len(client) != 1 or client[0]["spec"].get("selector") != {"app.kubernetes.io/name": "endpoint-guard"}:
+                faults.append(f"chain {name}: the client Service {anvil['metadata']['name']} does not select the "
+                              "endpoint guard (clients reach the chain through it)")
             for svc in services:
                 if not svc["spec"].get("publishNotReadyAddresses"):
                     faults.append(f"chain {name}: Service {svc['metadata']['name']} drops the fork while it is not "
@@ -214,6 +225,39 @@ def check_logs(rendered):
     return count
 
 
+def check_rolls(rendered):
+    """An image roll of ours and a unit setting other than anvil's start values
+    leave every anvil pod as it is: render a copy of the tree with every
+    `localhost/diorama-*` tag changed and a line added to every unit file, and
+    compare. The guard must change (the roll reaches it), anvil must not."""
+    with tempfile.TemporaryDirectory(prefix="kinds-roll-") as tmp:
+        for part in ("k8s", "config"):
+            shutil.copytree(os.path.join(ROOT, part), os.path.join(tmp, part))
+        for base, _, files in os.walk(os.path.join(tmp, "k8s")):
+            for f in files:
+                if f.endswith(".yaml"):
+                    path = os.path.join(base, f)
+                    with open(path) as fh:
+                        text = fh.read()
+                    with open(path, "w") as fh:
+                        fh.write(re.sub(r"(image: localhost/diorama-[a-z-]+):[0-9a-z]+", r"\1:rolled", text))
+        for name, _ in units("chain") + units("venue"):
+            with open(os.path.join(tmp, "config/units", name, "unit.toml"), "a") as fh:
+                fh.write("\n# a unit setting changed\n")
+        for instance in sorted(os.listdir(os.path.join(ROOT, "k8s/overlays"))):
+            after = {(d["kind"], d["metadata"]["name"]): d for d in render(instance, tmp)}
+            before = {(d["kind"], d["metadata"]["name"]): d for docs in rendered.values() for d in docs
+                      if d["metadata"].get("namespace") == instance}
+            for key, d in before.items():
+                if key[0] != "Deployment":
+                    continue
+                if key[1].startswith("anvil") and after.get(key, {}).get("spec") != d["spec"]:
+                    faults.append(f"{instance}: an image roll or a unit setting restarts {key[1]} (its pod "
+                                  "must hold nothing of ours but its start values)")
+                if key[1] == "endpoint-guard" and after.get(key, {}).get("spec") == d["spec"]:
+                    faults.append(f"{instance}: the roll check did not reach the endpoint guard (the check is blind)")
+
+
 def main():
     instances = sorted(os.listdir(os.path.join(ROOT, "k8s/overlays")))
     rendered = {}
@@ -221,6 +265,7 @@ def main():
         for d in render(instance):
             rendered.setdefault(d["metadata"].get("namespace", instance), []).append(d)
     check_chains(rendered)
+    check_rolls(rendered)
     venues = check_venues(rendered)
     check_probes(rendered)
     logs = check_logs(rendered)
@@ -229,7 +274,8 @@ def main():
     if faults:
         return 1
     print(f"kinds: {len(units('chain'))} chain units one shape, their startup budget covers each boot wait, "
-          f"every chain's Service publishes its fork, {venues} venue units one shape and one exposure, "
+          f"every chain's Service publishes its fork, its clients reach it through its guard, an engine roll "
+          f"restarts no anvil, {venues} venue units one shape and one exposure, "
           f"every process keeps the probes' convention, {logs} processes log Diorama's crates at debug, the anvils "
           "their own level")
     return 0

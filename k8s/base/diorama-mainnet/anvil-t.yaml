@@ -37,18 +37,6 @@ spec:
       # figure and the two anvils keep the same one.
       terminationGracePeriodSeconds: 600
       initContainers:
-        # The unit's start values, read by the chain's own loader (the engine
-        # image's `anvil-env`) into a file the containers below source.
-        - name: anvil-env
-          image: localhost/diorama-chain-engine:b06ce85
-          imagePullPolicy: IfNotPresent
-          args: ["anvil-env", "--config", "/etc/mirror/unit.toml", "--out", "/run/anvil/anvil.env"]
-          resources:
-            requests: {cpu: 5m, memory: 16Mi}
-            limits: {memory: 64Mi}
-          volumeMounts:
-            - { name: instance, mountPath: /etc/mirror, readOnly: true }
-            - { name: anvil-env, mountPath: /run/anvil }
         # Resolve a *fresh* fork pin on every start. That bounds the
         # post-restart re-fork to FORK_OFFSET (~128 blocks, minutes) instead
         # of the whole pin age - and a fresh pin is a *new epoch*: the base
@@ -92,9 +80,9 @@ spec:
               # A deployment that must keep its writes pins the block in the
               # specialization TOML; the instance file is the fallback.
               # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
-              # when the host pins the epoch), written by the `anvil-env` init
-              # container from the mounted unit files: one loader, no TOML parsed
-              # here.
+              # when the host pins the epoch), rendered at apply time by the
+              # chain's own loader (`make anvil-env`) into the hash-named ConfigMap
+              # `anvil-env`: one loader, no TOML parsed here.
               . /run/anvil/anvil.env
               FORK_PIN="${FORK_PIN:-}"
               if [ -n "$FORK_PIN" ]; then
@@ -127,7 +115,6 @@ spec:
             limits: {memory: 64Mi}
           volumeMounts:
             - { name: state, mountPath: /state }
-            - { name: instance, mountPath: /etc/mirror, readOnly: true }
             - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
       containers:
         - name: anvil
@@ -155,9 +142,9 @@ spec:
               # — the 2026-11-02 07:40Z re-fork left every chain-1 project
               # address codeless for exactly this reason.
               # The unit's start values (`EVM_CHAIN_ID`, `FORK_OFFSET`, and `FORK_PIN`
-              # when the host pins the epoch), written by the `anvil-env` init
-              # container from the mounted unit files: one loader, no TOML parsed
-              # here.
+              # when the host pins the epoch), rendered at apply time by the
+              # chain's own loader (`make anvil-env`) into the hash-named ConfigMap
+              # `anvil-env`: one loader, no TOML parsed here.
               . /run/anvil/anvil.env
               [ -n "${FORK_OFFSET:-}" ] || { echo "ERROR: FORK_OFFSET missing from /run/anvil/anvil.env"; exit 1; }
               # The wire id (the `[chains]` row's `evm_chain_id`, the mirror rule's
@@ -343,6 +330,11 @@ spec:
                 *debug*|*trace*) sed -u -E "s/$RPC_LINE/ DEBUG node::user: \\2/" < "$LOG_FIFO" & ;;
                 *) grep --line-buffered -v -E "$RPC_LINE" < "$LOG_FIFO" & ;;
               esac
+              # Every flag below is relied on and stated: a flag left out falls back
+              # to anvil's own default, never to "off" (58d25e4 dropped
+              # `--state-interval` and anvil then dumped every 60 s, stalling the
+              # chain). scripts/anvil-boot-test.sh holds this exact set; changing
+              # one is changing both.
               anvil \
                 --color never \
                 --host 0.0.0.0 --port 8545 \
@@ -420,7 +412,6 @@ spec:
             - { name: http, containerPort: 8545 }
           volumeMounts:
             - { name: state, mountPath: /state }
-            - { name: instance, mountPath: /etc/mirror, readOnly: true }
             - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
           # A restarted anvil re-forks before it can serve: gate
           # readiness/liveness behind a startup probe so k8s does not flap them
@@ -500,54 +491,15 @@ spec:
             # flight; 85 % of 10 GiB is 8.5 GiB, 2.2 GiB above the reload.
             requests: { cpu: "100m", memory: 6Gi }
             limits: { memory: 10Gi }
-        # The chain's endpoint as its clients reach it: the Service's port 8545
-        # targets this container, which refuses an `eth_getLogs` wider than the
-        # chain's `max_block_range` as the real endpoint does (reth's -32602
-        # "query exceeds max block range N") and forwards everything else,
-        # WebSocket subscriptions included, to anvil on the pod's loopback
-        # (`crates/devnet/src/endpoint_guard.rs`), so a client meets here the
-        # refusal it would meet on the chain.
-        - name: endpoint-guard
-          image: localhost/diorama-chain-engine:b06ce85
-          imagePullPolicy: IfNotPresent
-          args: ["endpoint-guard", "--config", "/etc/mirror/unit.toml"]
-          # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
-          # dependencies at info. EnvFilter matches a target by prefix, so `diorama` is every diorama_* crate.
-          env:
-            - { name: RUST_LOG, value: "info,diorama=debug" }
-          ports:
-            - { name: guard, containerPort: 8546 }
-          volumeMounts:
-            - { name: instance, mountPath: /etc/mirror, readOnly: true }
-          startupProbe:
-            # The process alone: the node behind it may still be loading.
-            httpGet: { path: /livez, port: 8546 }
-            periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 24
-          readinessProbe:
-            # Ready only while the anvil behind it answers: a guard with no node
-            # is no endpoint of the chain (it could only answer 502).
-            httpGet: { path: /healthz, port: 8546 }
-            periodSeconds: 5
-            timeoutSeconds: 3
-          livenessProbe:
-            httpGet: { path: /livez, port: 8546 }
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 3
-          resources:
-            # It keeps nothing; a request and its answer are in memory while
-            # they pass (a log range at the cap, the engine's write batches).
-            requests: { cpu: "10m", memory: 32Mi }
-            limits: { memory: 256Mi }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }
-        - name: instance
-          secret: { secretName: ethereum-unit, defaultMode: 288 }
+        # The start values (`make anvil-env` renders them with the chain's own
+        # loader; the unit's kustomization makes them this hash-named
+        # ConfigMap). Only a change of them restarts anvil: no engine image and
+        # no other unit setting is in this pod.
         - name: anvil-env
-          emptyDir: {}
+          configMap: { name: anvil-env }
 ---
 apiVersion: v1
 kind: Service
@@ -555,18 +507,32 @@ metadata:
   name: anvil-t
   labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
 spec:
+  # The chain's endpoint as its clients reach it (the consumer, the engine,
+  # the bridge, the pool keeper; WebSocket subscriptions too): the endpoint
+  # guards (k8s/kinds/chain/endpoint-guard.yaml), which refuse a log range
+  # wider than the chain's as the real endpoint does and forward the rest to
+  # anvil through `anvil-t-node`. A guard is Ready while that node answers,
+  # so this Service sends no call to one that could only answer 502, and a
+  # rolling guard is replaced with no gap. The guards are their own rolling
+  # Deployment: an engine image roll restarts them, never anvil.
+  selector: { app.kubernetes.io/name: endpoint-guard }
+  ports:
+    - { name: http, port: 8545, targetPort: guard }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-t-node
+  labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
+spec:
   selector: { app.kubernetes.io/name: anvil-t }
-  # Every chain's Service publishes its fork whether or not it is Ready (the
-  # same rule as anvil-v's). A client - the consumer, the engine, the bridge,
-  # the pool keeper - is a client of the node, not of its readiness verdict: an
-  # old head is a fact each client judges from the block itself, and a removed
-  # endpoint would turn every read into a transport error. The engine above all
-  # must reach a T that is not Ready: T's readiness fails on an old head, and
-  # the engine is what advances it. Readiness still reports the head's age, and
-  # the liveness probe still restarts a dead process.
+  # anvil itself, for the guards alone (the unit's `[chain.endpoint_guard]
+  # upstream`). It publishes the node whether or not it is Ready: a client is a
+  # client of the node, not of its readiness verdict (an old head is a fact each
+  # client judges from the block), and the engine above all must reach a node
+  # that is not Ready, since it is what makes the head recent. Readiness still
+  # reports the head's age and the liveness probe still restarts a dead process
+  # (every chain's node Service has this rule).
   publishNotReadyAddresses: true
   ports:
-    # The endpoint guard (anvil's own port stays the pod's loopback): it
-    # forwards WebSocket upgrades too (the plan's A18: "delivery is
-    # event-driven" - eth_subscribe over ws://...:8545).
-    - { name: http, port: 8545, targetPort: guard }
+    - { name: http, port: 8545, targetPort: 8545 }
