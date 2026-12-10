@@ -486,16 +486,19 @@ spec:
           volumeMounts:
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
           startupProbe:
-            httpGet: { path: /healthz, port: 8546 }
+            # The process alone: the node behind it may still be loading.
+            httpGet: { path: /livez, port: 8546 }
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 24
           readinessProbe:
+            # Ready only while the anvil behind it answers: a guard with no node
+            # is no endpoint of the chain (it could only answer 502).
             httpGet: { path: /healthz, port: 8546 }
             periodSeconds: 5
             timeoutSeconds: 3
           livenessProbe:
-            httpGet: { path: /healthz, port: 8546 }
+            httpGet: { path: /livez, port: 8546 }
             initialDelaySeconds: 10
             periodSeconds: 20
             timeoutSeconds: 3

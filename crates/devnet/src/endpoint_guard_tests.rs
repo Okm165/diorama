@@ -191,3 +191,70 @@ async fn in_front_of_a_real_anvil() {
     }
     assert!(head(anvil).await >= before + 3, "anvil mined through the flood");
 }
+
+/// An address nothing listens on: bound, read and released.
+async fn closed_port() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    url
+}
+
+async fn status(url: &str) -> u16 {
+    reqwest::Client::new().get(url).timeout(Duration::from_secs(5)).send().await.unwrap().status().as_u16()
+}
+
+/// Law: the guard is ready only while the node behind it answers. With the
+/// node up, `/healthz` is 200; with no node (stopping, loading its state),
+/// it is 503, so the chain's Service sends no call to a guard that could
+/// only answer 502 (2026-12-10, the Ethereum fork's roll: 560 of them in
+/// ten minutes). `/livez` is 200 either way: a node still loading is no
+/// reason to restart the guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_guard_is_ready_only_while_its_node_answers() {
+    let (_node, _node_url, guard_url) = world().await;
+    assert_eq!(status(&format!("{guard_url}/healthz")).await, 200);
+    assert_eq!(status(&format!("{guard_url}/livez")).await, 200);
+
+    let orphan = listen(router(Arc::new(Guard::new(&closed_port().await, CAP).unwrap()))).await;
+    assert_eq!(status(&format!("{orphan}/healthz")).await, 503);
+    assert_eq!(status(&format!("{orphan}/livez")).await, 200);
+}
+
+/// Law: a forwarder serves until its shutdown signal and then ends at once,
+/// its port closed. The guard (and the fork source) is its container's PID 1,
+/// which the kernel delivers no unhandled SIGTERM to: before this, a pod's
+/// stop waited out the 600 s grace with the guard alive (2026-12-10 11:42:03
+/// to 11:52:31Z) while anvil had written its dump in 1.8 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forwarder_serves_until_its_shutdown_signal_then_ends() {
+    let (_node, node_url, _guard_url) = world().await;
+    let addr = closed_port().await.trim_start_matches("http://").to_owned();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = router(Arc::new(Guard::new(&node_url, CAP).unwrap()));
+    let serving = tokio::spawn(crate::engine::serve_router_until::<ShellFault>(
+        "endpoint guard",
+        diorama_config::served::Requests::Forward,
+        addr.clone(),
+        served,
+        async move {
+            stopped.await.ok();
+        },
+    ));
+    let livez = format!("http://{addr}/livez");
+    let mut up = false;
+    for _ in 0..50 {
+        if reqwest::get(&livez).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(up, "the forwarder never served");
+    assert!(!serving.is_finished(), "it ended before its signal");
+
+    stop.send(()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
+    assert!(matches!(ended, Ok(Ok(Ok(())))), "it did not end on its signal: {ended:?}");
+    assert!(reqwest::get(&livez).await.is_err(), "its port still answers");
+}

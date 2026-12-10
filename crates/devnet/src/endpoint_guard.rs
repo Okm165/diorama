@@ -326,21 +326,47 @@ async fn post(State(guard): State<Arc<Guard>>, body: Bytes) -> Response {
     guard.post(body).await
 }
 
+/// How long readiness waits for the node's block number: under the probe's
+/// own 3 s timeout, so a slow node reads as not ready, never as a probe error.
+const READY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `/healthz`, the readiness the chain's Service routes by: 200 while the
+/// node behind answers `eth_blockNumber`, 503 otherwise. A guard whose node
+/// is gone (stopping, loading its state, killed) is no endpoint of the
+/// chain: answering ready then made the Service send every call to a 502
+/// (2026-12-10, the Ethereum fork's roll). IO: one call to the node.
+async fn ready(State(guard): State<Arc<Guard>>) -> Response {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []});
+    let asked = guard.client.post(&guard.upstream).json(&call).timeout(READY_WAIT).send().await;
+    let answered = match asked {
+        Ok(answer) => answer.json::<Value>().await.ok().is_some_and(|body| body.get("result").is_some()),
+        Err(_) => false,
+    };
+    if answered {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "endpoint guard: the node does not answer").into_response()
+    }
+}
+
 async fn socket(State(guard): State<Arc<Guard>>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |client| guard.splice(client))
 }
 
-/// The guard's routes: JSON-RPC over HTTP and WebSocket at `/`, and
-/// `/healthz`.
+/// The guard's routes: JSON-RPC over HTTP and WebSocket at `/`; `/livez`,
+/// the process alone (liveness and startup: a node still loading its state
+/// is no reason to restart the guard); `/healthz`, the node behind it too
+/// (readiness).
 pub fn router(guard: Arc<Guard>) -> Router {
     Router::new()
         .route("/", get(socket).post(post))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/livez", get(|| async { "ok" }))
+        .route("/healthz", get(ready))
         .layer(DefaultBodyLimit::disable())
         .with_state(guard)
 }
 
-/// Serve the guard of the unit at `config` until the process ends: its
+/// Serve the guard of the unit at `config` until SIGTERM or SIGINT: its
 /// `[chain.endpoint_guard]`, the cap of its own chain's `[chains]` row.
 pub async fn run<E>(config: &std::path::Path) -> Result<(), E>
 where
@@ -363,7 +389,9 @@ where
     let guard = Guard::new(&section.upstream, cap).map_err(|e| fault(e.to_string()))?;
     tracing::info!(cap, "endpoint guard starting");
     let addr = format!("{}:{}", section.addr, section.port);
-    crate::engine::serve_router("endpoint guard", diorama_config::served::Requests::Forward, addr, router(Arc::new(guard))).await
+    let stop = diorama_config::boot::shutdown_signal();
+    let served = router(Arc::new(guard));
+    crate::engine::serve_router_until("endpoint guard", diorama_config::served::Requests::Forward, addr, served, stop).await
 }
 
 #[cfg(test)]

@@ -701,6 +701,35 @@ where
     })
 }
 
+/// Serve one router that is its whole process (the forwarders: the fork
+/// source, the endpoint guard) until it faults or `shutdown` resolves, then
+/// end. A forwarder is its container's PID 1, and the kernel delivers PID 1
+/// no signal it has no handler for: without one, SIGTERM was dropped and a
+/// pod's stop waited out its whole grace period. Measured 2026-12-10 on the
+/// Ethereum fork's roll: anvil wrote its exit dump 1.8 s after SIGTERM
+/// (11:42:04.8Z), the endpoint guard beside it lived on to the SIGKILL of
+/// the 600 s grace (the new pod at 11:52:31Z), answering 502 to every call
+/// meanwhile: ten minutes without a chain for nothing to save. In-flight
+/// requests are dropped: a forwarder keeps nothing.
+pub async fn serve_router_until<E>(
+    what: &'static str,
+    requests: Requests,
+    addr: String,
+    router: axum::Router,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), E>
+where
+    E: From<ShellFault>,
+{
+    tokio::select! {
+        served = serve_router(what, requests, addr, router) => served,
+        () = shutdown => {
+            tracing::info!("{} stopping: shutdown signal received", what);
+            Ok(())
+        }
+    }
+}
+
 /// Spawn the HTTP surface as a task: a serve fault is logged, never fatal —
 /// the shutdown signal ends the process.
 pub fn spawn_http<E: Engine>(ctx: &Arc<E>, router: axum::Router) -> tokio::task::JoinHandle<()> {
