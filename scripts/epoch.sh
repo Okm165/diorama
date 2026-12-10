@@ -200,7 +200,7 @@ WIPE_IMAGE=$(grep -rhoE 'image: docker.io/library/alpine:[^ ]+' k8s/base --inclu
 WIPE_SCRIPT='set -eu
 for d in /mnt/*; do
   case "$(basename "$d")" in
-    anvil-t-state|anvil-v-state) rm -f "$d/anvil-state.json" "$d/state.json" "$d/pin" "$d/.anvil-booted" ;;
+    anvil-t-state|anvil-v-state) rm -f "$d/anvil-state.json" "$d/state.json" "$d/pin" "$d/.anvil-booted" "$d/.anvil-serving" ;;
     engine-state)                rm -f "$d/cursor.json" "$d/shadow.json" "$d"/drift.jsonl*; rm -rf "$d/journal" ;;
     hyperliquid-state)           rm -f "$d/sim.json" "$d/feed.json" "$d/scenario-journal.json" ;;
     cctp-state)                  rm -f "$d/cctp.json" ;;

@@ -278,10 +278,20 @@ spec:
               # pin; soaks that had settled above the pin lost their receipts).
               # A torn/absent file is therefore a **hard failure**, not a quiet
               # rewind: refuse to serve a new history unless the operator says so
-              # with ALLOW_PIN_FALLBACK=1. `--state-interval 900` re-dumps while
-              # running (every dump is retained in RSS: at 300 s the measured
-              # growth was ~268 MB/min, i.e. one 1.6 GB dump per interval); anvil
-              # dumps on a clean SIGTERM and the pod now has 600 s.
+              # with ALLOW_PIN_FALLBACK=1.
+              # anvil dumps its state at exit only (`--state`: loaded at boot,
+              # written on SIGTERM; the pod has 600 s, and T's 588 MB dump took
+              # 1.8 s on 2026-12-10). No periodic dump: anvil serializes every
+              # stored block and transaction holding its mining lock and its
+              # storage's read lock, then writes the file to the node's disk,
+              # and the container stalls on that IO. Measured 2026-12-10 on T:
+              # `eth_blockNumber` stalled 4-16 s at the dumps of 12:23, 12:33,
+              # 12:39 and 12:44Z and 45 s at 13:00:24Z (io.pressure full
+              # avg60 10 %, memory and cpu pressure 0); 84 % of the file was
+              # the call traces' copies of contract bytecode, 90 % of those the
+              # mirror's own arbitrage swaps. A real endpoint never stalls so.
+              # (A periodic dump was also retained in RSS: at 300 s V grew
+              # ~268 MB/min, one 1.6 GB dump per interval.)
               #
               # **The absent case is the dangerous one** (measured 2026-11-22):
               # a replacement pod starts while the outgoing pod is still writing
@@ -330,6 +340,19 @@ spec:
                   exit 1
                 fi
                 echo "anvil-v: ALLOW_PIN_FALLBACK=1 — starting a new history from the pin (parked $CORRUPT)" >&2
+              fi
+              # A run that served and ended without its exit dump (an OOM or a
+              # SIGKILL the memory watch did not prevent) left the dump of the
+              # run before it: booting that would rewind every block the run
+              # made, silently, where a chain never rewinds. Refused; the
+              # operator restores a dump, starts a new epoch, or says so with
+              # ALLOW_STALE_STATE=1. The serving marker is written below, once
+              # anvil answers: a run that died before serving lost nothing.
+              if [ -f /state/anvil-state.json ] && [ -f /state/.anvil-serving ] \
+                && [ "$(stat -c %Y /state/anvil-state.json)" -lt "$(stat -c %Y /state/.anvil-serving)" ] \
+                && [ "${ALLOW_STALE_STATE:-0}" != "1" ]; then
+                echo "anvil-v: the last run served and ended without its exit dump (the state file predates its serving marker): booting it would rewind every block that run made. Restore a dump, start a new epoch (make epoch), or set ALLOW_STALE_STATE=1 to boot the older state deliberately." >&2
+                exit 1
               fi
               # The boot check ends here. The boot marker: this volume now has a
               # history to protect.
@@ -399,7 +422,6 @@ spec:
                 --prune-history 500 \
                 --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
-                --state-interval 900 \
                 --timeout 20000 \
                 --retries 1 \
                 --fork-retry-backoff 1000 \
@@ -408,12 +430,20 @@ spec:
                 --no-fork-node-info > "$LOG_FIFO" 2>&1 &
               ANVIL_PID=$!
               trap 'kill -TERM "$ANVIL_PID" 2>/dev/null' TERM INT
+              # The serving marker: from here this run has blocks of its own,
+              # kept only by its exit dump (the boot check above reads it).
+              (
+                until cast block-number --rpc-url http://127.0.0.1:8545 >/dev/null 2>&1; do
+                  sleep 2; kill -0 "$ANVIL_PID" 2>/dev/null || exit 0
+                done
+                date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-serving
+              ) &
               # The memory watch: above MEMORY_STOP_AT_PERCENT of the container's
               # limit (its anonymous memory: the page cache of the dump file is
               # reclaimable and never causes an OOM), anvil is stopped cleanly. It
               # dumps its state on SIGTERM and exits; the container restarts in
-              # this pod from that dump. An OOM kill would instead lose every
-              # block since the last periodic dump and boot behind its history.
+              # this pod from that dump. An OOM kill would leave no dump of this
+              # run, and the boot check refuses to rewind it.
               LIMIT=$(cat /sys/fs/cgroup/memory.max)
               case "$LIMIT" in max|'') STOP_AT=0 ;; *) STOP_AT=$((LIMIT / 100 * MEMORY_STOP_AT_PERCENT)) ;; esac
               while kill -0 "$ANVIL_PID" 2>/dev/null; do
@@ -437,7 +467,8 @@ spec:
             # Fork RPC cache (~/.foundry/cache/rpc/...) lands on the PVC and is
             # flushed on SIGTERM, so restarts keep the read-through warm.
             - { name: HOME, value: /state }
-            # The memory growth is the periodic dump, not the retained history
+            # The memory growth was the periodic dump (now at exit only), not the
+            # retained history
             # (measured 2026-11-24 17:11-17:28Z, 30 s samples): RSS was flat
             # between dumps (+15 MB in 14 min) and stepped +455 MB at the one
             # dump in the window. Each dump clones and serializes the whole
@@ -460,12 +491,12 @@ spec:
             - { name: state, mountPath: /state }
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
             - { name: anvil-env, mountPath: /run/anvil, readOnly: true }
-          # The state file is loaded at startup and dumped on SIGTERM plus every
-          # 300 s. The 2026-11-10 restores (08:42, 10:38) were graceful pod
-          # replacements that re-forked at the pin and lost every block since it;
-          # the dump preserves the chain across a rollout. An OOM kill is still
-          # abrupt, so the limit is raised to 40 GiB and the periodic dump bounds
-          # the loss to one interval.
+          # The state file is loaded at startup and dumped on SIGTERM. The
+          # 2026-11-10 restores (08:42, 10:38) were graceful pod replacements
+          # that re-forked at the pin and lost every block since it; the dump
+          # preserves the chain across a rollout. An OOM kill is still abrupt:
+          # the memory watch stops anvil cleanly first, and a run that ended
+          # without its dump is refused at boot rather than rewound.
           #
           # A restarted anvil forks before it can serve: gate readiness/liveness
           # behind a startup probe so k8s does not flap them during the fork.

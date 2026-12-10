@@ -6,7 +6,10 @@
 #      with `}`) is waited for, not judged: it is not parked and the boot goes on;
 #   2. a dump that stands still and is complete boots at once;
 #   3. a dump that stands still and is torn is parked as `.corrupt-…` and the
-#      boot refuses.
+#      boot refuses;
+#   4. a complete dump older than its run's serving marker (the run served and
+#      ended without its exit dump: anvil dumps at exit only) is refused, not
+#      parked; one newer than the marker boots.
 #
 # The test substitutes the state directory and shortens the poll (5 s -> 1 s);
 # the rule is the rendered script's.
@@ -33,7 +36,7 @@ run() { # run <check script> <state dir>: the check's output and status, then `b
 
 for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
   overlay=${pair%:*} deploy=${pair#*:}
-  for case in writing complete torn; do
+  for case in writing complete torn stale; do
     dir=$(mktemp -d)
     check_of "$overlay" "$deploy" | sed -e "s#/state#$dir#g" -e 's/sleep 5; WAITED=$((WAITED + 5))/sleep 1; WAITED=$((WAITED + 1))/' > "$dir/check.sh"
     : > "$dir/.anvil-booted"
@@ -47,6 +50,7 @@ for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
         grep -q '^booted$' "$dir/out" || fail "$deploy did not boot once the dump was complete: $(cat "$dir/out")"
         ;;
       complete)
+        : > "$dir/.anvil-serving"; touch -d '-1 hour' "$dir/.anvil-serving"
         printf '{"block":"1"}\n' > "$dir/anvil-state.json"
         run "$dir/check.sh" "$dir"
         grep -q '^booted$' "$dir/out" || fail "$deploy refused a complete dump: $(cat "$dir/out")"
@@ -57,8 +61,16 @@ for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
         ls "$dir" | grep -q 'anvil-state.json.corrupt-' || fail "$deploy did not park a torn dump: $(cat "$dir/out")"
         grep -q '^rc=1$' "$dir/out" || fail "$deploy booted on a torn dump: $(cat "$dir/out")"
         ;;
+      stale)
+        printf '{"block":"1"}\n' > "$dir/anvil-state.json"; touch -d '-1 hour' "$dir/anvil-state.json"
+        : > "$dir/.anvil-serving"
+        run "$dir/check.sh" "$dir"
+        grep -q '^booted$' "$dir/out" && fail "$deploy booted a dump older than its run's serving marker: $(cat "$dir/out")"
+        grep -q '^rc=1$' "$dir/out" || fail "$deploy did not refuse a dump its run outlived: $(cat "$dir/out")"
+        ls "$dir" | grep -q corrupt && fail "$deploy parked a complete dump as torn: $(cat "$dir/out")"
+        ;;
     esac
     rm -rf "$dir"
   done
 done
-echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one"
+echo "anvil boot: both anvils wait for a dump being written, boot a complete one, park a torn one, refuse one their run outlived"

@@ -317,7 +317,8 @@ python3 -I scripts/code-names.py "$ROOT" || fail=1
 bash scripts/anvil-watch-test.sh || fail=1
 
 # 12. Each anvil's boot check: a dump still being written is waited for, a
-#     complete one boots, a torn one is parked and refused.
+#     complete one boots, a torn one is parked and refused, one older than its
+#     run's serving marker (the run ended undumped) is refused.
 bash scripts/anvil-boot-test.sh || fail=1
 
 # 12b. HyperEVM's anvil as rendered: its block gas limit is the chain's own,
