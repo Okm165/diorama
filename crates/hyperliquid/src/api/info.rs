@@ -919,6 +919,30 @@ pub(crate) fn terminal_status_label(status: crate::sim::order::TerminalStatus) -
         crate::sim::order::TerminalStatus::Canceled => "canceled",
         crate::sim::order::TerminalStatus::MarginCanceled => "marginCanceled",
         crate::sim::order::TerminalStatus::Triggered => "triggered",
+        crate::sim::order::TerminalStatus::Rejected(refusal) => rejected_label(refusal),
+    }
+}
+
+/// The venue's label for an order it refused at placement, by the
+/// refusal's kind (Info endpoint, orderStatus, read 2026-12-10: e.g.
+/// `iocCancelRejected` "Rejected due to IOC not able to match",
+/// `tickRejected` "Rejected due to invalid tick price"). A kind with no
+/// label of its own is `rejected`, "Rejected at time of placement". The
+/// sim's orders always carry a limit (the wire and CoreWriter both name
+/// one), so `marketOrderNoLiquidityRejected` is never served.
+pub(crate) fn rejected_label(refusal: diorama_market::Refusal) -> &'static str {
+    use diorama_market::Refusal;
+    match refusal {
+        Refusal::NoLiquidity => "iocCancelRejected",
+        Refusal::Tick => "tickRejected",
+        Refusal::BelowMinimum => "minTradeNtlRejected",
+        Refusal::Margin => "perpMarginRejected",
+        Refusal::ReduceOnly => "reduceOnlyRejected",
+        Refusal::PostOnly => "badAloPxRejected",
+        Refusal::TriggerPrice => "badTriggerPxRejected",
+        Refusal::SpotBalance => "insufficientSpotBalanceRejected",
+        Refusal::OracleBand => "oracleRejected",
+        Refusal::Request | Refusal::FatFinger => "rejected",
     }
 }
 

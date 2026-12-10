@@ -26,6 +26,7 @@ bridge does, never by a consumer's rules.
 | Hyperliquid `vaultAddress` | a sub-account or vault the signer's master controls | no sub-account or vault masters are modelled: with signatures verified, a `vaultAddress` other than the signer's own account is refused by name (the venue's own text is not published) |
 | CoreWriter orders and vault transfers | delayed a few seconds; sends at once | applied in log order, at once |
 | Hyperliquid fills | one per crossed level, at that level's price | one fill at the average price |
+| Hyperliquid orders refused at placement | recorded: `orderStatus` (by oid or cloid) and `historicalOrders` answer the order under its `…Rejected` label, nothing filled (measured 2026-12-10: an IOC that did not match is one `iocCancelRejected` row, `sz` its `origSz`) | the same, from `/exchange` and CoreWriter, under `iocCancelRejected`, `tickRejected`, `minTradeNtlRejected`, `perpMarginRejected`, `reduceOnlyRejected`, `badAloPxRejected`, `badTriggerPxRejected`, `insufficientSpotBalanceRejected`, `oracleRejected` or `rejected`; never `marketOrderNoLiquidityRejected` (every order carries a limit) nor the open-interest-cap kinds; an IOC partly filled ends `canceled`, not measured on the venue |
 | Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |
 | asset contexts | no `controlOwned`, `fundingOwned` | served while a scenario holds a price or funding |
 | a perp dex's `sendAsset` to a system address | unconfirmed | refused |

@@ -235,9 +235,42 @@ pub(crate) trait HyperliquidSim {
     /// name. Called only when the body carries a nonce (their harness's
     /// nonce-less shape stays accepted — the devnet's impersonation analogue).
     fn use_nonce(&self, signer: impl Into<AccountId>, nonce: u64, now_ms: u64) -> Result<()>;
+
+    /// The venue's order entry for a client's order (`/exchange` and
+    /// CoreWriter): the engine's placement, and an order it refuses recorded
+    /// as Hyperliquid records it (`orderStatus` by oid and by cloid,
+    /// `historicalOrders`: `iocCancelRejected`, `tickRejected`, …,
+    /// `crate::api::info::rejected_label`), the refusal returned unchanged.
+    /// Before 2026-12-10 a refused order was recorded nowhere: on k8s-8 a
+    /// CoreWriter IOC that did not cross answered `unknownOid` by its cloid.
+    /// A record that fails to write is a WARN; the refusal stands.
+    fn place_recorded(
+        &self,
+        feed: &dyn Market,
+        address: AccountId,
+        order: &order::Order,
+        builder: Option<order::BuilderFee>,
+    ) -> Result<order::Placed>;
 }
 
 impl HyperliquidSim for Sim {
+    fn place_recorded(
+        &self,
+        feed: &dyn Market,
+        address: AccountId,
+        order: &order::Order,
+        builder: Option<order::BuilderFee>,
+    ) -> Result<order::Placed> {
+        let placed = self.place_with_builder(feed, address, order, builder);
+        if let Some(refusal) = placed.as_ref().err().and_then(Error::refusal) {
+            match self.record_rejected(address, order, refusal) {
+                Ok(oid) => tracing::info!(account = %address, coin = %order.coin, oid, cloid = ?order.cloid, status = crate::api::info::rejected_label(refusal), "order refused at placement, recorded"),
+                Err(fault) => tracing::warn!(account = %address, coin = %order.coin, error = %fault, "a refused order could not be recorded"),
+            }
+        }
+        placed
+    }
+
     fn signer_account(&self, signer: Address) -> Result<Option<AccountId>> {
         self.with_state(|state| {
             let mut owners = state

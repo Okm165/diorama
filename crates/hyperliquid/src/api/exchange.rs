@@ -761,7 +761,7 @@ fn modify_one(
             mapped.tif = crate::sim::order::Tif::Alo;
         }
     }
-    state.sim.place(&state.feed, owner, &mapped)?;
+    state.sim.place_recorded(&state.feed, owner.into(), &mapped, None)?;
     Ok(())
 }
 
@@ -871,7 +871,7 @@ fn fill_status(
         .and_then(|o| {
             state
                 .sim
-                .place_with_builder(&state.feed, user.into(), &o, builder)
+                .place_recorded(&state.feed, user.into(), &o, builder)
                 .map_err(Into::into)
         })
     {

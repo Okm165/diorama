@@ -649,8 +649,15 @@ pub fn refusal_status(refusal: Option<Refusal>) -> &'static str {
         Some(Refusal::Margin) => "canceled-margin-not-allowed",
         Some(Refusal::PostOnly) => "canceled-post-only",
         Some(Refusal::NoLiquidity) => "canceled-not-enough-liquidity",
-        Some(Refusal::Request | Refusal::OracleBand | Refusal::BelowMinimum | Refusal::FatFinger) | None => {
-            "canceled"
-        }
+        Some(
+            Refusal::Request
+            | Refusal::OracleBand
+            | Refusal::BelowMinimum
+            | Refusal::FatFinger
+            | Refusal::Tick
+            | Refusal::TriggerPrice
+            | Refusal::SpotBalance,
+        )
+        | None => "canceled",
     }
 }

@@ -2762,3 +2762,160 @@ fn a_partial_passive_fill_shrinks_the_hold_with_the_order() {
         "the cancel releases exactly the remaining reservation"
     );
 }
+
+// ---- orders refused at placement are recorded as the venue records them --
+
+/// The cloid every refused order of these laws carries.
+const REFUSED_CLOID: alloy_primitives::B128 = alloy_primitives::B128::repeat_byte(0xc1);
+
+/// Place `order` (with [`REFUSED_CLOID`]) through the venue's entry for a
+/// client's order; it is refused, and recorded as the venue records it
+/// (measured 2026-12-10 in a public `historicalOrders`): one terminal row
+/// under its cloid, nothing filled, `sz` its whole size. Returns the
+/// refusal's text and the served label.
+fn refused_as(feed: &MarketFeed, sim: &Sim, a: Address, order: Order) -> (String, &'static str) {
+    let order = Order { cloid: Some(REFUSED_CLOID), ..order };
+    let err = sim.place_recorded(feed, a.into(), &order, None).expect_err("refused at placement");
+    let row = sim.terminal_by_cloid(a, REFUSED_CLOID).unwrap().expect("recorded under its cloid");
+    let TerminalStatus::Rejected(kind) = row.status else { panic!("not a rejection: {:?}", row.status) };
+    assert_eq!((row.filled_sz, row.order.sz, row.order.orig_sz), (Decimal::ZERO, order.size, order.size));
+    assert_eq!((row.order.cloid, row.order.tif), (Some(REFUSED_CLOID), order.tif));
+    (err.to_string(), crate::api::info::rejected_label(kind))
+}
+
+/// ETH quoted 100 / 101, five deep, and an account with `usdc` dealt.
+fn eth_world(usdc: &str) -> (MarketFeed, Sim, Address) {
+    let feed = feed_with_book(book("ETH", &[("100", "5")], &[("101", "5")]), meta_with("ETH", 10));
+    let (sim, a) = funded_sim(&feed, usdc);
+    (feed, sim, a)
+}
+
+fn gtc_buy(sz: &str, px: &str) -> Order {
+    Order { limit_px: Some(px.parse().unwrap()), tif: Tif::Gtc, ..ioc(Side::Buy, sz) }
+}
+
+/// Law: an IOC that cannot match (a buy at 100.5 under the ask of 101) is
+/// `iocCancelRejected`, "Rejected due to IOC not able to match", and the
+/// client still reads the venue's refusal text (k8s-8, 2026-12-10: a
+/// CoreWriter IOC refused so answered `unknownOid` by its cloid).
+#[test]
+fn an_ioc_that_cannot_match_is_ioc_cancel_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    let below_ask = Order { limit_px: Some("100.5".parse().unwrap()), ..ioc(Side::Buy, "0.5") };
+    let (err, label) = refused_as(&feed, &sim, a, below_ask);
+    assert_eq!(label, "iocCancelRejected");
+    assert!(err.contains("Order could not immediately match against any resting orders."), "{err}");
+}
+
+/// Law: a price off the tick grid (three decimals where ETH's allow two)
+/// is `tickRejected`, "Rejected due to invalid tick price".
+#[test]
+fn a_price_off_the_tick_grid_is_tick_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.5", "100.125")).1, "tickRejected");
+}
+
+/// Law: an order worth less than the venue's $10 is `minTradeNtlRejected`.
+#[test]
+fn an_order_below_ten_dollars_is_min_trade_ntl_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.05", "100")).1, "minTradeNtlRejected");
+}
+
+/// Law: an order its account cannot margin is `perpMarginRejected`.
+#[test]
+fn an_order_the_account_cannot_margin_is_perp_margin_rejected() {
+    let (feed, sim, a) = eth_world("100");
+    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("50", "100")).1, "perpMarginRejected");
+}
+
+/// Law: a reduce-only order that would grow the position is
+/// `reduceOnlyRejected`.
+#[test]
+fn a_reduce_only_order_that_would_grow_the_position_is_reduce_only_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    sim.order(&feed, a, &ioc(Side::Buy, "0.1")).unwrap();
+    assert_eq!(refused_as(&feed, &sim, a, reduce(Side::Buy, "0.5")).1, "reduceOnlyRejected");
+}
+
+/// Law: a post-only order that would take is `badAloPxRejected`.
+#[test]
+fn a_post_only_order_that_would_take_is_bad_alo_px_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    let crossing = Order { tif: Tif::Alo, ..gtc_buy("0.5", "102") };
+    assert_eq!(refused_as(&feed, &sim, a, crossing).1, "badAloPxRejected");
+}
+
+/// Law: a trigger order with no valid trigger price is
+/// `badTriggerPxRejected`.
+#[test]
+fn a_trigger_without_a_valid_price_is_bad_trigger_px_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    let trigger = Trigger { is_market: true, trigger_px: Decimal::ZERO, tpsl: Tpsl::Sl };
+    let stop = Order { trigger: Some(trigger), ..gtc_buy("0.5", "100") };
+    assert_eq!(refused_as(&feed, &sim, a, stop).1, "badTriggerPxRejected");
+}
+
+/// Law: a limit far from the oracle (1,000 against 101) is
+/// `oracleRejected`.
+#[test]
+fn a_price_far_from_the_oracle_is_oracle_rejected() {
+    let (feed, sim, a) = eth_world("100000");
+    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.5", "1000")).1, "oracleRejected");
+}
+
+/// Law: a spot order its free balance cannot hold (a sell of PURR the
+/// account has none of) is `insufficientSpotBalanceRejected`.
+#[test]
+fn a_spot_order_without_the_balance_is_insufficient_spot_balance_rejected() {
+    let feed = spot_feed();
+    let sim = crate::sim::memory();
+    let a = Address::repeat_byte(0xab);
+    let sell = Order { tif: Tif::Gtc, ..spot_order(Side::Sell, "200", Some("0.08")) };
+    assert_eq!(refused_as(&feed, &sim, a, sell).1, "insufficientSpotBalanceRejected");
+}
+
+/// Law: a refusal with no label of its own (a size finer than ETH's four
+/// decimals) is `rejected`, "Rejected at time of placement".
+#[test]
+fn any_other_refusal_at_placement_is_rejected() {
+    let (feed, sim, a) = eth_world("1000");
+    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.123456", "100")).1, "rejected");
+}
+
+/// Law: the refused order is the venue's to read: `orderStatus` by its
+/// cloid (a CoreWriter order's own) and by its oid answers it, status
+/// `iocCancelRejected` with its `statusTimestamp`, `sz` its whole
+/// `origSz`; `historicalOrders` lists it once, as the venue does
+/// (2026-12-10: one row, no `open` row before it).
+#[tokio::test]
+async fn order_status_by_cloid_and_history_answer_a_refused_order() {
+    let (feed, sim, a) = eth_world("1000");
+    let below_ask = Order { limit_px: Some("100.5".parse().unwrap()), cloid: Some(REFUSED_CLOID), ..ioc(Side::Buy, "0.5") };
+    sim.place_recorded(&feed, a.into(), &below_ask, None).expect_err("refused");
+    let oid = sim.terminal_by_cloid(a, REFUSED_CLOID).unwrap().unwrap().order.oid;
+    let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
+    let state = std::sync::Arc::new(crate::api::ApiState::new(std::sync::Arc::new(feed), std::sync::Arc::new(sim), api, None, std::time::Duration::from_secs(1)));
+    let ask = |body: serde_json::Value| {
+        let state = state.clone();
+        async move {
+            let response = crate::api::info::info(axum::extract::State(state), axum::body::Bytes::from(body.to_string())).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+    let cloid = format!("{REFUSED_CLOID}");
+    for key in [serde_json::json!(cloid), serde_json::json!(oid)] {
+        let status = ask(serde_json::json!({"type": "orderStatus", "user": a, "oid": key})).await;
+        assert_eq!(status["status"], "order", "{status}");
+        let order = &status["order"];
+        assert_eq!(order["status"], "iocCancelRejected", "{status}");
+        assert!(order["statusTimestamp"].as_u64().is_some_and(|t| t > 0), "{status}");
+        assert_eq!((order["order"]["oid"].clone(), order["order"]["cloid"].clone()), (serde_json::json!(oid), serde_json::json!(cloid)));
+        assert_eq!((order["order"]["sz"].clone(), order["order"]["origSz"].clone(), order["order"]["tif"].clone()), (serde_json::json!("0.5"), serde_json::json!("0.5"), serde_json::json!("Ioc")));
+    }
+    let history = ask(serde_json::json!({"type": "historicalOrders", "user": a})).await;
+    let rows: Vec<&serde_json::Value> = history.as_array().unwrap().iter().filter(|r| r["order"]["oid"] == serde_json::json!(oid)).collect();
+    assert_eq!(rows.len(), 1, "{history}");
+    assert_eq!(rows[0]["status"], "iocCancelRejected");
+}

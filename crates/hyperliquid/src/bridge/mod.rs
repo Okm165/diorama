@@ -721,7 +721,7 @@ impl Bridge {
             tracing::warn!(account = %caller, asset, "bridge: CoreWriter order for an unknown asset refused");
             return;
         };
-        match self.sim.place(&self.feed, caller, &order) {
+        match self.sim.place_recorded(&self.feed, caller.into(), &order, None) {
             Ok(placed) => {
                 if let Some(fill) = &placed.fill {
                     tracing::info!(account = %caller, coin = %order.coin, sz = %fill.total_sz, avg_px = %fill.avg_px, "bridge: CoreWriter order filled");

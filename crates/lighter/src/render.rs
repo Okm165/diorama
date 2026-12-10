@@ -226,6 +226,10 @@ impl Live {
             TerminalStatus::Filled => "filled",
             TerminalStatus::Canceled | TerminalStatus::Triggered => "canceled",
             TerminalStatus::MarginCanceled => "canceled-margin-not-allowed",
+            // Lighter's adapter keeps its refusals in its own order records
+            // and never records one here; were it to, its name is the one a
+            // refused transaction gets.
+            TerminalStatus::Rejected(refusal) => crate::tx::refusal_status(Some(refusal)),
         };
         Self {
             status: status.into(),

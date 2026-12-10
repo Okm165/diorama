@@ -157,7 +157,7 @@ pub fn validate_tick_lot(meta: Option<&Registry>, req: &Order) -> Result<()> {
     match asset.price_decimals {
         Some(decimals) if px.normalize().scale() > u32::from(decimals) => {
             tracing::warn!(coin = %req.coin, price = %px, decimals, "order refused: tick size");
-            Err(Error::bad_request("Price must be divisible by tick size."))
+            Err(Error::refused(Refusal::Tick, "Price must be divisible by tick size."))
         }
         Some(_) => Ok(()),
         None => validate_price(&req.coin, px, sz_dec, PERP_MAX_DECIMALS),
@@ -208,11 +208,12 @@ pub fn validate_price(
     if px.normalize().scale() > max_dec {
         // The venue's tick-size refusal (its tick is 10^(MAX_DECIMALS − szDecimals)).
         tracing::warn!(coin = %coin, price = %px, max_dec, "order refused: tick size");
-        return Err(Error::bad_request("Price must be divisible by tick size."));
+        return Err(Error::refused(Refusal::Tick, "Price must be divisible by tick size."));
     }
     if significant_digits(px) > 5 {
         tracing::warn!(coin = %coin, price = %px, "order refused: significant figures");
-        return Err(Error::bad_request(
+        return Err(Error::refused(
+            Refusal::Tick,
             "Order price has more than 5 significant figures.",
         ));
     }
@@ -246,7 +247,8 @@ pub fn validate_trigger_side(
         (Side::Buy, Tpsl::Tp) | (Side::Sell, Tpsl::Sl) => trigger.trigger_px < mid,
     };
     if !ok {
-        return Err(Error::bad_request(
+        return Err(Error::refused(
+            Refusal::TriggerPrice,
             "Trigger price is on the wrong side of the mid price.",
         ));
     }
@@ -298,7 +300,7 @@ pub fn validate_min_notional(
         super::account::mul(req.size, mark, "order notional")?
     };
     if notional < minimum {
-        return Err(Error::bad_request(format!(
+        return Err(Error::refused(Refusal::BelowMinimum, format!(
             "Order must have minimum value of ${minimum}."
         )));
     }

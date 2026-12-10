@@ -587,6 +587,11 @@ pub enum TerminalStatus {
     /// here (the resulting market order carries the fill under its cloid); the
     /// real venue serves `triggered`, not `canceled`, for this order.
     Triggered,
+    /// Refused at placement, of this kind: Hyperliquid records such an order
+    /// under its own `…Rejected` labels (`iocCancelRejected`,
+    /// `tickRejected`, `rejected`, …; Info endpoint, orderStatus), nothing
+    /// filled ([`Sim::record_rejected`]).
+    Rejected(Refusal),
 }
 
 /// One terminal order (a bounded history so `orderStatus` can answer for a
@@ -637,6 +642,12 @@ struct RestCarry {
     filled_ntl: Decimal,
 }
 
+/// A spot order worth less than the venue's $10 (both planes' minimum), in
+/// the venue's words: [`Refusal::BelowMinimum`].
+fn spot_below_minimum() -> Error {
+    Error::refused(Refusal::BelowMinimum, "Order value is too small: the venue's minimum is 10 USD.")
+}
+
 /// The resting-only outcome (a trigger armed, an ALO posted): no fill.
 fn resting_only(oid: u64) -> Placed {
     Placed {
@@ -681,7 +692,7 @@ impl Sim {
         // A trigger arms instead of walking.
         if let Some(trigger) = req.trigger {
             if trigger.trigger_px <= Decimal::ZERO {
-                return Err(Error::bad_request("Invalid TP/SL price."));
+                return Err(Error::refused(Refusal::TriggerPrice, "Invalid TP/SL price."));
             }
             validate_trigger_side(feed, req, &trigger)?;
             let px = req.limit_px.unwrap_or(trigger.trigger_px);
@@ -821,6 +832,43 @@ impl Sim {
         })
     }
 
+    /// Record an order its venue refused at placement, as Hyperliquid does
+    /// (measured 2026-12-10 in a public `historicalOrders`: an IOC that did
+    /// not match is one row, status `iocCancelRejected`, its own oid, `sz`
+    /// its whole `origSz`, `statusTimestamp` its `timestamp`): a terminal row
+    /// under a fresh oid, the order as asked (its cloid kept), nothing
+    /// filled, [`TerminalStatus::Rejected`] of `refusal`, bounded with the
+    /// rest of the terminal history. Called by the adapter of a venue that
+    /// records its refusals; Lighter's keeps its own order records. Returns
+    /// the oid. Mutates the sim's state.
+    pub fn record_rejected(&self, address: impl Into<AccountId>, req: &Order, refusal: Refusal) -> Result<u64> {
+        let oid = self.next_oid()?;
+        let order = RestingOrder {
+            oid,
+            account: address.into(),
+            coin: req.coin.clone(),
+            side: req.side(),
+            px: req.limit_px.unwrap_or(Decimal::ZERO),
+            sz: req.size,
+            orig_sz: req.size,
+            reduce: req.reduce(),
+            tif: req.tif,
+            cloid: req.cloid,
+            trigger: req.trigger,
+            placed_ms: self.now(),
+            filled_sz: Decimal::ZERO,
+            filled_ntl: Decimal::ZERO,
+            builder: None,
+            spot_hold: None,
+        };
+        let limit = self.terminal_orders;
+        self.mutate_state(|st| {
+            terminalize(&mut st.terminal, order, TerminalStatus::Rejected(refusal), (limit, self.now()));
+            Ok(())
+        })?;
+        Ok(oid)
+    }
+
     /// `place` for a **spot pair**: the same served book is the executable
     /// depth, but the fill moves tokens in the spot ledger instead of opening
     /// a position. An IOC takes at the taker fee; `Gtc`/`Alo` rest with their
@@ -897,9 +945,7 @@ impl Sim {
             }
             let value = super::account::mul(req.size, px, "spot order value")?;
             if value < Decimal::from(10) {
-                return Err(Error::bad_request(
-                    "Order value is too small: the venue's minimum is 10 USD.",
-                ));
+                return Err(spot_below_minimum());
             }
             let oid = self
                 .rest_spot_remainder(placer, req, req.size, (&base, &quote), None)?
@@ -944,9 +990,7 @@ impl Sim {
             )?
         };
         if order_value < Decimal::from(10) {
-            return Err(Error::bad_request(
-                "Order value is too small: the venue's minimum is 10 USD.",
-            ));
+            return Err(spot_below_minimum());
         }
         let fee = super::account::mul(notional, self.rules.fees.spot.taker, "spot taker fee")?;
         // The wire pair `fee`/`feeToken` is in the received token's units. A

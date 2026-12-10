@@ -679,7 +679,8 @@ pub fn spot_reserve(
     let entry = spot_entry(account, token);
     let free = sub(entry.total, entry.hold, "spot free")?;
     if free < amount {
-        return Err(Error::bad_request(
+        return Err(Error::refused(
+            crate::Refusal::SpotBalance,
             "Insufficient spot balance to rest the order.",
         ));
     }
@@ -1918,7 +1919,8 @@ fn refuse_non_reducing(old: Decimal, signed: Decimal, fill: &FillFacts) -> Resul
     if fill.reduce == crate::engine::order::Reduce::Only
         && (same_direction(old, signed) || fill.size > old.abs())
     {
-        return Err(Error::bad_request(
+        return Err(Error::refused(
+            crate::Refusal::ReduceOnly,
             "Reduce only order would increase position.",
         ));
     }

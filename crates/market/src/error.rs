@@ -51,7 +51,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Lighter's `canceled-…` statuses and codes); the adapter maps this kind and
 /// never reads the reason's text, so a reworded reason cannot change what a
 /// venue serves. A refusal no venue distinguishes is a [`Refusal::Request`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// It is persisted with an order a venue records as refused
+/// (`crate::engine::order::TerminalStatus::Rejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Refusal {
     /// A request the rules refuse that no venue answers by kind (its reason
     /// says which).
@@ -67,11 +70,19 @@ pub enum Refusal {
     NoLiquidity,
     /// A limit price outside the venue's band around the oracle.
     OracleBand,
-    /// An order that may rest, below its market's least size or value.
+    /// An order below its market's least size or value (Lighter judges it
+    /// for an order that may rest, Hyperliquid for every order: its $10).
     BelowMinimum,
     /// A limit price outside the venue's fat-finger band around the mark and
     /// the book's best opposite price.
     FatFinger,
+    /// A price off the market's tick grid.
+    Tick,
+    /// A trigger order's trigger price: not positive, or on the wrong side of
+    /// the mid for its kind.
+    TriggerPrice,
+    /// A spot order the account's free balance cannot hold.
+    SpotBalance,
 }
 
 impl Error {
