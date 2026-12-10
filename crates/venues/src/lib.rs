@@ -9,6 +9,7 @@
 //! in. Nothing in one venue's pod serves another venue, and nothing here
 //! names a venue beyond the closed protocol selector (`adapters`).
 mod adapters;
+mod clock;
 mod control;
 
 use diorama_config::{boot, Unit};
@@ -48,6 +49,14 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
         gateway_admin: cfg.chain_row(&venue.gateway)?.admin.clone(),
         http,
     };
+    if !venue.clock.is_empty() {
+        let chains = venue
+            .clock
+            .iter()
+            .map(|chain| Ok((chain.clone(), cfg.chain_row(chain)?.admin.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        tokio::spawn(clock::run(started.control.clone(), chains, control.http.clone(), Duration::from_secs(1)));
+    }
     let router = control::router(control).merge(started.routes.clone());
     let addr = format!("{}:{}", venue.control.addr, venue.control.port);
     let listener = tokio::spawn(diorama_devnet::engine::serve_router::<Error>("venue control api", diorama_config::served::Requests::Control, addr, router));

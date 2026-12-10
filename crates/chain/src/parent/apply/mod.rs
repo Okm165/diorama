@@ -199,7 +199,7 @@ pub(crate) async fn step(ctx: &Ctx, n: u64) -> Result<ApplyOutcome> {
     let applied = write_and_mine(ctx, &header, &plan.writes, slot).await?;
     journal_and_scan(ctx, n, &entries, t_head).await?;
     // The parent-stream continuity marker (reorg detection reads it).
-    ctx.plane.state.set_source_last(n, header.hash)?;
+    ctx.plane.state.set_source_last(n, header.hash, header.timestamp)?;
 
     let t_latest = ctx.target_rpc.block_number().await?;
     let (sampled, sampled_ok) = parity_step(ctx, n, &plan.writes, t_latest).await?;

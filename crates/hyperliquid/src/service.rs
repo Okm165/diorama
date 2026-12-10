@@ -60,6 +60,12 @@ fn open(cfg: &Unit, row: &VenueSection) -> Result<Opened> {
         crate::feed::MarketFeed::load(row.state_dir.join("feed.json"), source.markets.clone())?
             .with_spot_markets(source.spot_markets.clone()),
     );
+    // The mirror moment (`[venue] clock`): from the first write on, the real
+    // venue's live values wait until the followed chains have applied their
+    // time (`diorama_market::moment`; the venue process's clock releases them).
+    if !row.clock.is_empty() {
+        diorama_market::market::Market::plane(feed.as_ref()).hold_live();
+    }
     let engine = crate::sim::load(row.state_dir.join("sim.json"), row.terminal_orders, crate::rules::rules())?;
     let api_client = crate::feed::rest::RestClient::with_specs(
         cfg.endpoint_specs(source.rest.as_slice()),

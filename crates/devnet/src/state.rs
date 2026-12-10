@@ -39,6 +39,13 @@ pub struct Persisted {
     /// Height of the last processed source block (continuity check guard).
     #[serde(default, alias = "reth_last_block")]
     pub source_last_block: Option<u64>,
+    /// That block's own timestamp (seconds): the moment the devnet has
+    /// applied. The venue sims hold their real venues' values to the oldest
+    /// such moment across the followed chains (`GET /applied`;
+    /// `diorama_market::moment`). Absent in pre-moment state files until the
+    /// next block is applied.
+    #[serde(default)]
+    pub source_last_time: Option<u64>,
     /// The highest source block a mirrored state read was answered at, on a
     /// source that serves only its latest state (the venue's follow; a source
     /// that serves history reads each window at its own block and leaves this
@@ -135,14 +142,24 @@ impl crate::shared::Shared<StateFile> {
         Ok(self.lock()?.data.source_last_hash)
     }
 
-    /// Record the source block the devnet now mirrors. Height and hash are one
-    /// anchor (the reorg-continuity check reads the pair; a reorg clears it
-    /// whole), so they are written together — never one without the other.
-    pub fn set_source_last(&self, n: u64, hash: B256) -> Result<()> {
+    /// Record the source block the devnet now mirrors. Height, hash and time
+    /// are one anchor (the reorg-continuity check reads the pair, the mirror
+    /// moment the time; a reorg clears it whole), so they are written
+    /// together — never one without the others.
+    pub fn set_source_last(&self, n: u64, hash: B256, time: u64) -> Result<()> {
         let mut state = self.lock()?;
         state.data.source_last_block = Some(n);
         state.data.source_last_hash = Some(hash);
+        state.data.source_last_time = Some(time);
         Ok(())
+    }
+
+    /// The source block the devnet has applied and its time (`None` before
+    /// the first, and after a reorg cleared the anchor): the fact the mirror
+    /// moment is read from.
+    pub fn applied(&self) -> Result<Option<(u64, u64)>> {
+        let state = self.lock()?;
+        Ok(state.data.source_last_block.zip(state.data.source_last_time))
     }
 
     /// The highest source block a state read was answered at (absent until
@@ -173,6 +190,7 @@ impl crate::shared::Shared<StateFile> {
         let mut state = self.lock()?;
         state.data.source_last_hash = None;
         state.data.source_last_block = None;
+        state.data.source_last_time = None;
         Ok(())
     }
 
@@ -278,6 +296,24 @@ mod tests {
         // and a cursor ahead of the head (chain reset) is handled by the
         // caller's hash check, which discards it
         assert_eq!(next_block(Some(&c), 50), (101, Start::Contiguous));
+    }
+
+    /// Law: the applied source block and its time are one fact. None before
+    /// the first block; set together; a reorg's clear removes both (no
+    /// moment, so nothing newer is shown); a pre-moment state file reads as no
+    /// moment until the next block is applied.
+    #[test]
+    fn the_applied_block_and_its_time_are_one_fact() {
+        let state = crate::shared::Shared::new("state", StateFile { path: PathBuf::from("unused"), data: Persisted::default() });
+        assert_eq!(state.applied().unwrap(), None);
+        state.set_source_last(26_600_114, B256::with_last_byte(7), 1_796_909_507).unwrap();
+        assert_eq!(state.applied().unwrap(), Some((26_600_114, 1_796_909_507)));
+        state.clear_source_last().unwrap();
+        assert_eq!(state.applied().unwrap(), None);
+
+        let old: Persisted = serde_json::from_str(r#"{"source_last_block": 5, "source_last_hash": null}"#).unwrap();
+        let state = crate::shared::Shared::new("state", StateFile { path: PathBuf::from("unused"), data: old });
+        assert_eq!(state.applied().unwrap(), None);
     }
 
     #[test]

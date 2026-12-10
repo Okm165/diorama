@@ -23,7 +23,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::moment::{LiveHold, LiveWrite};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// One funding hour: the grid the rate history is kept over (three hours).
 const FUNDING_HOUR_MS: u64 = 3_600_000;
@@ -168,6 +169,9 @@ pub struct PricePlane {
     journal: RwLock<VecDeque<JournalEntry>>,
     /// The staleness drill's deadline (0 = not stalled).
     stalled_until_ms: AtomicU64,
+    /// The mirror moment's hold (`None`: live writes land at once, as on a
+    /// real venue; [`crate::moment`]).
+    held: Mutex<Option<LiveHold>>,
 }
 
 impl Default for PricePlane {
@@ -190,6 +194,68 @@ impl PricePlane {
             overrides: RwLock::new(overrides),
             journal: RwLock::new(journal),
             stalled_until_ms: AtomicU64::new(0),
+            held: Mutex::new(None),
+        }
+    }
+
+    // ---- the mirror moment ------------------------------------------------
+
+    /// Hold the live writes from now on until [`Self::advance_moment`]
+    /// releases them ([`crate::moment`]): set before the source's first
+    /// write, so nothing newer than the moment is ever shown.
+    pub fn hold_live(&self) {
+        let mut held = self.held_mut();
+        if held.is_none() {
+            *held = Some(LiveHold::default());
+        }
+    }
+
+    /// Move the mirror moment to `moment_ms` (never back) and land, in their
+    /// order, the live writes observed before it, stamped `now_ms` (the
+    /// instant they become visible). Returns how many landed; 0 without a
+    /// hold.
+    pub fn advance_moment(&self, moment_ms: u64, now_ms: u64) -> usize {
+        let due = match self.held_mut().as_mut() {
+            Some(hold) => hold.release(moment_ms),
+            None => return 0,
+        };
+        let landed = due.len();
+        for write in due {
+            self.land(write, now_ms);
+        }
+        landed
+    }
+
+    /// The moment in force, and the writes waiting and dropped (`None`
+    /// without a hold).
+    pub fn moment(&self) -> Option<(Option<u64>, usize, u64)> {
+        self.held_mut().as_ref().map(|hold| {
+            let (queued, dropped) = hold.backlog();
+            (hold.moment_ms(), queued, dropped)
+        })
+    }
+
+    /// Queue `write` under the hold, if there is one; `Some(write)` back
+    /// when it must land now.
+    fn held_back(&self, write: LiveWrite, now_ms: u64) -> Option<LiveWrite> {
+        match self.held_mut().as_mut() {
+            Some(hold) => {
+                hold.push(now_ms, write);
+                None
+            }
+            None => Some(write),
+        }
+    }
+
+    fn land(&self, write: LiveWrite, now_ms: u64) {
+        match write {
+            LiveWrite::Quote(coin, quote) => self.land_quote(&coin, quote, now_ms),
+            LiveWrite::Book(book) => {
+                self.land_book(book, now_ms);
+            }
+            LiveWrite::Mids(mids) => self.land_mids(mids, now_ms),
+            LiveWrite::Confirm(coins) => self.land_confirm(coins.iter().map(String::as_str), now_ms),
+            LiveWrite::Evict(coin) => self.land_evict(&coin),
         }
     }
 
@@ -227,6 +293,12 @@ impl PricePlane {
 
     /// One instrument's quote at `now_ms` (its funding sample with it).
     pub fn put_quote(&self, coin: &str, quote: Quote, now_ms: u64) {
+        if let Some(LiveWrite::Quote(coin, quote)) = self.held_back(LiveWrite::Quote(coin.to_string(), quote), now_ms) {
+            self.land_quote(&coin, quote, now_ms);
+        }
+    }
+
+    fn land_quote(&self, coin: &str, quote: Quote, now_ms: u64) {
         let mut live = self.live_mut();
         live.note_rate_sample(coin, now_ms, quote.funding);
         live.quote_at.insert(coin.to_string(), now_ms);
@@ -238,8 +310,15 @@ impl PricePlane {
     /// still carries stay, the rest are pruned); a scripted book owns the
     /// coin until its hand-back and is neither refreshed nor pruned by the
     /// live feed. Returns `(owned levels the live book met, pruned)` — zero
-    /// when the coin's book is scripted.
+    /// when the coin's book is scripted, or while the mirror moment holds it.
     pub fn put_book(&self, book: Book, now_ms: u64) -> (usize, usize) {
+        match self.held_back(LiveWrite::Book(book), now_ms) {
+            Some(LiveWrite::Book(book)) => self.land_book(book, now_ms),
+            _ => (0, 0),
+        }
+    }
+
+    fn land_book(&self, book: Book, now_ms: u64) -> (usize, usize) {
         let pruned = if self.read_overrides().books.contains_key(&book.coin) {
             (0, 0)
         } else {
@@ -254,6 +333,12 @@ impl PricePlane {
 
     /// The mids at `now_ms`.
     pub fn put_mids(&self, mids: BTreeMap<String, Decimal>, now_ms: u64) {
+        if let Some(LiveWrite::Mids(mids)) = self.held_back(LiveWrite::Mids(mids), now_ms) {
+            self.land_mids(mids, now_ms);
+        }
+    }
+
+    fn land_mids(&self, mids: BTreeMap<String, Decimal>, now_ms: u64) {
         let mut live = self.live_mut();
         live.mids = mids;
         live.mids_at = Some(now_ms);
@@ -267,6 +352,13 @@ impl PricePlane {
     /// A source's stream is live for these coins' books: a quiet book on a
     /// live stream is current (a venue pushes a book on change only).
     pub fn confirm_books<'a>(&self, coins: impl IntoIterator<Item = &'a str>, now_ms: u64) {
+        let coins: Vec<String> = coins.into_iter().map(str::to_string).collect();
+        if let Some(LiveWrite::Confirm(coins)) = self.held_back(LiveWrite::Confirm(coins), now_ms) {
+            self.land_confirm(coins.iter().map(String::as_str), now_ms);
+        }
+    }
+
+    fn land_confirm<'a>(&self, coins: impl IntoIterator<Item = &'a str>, now_ms: u64) {
         let mut live = self.live_mut();
         for coin in coins {
             if live.books.contains_key(coin) {
@@ -275,8 +367,17 @@ impl PricePlane {
         }
     }
 
-    /// Drop a coin's cached live book (nobody wants it any more).
+    /// Drop a coin's cached live book (nobody wants it any more). Under the
+    /// mirror moment it waits in order with the writes before it, stamped
+    /// with the last of them.
     pub fn evict_book(&self, coin: &str) {
+        let at = self.held_mut().as_ref().map_or(0, LiveHold::last_observed_ms);
+        if let Some(LiveWrite::Evict(coin)) = self.held_back(LiveWrite::Evict(coin.to_string()), at) {
+            self.land_evict(&coin);
+        }
+    }
+
+    fn land_evict(&self, coin: &str) {
         let mut live = self.live_mut();
         live.books.remove(coin);
         live.book_at.remove(coin);
@@ -663,6 +764,10 @@ impl PricePlane {
 
     fn live(&self) -> RwLockReadGuard<'_, Live> {
         self.live.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn held_mut(&self) -> MutexGuard<'_, Option<LiveHold>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn live_mut(&self) -> RwLockWriteGuard<'_, Live> {

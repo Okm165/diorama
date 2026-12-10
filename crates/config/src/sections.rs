@@ -175,6 +175,14 @@ pub struct VenueSection {
     pub protocol: crate::adapters::Protocol,
     /// The gateway chain's row in `[chains]`.
     pub gateway: String,
+    /// The mirror moment's chains (rows of `[chains]`): the venue shows its
+    /// real venue's live values as of the oldest source-block time these
+    /// chains' engines have applied (`GET <admin>/applied`), never newer, so
+    /// every plane of the mirror shows one moment (`diorama_market::moment`).
+    /// Empty: no hold, the values land as the source serves them, as a real
+    /// venue's would.
+    #[serde(default)]
+    pub clock: Vec<String>,
     /// The gateway's scan cadence (one pass per interval).
     pub gateway_poll_interval_ms: u64,
     /// Whether the venue verifies what it verifies on the real one (each

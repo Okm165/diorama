@@ -23,6 +23,8 @@
 //!   engine's own orders took;
 //! - [`plane`]: one venue's price plane — the followed values with the
 //!   scenario's owned values on top;
+//! - [`moment`]: the mirror moment, the live values held until the followed
+//!   chains have applied their time (a mirror's only; off unless named);
 //! - [`premium`]: a funding rate derived from the book's premium over the
 //!   index (Lighter's);
 //! - [`market`]: a venue's market as the engine reads it (its plane and its
@@ -50,6 +52,7 @@ pub mod instrument;
 pub mod margin;
 pub mod market;
 pub mod mode;
+pub mod moment;
 pub mod money;
 pub mod plane;
 pub mod premium;

@@ -435,7 +435,7 @@ async fn anchor_cursor(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
             .await?;
         ctx.plane
             .state
-            .set_source_last(p, source_block.header.hash)?;
+            .set_source_last(p, source_block.header.hash, source_block.header.timestamp)?;
         // And so does the follow's read floor: nothing on V was read from
         // the source above the pin (an earlier epoch's reads are gone with
         // its base).

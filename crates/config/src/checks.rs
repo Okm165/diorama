@@ -246,12 +246,17 @@ impl Unit {
         }
     }
 
-    /// The venue: a gateway that is a chain, its protocol's own parameters,
+    /// The venue: a gateway that is a chain, a clock of chains, its protocol's own parameters,
     /// its upstream, its state root, every cadence and timeout positive, and
     /// two listeners on two ports.
     fn check_venue(&self, venue: &crate::sections::VenueSection, issues: &mut Vec<String>) {
         if !self.chains.contains_key(&venue.gateway) {
             issues.push(format!("venue.gateway `{}` is not a row of [chains]", venue.gateway));
+        }
+        for chain in &venue.clock {
+            if !self.chains.contains_key(chain) {
+                issues.push(format!("venue.clock `{chain}` is not a row of [chains] (the moment is read from its engine)"));
+            }
         }
         if let Err(why) = venue.protocol.check(venue, &self.unit.name) {
             issues.push(why);

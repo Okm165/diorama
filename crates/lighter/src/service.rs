@@ -40,6 +40,12 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         row.state_dir.join("lighter-feed.json"),
         row.source.markets.clone(),
     )?);
+    // The mirror moment (`[venue] clock`): from the first write on, the real
+    // venue's live values wait until the followed chains have applied their
+    // time (`diorama_market::moment`; the venue process's clock releases them).
+    if !row.clock.is_empty() {
+        diorama_market::market::Market::plane(market.as_ref()).hold_live();
+    }
     let venue = Arc::new(Venue::load(&row.state_dir, market.clone(), settings(&params, row))?);
     if let Some(seeded) = venue.seed_llp(params.llp_collateral_usd)? {
         tracing::info!(llp = params.llp_account_index, %seeded, "lighter: the LLP seeded with its collateral");

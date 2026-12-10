@@ -81,6 +81,7 @@ pub fn shared_routes<E: Engine>() -> Router<Arc<E>> {
         .route(METRICS, get(metrics::<E>))
         .route("/livez", get(livez))
         .route("/status", get(status::<E>))
+        .route("/applied", get(applied::<E>))
         .route("/events", get(admin_events::<E>))
         .route("/admin/resume", post(admin_resume::<E>))
         .route("/admin/pause", post(admin_pause::<E>))
@@ -122,6 +123,26 @@ async fn livez() -> &'static str {
 /// by the mirror; the shared fields come from [`SharedStatus`]).
 async fn status<E: Engine>(State(ctx): State<Arc<E>>) -> crate::Result<Json<E::Status>, E::Error> {
     Ok(Json(ctx.status().await?))
+}
+
+/// `/applied` — the source block this engine's devnet has applied, and that
+/// block's own timestamp (seconds): the fact the mirror moment is read from
+/// (the venue sims show their real venues as of the oldest such time across
+/// the followed chains, `diorama_market::moment`). Both `null` before the
+/// first block and after a reorg cleared the anchor: no moment, so nothing
+/// newer is shown.
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Applied {
+    pub source_block: Option<u64>,
+    pub source_time: Option<u64>,
+}
+
+async fn applied<E: Engine>(State(ctx): State<Arc<E>>) -> crate::Result<Json<Applied>, E::Error> {
+    let applied = ctx.plane().state.applied()?;
+    Ok(Json(Applied {
+        source_block: applied.map(|(block, _)| block),
+        source_time: applied.map(|(_, time)| time),
+    }))
 }
 
 /// `/metrics` — the mirror's own exposition, then the shared admin gauges

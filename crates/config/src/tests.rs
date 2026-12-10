@@ -291,6 +291,11 @@ fn a_venue_is_checked_by_its_protocol_and_its_gateway() {
     let err = load(&gateway, None).unwrap().check().unwrap_err().to_string();
     assert!(err.contains("venue.gateway `solana`"), "{err}");
 
+    assert!(load(BETA, None).unwrap().venue.unwrap().clock.is_empty(), "no clock named: no hold");
+    let clock = BETA.replace("gateway = \"ethereum\"", "gateway = \"ethereum\"\nclock = [\"ethereum\", \"solana\"]");
+    let err = load(&clock, None).unwrap().check().unwrap_err().to_string();
+    assert!(err.contains("venue.clock `solana`") && !err.contains("venue.clock `ethereum`"), "{err}");
+
     let mut clash = load(ALPHA, None).unwrap();
     let venue = clash.venue.as_mut().unwrap();
     venue.control.port = venue.api.port;
