@@ -5,20 +5,20 @@
 # one-minute closes, read 2026-12-10 from the public archive): 12 Mar 2020 10:36-10:47Z, 159.55 -> 128.77
 # in 11 minutes, with its bounce at 10:39. The other real one, 19 May 2021 12:47-12:53Z, took 6 minutes.
 # Each minute's close is kept, scaled so the fall ends at `to_pct` exactly; within a minute the move is
-# cut into equal steps of at most `max_step` each (relative), at least `min_step_secs` apart, and a
-# minute that needs more steps than fit is stretched (here the 10:44 and 10:46 minutes: the path takes
-# about 12.6 minutes, not 11).
+# cut into equal relative steps of at most half `spread_bound`, at least `min_step_secs` apart, and a
+# minute that needs more steps than fit is stretched. The walk back (`make price-reset`) takes the same
+# step, in the same order.
 #
-# Why these caps: the consumer reads a token's spot only while its two sources agree within its spread
-# bound (WETH 0.71 %: the Hyperliquid print against the lender's oracle), and the fork shows the oracle
-# one block (12 s) after it is written. Each step writes the feeds, waits for the fork's next block,
-# then moves the venues, so the two never stand further apart than one step, and 0.5 % is the deviation
-# at which the real Chainlink feed would publish a round (feeds-mainnet.json: threshold 0.5, heartbeat
-# 3600). Faster than this the mirror would show the consumer an unconfirmed spot that mainnet's own
-# lag would show too, but for a different reason.
+# Why half the spread bound: a reader of this mirror reads the token's price only while two of its
+# sources agree within `spread_bound` (here 0.71 %: the largest offset of the Hyperliquid print to the
+# lender's oracle over an hour, measured 9 Dec 2026, the reader's own confirmation row). Each step
+# writes the feeds, waits for the fork's next block (the fork shows a write in its next block), then
+# moves the venues, so for up to a block the two sources stand one step apart; half the bound leaves
+# the other half for the offset the two keep between them in calm markets. Faster than this the mirror
+# would show the reader an unconfirmed price the fall alone did not cause.
 asset = "WETH"
 to_pct = -19.0
-max_step = 0.005
+spread_bound = 0.0071
 min_step_secs = 12
 minute_secs = 60
 # The minute closes, in % of the first.

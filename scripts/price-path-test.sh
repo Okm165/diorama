@@ -8,7 +8,11 @@
 #      `min_step_secs` to the one before;
 #   2. one step moves only the file's feeds, then waits for chain 1's next
 #      block, then the venues: the venue never leads the lender's oracle, and
-#      no feed the file does not list is written.
+#      no feed the file does not list is written;
+#   3. the step is derived, half the file's spread bound (a file stating one is
+#      refused), and a path's reset walks back in the path's own step and
+#      order: from the held bottom to the source, no step over half the bound,
+#      every one through the path's step (feeds, block, venues).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -19,8 +23,12 @@ files=(config/paths/*.toml)
 for file in "${files[@]}"; do
   python3 -I - "$file" <<'PY' || fail "$file: its steps"
 import math, subprocess, sys, tomllib
+sys.path.insert(0, "scripts")
+import price_path
 file = sys.argv[1]
-spec = tomllib.load(open(file, "rb"))
+spec = price_path.load(file)
+assert spec["max_step"] == spec["spread_bound"] / 2, "the step is not half the spread bound"
+
 steps = [tuple(map(float, l.split())) for l in subprocess.run(
     ["python3", "-I", "scripts/price_path.py", file], capture_output=True, text=True, check=True).stdout.splitlines()]
 assert steps[0] == (0.0, 0.0), f"the first step {steps[0]} is not the reference"
@@ -68,4 +76,35 @@ heads=$(head -n "${first_venue:-0}" "$log" | grep -c '^head read' || true)
 [ -n "$first_venue" ] && [ "$last_feed" -lt "$first_venue" ] || fail "the venue moved before the feed: $(tr '\n' ';' < "$log")"
 [ "$heads" -ge 3 ] || fail "the venue moved before chain 1's next block ($heads head reads): $(tr '\n' ';' < "$log")"
 grep -q 'ETH/USD (Aave)' "$log" && ! grep -q 'guard' "$log" || fail "a feed the file does not list was written: $(tr '\n' ';' < "$log")"
-echo "price path: ${#files[@]} path file(s) keep their real fall's shape in steps under their cap; a step writes only its file's feeds, then waits a chain-1 block, then moves the venues"
+# 3. A file that states its step is refused; the walk back of a path's reset.
+printf 'max_step = 0.005\n' | cat "${files[0]}" - > "$tmp/stated.toml"
+if python3 -I scripts/price_path.py "$tmp/stated.toml" >/dev/null 2>&1; then fail "a file stating max_step was read"; fi
+back="$tmp/back"
+(
+  CONF=config/scenario.toml; PATH_FILE="${files[0]}"; PATH_PLAN=""; RAMP_STEPS=30; RAMP_SECS=1800; INSTANT=""
+  die() { echo "die: $*" >> "$back"; exit 1; }
+  eval "$(sed -n '/^py() {/p; /^path_plan() {/,/^}/p; /^ramp_price() {/,/^}/p; /^ramp() {/,/^}/p' scripts/price.sh)"
+  scenarios() { SCENARIOS=x; }
+  resolve() { MARKETS=ETH; }
+  held_row() { echo '{"scope":"asset","live_oracle":"1471.9","mark":"1192.239","posture":"market"}'; }
+  sleep() { :; }
+  path_step() { echo "path $2" >> "$back"; }
+  apply_price() { echo "apply $2" >> "$back"; }
+  ramp WETH > /dev/null
+) || fail "the walk back did not run: $(cat "$back" 2>/dev/null)"
+python3 -I - "$back" "${files[0]}" <<'PY' || exit 1
+import sys
+sys.path.insert(0, "scripts")
+import price_path
+spec = price_path.load(sys.argv[2])
+calls = open(sys.argv[1]).read().split()
+assert "apply" not in calls, "a step of the walk back went through apply_price, not the path's order"
+prices = [1192.239] + [float(x) for kind, x in zip(calls[::2], calls[1::2]) if kind == "path"] + [1471.9]
+assert len(prices) >= 3, f"no walk back: {calls}"
+worst = max(abs(b / a - 1) for a, b in zip(prices, prices[1:]))
+assert worst <= spec["max_step"] + 1e-9, f"a walk-back step of {worst:.4%} (at most {spec['max_step']:.4%})"
+assert all(b > a for a, b in zip(prices, prices[1:])), "the walk back does not only rise toward the source"
+print(f"  walk back: {len(prices) - 1} steps, the largest {worst:.4%}")
+PY
+
+echo "price path: ${#files[@]} path file(s) keep their real fall's shape in steps under their cap; a step writes only its file's feeds, then waits a chain-1 block, then moves the venues; the step is half the spread bound, and a path's reset walks back in that step and order"

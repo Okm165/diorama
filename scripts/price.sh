@@ -586,6 +586,7 @@ print(format((Decimal(sys.argv[1]) * (1 + Decimal(sys.argv[2]) / 100)).quantize(
   check_move "$lowest"
   if [ -n "$dry" ]; then
     echo "$steps" | awk '{ printf "  step %2d  +%4d s  %8.4f %%  %s\n", NR - 1, $1, $2, $3 }'
+    echo "  back (make price-reset ASSET=$asset): $(python3 -I scripts/price_path.py "$PATH_FILE" --back "$(echo "$steps" | tail -1 | awk '{print $3}')" "$ref" "${RAMP_STEPS:-1}") steps over ${RAMP_SECS:-0} s, at most $(path_plan | jq -r '.max_step * 100000 | round / 1000') % each, in this order, if the source is still $ref"
     echo "  dry run: nothing was moved"
     return 0
   fi
@@ -676,7 +677,7 @@ print(format((held * (source / held) ** (Decimal(i) / Decimal(n))).quantize(Deci
 # instead of leaving every plane held where that step left it. Each step's own
 # work counts against its share of RAMP_SECS, so the ramp lasts RAMP_SECS.
 ramp() {
-  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left
+  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left step
   local -A start=()
   [ "${INSTANT:-}" != 1 ] && [ "$steps" -gt 1 ] || return 0
   scenarios
@@ -686,6 +687,16 @@ ramp() {
       && start[$asset]=$(echo "$row" | jq -r .mark)
   done
   [ "${#start[@]}" -gt 0 ] || return 0
+  # A path's walk back takes the path's own step (half its spread bound, so
+  # more steps than the release's when the gap needs them) and its order.
+  if [ -n "${PATH_FILE:-}" ]; then
+    for asset in "${!start[@]}"; do
+      resolve "$asset"; row=$(held_row "${MARKETS%% *}")
+      steps=$(python3 -I scripts/price_path.py "$PATH_FILE" --back "${start[$asset]}" "$(echo "$row" | jq -r .live_oracle)" "$steps") \
+        || die "the walk back's steps from $PATH_FILE"
+    done
+    echo "  ramp: in $PATH_FILE's order (feeds, chain 1's next block, venues), steps of at most $(path_plan | jq -r '.max_step * 100000 | round / 1000') %"
+  fi
   echo "  ramp: ${!start[*]} back to the source in $steps steps over ${RAMP_SECS} s (INSTANT=1 hands back at once)"
   for i in $(seq 1 $((steps - 1))); do
     t0=$SECONDS
@@ -696,7 +707,8 @@ ramp() {
       live=$(echo "$row" | jq -r .live_oracle); mode=$(echo "$row" | jq -r .posture)
       p=$(ramp_price "${start[$asset]}" "$live" "$i" "$steps")
       echo "  ramp $i/$steps  $asset  ${start[$asset]} -> $p (source $live)"
-      if ! (apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"); then
+      if [ -n "${PATH_FILE:-}" ]; then step=path_step; else step=apply_price; fi
+      if ! ("$step" "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"); then
         echo "  ramp $i/$steps  $asset: the step failed; the release follows now, not the rest of the ramp" >&2
         return 0
       fi
