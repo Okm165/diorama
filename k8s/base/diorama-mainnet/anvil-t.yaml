@@ -291,21 +291,32 @@ spec:
               # anvil runs as the shell's child so the shell can watch its memory
               # (the unit's [chain.memory_watch], below); the pod's SIGTERM is
               # forwarded to it.
-              # anvil's log, kept to what a reader needs: colour off
-              # (`--color never`, foundry's global option), and without the
-              # lines that are only an RPC method name (`eth_call`,
-              # `anvil_setStorageAt`: the engine's own reads and writes, 94 %
-              # of 157k lines an hour on 2026-12-09). Mined transactions,
-              # their reverts and failed requests stay. Not `--silent`: it
-              # drops those too. The filter reads a FIFO so `$!` stays anvil's
-              # own pid (the memory watch and the SIGTERM forward signal it).
-              # Foundry 44467a6 (5 Dec 2026, "scope node logs by -v
-              # verbosity") shows method names only from `-v`: the first
-              # release that contains it makes this filter unnecessary; pin
-              # it, run anvil without `-v`, and drop the FIFO and the grep.
+              # anvil's log, kept to what a reader needs. With RUST_LOG set
+              # anvil writes tracing lines (`<time>  INFO node::user: <text>`),
+              # plain under NO_COLOR (the container's env; `--color never`
+              # does not reach them: measured 2026-12-10, anvil 1.8.3 and
+              # 1.8.6). Its user log ignores RUST_LOG's level: every RPC method
+              # it serves is an INFO line of its own (`eth_call`,
+              # `anvil_setStorageAt`: 94 % of 157k lines an hour on
+              # 2026-12-09; on 2026-12-10 V wrote 5,000 a minute and its log
+              # rotated within 20 min, the stall it was needed for already
+              # gone). Those lines are DEBUG: dropped, unless RUST_LOG asks for
+              # debug (an overlay), when they are kept as DEBUG lines. Mined
+              # blocks and transactions, their reverts and failed requests stay
+              # at INFO. Not `--silent`: it drops those too. The filter reads a
+              # FIFO so `$!` stays anvil's own pid (the memory watch and the
+              # SIGTERM forward signal it). Foundry 44467a6 (5 Dec 2026, "scope
+              # node logs by -v verbosity") shows method names only from `-v`:
+              # the first release that contains it makes this filter
+              # unnecessary; pin it, run anvil without `-v`, and drop the FIFO
+              # and the filter.
               LOG_FIFO=/tmp/anvil-log.fifo
               rm -f "$LOG_FIFO"; mkfifo "$LOG_FIFO"
-              grep --line-buffered -v -E '^[a-z]+_[A-Za-z0-9]+$' < "$LOG_FIFO" &
+              RPC_LINE='( INFO node::user: |^)([a-z]+_[A-Za-z0-9]+)$'
+              case "${RUST_LOG:-}" in
+                *debug*|*trace*) sed -u -E "s/$RPC_LINE/ DEBUG node::user: \\2/" < "$LOG_FIFO" & ;;
+                *) grep --line-buffered -v -E "$RPC_LINE" < "$LOG_FIFO" & ;;
+              esac
               anvil \
                 --color never \
                 --host 0.0.0.0 --port 8545 \
@@ -364,6 +375,13 @@ spec:
             # handed back (measured on V 2026-11-24: +455 MB per dump, an OOM
             # kill every ~2.5 h until this was set). T dumps every 300 s.
             - { name: MALLOC_ARENA_MAX, value: "2" }
+            # anvil's own targets at warn; its user log (blocks, transactions,
+            # one line per RPC method) prints whatever the level, timestamped
+            # under RUST_LOG, and the filter below the launch drops the
+            # per-method lines unless this asks for debug. NO_COLOR keeps the
+            # lines plain (`--color never` does not reach them).
+            - { name: RUST_LOG, value: "warn" }
+            - { name: NO_COLOR, value: "1" }
           ports:
             - { name: http, containerPort: 8545 }
           volumeMounts:
