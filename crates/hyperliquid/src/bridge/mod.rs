@@ -226,22 +226,41 @@ impl Bridge {
         for n in (from + 1)..=head {
             let applied = self.scan_block(n).await?;
             self.cursor.set(n);
-            self.sim.touch();
-            // One atomic write per block: the cursor and the block's effects
-            // land together, so a crash mid-block re-scans instead of
-            // half-applying (a duplicate credit is a silent balance lie).
-            self.sim.save_if_dirty()?;
-            // What the block did is on the chain's reads by its next block, as
-            // on the real chain: an account a transfer created exists there,
-            // never only once a long pass ends (2026-12-10 19:48-19:50Z: 38
-            // activation sends read `coreUserExists` false for a whole pass).
             if applied {
-                self.publish_answers(n, &mut mock_ready).await;
+                self.settle_block(n, &mut mock_ready).await?;
             }
         }
         // The L1 read precompiles follow the sim (trades move them too, not
         // only the chain's blocks).
         self.publish_answers(head, &mut mock_ready).await;
+        Ok(())
+    }
+
+    /// After a block that applied something: one durable write of the
+    /// block's effects with its cursor, before the next block is read, then
+    /// the precompile answers it changed.
+    ///
+    /// Decided: the engine is saved after a block only if the block applied
+    /// something; an empty block's cursor rides with the next save (the next
+    /// applied block's, the tick's, or the shutdown's), and a crash rescans
+    /// the empty blocks after the last save, which apply nothing. Rejected: a
+    /// durable save of the whole engine after every block: on 2026-12-11
+    /// 05:49-06:11Z, while the host's disk was contended (k3s logged slow
+    /// writes every minute), it held the bridge to 0.66-0.9 blocks a second
+    /// against HyperEVM's one, up to 363 blocks (about 6 min) behind, though 4
+    /// of the 1,374 blocks it read carried a transaction. Wrong if a crash
+    /// between saves can lose an applied action: it cannot, as an applied
+    /// block is saved, with its cursor, before the next block is read.
+    ///
+    /// What a block did is on the chain's reads by its next block, as on the
+    /// real chain: an account a transfer created exists there, never only once
+    /// a long pass ends (2026-12-10 19:48-19:50Z: 38 activation sends read
+    /// `coreUserExists` false for a whole pass). IO: the engine's file, the
+    /// chain (the answers).
+    async fn settle_block(&self, n: u64, mock_ready: &mut bool) -> Result<()> {
+        self.sim.touch();
+        self.sim.save_if_dirty()?;
+        self.publish_answers(n, mock_ready).await;
         Ok(())
     }
 

@@ -68,13 +68,32 @@ fn receipts(n: u64) -> Value {
     }])
 }
 
+type Calls = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// The heads the node answers `eth_blockNumber` with, in turn; the last one
+/// stays.
+type Heads = Arc<std::sync::Mutex<std::collections::VecDeque<u64>>>;
+
+fn heads(values: &[u64]) -> Heads {
+    Arc::new(std::sync::Mutex::new(values.iter().copied().collect()))
+}
+
+fn next_head(heads: &Heads) -> u64 {
+    let mut heads = heads.lock().unwrap();
+    if heads.len() > 1 {
+        heads.pop_front().unwrap_or(HEAD)
+    } else {
+        heads.front().copied().unwrap_or(HEAD)
+    }
+}
+
 /// The node: answers the bridge's reads and records every call in order.
-async fn node(calls: Arc<std::sync::Mutex<Vec<String>>>, body: Value) -> Value {
+async fn node(calls: Calls, heads: Heads, body: Value) -> Value {
     let method = body["method"].as_str().unwrap_or_default().to_string();
     let params = &body["params"];
     let block_of = |v: &Value| u64::from_str_radix(v.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
     let result = match method.as_str() {
-        "eth_blockNumber" => json!(hex(HEAD)),
+        "eth_blockNumber" => json!(hex(next_head(&heads))),
         "eth_getBlockByNumber" => block(block_of(&params[0]), params[1].as_bool().unwrap_or(false)),
         "eth_getBlockReceipts" => receipts(block_of(&params[0])),
         "debug_traceBlockByNumber" => json!([]),
@@ -116,32 +135,41 @@ fn spot_token(name: &str, index: u32) -> crate::wire::SpotToken {
 /// bridge writes `coreUserExists(newcomer) = true` into the precompile before
 /// it reads block 3, not once the pass ends (2026-12-10 19:48-19:50Z: a pass
 /// 90 s long left 38 activation sends reading false until its end).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_account_a_block_creates_exists_before_the_next_block_is_read() {
-    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = calls.clone();
+/// The fake node on a local port: its URL.
+async fn serve(calls: Calls, heads: Heads) -> String {
     let app = axum::Router::new().route(
         "/",
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let calls = recorded.clone();
-            async move { axum::Json(node(calls, body).await) }
+            let (calls, heads) = (calls.clone(), heads.clone());
+            async move { axum::Json(node(calls, heads, body).await) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
 
+/// A bridge over the node at `url`, its cursor at `cursor`, the engine `sim`.
+fn bridge_over(url: &str, sim: Arc<crate::sim::Sim>, cursor: u64, metrics: Arc<BridgeMetrics>) -> Bridge {
     let feed = Arc::new(MarketFeed::memory(Vec::new()));
     feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![spot_token("USDC", 0), spot_token("HYPE", 150)], universe: Vec::new() });
-    let cursor = Arc::new(ChainCursor::default());
-    cursor.set(1);
-    let bridge = Bridge::new(
-        diorama_anvil::Rpc::new(&url, Duration::from_secs(5)).unwrap(),
-        (Arc::new(crate::sim::memory()), cursor),
+    let at = Arc::new(ChainCursor::default());
+    at.set(cursor);
+    Bridge::new(
+        diorama_anvil::Rpc::new(url, Duration::from_secs(5)).unwrap(),
+        (sim, at),
         feed,
-        Arc::new(BridgeMetrics::default()),
+        metrics,
         BridgePolicy { poll: Duration::from_secs(1), system_gas_stipend: U256::ZERO },
-    );
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_a_block_creates_exists_before_the_next_block_is_read() {
+    let calls: Calls = Arc::default();
+    let url = serve(calls.clone(), heads(&[HEAD])).await;
+    let bridge = bridge_over(&url, Arc::new(crate::sim::memory()), 1, Arc::new(BridgeMetrics::default()));
     bridge.pass().await.unwrap();
 
     let calls = calls.lock().unwrap().clone();
@@ -166,4 +194,31 @@ fn the_backlog_falls_behind_and_catches_up_once_each() {
     assert_eq!(backlog_transition(BEHIND_BLOCKS, 57), (57, None), "still behind: the peak rises");
     assert_eq!(backlog_transition(57, 20), (57, None), "still behind: the peak stays");
     assert_eq!(backlog_transition(57, 1), (0, Some(false)), "caught up");
+}
+
+/// Law: only a block that applied something is saved, and its save is done
+/// before the next block is read; empty blocks cause no save (2026-12-11
+/// 05:49-06:11Z: a durable save after every block, 4 of 1,374 of them with a
+/// transaction, held the bridge 4-6 min behind on a contended disk).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_block_that_applied_something_is_saved_before_the_next_is_read() {
+    let calls: Calls = Arc::default();
+    let url = serve(calls.clone(), heads(&[HEAD])).await;
+    let journal = calls.clone();
+    let saver: diorama_market::engine::Saver = Box::new(move |_| {
+        journal.lock().unwrap().push("save".to_string());
+        Ok(())
+    });
+    let sim = Arc::new(crate::sim::Sim::new(Default::default(), Some(saver), (16, crate::rules::rules()), crate::now_ms));
+    bridge_over(&url, sim.clone(), 1, Arc::new(BridgeMetrics::default())).pass().await.unwrap();
+    let log = calls.lock().unwrap().clone();
+    let written: Vec<usize> = log.iter().enumerate().filter(|(_, c)| *c == "save").map(|(i, _)| i).collect();
+    assert_eq!(written.len(), 1, "one save, for the one block that applied (block {DEPOSIT}): {log:#?}");
+    let next = log.iter().position(|c| c == "block 3 true").expect("block 3 read");
+    assert!(written[0] < next, "the deposit's block saved at call {}, block 3 read at {next}: {log:#?}", written[0]);
+
+    calls.lock().unwrap().clear();
+    bridge_over(&url, sim, DEPOSIT, Arc::new(BridgeMetrics::default())).pass().await.unwrap();
+    let log = calls.lock().unwrap().clone();
+    assert!(!log.iter().any(|c| c == "save"), "empty blocks 3-{HEAD} saved: {log:#?}");
 }
