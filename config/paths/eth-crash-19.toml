@@ -12,8 +12,9 @@
 # Why half the spread bound: a reader of this mirror reads the token's price only while two of its
 # sources agree within `spread_bound` (here 0.71 %: the largest offset of the Hyperliquid print to the
 # lender's oracle over an hour, measured 9 Dec 2026, the reader's own confirmation row). Each step
-# writes the feeds, waits for the fork's next block (the fork shows a write in its next block), then
-# moves the venues, so for up to a block the two sources stand one step apart; half the bound leaves
+# moves the venues first (price discovery leads there), then the stepped pools in one transaction (one
+# block of the fork), then the feeds (the oracles follow), so for up to a block the two sources stand
+# one step apart; half the bound leaves
 # the other half for the offset the two keep between them in calm markets. Faster than this the mirror
 # would show the reader an unconfirmed price the fall alone did not cause.
 min_step_secs = 12
@@ -26,9 +27,10 @@ hold_pools = ["0xCBCdF9626bC03E24f779434178A73a0B4bad62eD"]
 
 # The planes the consumer reads: the venues' ETH markets (every venue that lists ETH:
 # Hyperliquid and Lighter), the feed the lender's oracle reads (Aave's ETH/USD on chain 1, its source
-# 10), and the pool it sells WETH through (chain 1's USDC/WETH), swapped inside each step and mined in
-# the block that shows its feed write (left to the arbitrageur's 12 s cycle it trailed by up to three
-# steps: 1.055 %, 75 of 459 samples over the 0.71 % bound, the 2026-12-10 20:15Z run). Every other
+# 10), and the pool it sells WETH through (chain 1's USDC/WETH), swapped inside each step right after the
+# venues, every stepped pool of a step in one transaction (left to the arbitrageur's 12 s cycle it
+# trailed by up to three steps: 1.055 %, 75 of 459 samples over the 0.71 % bound, the 2026-12-10
+# 20:15Z run). Every other
 # feed of ETH moves with them (`WETH/USD (guard)` on chain 1, `ETH/USD` on chain 999): the consumer
 # reads none of them, but on mainnet every feed of a falling asset falls, and one left still would be
 # a difference only the mirror has (ruled 2026-12-10).

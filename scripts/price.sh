@@ -73,10 +73,11 @@
 # The path verb walks one asset along a file's steps (scripts/price_path.py:
 # a real fall's minute closes, cut into small steps) and moves only the planes
 # the file names: the asset's venue markets (every venue that lists them), the
-# feeds and the pools it steps; the pools it holds stay still. Each step writes
-# the feeds, swaps the stepped pools (mined in the fork's next block, the one
-# that shows the feed write), waits for that block, then moves the venues, so a
-# reader of any two never sees them further apart than one step. DRY=1 prints the steps and
+# feeds and the pools it steps; the pools it holds stay still. Each step moves
+# them in the order a real market does: the venues first (price discovery
+# leads there), then every stepped pool in ONE transaction (one block of
+# chain 1 shows them all), then the feeds (the oracles follow), so a reader of
+# any two never sees them further apart than one step. DRY=1 prints the steps and
 # the checks and moves nothing; an interrupt stops at the last step, every
 # plane held there; `price-reset` walks back over the same planes (the file is
 # read back from the hold's reason) and releases the pools it held.
@@ -535,47 +536,47 @@ path_plan() { # the path file's steps and planes, as JSON (read once)
   [ -n "$PATH_PLAN" ] || PATH_PLAN=$(python3 -I scripts/price_path.py "$PATH_FILE" --json) || die "the path file $PATH_FILE: $PATH_PLAN"
   printf '%s\n' "$PATH_PLAN"
 }
-t_head() { http "$T_NS" engine localhost:8080/status | jq -r '.head // 0'; }
 path_assets() { path_plan | jq -r '.assets[].name'; }
 path_asset() { path_plan | jq -c --arg a "$1" '.assets[] | select(.name == $a)'; }
 
-# One step of every asset together: all their feeds, then all their stepped
-# pools (swaps mined in chain 1's next block, the one that shows the feed
-# writes), that block, then all their venue markets, so no venue and no sale
-# route leads or trails its oracle by a step, and no asset leads another.
+# One step of every asset together, in the order a real market moves: all
+# their venue markets first (price discovery leads there), then all their
+# stepped pools in ONE transaction (the keeper's joint step: one block of
+# chain 1 shows every pool moved), then all their feeds (the oracles follow).
+# The pool keeper follows the venues, so it finds them already at the step
+# and never pulls a pool back (2026-12-10 23:03Z, venues last: it pushed
+# USDC/WETH back a step, 0.27-0.35 %, for about 12 s of every step). No asset
+# leads another.
 path_step_all() { # path_step_all <mode> <reason> <asset> <price> [<asset> <price>...]
-  local mode="$1" reason="$2" n0="" i j coin pool asset price chain name row answer moved=""
+  local mode="$1" reason="$2" j coin chain name row answer body
   shift 2
   local -a pairs=("$@")
-  for ((j = 0; j < ${#pairs[@]}; j += 2)); do
-    asset=${pairs[j]}; price=${pairs[j + 1]}; resolve "$asset"
-    while read -r chain name; do
-      row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
-      answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "$price" "$(echo "$row" | jq -r .decimals)")
-      feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
-      printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
-    done < <(feeds)
-    moved="$moved$FEED_1$(path_asset "$asset" | jq -r '.step_pools | join("")')"
-  done
-  [ -z "$moved" ] || n0=$(t_head)
-  for ((j = 0; j < ${#pairs[@]}; j += 2)); do
-    for pool in $(path_asset "${pairs[j]}" | jq -r '.step_pools[]'); do
-      printf '  %s  pool   %s  %s\n' "$(now)" "$pool" "$(pool_step "$pool" "${pairs[j + 1]}")"
-    done
-  done
-  if [ -n "$n0" ]; then
-    i=0
-    until [ "$(t_head)" -gt "$n0" ]; do
-      i=$((i + 1)); [ "$i" -le 60 ] || die "chain 1 mined no block in 60 s after the feed writes: the venues were not moved (the feeds and pools are at this step)"
-      sleep 1
-    done
-  fi
   for ((j = 0; j < ${#pairs[@]}; j += 2)); do
     resolve "${pairs[j]}"
     for coin in $MARKETS; do
       printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "${pairs[j + 1]}" "$mode" asset "$reason")"
     done
   done
+  body=$(for ((j = 0; j < ${#pairs[@]}; j += 2)); do
+    path_asset "${pairs[j]}" | jq -c --arg p "${pairs[j + 1]}" '.step_pools[] | {pool: ., price: $p}'
+  done | jq -cs '{pools: .}')
+  [ "$(echo "$body" | jq '.pools | length')" = 0 ] || pools_step "$body"
+  for ((j = 0; j < ${#pairs[@]}; j += 2)); do
+    resolve "${pairs[j]}"
+    while read -r chain name; do
+      row=$(feed_row "$chain" "$name"); [ -n "$row" ] || die "chain $chain lists no feed '$name'"
+      answer=$(py 'import sys; from decimal import Decimal; print(int(Decimal(sys.argv[1]).scaleb(int(sys.argv[2])).to_integral_value()))' "${pairs[j + 1]}" "$(echo "$row" | jq -r .decimals)")
+      feed_post "$chain" override "$(jq -cn --arg n "$name" --argjson a "$answer" '{name: $n, answer: $a}')"
+      printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
+    done < <(feeds)
+  done
+}
+# The joint pool step: every pool of the body to its price, their swaps in one
+# transaction (pool-keeper POST /control/arbitrage/steps), one line a pool; a
+# pool the bundle left short says how many swaps it took alone.
+pools_step() { # pools_step '{"pools": [{"pool": <address>, "price": <price>}...]}'
+  keeper_control arbitrage/steps "$1" \
+    | jq -r --arg t "$(now)" '.[] | "  \($t)  pool   \(.pool)  " + (if .swapped then "swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in" + (if .steps > 1 then "; \(.steps) swaps: the bundle left it short" else "" end) + ")" else "already at \(.price_after)" end)'
 }
 # One asset's step (the walk back of a one-asset path, the tests).
 path_step() { path_step_all "$3" "$4" "$1" "$2"; }

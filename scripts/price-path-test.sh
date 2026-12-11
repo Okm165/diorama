@@ -7,11 +7,11 @@
 #      target), end at its target exactly, keep its bounces, and no asset's
 #      step is larger than half its spread bound (a file stating a step is
 #      refused) or nearer than `min_step_secs` to the one before;
-#   2. one step of several assets writes exactly their files' feeds, then swaps
-#      exactly their stepped pools to each asset's price, then waits for
-#      chain 1's next block, then moves their venues: no venue or sale route
-#      leads or trails its oracle by a step, no asset leads another, and no
-#      other feed or pool moves;
+#   2. one step of several assets moves their venues first, then exactly
+#      their stepped pools, each to its asset's price, in ONE joint step (one
+#      transaction, one block), then writes exactly their files' feeds: the
+#      venues lead as price discovery does, the pools and oracles follow,
+#      no asset leads another, and no other feed or pool moves;
 #   3. a path's reset walks every asset of it back together, in that order,
 #      no asset's step over half its bound, never through `apply_price`.
 set -euo pipefail
@@ -69,11 +69,9 @@ log="$tmp/calls"
   sleep() { :; }
   feed_row() { echo '{"decimals": 8}'; }
   feed_post() { echo "feed $1 $3" >> "$log"; }
-  # chain 1's head: 100 for the first two reads, then a new block
-  echo 0 > "$tmp/reads"
-  t_head() { local n; n=$(( $(cat "$tmp/reads") + 1 )); echo "$n" > "$tmp/reads"; echo "head read" >> "$log"; [ "$n" -lt 3 ] && echo 100 || echo 101; }
   venue_hold() { echo "venue $1 $2" >> "$log"; }
-  pool_step() { echo "pool $1 $2" >> "$log"; echo "swapped"; }
+  pool_step() { echo "pool alone $1 $2" >> "$log"; echo "swapped"; }
+  pools_step() { echo "bundle" >> "$log"; echo "$1" | jq -r '.pools[] | "pool \(.pool) \(.price)"' >> "$log"; }
   pairs=(); price=1000
   for a in $(path_assets); do pairs+=("$a" "$price"); price=$((price + 1000)); done
   path_step_all market test "${pairs[@]}" > /dev/null
@@ -90,13 +88,12 @@ for a in $(echo "$plan" | jq -r '.assets[].name'); do
   done
   price=$((price + 1000))
 done
-last_feed=$(grep -n '^feed ' "$log" | tail -1 | cut -d: -f1)
-first_pool=$(grep -n '^pool ' "$log" | head -1 | cut -d: -f1)
+[ "$(grep -c '^bundle' "$log")" = 1 ] && ! grep -q '^pool alone' "$log" || fail "the pools were not stepped in one joint step: $(tr '\n' ';' < "$log")"
+last_venue=$(grep -n '^venue ' "$log" | tail -1 | cut -d: -f1)
+bundle=$(grep -n '^bundle' "$log" | cut -d: -f1)
 last_pool=$(grep -n '^pool ' "$log" | tail -1 | cut -d: -f1)
-first_venue=$(grep -n '^venue ' "$log" | head -1 | cut -d: -f1)
-[ "$last_feed" -lt "$first_pool" ] && [ "$last_pool" -lt "$first_venue" ] || fail "the order is not all feeds, all pools, all venues: $(tr '\n' ';' < "$log")"
-heads=$(head -n "$first_venue" "$log" | grep -c '^head read' || true)
-[ "$heads" -ge 3 ] || fail "the venues moved before chain 1's next block ($heads head reads): $(tr '\n' ';' < "$log")"
+first_feed=$(grep -n '^feed ' "$log" | head -1 | cut -d: -f1)
+[ "$last_venue" -lt "$bundle" ] && [ "$last_pool" -lt "$first_feed" ] || fail "the order is not all venues, one pool bundle, all feeds: $(tr '\n' ';' < "$log")"
 written=$(grep '^feed ' "$log" | sed -E 's/^feed ([0-9]+) .*"name":"([^"]*)".*/\1 \2/' | sort | tr '\n' ';')
 listed=$(echo "$plan" | jq -r '.assets[].feeds[]' | sort | tr '\n' ';')
 [ "$written" = "$listed" ] || fail "the feeds written ($written) are not the file's ($listed)"
@@ -139,4 +136,5 @@ for asset in spec["asset"]:
     print(f"  walk back {name}: {len(prices) - 1} steps, the largest {worst:.4%}")
 PY
 
-echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step writes all feeds, steps all pools, waits a chain-1 block, then moves all venues; a path's reset walks all its assets back together in that step and order"
+
+echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order"
