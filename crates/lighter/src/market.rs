@@ -81,10 +81,16 @@ impl LighterMarket {
         self.listing()?.by_symbol(asset).map(|listed| listed.detail.symbol.clone())
     }
 
-    /// A new listing from the source.
+    /// A new listing from the source. A listed market whose fields the
+    /// engine cannot use (MKR's margin fractions) is left out of the
+    /// registry, and named once when it is newly left out, not at every pass.
     pub fn put_listing(&self, listing: Listing) {
         let registry = listing.registry();
-        *self.listing.write().unwrap_or_else(PoisonError::into_inner) = Some((listing, registry));
+        let mut slot = self.listing.write().unwrap_or_else(PoisonError::into_inner);
+        for symbol in newly_left_out(slot.as_ref(), (&listing, &registry)) {
+            tracing::warn!(market = %symbol, "lighter listing: a listed market's fields are unusable; left out of the registry (not tradable here)");
+        }
+        *slot = Some((listing, registry));
     }
 
     /// Whether Lighter lists `symbol` (as of the last listing read).
@@ -199,6 +205,18 @@ impl LighterMarket {
     fn persist(&self) -> Result<()> {
         Ok(self.file.persist(&self.plane)?)
     }
+}
+
+/// The markets `next` lists but leaves out of its registry that `previous`
+/// did not already leave out. Pure.
+fn newly_left_out(previous: Option<&(Listing, Registry)>, (listing, registry): (&Listing, &Registry)) -> Vec<String> {
+    let left_out = |(listing, registry): (&Listing, &Registry), symbol: &str| listing.by_symbol(symbol).is_some() && registry.instrument(symbol).is_none();
+    listing
+        .markets
+        .iter()
+        .map(|m| m.detail.symbol.clone())
+        .filter(|symbol| left_out((listing, registry), symbol) && !previous.is_some_and(|(l, r)| left_out((l, r), symbol)))
+        .collect()
 }
 
 /// The book with every level's price scaled by `ratio`, stamped `now`.
@@ -348,5 +366,20 @@ mod tests {
         let after = crate::now_ms() + diorama_follow::interest::GRACE_MS + 1;
         assert_eq!(market.wanted_markets(after), ["BTC"], "the grace ran out");
         assert!(market.plane().book("ETH", now).is_none(), "its book evicted");
+    }
+
+    /// Law: a listed market the engine cannot use is named once, when it is
+    /// newly left out, not at every listing pass.
+    #[test]
+    fn a_market_left_out_is_named_once() {
+        let eth = crate::listing::tests::ETH;
+        let mkr = eth.replace(r#""symbol":"ETH","market_id":0"#, r#""symbol":"MKR","market_id":1"#).replace(r#""min_initial_margin_fraction":200"#, r#""min_initial_margin_fraction":0"#);
+        let body = format!(r#"{{"code":200,"order_book_details":[{eth},{mkr}],"spot_order_book_details":[]}}"#);
+        let listing = Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap();
+        let registry = listing.registry();
+        assert!(registry.instrument("MKR").is_none(), "unusable fractions");
+        assert_eq!(newly_left_out(None, (&listing, &registry)), ["MKR"]);
+        let previous = (listing.clone(), registry.clone());
+        assert!(newly_left_out(Some(&previous), (&listing, &registry)).is_empty(), "named once");
     }
 }

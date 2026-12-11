@@ -168,7 +168,9 @@ fn instrument(detail: &MarketDetail) -> Option<Instrument> {
     let tier = match fractions.tier(&detail.symbol) {
         Ok(tier) => tier,
         Err(e) => {
-            tracing::warn!(market = %detail.symbol, error = %e, "lighter listing: unusable margin fractions; left out");
+            // Named once by the market when it is newly left out
+            // (`LighterMarket::put_listing`); every pass reads it again.
+            tracing::debug!(market = %detail.symbol, error = %e, "lighter listing: unusable margin fractions; left out");
             return None;
         }
     };
