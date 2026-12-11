@@ -203,7 +203,8 @@ pub(crate) mod tests {
     use super::*;
 
     /// Law: the venue unit keeps the books of the owner's listing (2026-12-11:
-    /// the 30 crypto perps of both venues), each as Lighter lists it: in the
+    /// the 30 crypto perps of both venues with a Binance history, by rank;
+    /// XTEN out, CRV in), each as Lighter lists it: in the
     /// recorded listing (`fixtures/order-book-details.json`, the venue's own
     /// documents of those 30, 2026-12-11) under the id the listing names,
     /// with the lot (size decimals), tick (price decimals), minimums and
@@ -214,7 +215,7 @@ pub(crate) mod tests {
         let listing = Listing::parse(&recorded).unwrap();
         let unit: toml::Value = toml::from_str(include_str!("../../../config/units/lighter/unit.toml")).unwrap();
         let followed: Vec<&str> = unit["venue"]["source"]["markets"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
-        let listed = [("BTC", 1), ("ETH", 0), ("LIT", 120), ("HYPE", 24), ("ZEC", 90), ("SOL", 2), ("NEAR", 10), ("AAVE", 27), ("BNB", 25), ("XRP", 7), ("XMR", 77), ("VVV", 69), ("ENA", 29), ("PUMP", 45), ("PAXG", 48), ("ZRO", 60), ("ADA", 39), ("WLD", 6), ("LINK", 8), ("GRAM", 12), ("STRK", 104), ("GRASS", 52), ("DOGE", 3), ("AVAX", 9), ("WLFI", 72), ("UNI", 30), ("LDO", 46), ("XTEN", 5628), ("SUI", 16), ("MON", 91)];
+        let listed = [("BTC", 1), ("ETH", 0), ("LIT", 120), ("HYPE", 24), ("ZEC", 90), ("SOL", 2), ("NEAR", 10), ("AAVE", 27), ("BNB", 25), ("XRP", 7), ("XMR", 77), ("VVV", 69), ("ENA", 29), ("PUMP", 45), ("PAXG", 48), ("ZRO", 60), ("ADA", 39), ("WLD", 6), ("LINK", 8), ("GRAM", 12), ("STRK", 104), ("GRASS", 52), ("DOGE", 3), ("AVAX", 9), ("WLFI", 72), ("UNI", 30), ("LDO", 46), ("SUI", 16), ("MON", 91), ("CRV", 36)];
         assert_eq!(followed, listed.map(|(symbol, _)| symbol), "the owner's 30, in the listing's order");
         for (symbol, id) in listed {
             assert_eq!(listing.by_symbol(symbol).map(|m| m.detail.market_id), Some(id), "{symbol}");
