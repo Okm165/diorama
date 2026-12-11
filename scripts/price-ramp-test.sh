@@ -66,8 +66,9 @@ read -r code sleeps <<<"$(ramp_case 2)"
 # releases every asset at once.
 cat > "$tmp/reset.sh" <<SH
 set -uo pipefail
-$(sed -n '/^reset() {/,/^}/p' scripts/price.sh)
-now() { echo now; }; assets() { echo WETH WBTC; }
+PATH_FILE=""
+$(sed -n '/^release_path_pools() {/,/^}/p; /^reset_handback() {/,/^}/p; /^reset() {/,/^}/p' scripts/price.sh)
+now() { echo now; }; assets() { echo WETH WBTC; }; path_of_hold() { :; }
 ramp() { command sleep 30 & wait \$!; }
 release() { echo "released \$1" >> "$tmp/released"; }
 reset ""
