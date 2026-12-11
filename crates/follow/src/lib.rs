@@ -20,9 +20,12 @@
 //! cooldown.
 //!
 //! REST stays each venue's for its listing and a resync; its reads spend from
-//! the same meter, as the follower.
+//! the same meter, as the follower. A read a sim has no tape of its own for
+//! is the venue's own answer, relayed through one cache with its age stated
+//! ([`relay`]), spending only what the follower's reserve leaves.
 pub mod error;
 pub mod interest;
+pub mod relay;
 pub mod serve;
 pub mod session;
 pub mod stream;

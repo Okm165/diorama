@@ -2,7 +2,8 @@
 //! answer of the real one and counts the requests it is sent.
 use super::*;
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{header, HeaderValue, Request};
+use std::sync::Mutex;
 use tower::ServiceExt;
 
 /// Real Lighter's answer for ETH (market 0), 1m candles, 2026-12-11

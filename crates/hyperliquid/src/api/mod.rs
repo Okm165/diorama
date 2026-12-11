@@ -63,6 +63,9 @@ pub struct ApiState {
     /// and a `vaultAddress` must be one the signer controls. On unless the
     /// deployment turns it off ([`ApiState::with_signatures`]).
     pub(crate) verify_signatures: bool,
+    /// The pass-through reads' cache (`diorama_follow::relay`, the relay both
+    /// sims share).
+    pub(crate) relay: diorama_follow::relay::Cache,
 }
 
 impl ApiState {
@@ -83,6 +86,7 @@ impl ApiState {
             candles: Arc::new(candles::CandleHub::default()),
             last_ready: std::sync::Mutex::new(None),
             verify_signatures: true,
+            relay: diorama_follow::relay::Cache::default(),
         }
     }
 

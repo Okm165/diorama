@@ -858,7 +858,8 @@ async fn recording_venue() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
 /// Law: no read that names an address leaves the sim. Every user-scoped info
 /// type, for an account the sim holds and for an address it never dealt, is
 /// answered here; the venue is sent no body naming either (only the neutral
-/// address, once, for the deploy state's market-wide gas auction).
+/// address, once, for the deploy state's market-wide gas auction: the second
+/// identical read is the relay's cached answer).
 #[tokio::test]
 async fn no_read_naming_an_address_leaves_the_sim() {
     let (venue, sent) = recording_venue().await;
@@ -899,7 +900,10 @@ async fn no_read_naming_an_address_leaves_the_sim() {
     }
     let sent = sent.lock().unwrap().clone();
     assert!(sent.iter().all(|body| !super::fresh::names_an_address(body.as_bytes())), "{sent:#?}");
-    assert_eq!(sent.len(), 2, "the deploy state's auction, once per address asked: {sent:#?}");
+    // The same body inside one relay spacing is one read of the venue
+    // (`diorama_follow::relay`): the second address's identical read is the
+    // first's answer again.
+    assert_eq!(sent.len(), 1, "the deploy state's auction, read once: {sent:#?}");
     assert!(sent.iter().all(|body| body.contains("spotDeployState")), "{sent:#?}");
 }
 

@@ -1464,7 +1464,12 @@ async fn simulated(
     }
 }
 
-/// A market-wide read forwarded to the venue verbatim. A body that names an
+/// A market-wide read forwarded to the venue verbatim, through the relay both
+/// sims share (`diorama_follow::relay`): the same body inside one relay
+/// spacing (60 s × its weight / the relays' share: 2 s at the unit's reserve)
+/// is one read of the venue, served again with its age; past the relays'
+/// share it is served stale with its age, or answered the 429; a venue that
+/// does not answer is a 502 (or the stale answer). A body that names an
 /// address (but the neutral one) is never sent: it is refused here, by name
 /// (`super::fresh::names_an_address`); every route that reads an account
 /// answers it before this.
@@ -1480,25 +1485,28 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
     }
     // A pass-through is an outbound venue read: it spends the heavy weight
     // (most info types weigh 20) as a relay, from what the follower's reserve
-    // leaves of the IP's minute; past it the caller gets the venue's own 429,
-    // so no burst of readers can starve the follower or pass the venue's limit.
-    let relayed = state.feed.meter.try_rest(
-        crate::feed::limits::weight::HEAVY,
-        diorama_market::meter::Class::Relay,
-        crate::now_ms(),
-    );
-    if !relayed {
-        return Ok((StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "rate limited").into_response());
-    }
-    let resp = state.api.raw_info(body.to_vec()).await?;
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let bytes = resp.bytes().await?;
-    Ok((
-        status,
-        [(header::CONTENT_TYPE, diorama_anvil::JSON_CONTENT_TYPE)],
-        bytes,
-    )
-        .into_response())
+    // leaves of the IP's minute.
+    let now = crate::now_ms();
+    let weight = crate::feed::limits::weight::HEAVY;
+    let read = diorama_follow::relay::Read {
+        key: String::from_utf8_lossy(body).into_owned(),
+        weight,
+        period_ms: 60_000 * weight / state.feed.meter.relay_share().max(1),
+    };
+    let fetch = || async {
+        match state.api.raw_info(body.to_vec()).await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                resp.bytes().await.ok().map(|bytes| (status, bytes))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "hyperliquid info: the venue did not answer a pass-through read");
+                None
+            }
+        }
+    };
+    let refused = || (StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "rate limited").into_response();
+    Ok(state.relay.answer(&state.feed.meter, read, now, fetch).await.response(now, diorama_anvil::JSON_CONTENT_TYPE, refused))
 }
 
 /// `activeAssetData`: the coin's mark, the user's leverage, and the sizes the
