@@ -18,7 +18,7 @@
 //! the same owned numbers the account plane computes with — the consumer must never
 //! read a different mark than the sim used for margin.
 pub(crate) mod hold_move;
-pub(crate) mod budget;
+pub(crate) mod limits;
 pub(crate) mod dex;
 /// A held price's provenance (the market core's).
 pub(crate) use diorama_market::hold;
@@ -33,7 +33,7 @@ pub(crate) mod ws;
 use crate::error::Result;
 use crate::wire::{AllMids, AssetCtx, InfoRequest, L2Book, Meta, PerpDex};
 use diorama_market::instrument::Registry;
-use budget::Budget;
+use diorama_market::meter::{Class, Meter};
 use dex::{dex_of_coin, DexRegistry, PerpDexInfo};
 use hold::{Hold, JournalEntry};
 use metrics::FeedMetrics;
@@ -201,8 +201,9 @@ pub struct MarketFeed {
     /// The price plane (the market core's): the live quotes, books and mids
     /// this source writes, and the scenario's owned values over them.
     plane: PricePlane,
-    /// The rate budget meter (shared with the passthrough reads).
-    pub(crate) budget: Budget,
+    /// The upstream IP's meter: the poller and the on-demand reads spend as
+    /// the follower, the pass-through reads as relays ([`limits::LIMITS`]).
+    pub(crate) meter: Meter,
     pub(crate) metrics: FeedMetrics,
     /// The configured markets (books are cached for these; the staleness
     /// gauges are per-coin over this set).
@@ -239,7 +240,7 @@ impl MarketFeed {
         Ok(Self {
             cache: RwLock::new(Cache::default()),
             plane: file.load()?,
-            budget: Budget::default(),
+            meter: Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
@@ -256,7 +257,7 @@ impl MarketFeed {
         Self {
             cache: RwLock::new(Cache::default()),
             plane: PricePlane::default(),
-            budget: Budget::default(),
+            meter: Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
@@ -469,6 +470,14 @@ impl MarketFeed {
     /// perp-only).
     pub fn with_spot_markets(mut self, spot_markets: Vec<String>) -> Self {
         self.spot_markets = spot_markets;
+        self
+    }
+
+    /// The follower's reserved share of the upstream IP's REST minute
+    /// (`[venue.source] reserve_per_minute`).
+    #[must_use]
+    pub fn with_reserve(mut self, reserve_per_minute: u64) -> Self {
+        self.meter = Meter::new(limits::LIMITS, reserve_per_minute);
         self
     }
 
@@ -922,7 +931,7 @@ impl MarketFeed {
             return self.book(coin, now);
         }
         let rest = self.rest.get()?;
-        if self.stalled() || !self.budget.try_spend(budget::weight::LIGHT) {
+        if self.stalled() || !self.meter.try_rest(limits::weight::LIGHT, Class::Follow, now) {
             return self.book(coin, now);
         }
         let req = InfoRequest::L2Book {
@@ -1424,7 +1433,7 @@ impl MarketFeed {
     /// Publish the staleness gauges + budget use (the poller calls this per
     /// pass; the metrics endpoint renders the rest).
     pub fn publish_metrics(&self, now_ms: u64) {
-        self.metrics.set_budget_used(self.budget.used());
+        self.metrics.set_budget_used(self.meter.rest_used(now_ms));
         for coin in &self.markets {
             if let Some(stale) = self.stale_ms(coin, now_ms) {
                 self.metrics.set_stale(coin, stale);

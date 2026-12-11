@@ -59,13 +59,16 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         );
     }
     tracing::info!(markets = row.source.markets.len(), cycle_ms = cycle.as_millis(), budget_per_minute = params.source_requests_per_minute, "lighter follow: paced to the source's request budget");
-    tokio::spawn(Follow::new(market.clone(), row.source.rest.primary(), policy)?.run());
+    // One meter for the upstream IP: the follow loop, the delay read and the
+    // relays all spend from it (`diorama_market::meter`).
+    let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, row.source.reserve_per_minute));
+    tokio::spawn(Follow::new(market.clone(), meter.clone(), row.source.rest.primary(), policy)?.run());
     tracing::info!(
         seconds = venue.withdrawal_delay_ms() / 1000,
         source = %venue.withdrawal_delay_source(),
         "lighter: withdrawal delay in force at boot; the venue's own is read every minute"
     );
-    let delay = DelaySource::new(row.source.rest.primary(), Duration::from_secs(row.source.timeout_secs))?;
+    let delay = DelaySource::new(row.source.rest.primary(), Duration::from_secs(row.source.timeout_secs), meter.clone())?;
     tokio::spawn(crate::delay::follow(venue.clone(), delay));
     spawn_tick(venue.clone(), Duration::from_millis(row.tick_interval_ms));
     // The gateway's log reads split under its chain's range (the endpoint
@@ -73,7 +76,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
     tokio::spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
-    let api = spawn_api(row, venue.clone(), market, crate::relay::share(params.source_requests_per_minute))?;
+    let api = spawn_api(row, venue.clone(), market, meter)?;
     tracing::info!(
         markets = %row.source.markets.join(" "),
         api = %format!("{}:{}", row.api.addr, row.api.port),
@@ -85,11 +88,11 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
 }
 
 /// The venue's API: its own routes and the relay of the venue's market data
-/// (`crate::relay`, spending `share` requests a minute of the source's
-/// budget), served on the row's address. IO: the listener (a spawned task).
-fn spawn_api(row: &VenueSection, venue: Arc<Venue>, market: Arc<LighterMarket>, share: u32) -> Result<tokio::task::JoinHandle<()>> {
+/// (`crate::relay`, spending the relays' share of the upstream's `meter`),
+/// served on the row's address. IO: the listener (a spawned task).
+fn spawn_api(row: &VenueSection, venue: Arc<Venue>, market: Arc<LighterMarket>, meter: Arc<diorama_market::meter::Meter>) -> Result<tokio::task::JoinHandle<()>> {
     let addr = format!("{}:{}", row.api.addr, row.api.port);
-    let relay = crate::relay::Relay::new(market, row.source.rest.primary(), share, Duration::from_secs(row.source.timeout_secs))?;
+    let relay = crate::relay::Relay::new(market, row.source.rest.primary(), meter, Duration::from_secs(row.source.timeout_secs))?;
     let router = crate::api::router(venue).merge(crate::relay::router(Arc::new(relay)));
     Ok(tokio::spawn(async move {
         if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", diorama_config::served::Requests::Api, addr, router).await {

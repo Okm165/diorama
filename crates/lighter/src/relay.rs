@@ -11,12 +11,11 @@
 //! every Lighter chart on the mirror was empty. The Hyperliquid sim relays its
 //! venue's candles and trades the same way.
 //!
-//! The budget: Lighter allows an IP [`crate::follow::SOURCE_PER_MINUTE`]
-//! unauthenticated requests a rolling minute, and the follow loop is paced to
-//! the unit's `source_requests_per_minute` of them. The relay spends only the
-//! rest ([`share`]: 10 at the unit's 50), so however many readers ask, the
-//! follow loop's requests and the relay's together stay inside the venue's
-//! budget and the follow is never starved. An answer is cached by its market,
+//! The budget: every request spends from the upstream IP's one meter
+//! (`diorama_market::meter`, Lighter's limits in [`crate::follow::LIMITS`]),
+//! as a relay: only what the follower's reserved share leaves (10 of the 60 at
+//! the unit's reserve of 50), so however many readers ask, the follower is
+//! never starved and the IP stays inside the venue's limit. An answer is cached by its market,
 //! resolution and window (the window's timestamps on the resolution's grid)
 //! and served from the cache while younger than one period of its resolution
 //! (a recent-trades answer for one relay's spacing, 60 s / the share). Past
@@ -31,17 +30,11 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use diorama_market::meter::{Class, Meter};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-
-/// The relay's share of the source's budget: what the follow loop leaves of
-/// Lighter's per-IP minute. Pure.
-#[must_use]
-pub fn share(follow_per_minute: u32) -> u32 {
-    crate::follow::SOURCE_PER_MINUTE.saturating_sub(follow_per_minute)
-}
 
 /// One cached answer: the venue's status and body, and when it was read.
 #[derive(Debug, Clone)]
@@ -51,43 +44,26 @@ struct Cached {
     read_ms: u64,
 }
 
-/// The relay: the real venue's base URL, the cache, and the share's rolling
-/// minute of spent requests.
+/// The relay: the real venue's base URL, the cache, and the upstream's meter.
 pub struct Relay {
     market: Arc<LighterMarket>,
     http: reqwest::Client,
     base: String,
-    share: u32,
+    meter: Arc<Meter>,
     cache: Mutex<HashMap<String, Cached>>,
-    spent: Mutex<VecDeque<u64>>,
 }
 
 impl Relay {
     /// A relay to the venue at `base` for `market`'s followed markets,
-    /// spending at most `share` requests a rolling minute.
-    pub fn new(market: Arc<LighterMarket>, base: &str, share: u32, timeout: Duration) -> crate::Result<Self> {
+    /// spending the relays' share of `meter`.
+    pub fn new(market: Arc<LighterMarket>, base: &str, meter: Arc<Meter>, timeout: Duration) -> crate::Result<Self> {
         Ok(Self {
             market,
             http: reqwest::Client::builder().timeout(timeout).build()?,
             base: base.trim_end_matches('/').to_string(),
-            share,
+            meter,
             cache: Mutex::new(HashMap::new()),
-            spent: Mutex::new(VecDeque::new()),
         })
-    }
-
-    /// Whether one more request to the source fits the share at `now_ms`,
-    /// and if so, spends it. Pure but for the relay's own counter.
-    fn spend(&self, now_ms: u64) -> bool {
-        let mut spent = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        while spent.front().is_some_and(|t| now_ms.saturating_sub(*t) >= 60_000) {
-            spent.pop_front();
-        }
-        if spent.len() >= self.share as usize {
-            return false;
-        }
-        spent.push_back(now_ms);
-        true
     }
 
     /// Whether `market_id` names a followed market of the current listing.
@@ -109,7 +85,7 @@ impl Relay {
         if let Some(hit) = cached.as_ref().filter(|c| now.saturating_sub(c.read_ms) < period_ms) {
             return served(hit, now, true);
         }
-        if self.spend(now) {
+        if self.meter.try_rest(1, Class::Relay, now) {
             match self.http.get(format!("{}{path}?{query}", self.base)).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -197,7 +173,7 @@ async fn recent_trades(State(relay): State<Arc<Relay>>, Query(params): Query<BTr
     if !relay.followed(params.get("market_id")) {
         return Error::rejected_with(INVALID_PARAM, "market_id").into_response();
     }
-    let period = 60_000 / u64::from(relay.share.max(1));
+    let period = 60_000 / relay.meter.relay_share().max(1);
     let key = key("/api/v1/recentTrades", &params, period);
     relay.answer("/api/v1/recentTrades", &query.unwrap_or_default(), key, period).await
 }

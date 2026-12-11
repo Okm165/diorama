@@ -114,6 +114,7 @@ rest = "https://alpha.example"
 ws = "wss://alpha.example/ws"
 poll_interval_ms = 8000
 timeout_secs = 10
+reserve_per_minute = 600
 markets = ["BTC"]
 spot_markets = []
 [venue.adapter]
@@ -136,6 +137,7 @@ rest = "https://beta.example"
 ws = []
 poll_interval_ms = 2000
 timeout_secs = 10
+reserve_per_minute = 50
 markets = ["ETH"]
 spot_markets = []
 [venue.adapter]

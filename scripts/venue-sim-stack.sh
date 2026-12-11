@@ -59,6 +59,7 @@ rest = ["http://$UPSTREAM_REST"]
 ws = ["ws://$UPSTREAM_WS"]
 poll_interval_ms = 500
 timeout_secs = 10
+reserve_per_minute = 600
 markets = ["ETH"]
 spot_markets = []
 

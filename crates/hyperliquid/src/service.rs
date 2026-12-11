@@ -86,7 +86,8 @@ fn open(cfg: &Unit, row: &VenueSection) -> Result<Opened> {
     let source = &row.source;
     let feed = Arc::new(
         crate::feed::MarketFeed::load(row.state_dir.join("feed.json"), source.markets.clone())?
-            .with_spot_markets(source.spot_markets.clone()),
+            .with_spot_markets(source.spot_markets.clone())
+            .with_reserve(source.reserve_per_minute),
     );
     // The mirror moment (`[venue] clock`): from the first write on, the real
     // venue's live values wait until the followed chains have applied their

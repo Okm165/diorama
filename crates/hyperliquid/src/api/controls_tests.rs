@@ -41,3 +41,22 @@ async fn the_sims_writes_are_served_only_when_the_unit_says_so() {
     assert_eq!(status_of(control_router(state(), false), Method::POST, "/control/clock").await, 405, "the clock is read-only");
     assert_eq!(status_of(control_router(state(), false), Method::GET, "/control/clock").await, 200, "the clock is read");
 }
+
+/// Law: a pass-through read (an info type the sim relays from the venue,
+/// here `recentTrades`) spends from the upstream IP's meter as a relay; past
+/// the relays' share it answers the venue's 429 and sends nothing, so no
+/// burst of readers can take the follower's reserve. A sim whose follower
+/// reserves the whole minute leaves relays nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_through_past_the_relays_share_answers_429_and_sends_nothing() {
+    let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
+    let feed = Arc::new(crate::feed::MarketFeed::memory(Vec::new()).with_reserve(crate::feed::limits::LIMITS.rest_per_minute));
+    let state = Arc::new(ApiState::new(feed.clone(), Arc::new(crate::sim::memory()), api, None, Duration::from_secs(1)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/info", listener.local_addr().unwrap());
+    let router = info_router(state);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let status = reqwest::Client::new().post(url).json(&serde_json::json!({"type": "recentTrades", "coin": "BTC"})).send().await.unwrap().status();
+    assert_eq!(status.as_u16(), 429, "past the relays' share");
+    assert_eq!(feed.meter.rest_used(crate::now_ms()), 0, "nothing was sent to the venue");
+}

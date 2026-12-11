@@ -34,18 +34,24 @@ pub fn parse(body: &[u8]) -> Result<u64> {
 pub struct DelaySource {
     http: reqwest::Client,
     base: String,
+    /// The upstream IP's meter, spent as the follower.
+    meter: Arc<diorama_market::meter::Meter>,
 }
 
 impl DelaySource {
-    pub fn new(base: &str, timeout: Duration) -> Result<Self> {
+    pub fn new(base: &str, timeout: Duration, meter: Arc<diorama_market::meter::Meter>) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder().timeout(timeout).build()?,
             base: base.trim_end_matches('/').to_string(),
+            meter,
         })
     }
 
-    /// The venue's current delay, in seconds.
+    /// The venue's current delay, in seconds. IO: one request, metered.
     pub async fn read(&self) -> Result<u64> {
+        if !self.meter.try_rest(1, diorama_market::meter::Class::Follow, crate::now_ms()) {
+            return Err(Error::Metered { what: "lighter withdrawalDelay read" });
+        }
         let url = format!("{}/api/v1/withdrawalDelay", self.base);
         let body = self.http.get(url).send().await?.error_for_status()?.bytes().await?;
         parse(&body)
@@ -96,7 +102,8 @@ mod tests {
     async fn a_failed_read_keeps_the_last_value() {
         let venue = crate::venue::tests::venue();
         venue.read_withdrawal_delay(parse(RECORDED).unwrap(), 1).unwrap();
-        let unreachable = DelaySource::new("http://127.0.0.1:1", Duration::from_millis(200)).unwrap();
+        let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, 50));
+        let unreachable = DelaySource::new("http://127.0.0.1:1", Duration::from_millis(200), meter).unwrap();
         assert!(refresh(&venue, &unreachable).await.is_err());
         assert_eq!(venue.withdrawal_delay_ms(), 1_537_000);
     }

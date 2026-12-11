@@ -37,11 +37,21 @@ use std::time::Duration;
 /// One minute: the premium's sampling grid.
 const MINUTE_MS: u64 = 60_000;
 
-/// Lighter's unauthenticated request budget: requests a rolling minute per
-/// IP (<https://docs.lighter.xyz/api>, rate limits). The follow loop is paced
-/// to the unit's `source_requests_per_minute` of it; the relay of market data
-/// spends the rest ([`crate::relay::share`]).
-pub const SOURCE_PER_MINUTE: u32 = 60;
+/// Lighter's per-IP limits for a Standard (unauthenticated) client, as the
+/// venue publishes them (<https://docs.lighter.xyz/developers/reference/rate-limits>,
+/// read 2026-12-11): 60 REST requests a rolling minute, unweighted; at most 50
+/// websocket connections, 1,000 subscriptions and 200 client messages a
+/// minute; opening `/stream` counts against the REST limit (no separate
+/// per-minute connection limit). Every read the sim sends the venue spends
+/// from one `diorama_market::meter::Meter` built from these; the follower's
+/// reserved share is the unit's (`[venue.source] reserve_per_minute`).
+pub const LIMITS: diorama_market::meter::UpstreamLimits = diorama_market::meter::UpstreamLimits {
+    rest_per_minute: 60,
+    ws_connections: 50,
+    ws_connects_per_minute: 0,
+    ws_subscriptions: 1_000,
+    ws_messages_per_minute: 200,
+};
 
 /// How the source is read.
 #[derive(Debug, Clone)]
@@ -83,6 +93,8 @@ struct Funding {
 /// The live source (see the module docs).
 pub struct Follow {
     market: Arc<LighterMarket>,
+    /// The upstream IP's meter, spent as the follower.
+    meter: Arc<diorama_market::meter::Meter>,
     http: reqwest::Client,
     base: String,
     policy: FollowPolicy,
@@ -104,10 +116,11 @@ struct OrderBookOrders {
 }
 
 impl Follow {
-    pub fn new(market: Arc<LighterMarket>, base: &str, policy: FollowPolicy) -> Result<Self> {
+    pub fn new(market: Arc<LighterMarket>, meter: Arc<diorama_market::meter::Meter>, base: &str, policy: FollowPolicy) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(policy.timeout).build()?;
         Ok(Self {
             market,
+            meter,
             http,
             base: base.trim_end_matches('/').to_string(),
             policy,
@@ -224,6 +237,9 @@ impl Follow {
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
+        if !self.meter.try_rest(1, diorama_market::meter::Class::Follow, crate::now_ms()) {
+            return Err(Error::Metered { what: "lighter follow read" });
+        }
         let response = self
             .http
             .get(format!("{}{path}", self.base))
@@ -287,7 +303,8 @@ mod tests {
             timeout: Duration::from_secs(1),
             pace: Duration::ZERO,
         };
-        Follow::new(market, "http://127.0.0.1:1", policy).unwrap()
+        let meter = Arc::new(diorama_market::meter::Meter::new(LIMITS, 50));
+        Follow::new(market, meter, "http://127.0.0.1:1", policy).unwrap()
     }
 
     /// Law: the follow keeps to Lighter's unauthenticated budget (60 requests

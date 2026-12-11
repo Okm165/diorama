@@ -256,6 +256,10 @@ pub struct VenueSource {
     pub poll_interval_ms: u64,
     /// The REST reads' timeout.
     pub timeout_secs: u64,
+    /// The follower's reserved share of the upstream IP's REST minute
+    /// (`diorama_market::meter`): what relays and pass-through reads may never
+    /// take. The venue's limit itself is a fact of its adapter.
+    pub reserve_per_minute: u64,
     /// The perp markets followed (their books cached, their contexts
     /// tracked; the account plane prices positions from these).
     pub markets: Vec<String>,

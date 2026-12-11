@@ -46,7 +46,7 @@ mod design_assertions {
         is_normal::<crate::feed::MarketFeed>();
         is_normal::<crate::feed::Overrides>();
         is_normal::<crate::feed::PriceOverride>();
-        is_normal::<crate::feed::budget::Budget>();
+        is_normal::<diorama_market::meter::Meter>();
         is_normal::<crate::feed::metrics::FeedMetrics>();
         is_normal::<crate::feed::rest::RestClient>();
         is_normal::<crate::feed::ws::WsClient>();

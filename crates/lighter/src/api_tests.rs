@@ -417,7 +417,8 @@ async fn the_served_book_is_two_sided_around_the_mark() {
         timeout: Duration::from_secs(1),
         pace: Duration::ZERO,
     };
-    let follow = Follow::new(venue.market.clone(), "http://127.0.0.1:1", policy).unwrap();
+    let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, 50));
+    let follow = Follow::new(venue.market.clone(), meter, "http://127.0.0.1:1", policy).unwrap();
     follow.land(listing, vec![one_sided], crate::now_ms()).unwrap();
     let (_, book) = get(&venue, "/api/v1/orderBookOrders?market_id=0&limit=10").await;
     let bids = book["bids"].as_array().unwrap();

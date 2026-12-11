@@ -36,6 +36,10 @@ rest = "@lighter_rest"
 ws = []
 poll_interval_ms = 2000
 timeout_secs = 10
+# The follower's reserved share of the upstream IP's REST minute: the follow
+# loop's own pace (`source_requests_per_minute`) of the venue's 60 requests a
+# minute; relays get the other 10.
+reserve_per_minute = 50
 markets = ["ETH", "BTC", "SOL", "HYPE", "ZEC", "XRP", "DOGE"]
 spot_markets = []
 

@@ -36,7 +36,8 @@ async fn fake_lighter() -> (String, Arc<Mutex<Vec<String>>>) {
 fn relay(url: &str) -> Arc<Relay> {
     let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
     market.put_listing(crate::listing::tests::listing());
-    Arc::new(Relay::new(market, url, share(50), Duration::from_secs(5)).unwrap())
+    let meter = Arc::new(Meter::new(crate::follow::LIMITS, 50));
+    Arc::new(Relay::new(market, url, meter, Duration::from_secs(5)).unwrap())
 }
 
 async fn get_path(relay: &Arc<Relay>, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -70,9 +71,10 @@ async fn a_followed_markets_candles_are_real_lighters_for_the_same_window() {
 
 /// Law: a burst of candle requests never spends the follow loop's share of
 /// Lighter's budget: 100 requests for distinct windows within a minute send
-/// the venue at most `SOURCE_PER_MINUTE - 50` (10), so the follow loop's 50
-/// and the relay's stay inside the venue's 60; past the share a request is
-/// answered from the cache or with Lighter's 429, never sent.
+/// the venue at most the relays' share of the upstream's meter (60 − the
+/// follower's 50 = 10), so the follower's 50 and the relays' stay inside the
+/// venue's 60; past the share a request is answered from the cache or with
+/// Lighter's 429, never sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_burst_of_candle_requests_never_spends_the_follows_share() {
     let (url, seen) = fake_lighter().await;
@@ -84,9 +86,9 @@ async fn a_burst_of_candle_requests_never_spends_the_follows_share() {
         assert!(status == StatusCode::OK || status == StatusCode::TOO_MANY_REQUESTS, "{status}");
     }
     let sent = seen.lock().unwrap().len();
-    assert_eq!(share(50), 10);
-    assert!(sent <= share(50) as usize, "the relay sent the venue {sent} requests in a minute, over its share of {}", share(50));
-    assert_eq!(sent + 50, crate::follow::SOURCE_PER_MINUTE as usize, "the relay used its share, and the follow's 50 remain");
+    assert_eq!(relay.meter.relay_share(), 10);
+    assert!(sent <= 10, "the relay sent the venue {sent} requests in a minute, over its share of 10");
+    assert_eq!(sent as u64 + 50, crate::follow::LIMITS.rest_per_minute, "the relay used its share, and the follow's 50 remain");
 }
 
 /// The resolution grid and the cache key: a window's timestamps on the

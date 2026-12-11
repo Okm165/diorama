@@ -14,6 +14,8 @@
 //!   floor a transfer must leave, its liquidation ladder, its fees;
 //! - [`instrument`]: what the engine knows about one market, and a
 //!   collateral scope's listing of them;
+//! - [`meter`]: one upstream IP's request budget at a venue (REST and
+//!   websocket), shared by the follower and the relays;
 //! - [`margin`]: maintenance tiers, the requirement of a notional, the
 //!   liquidation price of a leg, the zero price of a liquidation close;
 //! - [`money`]: checked arithmetic, every fault named;
@@ -50,6 +52,7 @@ pub mod hold;
 pub mod id;
 pub mod instrument;
 pub mod margin;
+pub mod meter;
 pub mod market;
 pub mod mode;
 pub mod moment;

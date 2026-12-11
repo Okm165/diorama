@@ -292,7 +292,7 @@ impl Poller {
     /// index's dex positions — the configured markets name their dex, but the
     /// index `a` encodes the upstream list position, not the config's order.
     async fn perp_dexs(&self) {
-        if !self.gated(crate::feed::budget::weight::LIGHT) {
+        if !self.gated(crate::feed::limits::weight::LIGHT) {
             return;
         }
         match self
@@ -308,7 +308,7 @@ impl Poller {
     /// `perpsAtOpenInterestCap`: the venue's cap list (light weight; the
     /// lane refuses OI-increasing orders on a capped coin).
     async fn oi_caps(&self) {
-        if !self.gated(crate::feed::budget::weight::LIGHT) {
+        if !self.gated(crate::feed::limits::weight::LIGHT) {
             return;
         }
         match self
@@ -334,7 +334,7 @@ impl Poller {
             if !configured && self.feed.oi_caps_known(&dex) {
                 continue;
             }
-            if !self.gated(crate::feed::budget::weight::LIGHT) {
+            if !self.gated(crate::feed::limits::weight::LIGHT) {
                 return;
             }
             match self
@@ -351,7 +351,7 @@ impl Poller {
     }
 
     async fn spot_meta(&self) {
-        if !self.gated(crate::feed::budget::weight::HEAVY) {
+        if !self.gated(crate::feed::limits::weight::HEAVY) {
             return;
         }
         match self
@@ -365,7 +365,7 @@ impl Poller {
     }
 
     async fn meta_and_ctxs(&self) {
-        if !self.gated(crate::feed::budget::weight::HEAVY) {
+        if !self.gated(crate::feed::limits::weight::HEAVY) {
             return;
         }
         match self
@@ -420,7 +420,7 @@ impl Poller {
             } else if self.feed.dex_meta(&dex).is_some() {
                 continue;
             }
-            if !self.gated(crate::feed::budget::weight::HEAVY) {
+            if !self.gated(crate::feed::limits::weight::HEAVY) {
                 return;
             }
             let req = InfoRequest::MetaAndAssetCtxs {
@@ -458,7 +458,7 @@ impl Poller {
             ) {
                 continue;
             }
-            if !self.gated(crate::feed::budget::weight::LIGHT) {
+            if !self.gated(crate::feed::limits::weight::LIGHT) {
                 return;
             }
             let req = InfoRequest::L2Book {
@@ -479,7 +479,7 @@ impl Poller {
         if self.feed.mids_age_ms(now).is_some_and(|age| age <= window) {
             return;
         }
-        if !self.gated(crate::feed::budget::weight::LIGHT) {
+        if !self.gated(crate::feed::limits::weight::LIGHT) {
             return;
         }
         match self
@@ -494,7 +494,7 @@ impl Poller {
 
     /// Spend weight or skip (backpressure; counted).
     fn gated(&self, weight: u64) -> bool {
-        if self.feed.budget.try_spend(weight) {
+        if self.feed.meter.try_rest(weight, diorama_market::meter::Class::Follow, crate::now_ms()) {
             return true;
         }
         self.feed.metrics.inc_budget_skips();

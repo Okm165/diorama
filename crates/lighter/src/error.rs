@@ -92,6 +92,12 @@ pub enum Error {
     #[error("configuration: {reason}")]
     Config { reason: String },
 
+    /// The upstream IP's request budget is spent for this minute
+    /// (`diorama_market::meter`): the read is skipped, never queued, and the
+    /// next pass retries.
+    #[error("the upstream's request budget is spent: {what} skipped until the minute frees")]
+    Metered { what: &'static str },
+
     #[error("decoding {what}: {source}")]
     Decode {
         what: &'static str,

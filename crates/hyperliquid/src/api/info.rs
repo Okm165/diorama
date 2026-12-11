@@ -1478,15 +1478,18 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
         )
             .into_response());
     }
-    // Budget accounting: a pass-through is an outbound venue
-    // read, so it spends the conservative heavy weight (most info types weigh
-    // 20; clearinghouseState/l2Book/allMids weigh 2) — the poller backs off
-    // when test reads and its own polls add up. Not gated: refusing a caller's
-    // read would look like a venue outage.
-    state
-        .feed
-        .budget
-        .try_spend(crate::feed::budget::weight::HEAVY);
+    // A pass-through is an outbound venue read: it spends the heavy weight
+    // (most info types weigh 20) as a relay, from what the follower's reserve
+    // leaves of the IP's minute; past it the caller gets the venue's own 429,
+    // so no burst of readers can starve the follower or pass the venue's limit.
+    let relayed = state.feed.meter.try_rest(
+        crate::feed::limits::weight::HEAVY,
+        diorama_market::meter::Class::Relay,
+        crate::now_ms(),
+    );
+    if !relayed {
+        return Ok((StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "rate limited").into_response());
+    }
     let resp = state.api.raw_info(body.to_vec()).await?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let bytes = resp.bytes().await?;
