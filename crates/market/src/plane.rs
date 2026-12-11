@@ -765,6 +765,22 @@ impl PricePlane {
     }
 
     /// Milliseconds since the coin's last live quote (`None` = never seen).
+    /// The heartbeat's line of `coins`: each one's mark and the age of its
+    /// live quote (`ETH=1459.4@120ms`), `scripted` for a mark only a scenario
+    /// holds, `-` for none. Every venue sim's heartbeat reads its plane this
+    /// way. Pure.
+    pub fn marks_line<'a>(&self, coins: impl IntoIterator<Item = &'a String>, now_ms: u64) -> String {
+        coins
+            .into_iter()
+            .map(|c| match (self.mark(c), self.stale_ms(c, now_ms)) {
+                (Some(m), Some(age)) => format!("{c}={m}@{age}ms"),
+                (Some(m), None) => format!("{c}={m}@scripted"),
+                _ => format!("{c}=-"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub fn stale_ms(&self, coin: &str, now_ms: u64) -> Option<u64> {
         self.last_quote_at(coin).map(|at| now_ms.saturating_sub(at))
     }
@@ -870,5 +886,17 @@ mod tests {
             plane.book("ETH", 7).unwrap().levels[0][0].px,
             Decimal::from(50)
         );
+    }
+
+    /// Law: the heartbeat's line names each coin's mark with its live
+    /// quote's age, a scenario-held mark as `scripted`, and a coin with no
+    /// mark as `-`.
+    #[test]
+    fn the_heartbeat_line_names_each_mark_and_its_age() {
+        let plane = PricePlane::default();
+        plane.put_quote("ETH", quote(100), 1_000);
+        plane.hold_price("BTC", PriceOverride { mark: Decimal::from(7), oracle: Decimal::from(7) }, crate::hold::Hold::owned("test", 1), 1_000);
+        let coins = ["ETH".to_string(), "BTC".to_string(), "SOL".to_string()];
+        assert_eq!(plane.marks_line(coins.iter(), 1_250), "ETH=100@250ms BTC=7@scripted SOL=-");
     }
 }

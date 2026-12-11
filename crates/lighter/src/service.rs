@@ -76,6 +76,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let delay = DelaySource::new(row.source.rest.primary(), timeout, meter.clone())?;
     tasks.spawn(crate::delay::follow(venue.clone(), delay));
     spawn_tick(&mut tasks, venue.clone(), Duration::from_millis(row.tick_interval_ms));
+    spawn_heartbeat(&mut tasks, venue.clone(), row.source.rest.primary(), Duration::from_secs(row.heartbeat_interval_secs));
     // The gateway's log reads split under its chain's range (the endpoint
     // refuses a wider one, as the real one does).
     let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
@@ -131,6 +132,34 @@ fn ws_pool(cfg: &Unit, row: &VenueSection) -> Result<diorama_anvil::EndpointPool
         });
     }
     Ok(diorama_anvil::EndpointPool::from_specs(cfg.endpoint_specs(row.source.ws.as_slice()), diorama_anvil::Scheme::Ws, cfg.endpoint_policy())?)
+}
+
+/// The market plane's heartbeat, as the Hyperliquid sim's: one INFO line per
+/// interval naming each kept market's mark and the age of its live quote
+/// (`diorama_market::plane::PricePlane::marks_line`), whether the follower's
+/// websocket is live and the streams it carries, the accounts and the
+/// scenario-owned levels, and the identity violations (any nonzero is a
+/// construction regression). IO: the log (a task of the venue's).
+fn spawn_heartbeat(tasks: &mut tokio::task::JoinSet<()>, venue: Arc<Venue>, source: &str, interval: Duration) {
+    let via = diorama_devnet::engine::source_host(source).to_string();
+    tasks.spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let market = &venue.market;
+            let plane = diorama_market::market::Market::plane(market.as_ref());
+            let now = crate::now_ms();
+            let metrics = &venue.sim.metrics;
+            tracing::info!(
+                coins = %plane.marks_line(market.kept().iter(), now),
+                via = %via,
+                ws_live = market.follow_metrics().is_live(),
+                accounts = metrics.accounts.load(std::sync::atomic::Ordering::Relaxed),
+                owned_levels = plane.owned_levels(),
+                identity_violations = metrics.identity_violations.load(std::sync::atomic::Ordering::Relaxed),
+                "market plane live"
+            );
+        }
+    });
 }
 
 /// The engine's self-advance: funding, liquidations, persist; and a market

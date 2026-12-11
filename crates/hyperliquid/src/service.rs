@@ -193,23 +193,12 @@ fn spawn_plane_heartbeat(
         loop {
             tokio::time::sleep(interval).await;
             let now = crate::now_ms();
-            let coins: Vec<String> = feed
-                .markets
-                .iter()
-                .map(|c| match (feed.mark(c), feed.stale_ms(c, now)) {
-                    (Some(m), age) => format!(
-                        "{c}={m}@{}",
-                        age.map(|a| format!("{a}ms"))
-                            .unwrap_or_else(|| "scripted".to_string())
-                    ),
-                    _ => format!("{c}=-"),
-                })
-                .collect();
+            let coins = diorama_market::market::Market::plane(&*feed).marks_line(feed.markets.iter(), now);
             // The account plane beside the market plane: the registered
             // accounts, the scenario-owned book levels, and the identity
             // violations (any nonzero value is a construction regression).
             tracing::info!(
-                coins = %coins.join(" "),
+                coins = %coins,
                 via = %via,
                 // The chain side beside the market: how old V's newest block
                 // is (V mines one a second). The bridge's block lag read 0
