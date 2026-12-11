@@ -19,13 +19,16 @@
 # the other half for the offset the two keep between them in calm markets. Faster than this the mirror
 # would show the reader an unconfirmed price the fall alone did not cause.
 #
-# The pace: one block of the Ethereum fork (12 s) a step. Each step's own work outside that block is the
-# venue moves (about 1 s a market) and the six feed writes (4.2 s on average), measured in the
-# 2026-12-10 23:03Z run, so a step lands one block after the one before and the 936 s the steps are
-# planned over is the pace kept. Before the pools of a step went in one transaction they took a block
-# each: that run averaged 41.9 s a step (the USDC/WETH swap 13.8 s, the WBTC/USDC swap 17.8 s, the
-# venues with the block wait 6.2 s, the feeds 4.2 s), 3.2 times the plan, and a reader saw one pool a
-# block ahead of the other.
+# The pace: one block of the Ethereum fork (12 s) a step. Measured on the 2026-12-11 01:11Z run (steps
+# 57-72, the venues first, both pools in one transaction, then the feeds): steps 58-71 took 12.1 s on
+# average (9-16 s), and the 16 steps took 196 s against 180 planned. The one slow step (57, 26 s) is the
+# keeper's: USDC/WETH's fee band (0.05 %) is narrower than a step, so a keeper pass that falls between
+# the venue move and the bundle trades that pool first and the bundle swaps the other in the next block.
+# A host under heavy load stretches every step (each control call is a `kubectl exec`): the walk back
+# of 01:37Z, at a load average over 100, took about 75 s a step. Before the pools of a step went in
+# one transaction they took a block each: the 2026-12-10 23:03Z run averaged 41.9 s a step (the
+# USDC/WETH swap 13.8 s, the WBTC/USDC swap 17.8 s, the venues with the block wait 6.2 s, the feeds
+# 4.2 s), 3.2 times the plan, and a reader saw one pool a block ahead of the other.
 min_step_secs = 12
 minute_secs = 60
 # The minute closes, in % of the first.
