@@ -197,8 +197,21 @@ pub fn exit_verdict(ok: bool) -> ! {
     std::process::exit(if ok { 0 } else { 1 })
 }
 
+/// How long the process waits, once its service future has returned (its final
+/// saves done), for the tasks still on the runtime to stop before it exits.
+///
+/// Decided: a bounded wait. Rejected: dropping the runtime, which waits
+/// without limit for any task inside a blocking call (a save's fsync, a
+/// `spawn_blocking`); on 2026-12-10 22:40Z the Hyperliquid sim served nothing
+/// from 2 s after its SIGTERM yet lived until its kill timed out at 22:43:24Z,
+/// 3 min 55 s of outage for a restart. Five seconds is well inside the
+/// pods' 30 s grace. Wrong if a task's own last write needs longer: that write
+/// belongs in the service's final save, before this wait.
+pub const SHUTDOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The shared `main()` shell: build the runtime with the measured worker-stack
-/// budget, run the service future, report a fatal error with its cause chain.
+/// budget, run the service future, report a fatal error with its cause chain,
+/// then shut the runtime down within [`SHUTDOWN_WITHIN`].
 /// The service future is the owning crate's entry (`main_entry`, or the
 /// second service's `<service>_entry`) — the planes, boot orders and final
 /// saves are the crates'; this is only the runtime shell every bin shares.
@@ -218,7 +231,7 @@ where
             return std::process::ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async move {
+    let code = runtime.block_on(async move {
         match service.await {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
@@ -226,7 +239,9 @@ where
                 std::process::ExitCode::FAILURE
             }
         }
-    })
+    });
+    runtime.shutdown_timeout(SHUTDOWN_WITHIN);
+    code
 }
 
 /// Run a call that may wait on the disk (or on a lock another thread holds
@@ -302,6 +317,25 @@ pub use diorama_anvil::now_ms;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Law: a service exits within [`SHUTDOWN_WITHIN`] of its future
+    /// returning, whatever a task it left on the runtime is doing: here a
+    /// blocking call of a minute (2026-12-10 22:40Z: a sim that stopped
+    /// serving at its SIGTERM lived 3 min 55 s until its kill timed out).
+    #[test]
+    fn a_service_exits_within_its_bound_whatever_a_task_is_doing() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let code = run_main(async {
+                tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(60)));
+                tokio::task::yield_now().await;
+                Ok::<(), std::io::Error>(())
+            });
+            let _ = tx.send(code);
+        });
+        let bound = SHUTDOWN_WITHIN + std::time::Duration::from_secs(5);
+        assert!(rx.recv_timeout(bound).is_ok(), "the process still waited on its task after {bound:?}");
+    }
 
     /// Law: with `RUST_LOG` unset every Diorama crate logs at debug (its
     /// payload lines) while a dependency stays at info.

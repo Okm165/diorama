@@ -47,9 +47,9 @@ pub(crate) fn start(cfg: &Unit, venue: &VenueSection) -> Result<Started> {
 
 impl Started {
     /// Stop the venue's API and save what it saves at shutdown.
-    pub(crate) fn stop(self, name: &str) -> Result<()> {
+    pub(crate) async fn stop(self, name: &str) -> Result<()> {
         match self.running {
-            Running::Hyperliquid(running) => running.stop().map_err(|e| fault(name, e)),
+            Running::Hyperliquid(running) => running.stop().await.map_err(|e| fault(name, e)),
             Running::Lighter(running) => {
                 running.stop();
                 Ok(())

@@ -32,14 +32,40 @@ pub struct Running {
     pub routes: axum::Router,
     sim: Arc<crate::sim::Sim>,
     api: tokio::task::JoinHandle<Result<()>>,
+    /// Every task the venue started (the market plane, its heartbeat, the
+    /// bridge, the tick): stopped before the final save.
+    tasks: tokio::task::JoinSet<()>,
 }
 
+/// How long the stop waits for the venue's tasks to end before it saves
+/// anyway: an aborted task ends at its next await, so only one inside a
+/// blocking call (a save's fsync) takes longer.
+const STOP_TASKS_WITHIN: Duration = Duration::from_secs(5);
+
 impl Running {
-    /// Stop the API and save the engine.
-    pub fn stop(self) -> Result<()> {
+    /// Stop the venue, then save it ([`stop_then_save`]). IO: the engine's
+    /// file.
+    pub async fn stop(self) -> Result<()> {
         self.api.abort();
-        Ok(self.sim.save()?)
+        stop_then_save(self.tasks, &self.sim).await
     }
+}
+
+/// Abort every task and wait for them (at most [`STOP_TASKS_WITHIN`]), then
+/// save the engine once: the final save is the last write, and no bridge pass
+/// is half way through a block when it is taken. The stop is logged with how
+/// long each half took, so a slow exit names its cause. IO: the engine's file.
+async fn stop_then_save(mut tasks: tokio::task::JoinSet<()>, sim: &crate::sim::Sim) -> Result<()> {
+    let started = std::time::Instant::now();
+    tasks.abort_all();
+    let stopped = tokio::time::timeout(STOP_TASKS_WITHIN, async { while tasks.join_next().await.is_some() {} })
+        .await
+        .is_ok();
+    let tasks_ms = started.elapsed().as_millis();
+    let saving = std::time::Instant::now();
+    let saved = sim.save();
+    tracing::info!(tasks_stopped = stopped, tasks_ms, save_ms = saving.elapsed().as_millis(), saved = saved.is_ok(), "hyperliquid venue stopped, then saved");
+    Ok(saved?)
 }
 
 /// Start the venue from its unit: build its planes, then start its tasks and
@@ -102,16 +128,17 @@ impl Opened {
             .with_ws_pool(self.ws_pool.clone())
             .with_signatures(self.row.verify_signatures),
         );
-        spawn_market_plane(&self.feed, self.api_client.clone(), self.ws_pool.clone(), &self.row.source);
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_market_plane(&mut tasks, &self.feed, self.api_client.clone(), self.ws_pool.clone(), &self.row.source);
         spawn_plane_heartbeat(
-            &self.feed,
-            &self.sim,
+            &mut tasks,
+            (&self.feed, &self.sim),
             self.row.source.rest.primary(),
             &bridge_metrics,
             Duration::from_secs(process.heartbeat_interval_secs),
         );
-        spawn_bridge(process, &self, &bridge_metrics)?;
-        spawn_tick(&self.sim, &self.feed, Duration::from_millis(process.tick_interval_ms));
+        spawn_bridge(&mut tasks, process, &self, &bridge_metrics)?;
+        spawn_tick(&mut tasks, &self.sim, &self.feed, Duration::from_millis(process.tick_interval_ms));
         let addr = format!("{}:{}", self.row.api.addr, self.row.api.port);
         let api = tokio::spawn(crate::api::serve(addr.clone(), crate::api::info_router(state.clone())));
         tracing::info!(
@@ -125,6 +152,7 @@ impl Opened {
             control: state,
             sim: self.sim,
             api,
+            tasks,
         })
     }
 }
@@ -146,6 +174,7 @@ fn ws_pool(cfg: &diorama_config::Unit, source: &diorama_config::VenueSource) -> 
 
 /// The market plane: REST snapshots + WS pushes (both write the same cache).
 fn spawn_market_plane(
+    tasks: &mut tokio::task::JoinSet<()>,
     feed: &Arc<crate::feed::MarketFeed>,
     api_client: crate::feed::rest::RestClient,
     ws_pool: diorama_anvil::EndpointPool,
@@ -157,8 +186,8 @@ fn spawn_market_plane(
         Duration::from_millis(source.poll_interval_ms),
     );
     let ws = crate::feed::ws::WsClient::new(feed.clone(), ws_pool);
-    tokio::spawn(poller.run());
-    tokio::spawn(ws.run());
+    tasks.spawn(poller.run());
+    tasks.spawn(ws.run());
 }
 
 /// The market plane's heartbeat: one INFO line per configured interval naming
@@ -167,8 +196,8 @@ fn spawn_market_plane(
 /// WS connect line alone never gives; a scripted coin's mark reads
 /// `scripted`).
 fn spawn_plane_heartbeat(
-    feed: &Arc<crate::feed::MarketFeed>,
-    sim: &Arc<crate::sim::Sim>,
+    tasks: &mut tokio::task::JoinSet<()>,
+    (feed, sim): (&Arc<crate::feed::MarketFeed>, &Arc<crate::sim::Sim>),
     api_url: &str,
     bridge: &Arc<crate::bridge::metrics::BridgeMetrics>,
     interval: Duration,
@@ -177,7 +206,7 @@ fn spawn_plane_heartbeat(
     let sim = sim.clone();
     let bridge = bridge.clone();
     let via = diorama_devnet::engine::source_host(api_url).to_string();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
             let now = crate::now_ms();
@@ -222,6 +251,7 @@ fn spawn_plane_heartbeat(
 /// The Core↔EVM bridge on the gateway chain: system-address credits and
 /// CoreWriter actions become sim state.
 fn spawn_bridge(
+    tasks: &mut tokio::task::JoinSet<()>,
     process: &VenueSection,
     hl: &Opened,
     metrics: &Arc<crate::bridge::metrics::BridgeMetrics>,
@@ -237,15 +267,15 @@ fn spawn_bridge(
             system_gas_stipend: hl.params.system_gas_stipend_wei,
         },
     );
-    tokio::spawn(bridge.run());
+    tasks.spawn(bridge.run());
     Ok(())
 }
 
 /// The account plane's self-advance tick: funding + liquidations + persist.
-fn spawn_tick(sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, tick: Duration) {
+fn spawn_tick(tasks: &mut tokio::task::JoinSet<()>, sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, tick: Duration) {
     let tick_feed = feed.clone();
     let tick_sim = sim.clone();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut ticker = tokio::time::interval(tick);
         loop {
             ticker.tick().await;
@@ -262,4 +292,50 @@ fn spawn_tick(sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, t
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Marks its task's end in the shared log when the task is dropped
+    /// (aborted or finished).
+    struct Ended(Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("task ended");
+        }
+    }
+
+    /// Law: the stop ends every task the venue started before its one final
+    /// save, so the save is the engine's last write (a bridge task writing
+    /// the engine after every block, here once every 10 ms, is ended first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stop_ends_every_task_before_its_last_save() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let journal = log.clone();
+        let saver: diorama_market::engine::Saver = Box::new(move |_| {
+            journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("saved");
+            Ok(())
+        });
+        let sim = Arc::new(crate::sim::Sim::new(Default::default(), Some(saver), (16, crate::rules::rules()), crate::now_ms));
+        let mut tasks = tokio::task::JoinSet::new();
+        let (writer, ended) = (sim.clone(), Ended(log.clone()));
+        tasks.spawn(async move {
+            let _ended = ended;
+            loop {
+                writer.touch();
+                let _ = writer.save_if_dirty();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        log.lock().unwrap().clear();
+        stop_then_save(tasks, &sim).await.expect("saved");
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.last(), Some(&"saved"), "the final save is the last write: {log:?}");
+        assert!(log.contains(&"task ended"), "the task was ended: {log:?}");
+        assert_eq!(log.iter().filter(|e| **e == "saved").count(), 1, "one final save after the task: {log:?}");
+    }
 }

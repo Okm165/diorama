@@ -64,7 +64,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     boot::shutdown_signal().await;
     tracing::info!("shutdown signal received");
     listener.abort();
-    started.stop(&name)
+    started.stop(&name).await
 }
 
 /// Load the unit and require this pod's wiring to be resolved: the venue's
