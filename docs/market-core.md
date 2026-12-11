@@ -33,6 +33,7 @@ silent.
 | `Reference` | `market::reference` | a market's reference price read off a venue's plane (what the pool keeper holds pools and prints to) |
 | `Meter`, `UpstreamLimits`, `Class` | `market::meter` | one upstream IP's budget from the venue's published limits (REST weight a minute; websocket connections, new connections a minute, subscriptions, client messages a minute); the follower may spend the whole REST minute, a relay only what the follower's reserve leaves |
 | `Protocol`, `Socket`, `Op`, `Frame`, `Event`, `Follower` | `follow::{stream, session}` | a venue's websocket wire (implemented once per venue), the venue-independent socket and the session over it |
+| `FollowMetrics` | `follow::metrics` | the follower's series, one set for both sims labelled by venue: `venue_follow_ws_up`, `_sessions_total`, `_disconnects_total`, `_streams`, the meter's `_rest_used`/`_rest_limit`/`_ws_connections`/`_ws_subscriptions` |
 | `Cache`, `Read`, `Answer` | `follow::relay` | a read a sim has no tape for, relayed from the venue: one cache, the relays' share of the meter, a stale answer with its age, CloudFront's `X-Cache`/`Age` |
 | `Served`, `session` | `follow::serve` | a venue's served websocket channels, and the one session loop both sims serve their clients on |
 | `Interest`, `Lease`, `Refusals` | `follow::interest` | what a sim wants streamed, by demand: a market leased by a downstream subscription or touched by an order, a position or a read, for a grace after its last user; a refused stream's cooldown |

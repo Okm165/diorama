@@ -212,7 +212,8 @@ pub type StreamClient = Follower<MarketStream>;
 /// upstream IP's `meter` (the one the REST reads spend from), serving books
 /// `depth` levels a side.
 pub fn client(market: Arc<LighterMarket>, pool: EndpointPool, meter: Arc<Meter>, depth: usize) -> StreamClient {
-    Follower::new(MarketStream { market, depth }, pool, meter)
+    let metrics = market.follow_metrics();
+    Follower::new(MarketStream { market, depth }, pool, meter).with_metrics(metrics)
 }
 
 /// One subscription frame, encoded. Pure.

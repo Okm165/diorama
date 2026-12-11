@@ -1661,6 +1661,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "diorama-anvil",
+ "diorama-devnet",
  "diorama-market",
  "futures-util",
  "serde_json",

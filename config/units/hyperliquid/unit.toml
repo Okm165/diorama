@@ -36,7 +36,8 @@ poll_interval_ms = 8000
 timeout_secs = 10
 # The follower's reserved share of the upstream IP's REST minute: half of the
 # venue's 1,200 weight a minute (the poller measured 416 in steady state,
-# 2026-12-11 09:47Z, `venue_sim_budget_weight_used`); relays and pass-through
+# 2026-12-11 09:47Z, then `venue_sim_budget_weight_used`, now
+# `venue_follow_rest_used`); relays and pass-through
 # reads get the other 600.
 reserve_per_minute = 600
 # The market list the sim quotes and prices accounts from: the core perps plus

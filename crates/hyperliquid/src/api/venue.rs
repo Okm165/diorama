@@ -63,6 +63,7 @@ impl VenueControl for ApiState {
     fn metrics(&self) -> String {
         let mut out = self.sim.metrics.render();
         out.push_str(&self.feed.metrics.render());
+        out.push_str(&self.feed.follow.render("hyperliquid", &self.feed.meter, crate::now_ms()));
         // The endpoint pools' own health, one series per configured endpoint.
         // Without this a pool can be cooling every endpoint while the
         // aggregate feed counters still look plausible; the label names the

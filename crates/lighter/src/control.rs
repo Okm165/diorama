@@ -52,9 +52,11 @@ impl VenueControl for Venue {
         self.market.listing().map(drop).ok_or(Error::Warming)
     }
 
-    /// The process exports no series of its own yet: an empty exposition.
+    /// The follower's series (`diorama_follow::metrics`: its websocket's
+    /// health and the upstream IP's meter), as the Hyperliquid sim exports
+    /// them.
     fn metrics(&self) -> String {
-        String::new()
+        self.market.render_follow(crate::now_ms())
     }
 
     fn deal(&self, _request: serde_json::Value) -> Result<serde_json::Value> {
@@ -85,5 +87,20 @@ mod tests {
         assert!(!venue.plane().market_is_owned("ETH", crate::now_ms()));
         assert!(matches!(venue.deal(serde_json::json!({})), Err(Error::NotConfigured { .. })));
         assert!(matches!(venue.reset(true), Err(Error::NotConfigured { .. })));
+    }
+
+    /// Law: the venue's `/metrics` exports the follower's series, labelled
+    /// `lighter`, as the Hyperliquid sim exports its own.
+    #[test]
+    fn the_metrics_export_the_followers_series() {
+        let venue = crate::venue::tests::venue();
+        assert_eq!(venue.metrics(), "", "nothing before the source is attached");
+        let meter = std::sync::Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, 50));
+        let source = crate::follow::RestSource::new("http://127.0.0.1:1", std::time::Duration::from_secs(1), meter, 250).unwrap();
+        venue.market.attach_rest(std::sync::Arc::new(source));
+        let text = venue.metrics();
+        for line in ["venue_follow_ws_up{venue=\"lighter\"} 0", "venue_follow_rest_limit{venue=\"lighter\"} 60"] {
+            assert!(text.contains(line), "{line} in\n{text}");
+        }
     }
 }

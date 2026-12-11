@@ -58,6 +58,8 @@ pub struct LighterMarket {
     tapes: Mutex<BTreeMap<u16, Tape>>,
     /// Bumped on every live write: the served stream's change signal.
     changes: tokio::sync::watch::Sender<u64>,
+    /// The follower's metrics (`diorama_follow::metrics`), counted by it.
+    follow: Arc<diorama_follow::metrics::FollowMetrics>,
     /// Where the owned values and the journal persist.
     file: PlaneFile,
 }
@@ -86,6 +88,7 @@ impl LighterMarket {
             stats: RwLock::new(BTreeMap::new()),
             tapes: Mutex::new(BTreeMap::new()),
             changes: tokio::sync::watch::channel(0).0,
+            follow: Arc::default(),
             file: PlaneFile::new(None, ARTIFACT),
         }
     }
@@ -217,6 +220,19 @@ impl LighterMarket {
         };
         let trades: Vec<serde_json::Value> = tape.trades.iter().filter(|(n, _)| *n > after).map(|(_, t)| t.clone()).collect();
         (trades, tape.next.max(after))
+    }
+
+    /// The follower's metrics, which the follower counts into.
+    #[must_use]
+    pub fn follow_metrics(&self) -> Arc<diorama_follow::metrics::FollowMetrics> {
+        self.follow.clone()
+    }
+
+    /// The follower's metrics and the upstream meter's use at `now_ms`, for
+    /// the venue's `/metrics` (empty before the REST source is attached).
+    #[must_use]
+    pub fn render_follow(&self, now_ms: u64) -> String {
+        self.rest.get().map_or_else(String::new, |rest| self.follow.render("lighter", rest.meter(), now_ms))
     }
 
     /// The REST source a book needed before its stream delivers is read from.

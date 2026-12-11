@@ -11,6 +11,7 @@
 //! connection the meter does not admit is neither: nothing is opened, and the
 //! follower tries again after the floor.
 use crate::error::StreamError;
+use crate::metrics::FollowMetrics;
 use crate::stream::{Event, Handled, Keepalive, Protocol, Socket};
 use diorama_anvil::{now_ms, Backoff, EndpointPool, Progress};
 use diorama_market::meter::Meter;
@@ -55,6 +56,7 @@ pub struct Follower<P: Protocol> {
     protocol: P,
     pool: EndpointPool,
     meter: Arc<Meter>,
+    metrics: Arc<FollowMetrics>,
 }
 
 /// How one session ended.
@@ -113,7 +115,19 @@ fn closed(delivered: bool) -> Outcome {
 impl<P: Protocol> Follower<P> {
     /// A follower of `protocol`'s venue over `pool`, spending from `meter`.
     pub fn new(protocol: P, pool: EndpointPool, meter: Arc<Meter>) -> Self {
-        Self { protocol, pool, meter }
+        Self {
+            protocol,
+            pool,
+            meter,
+            metrics: Arc::default(),
+        }
+    }
+
+    /// Count into `metrics` (`crate::metrics`): the venue's, which it renders.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<FollowMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// The venue's protocol.
@@ -133,7 +147,11 @@ impl<P: Protocol> Follower<P> {
             let Some(indices) = self.admitted().await else {
                 continue;
             };
-            let delay = match self.round(indices).await {
+            let round = self.round(indices).await;
+            if self.metrics.is_live() {
+                self.metrics.went_down();
+            }
+            let delay = match round {
                 Round::Metered => MIN_RECONNECT_DELAY,
                 Round::Served => {
                     self.protocol.observe(Event::Down);
@@ -274,6 +292,7 @@ impl<P: Protocol> Follower<P> {
             Ok(frames) => frames,
             Err(error) => return Some(Outcome::Failed(error)),
         };
+        self.metrics.set_streams(socket.live().len());
         if let Some(outcome) = send(sink, frames).await {
             return Some(outcome);
         }
@@ -303,6 +322,7 @@ impl<P: Protocol> Follower<P> {
                 clock.last_data = Instant::now();
                 if first {
                     self.pool.record_success(at.index, now_ms());
+                    self.metrics.went_live();
                     self.protocol.observe(Event::Live);
                     tracing::info!(endpoint = %diorama_anvil::endpoint_label(at.url), "venue websocket live");
                 }

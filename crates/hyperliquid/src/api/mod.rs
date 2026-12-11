@@ -165,7 +165,7 @@ impl ApiState {
         // (warming), the plane delivered nothing within the window (the
         // upstream or the stall drill), or the socket is down while a
         // configured book is not live.
-        let plane_healthy = !self.feed.stalled() && self.feed.metrics.ws_up();
+        let plane_healthy = !self.feed.stalled() && self.feed.follow.is_live();
         let book_unservable = |coin: &str| {
             !plane_healthy
                 && !matches!(
@@ -350,7 +350,7 @@ mod readiness_tests {
     fn an_idle_book_is_ready_while_the_plane_is_healthy() {
         let feed = feed_with("ETH");
         feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![], universe: vec![] });
-        feed.metrics.mark_ws_up();
+        feed.follow.went_live();
         // No book at all (evicted / never asked): the order lane rebuilds it.
         assert!(state(feed).ready(MarketFeed::MAX_STALE_MS), "an idle cache is not a fault");
     }
@@ -361,7 +361,7 @@ mod readiness_tests {
     fn a_frozen_cached_book_keeps_the_pod_ready() {
         let feed = feed_with("ETH");
         feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![], universe: vec![] });
-        feed.metrics.mark_ws_up();
+        feed.follow.went_live();
         // A book stamped 10 minutes ago and never confirmed since: cached but
         // frozen — exactly the failure the stamp exists to catch.
         feed.put_book(
@@ -393,7 +393,7 @@ mod readiness_tests {
                 is_canonical: false,
             }],
         });
-        feed.metrics.mark_ws_up();
+        feed.follow.went_live();
         // The spot pair's book is cached and stale (a quiet market).
         feed.put_book(
             crate::wire::L2Book {
@@ -434,7 +434,7 @@ mod readiness_tests {
             tokens: vec![],
             universe: vec![],
         });
-        feed.metrics.mark_ws_up();
+        feed.follow.went_live();
         let now = crate::now_ms();
         feed.put_ctx("ETH".into(), crate::wire::funding_ctx("101", "101"), now);
         feed.put_ctx(
@@ -455,7 +455,7 @@ mod readiness_tests {
             tokens: vec![],
             universe: vec![],
         });
-        feed.metrics.mark_ws_up();
+        feed.follow.went_live();
         feed.put_ctx(
             "ETH".into(),
             crate::wire::funding_ctx("101", "101"),

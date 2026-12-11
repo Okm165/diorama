@@ -107,8 +107,8 @@ echo "== venue order-lane proof =="
 echo "-- preconditions"
 ready=$(sget /readyz || true)
 [ -n "$ready" ] && ok "the simulator is ready (market plane fresh)" || bad "sim /readyz is not ready"
-ws=$(metric venue_sim_ws_connected)
-[ "$ws" = "1" ] && ok "the market websocket is connected" || bad "venue_sim_ws_connected=$ws"
+ws=$(metric venue_follow_ws_up)
+[ "$ws" = "1" ] && ok "the market websocket is connected" || bad "venue_follow_ws_up=$ws"
 idx=$(sipost /info '{"type":"meta"}' | python3 -c "import json,sys; print([a['name'] for a in json.load(sys.stdin)['universe']].index('$COIN'))")
 [ -n "$idx" ] && ok "$COIN is in the live meta (index $idx)" || bad "no $COIN in the live meta"
 # Idempotent clear of this coin's scenario state, then funds for the actor.

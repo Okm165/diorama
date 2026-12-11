@@ -129,8 +129,8 @@ pub type WsClient = Follower<MarketStream>;
 /// The market lane for `feed` over the `pool`'s endpoints, spending from the
 /// feed's upstream meter (the one its REST reads spend from).
 pub fn client(feed: Arc<MarketFeed>, pool: EndpointPool) -> WsClient {
-    let meter = feed.meter.clone();
-    Follower::new(MarketStream { feed }, pool, meter)
+    let (meter, metrics) = (feed.meter.clone(), feed.follow.clone());
+    Follower::new(MarketStream { feed }, pool, meter).with_metrics(metrics)
 }
 
 /// One subscription frame, encoded. Pure.
@@ -221,11 +221,8 @@ impl Protocol for MarketStream {
     fn observe(&self, event: Event<'_, Stream>) {
         let metrics = &self.feed.metrics;
         match event {
-            Event::Live => metrics.mark_ws_up(),
-            Event::Down => {
-                metrics.mark_ws_down();
-                metrics.inc_ws_reconnects();
-            }
+            // The follower counts its own sessions (`diorama_follow::metrics`).
+            Event::Live | Event::Down => {}
             // The gauge names books and contexts; the tape streams are a third
             // channel and stay out of the context count (they are still capped
             // by the same ceiling, see `relay::desired`).

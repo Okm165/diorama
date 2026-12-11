@@ -1,24 +1,20 @@
-//! The market plane's metrics: WS health, the rate budget, REST faults, and
-//! the per-coin staleness gauges ("per-coin staleness metric").
+//! The market plane's metrics: REST faults, the relay's streams by channel,
+//! and the per-coin staleness gauges ("per-coin staleness metric"). The
+//! websocket's health and the upstream IP's meter are the follower's, one set
+//! for both sims (`diorama_follow::metrics`, rendered beside these).
 //!
 //! The Prometheus conventions are `diorama-devnet`'s (its labeled wrappers:
 //! `push_gauge`/`push_counter`), a labeled series per configured market.
 use diorama_devnet::metrics::{push_counter, push_gauge};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(crate) struct FeedMetrics {
-    /// WS client connected (1/0).
-    ws_connected: AtomicBool,
     /// REST poller transport/parse faults.
     rest_errors: AtomicU64,
-    /// WS reconnects since boot.
-    ws_reconnects: AtomicU64,
     /// Calls skipped because the rate budget was full.
     budget_skips: AtomicU64,
-    /// Weight spent in the rolling window (the poller publishes it).
-    budget_used: AtomicU64,
     /// Upstream streams the relay carries on the live socket, by channel.
     relay_book_streams: AtomicU64,
     relay_ctx_streams: AtomicU64,
@@ -62,38 +58,18 @@ impl FeedMetrics {
         }
     }
 
-    /// The market socket is up. Readiness reads it: an idle book is evicted
-    /// by the demand model and rebuilt on the next ask, which is only honest
-    /// while the live plane is healthy.
-    pub fn ws_up(&self) -> bool {
-        self.ws_connected.load(Ordering::Relaxed)
-    }
 
-    /// The WS link came up (the gauge renders it 0/1).
-    pub fn mark_ws_up(&self) {
-        self.ws_connected.store(true, Ordering::Relaxed);
-    }
 
-    /// The WS link dropped.
-    pub fn mark_ws_down(&self) {
-        self.ws_connected.store(false, Ordering::Relaxed);
-    }
 
     pub fn inc_rest_errors(&self) {
         self.rest_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_ws_reconnects(&self) {
-        self.ws_reconnects.fetch_add(1, Ordering::Relaxed);
-    }
 
     pub fn inc_budget_skips(&self) {
         self.budget_skips.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn set_budget_used(&self, used: u64) {
-        self.budget_used.store(used, Ordering::Relaxed);
-    }
 
     pub fn set_stale(&self, coin: &str, ms: u64) {
         if let Some(slot) = self.stale_ms.get(coin) {
@@ -122,13 +98,6 @@ impl FeedMetrics {
 
     /// The link, budget and owned-level gauges.
     fn render_link(&self, out: &mut String) {
-        push_gauge(
-            out,
-            "venue_sim_ws_connected",
-            "market websocket connected (1/0)",
-            &[],
-            self.ws_connected.load(Ordering::Relaxed) as u64,
-        );
         push_counter(
             out,
             "venue_sim_rest_errors_total",
@@ -138,24 +107,10 @@ impl FeedMetrics {
         );
         push_counter(
             out,
-            "venue_sim_ws_reconnects_total",
-            "market websocket reconnects",
-            &[],
-            self.ws_reconnects.load(Ordering::Relaxed),
-        );
-        push_counter(
-            out,
             "venue_sim_budget_skips_total",
             "REST calls skipped at the rate budget",
             &[],
             self.budget_skips.load(Ordering::Relaxed),
-        );
-        push_gauge(
-            out,
-            "venue_sim_budget_weight_used",
-            "REST weight spent in the rolling minute",
-            &[],
-            self.budget_used.load(Ordering::Relaxed),
         );
         push_gauge(
             out,

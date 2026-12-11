@@ -91,3 +91,19 @@ fn a_cooling_wait_is_the_pools_own_cooldown_not_a_shorter_ceiling() {
     assert_eq!(cooling_wait(0), Duration::from_millis(1), "a zero wait must not spin");
     assert_eq!(cooling_wait(60_000), Duration::from_secs(60), "a configured minute is not truncated");
 }
+
+/// Law: the follower counts its sessions into the venue's metrics: a
+/// session that went live and ended is one session and one disconnect.
+#[tokio::test]
+async fn the_follower_counts_its_sessions_into_the_venues_metrics() {
+    let (url, _) = flapping_venue().await;
+    let pool = EndpointPool::new(&[url], diorama_anvil::Scheme::Ws, diorama_anvil::PoolPolicy::default()).unwrap();
+    let metrics = Arc::new(crate::metrics::FollowMetrics::default());
+    let meter = Arc::new(Meter::new(limits(10, 100), 0));
+    let task = tokio::spawn(Follower::new(Toy::default(), pool, meter.clone()).with_metrics(metrics.clone()).run());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task.abort();
+    let text = metrics.render("toy", &meter, diorama_anvil::now_ms());
+    assert!(text.contains("venue_follow_sessions_total{venue=\"toy\"} 1"), "{text}");
+    assert!(text.contains("venue_follow_disconnects_total{venue=\"toy\"} 1"), "{text}");
+}

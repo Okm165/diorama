@@ -81,6 +81,12 @@ impl RestSource {
         })
     }
 
+    /// The upstream IP's meter this source spends from.
+    #[must_use]
+    pub fn meter(&self) -> &Arc<Meter> {
+        &self.meter
+    }
+
     /// Every perp the venue lists. IO: one metered request.
     pub async fn listing(&self) -> Result<Listing> {
         let details: serde_json::Value = self.get("/api/v1/orderBookDetails", &[]).await?;

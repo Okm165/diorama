@@ -25,6 +25,7 @@
 //! ([`relay`]), spending only what the follower's reserve leaves.
 pub mod error;
 pub mod interest;
+pub mod metrics;
 pub mod relay;
 pub mod serve;
 pub mod session;

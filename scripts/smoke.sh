@@ -182,11 +182,11 @@ else
   done
   echo "-- hyperliquid (its market plane and bridge counters)"
   sim_metrics=$(run curl -sf -m 10 http://hyperliquid:8091/metrics || true)
-  if echo "$sim_metrics" | grep -q '^venue_sim_ws_connected'; then
-    ws=$(echo "$sim_metrics" | awk '/^venue_sim_ws_connected /{print $2}')
+  if echo "$sim_metrics" | grep -q '^venue_follow_ws_up'; then
+    ws=$(echo "$sim_metrics" | awk '/^venue_follow_ws_up\{/{print $2}')
     ok "market-plane ws connected: $ws"
   else
-    bad "sim /metrics missing venue_sim_ws_connected"
+    bad "sim /metrics missing venue_follow_ws_up"
   fi
 
   echo "-- bridge (Core<->EVM, sim-side counters)"

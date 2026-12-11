@@ -204,6 +204,9 @@ pub struct MarketFeed {
     /// The upstream IP's meter: the poller and the on-demand reads spend as
     /// the follower, the pass-through reads as relays ([`limits::LIMITS`]).
     pub(crate) meter: Arc<Meter>,
+    /// The follower's metrics (`diorama_follow::metrics`): its websocket's
+    /// health, counted by the follower, rendered with the meter's use.
+    pub(crate) follow: Arc<diorama_follow::metrics::FollowMetrics>,
     pub(crate) metrics: FeedMetrics,
     /// The configured markets (books are cached for these; the staleness
     /// gauges are per-coin over this set).
@@ -241,6 +244,7 @@ impl MarketFeed {
             cache: RwLock::new(Cache::default()),
             plane: file.load()?,
             meter: Arc::new(Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2)),
+            follow: Arc::default(),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
@@ -258,6 +262,7 @@ impl MarketFeed {
             cache: RwLock::new(Cache::default()),
             plane: PricePlane::default(),
             meter: Arc::new(Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2)),
+            follow: Arc::default(),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
@@ -1430,10 +1435,9 @@ impl MarketFeed {
         self.plane.stale_ms(coin, now_ms)
     }
 
-    /// Publish the staleness gauges + budget use (the poller calls this per
-    /// pass; the metrics endpoint renders the rest).
+    /// Publish the staleness gauges (the poller calls this per pass; the
+    /// metrics endpoint renders the rest).
     pub fn publish_metrics(&self, now_ms: u64) {
-        self.metrics.set_budget_used(self.meter.rest_used(now_ms));
         for coin in &self.markets {
             if let Some(stale) = self.stale_ms(coin, now_ms) {
                 self.metrics.set_stale(coin, stale);
