@@ -64,7 +64,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
         "pool keeper control api",
         diorama_config::served::Requests::Control,
         addr,
-        api::router(arbitrageurs),
+        api::router(arbitrageurs, cfg.unit.controls),
     ));
     boot::shutdown_signal().await;
     tracing::info!("shutdown signal received");

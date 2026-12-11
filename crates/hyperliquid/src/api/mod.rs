@@ -16,6 +16,8 @@ pub(crate) mod exchange;
 pub(crate) mod fresh;
 pub(crate) mod info;
 #[cfg(test)]
+mod controls_tests;
+#[cfg(test)]
 mod liquidation_parity;
 #[cfg(test)]
 mod parity;
@@ -257,18 +259,29 @@ pub fn info_router(state: Arc<ApiState>) -> Router {
 }
 
 /// Hyperliquid's own control routes, which the process's control API (8091)
-/// carries beside its venue-neutral ones: orders and cancels, the clock,
-/// scripted funding and books, account fixtures and agents.
-pub fn control_router(state: Arc<ApiState>) -> Router {
-    use axum::routing::{get, post};
-    Router::new()
+/// carries beside its venue-neutral ones: the clock's and an account's
+/// fixture reads always; the writes (orders and cancels without a signature,
+/// the clock, scripted funding and books, account fixtures and agents) only
+/// when the unit's `[unit] controls` says so.
+pub fn control_router(state: Arc<ApiState>, controls: bool) -> Router {
+    use axum::routing::get;
+    let reads = Router::new()
+        .route("/control/clock", get(control::get_clock))
+        .route("/control/state/{address}", get(control::get_state));
+    if !controls {
+        return reads.with_state(state);
+    }
+    control_writes(reads).with_state(state)
+}
+
+/// The operator's writes ([`control_router`] with controls on).
+fn control_writes(reads: Router<Arc<ApiState>>) -> Router<Arc<ApiState>> {
+    use axum::routing::post;
+    reads
         .route("/control/order", post(control::order))
         .route("/control/cancel", post(control::cancel))
         .route("/control/advance", post(control::advance))
-        .route(
-            "/control/clock",
-            get(control::get_clock).post(control::set_clock),
-        )
+        .route("/control/clock", post(control::set_clock))
         .route("/control/set_book", post(control::set_book))
         .route("/control/set_funding", post(control::set_funding))
         .route("/control/set_account", post(control::set_account))
@@ -281,11 +294,7 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
             "/control/clear_fixture/{address}",
             post(control::clear_fixture),
         )
-        .route(
-            "/control/state/{address}",
-            get(control::get_state).post(control::post_state),
-        )
-        .with_state(state)
+        .route("/control/state/{address}", post(control::post_state))
 }
 
 /// Serve one router on one listener (the bin's two ports): the spine's

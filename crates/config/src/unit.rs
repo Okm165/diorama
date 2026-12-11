@@ -54,6 +54,15 @@ pub struct UnitMeta {
     pub name: String,
     pub kind: Kind,
     pub namespace: String,
+    /// Whether the unit serves its operator controls: the routes that write a
+    /// price, a book, a funding rate, a stall, an account or a clock (a venue
+    /// sim's scenario and fixture routes, a chain engine's feed override and
+    /// pause and its time, the pool keeper's hold and step). Off unless a unit
+    /// says so: the mirror's prices and markets follow reality 1:1 and nobody
+    /// overrides them (the owner's order, 2026-12-11); a test stack or a proof
+    /// turns them on. Reads, funding deals and the services' own writers stay.
+    #[serde(default)]
+    pub controls: bool,
 }
 
 /// The kinds of unit. Each kind has one section shape; its units differ in

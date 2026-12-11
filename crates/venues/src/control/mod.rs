@@ -30,22 +30,30 @@ pub(crate) struct Control {
     pub http: reqwest::Client,
 }
 
-/// The venue-neutral routes.
-pub(crate) fn router(control: Control) -> Router {
-    Router::new()
+/// The venue-neutral routes: the reads and the funding deal always; the
+/// operator controls (a price move or hold, a crash or rally, a stall, an
+/// account reset, a new epoch) only when the unit's `[unit] controls` says so
+/// (`diorama_config::UnitMeta::controls`).
+pub(crate) fn router(control: Control, controls: bool) -> Router {
+    let reads = Router::new()
         .route(diorama_devnet::handlers::HEALTHZ, get(healthz))
         .route("/readyz", get(readyz))
         .route(diorama_devnet::handlers::METRICS, get(metrics))
-        .route("/control/price", post(prices::price))
-        .route("/control/crash", post(prices::crash))
-        .route("/control/rally", post(prices::rally))
-        .route("/control/stall", post(prices::stall))
         .route("/control/scenarios", get(prices::scenarios))
         .route("/control/references", get(prices::references))
-        .route("/control/deal", post(accounts::deal))
-        .route("/control/reset", post(accounts::reset))
-        .route("/control/epoch_new", post(accounts::epoch_new))
-        .with_state(Arc::new(control))
+        .route("/control/deal", post(accounts::deal));
+    let routes = if controls {
+        reads
+            .route("/control/price", post(prices::price))
+            .route("/control/crash", post(prices::crash))
+            .route("/control/rally", post(prices::rally))
+            .route("/control/stall", post(prices::stall))
+            .route("/control/reset", post(accounts::reset))
+            .route("/control/epoch_new", post(accounts::epoch_new))
+    } else {
+        reads
+    };
+    routes.with_state(Arc::new(control))
 }
 
 type State = axum::extract::State<Arc<Control>>;
@@ -193,5 +201,33 @@ pub(crate) mod tests {
             gateway_admin: gateway_admin.to_string(),
             http: reqwest::Client::new(),
         })
+    }
+
+    /// The status of `method path` against the routes on a local port.
+    async fn status_of(router: Router, method: reqwest::Method, path: &str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        reqwest::Client::new().request(method, url).json(&serde_json::json!({})).send().await.unwrap().status().as_u16()
+    }
+
+    /// Law: a venue's operator controls (a price move or hold, a crash or a
+    /// rally, a stall, an account reset, a new epoch) are served only when the
+    /// unit's `[unit] controls` says so; the reads and the funding deal are
+    /// served either way (the owner's order, 2026-12-11: nobody overrides the
+    /// mirror's prices).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_operator_controls_are_served_only_when_the_unit_says_so() {
+        use reqwest::Method;
+        let routes = |controls| {
+            let venue = Fake::new(true);
+            router(Control { venue, gateway_admin: "http://127.0.0.1:1".into(), http: reqwest::Client::new() }, controls)
+        };
+        for path in ["/control/price", "/control/crash", "/control/rally", "/control/stall", "/control/reset", "/control/epoch_new"] {
+            assert_eq!(status_of(routes(false), Method::POST, path).await, 404, "{path} served with controls off");
+            assert_ne!(status_of(routes(true), Method::POST, path).await, 404, "{path} not served with controls on");
+        }
+        assert_eq!(status_of(routes(false), Method::GET, "/control/scenarios").await, 200, "a read");
+        assert_ne!(status_of(routes(false), Method::POST, "/control/deal").await, 404, "the funding deal");
     }
 }

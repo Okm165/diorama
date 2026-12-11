@@ -90,6 +90,7 @@ pub async fn main_entry(args: Vec<String>) -> crate::Result<()> {
     match cli.cmd {
         Cmd::Run { config, dry_run } => {
             let (section, policy, rows) = load_wiring(&config)?;
+            let controls = diorama_config::Unit::inspect(&config)?.0.unit.controls;
             if dry_run {
                 print_topology(&section, policy, &rows)?;
                 return Ok(());
@@ -98,7 +99,7 @@ pub async fn main_entry(args: Vec<String>) -> crate::Result<()> {
 
             bridge.spawn_watchers()?;
             let relayer = bridge.spawn_relayer();
-            let (iris, control) = bridge.spawn_apis(min_fees, relayer);
+            let (iris, control) = bridge.spawn_apis(min_fees, relayer, controls);
 
             boot::shutdown_signal().await;
             tracing::info!("shutdown signal received");
@@ -352,6 +353,7 @@ impl Bridge {
         &self,
         min_fees: BTreeMap<(Domain, Domain), Option<U256>>,
         relayer: Arc<crate::relayer::Relayer>,
+        controls: bool,
     ) -> (
         tokio::task::JoinHandle<crate::Result<()>>,
         tokio::task::JoinHandle<crate::Result<()>>,
@@ -387,7 +389,7 @@ impl Bridge {
         ));
         let control = tokio::spawn(crate::iris::serve(
             control_addr.clone(),
-            crate::control::router(control_state),
+            crate::control::router(control_state, controls),
         ));
         tracing::info!(
             iris = %iris_addr,

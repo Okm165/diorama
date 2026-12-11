@@ -44,16 +44,24 @@ pub struct ControlState {
 }
 
 /// The control router (8096), its mutations logged
-/// (`diorama_config::served`: a control surface).
-pub fn router(state: Arc<ControlState>) -> Router {
-    let router = Router::new()
+/// (`diorama_config::served`: a control surface): the health, metrics, state
+/// and a relay of a signed message (anyone may relay on Circle's network)
+/// always; an operator's transfer and the Fast allowance lever only when the
+/// unit's `[unit] controls` says so.
+pub fn router(state: Arc<ControlState>, controls: bool) -> Router {
+    let surface = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/control/state", get(state_listing))
-        .route("/control/transfer", post(transfer))
-        .route("/control/relay", post(relay))
-        .route("/control/fast-allowance", post(fast_allowance))
-        .with_state(state);
+        .route("/control/relay", post(relay));
+    let surface = if controls {
+        surface
+            .route("/control/transfer", post(transfer))
+            .route("/control/fast-allowance", post(fast_allowance))
+    } else {
+        surface
+    };
+    let router = surface.with_state(state);
     diorama_config::served::logged("cctp control", diorama_config::served::Requests::Control, router)
 }
 

@@ -121,9 +121,13 @@ diorama_devnet::http_status_map!(Error, "admin request failed" {
 /// The engine's control surface: the shared route table plus this profile's
 /// own routes (the exact routes this process serves — the table the
 /// control-plane docs list).
+///
+/// The clock's offset (`/admin/time`) is an operator control: served only when
+/// the unit's `[unit] controls` says so.
 pub(crate) fn app(ctx: Arc<Ctx>, bridge: Option<Arc<FeedBridge>>) -> Router {
-    diorama_devnet::handlers::shared_routes::<Ctx>()
-        .route("/admin/time", post(admin_time))
+    let shared = diorama_devnet::handlers::shared_routes::<Ctx>();
+    let routes = if ctx.controls { shared.route("/admin/time", post(admin_time)) } else { shared };
+    routes
         .with_state(ctx.clone())
         .merge(crate::parent::feed::admin_routes(ctx, bridge))
 }

@@ -25,19 +25,27 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// The routes, over the keeper's arbitrageurs.
-pub(crate) fn router(state: Arc<Arbitrageurs>) -> Router {
-    Router::new()
+/// The routes, over the keeper's arbitrageurs: the status, the check, a pass
+/// and a release always; a scenario's step and hold (which move or keep a
+/// pool away from the venue's price) only when the unit's `[unit] controls`
+/// says so.
+pub(crate) fn router(state: Arc<Arbitrageurs>, controls: bool) -> Router {
+    let routes = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/control/arbitrage", get(status))
-        .route("/control/arbitrage/step", post(step))
-        .route("/control/arbitrage/steps", post(steps))
         .route("/control/arbitrage/pass", post(pass))
         .route("/control/arbitrage/check", post(check))
-        .route("/control/arbitrage/hold", post(hold))
-        .route("/control/arbitrage/release", post(release))
-        .with_state(state)
+        .route("/control/arbitrage/release", post(release));
+    let routes = if controls {
+        routes
+            .route("/control/arbitrage/step", post(step))
+            .route("/control/arbitrage/steps", post(steps))
+            .route("/control/arbitrage/hold", post(hold))
+    } else {
+        routes
+    };
+    routes.with_state(state)
 }
 
 /// `GET /readyz`: the probes' convention (the venues' and the engines'): 503

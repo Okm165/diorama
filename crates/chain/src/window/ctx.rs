@@ -26,6 +26,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Ctx {
+    /// Whether the operator controls are served (`[unit] controls`): the
+    /// feed override and pause, and the clock's offset.
+    pub(crate) controls: bool,
     /// The engine's section (cadence, chunk size, probes, http) — the same
     /// `[engine]` section every chain unit carries, read for this
     /// profile's fields.
@@ -94,6 +97,7 @@ impl Ctx {
         v_url: &str,
     ) -> Result<Self> {
         let own = cfg.take_chain()?;
+        let controls = cfg.unit.controls;
         let (evm_chain_id, engine) = (own.row.evm_chain_id, own.engine);
         let source_chain_id = own.row.id;
         let fork: &'static str = Box::leak(format!("anvil-{}", engine.bundle.label).into_boxed_str());
@@ -118,6 +122,7 @@ impl Ctx {
             },
         );
         Ok(Self {
+            controls,
             engine,
             evm_chain_id,
             source_chain_id,

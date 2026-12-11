@@ -1182,3 +1182,24 @@ async fn a_gap_the_stock_cannot_cover_is_refused_before_any_swap() {
     assert!(weth.reason.as_deref().is_some_and(|r| r.contains("declared stock gives")), "{weth:?}");
     assert_eq!(chain.swaps(), before, "the check sends nothing");
 }
+
+/// Law: a scenario's pool step and hold (which move or keep a pool away from
+/// the venue's price) are served only when the unit's `[unit] controls` says
+/// so; the status, a check, a pass and a release are served either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scenarios_step_and_hold_are_served_only_when_the_unit_says_so() {
+    let status_of = |controls: bool, method: reqwest::Method, path: &'static str| async move {
+        let world = World::new("61.932", "61.932");
+        let lanes = Arbitrageurs::new(vec![Arc::new(world.arbitrageur)]).expect("one lane");
+        let router = crate::api::router(Arc::new(lanes), controls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        reqwest::Client::new().request(method, url).json(&serde_json::json!({})).send().await.unwrap().status().as_u16()
+    };
+    for path in ["/control/arbitrage/step", "/control/arbitrage/steps", "/control/arbitrage/hold"] {
+        assert_eq!(status_of(false, reqwest::Method::POST, path).await, 404, "{path} served with controls off");
+        assert_ne!(status_of(true, reqwest::Method::POST, path).await, 404, "{path} not served with controls on");
+    }
+    assert_eq!(status_of(false, reqwest::Method::GET, "/control/arbitrage").await, 200, "the status");
+}

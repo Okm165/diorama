@@ -26,6 +26,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Ctx {
+    /// Whether the operator controls are served (`[unit] controls`): the
+    /// feed override and pause, and the clock's offset.
+    pub(crate) controls: bool,
     /// The chain's section (the source, follow policy, fork offset).
     pub(crate) chain: ChainSection,
     /// The id the fork answers on the wire (the chain's row).
@@ -84,8 +87,7 @@ impl Ctx {
         // of the instance; the beacon lane uses the same budget as the source.
         let endpoint_policy = cfg.endpoint_policy();
         let own = cfg.take_chain()?;
-        let (chain, engine, evm_chain_id) = (own.chain, own.engine, own.row.evm_chain_id);
-        let source_chain_id = own.row.id;
+        let (chain, engine, evm_chain_id, source_chain_id) = (own.chain, own.engine, own.row.evm_chain_id, own.row.id);
         let fork: &'static str = Box::leak(format!("anvil-{}", engine.bundle.label).into_boxed_str());
         let plane = Plane::from_engine(&engine)?;
         plane.own_whole(cfg.owned_whole_on_write())?;
@@ -115,6 +117,7 @@ impl Ctx {
         let engine_api = build_engine_api(&engine)?;
         let probe_lags = diorama_devnet::probes::Lags::new(engine.verifier.probe_lag_blocks);
         Ok(Self {
+            controls: cfg.unit.controls,
             chain,
             evm_chain_id,
             source_chain_id,

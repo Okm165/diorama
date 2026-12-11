@@ -79,15 +79,22 @@ diorama_devnet::http_status_map!(Error, "request failed" {
 /// The engine's control surface: the shared route table, this profile's own
 /// routes added beside it (the exact routes this process serves — the table
 /// the control-plane docs list).
+///
+/// The named-feed contract (`diorama_devnet::named_feeds`): the same routes
+/// and shapes the mainnet engine serves for its bridge; the override and the
+/// pause only when the unit's `[unit] controls` says so.
 pub(crate) fn app(ctx: Arc<Ctx>) -> Router {
-    diorama_devnet::handlers::shared_routes::<Ctx>()
-        // The named-feed contract (`diorama_devnet::named_feeds`): the same
-        // four routes and shapes the mainnet engine serves for its bridge.
+    let routes = diorama_devnet::handlers::shared_routes::<Ctx>()
         .route("/admin/feed", get(feed_list))
-        .route("/admin/feed/override", post(feed_override))
-        .route("/admin/feed/pause", post(feed_pause))
-        .route("/admin/feed/resume", post(feed_resume))
-        .with_state(ctx)
+        .route("/admin/feed/resume", post(feed_resume));
+    let routes = if ctx.controls {
+        routes
+            .route("/admin/feed/override", post(feed_override))
+            .route("/admin/feed/pause", post(feed_pause))
+    } else {
+        routes
+    };
+    routes.with_state(ctx)
 }
 
 /// `GET /admin/feed` — chain 999's named feeds and the round each serves.

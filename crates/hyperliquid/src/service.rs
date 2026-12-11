@@ -21,6 +21,8 @@ struct Opened {
     cursor: Arc<diorama_devnet::venue_store::ChainCursor>,
     api_client: crate::feed::rest::RestClient,
     ws_pool: diorama_anvil::EndpointPool,
+    /// Whether the operator controls are served (`[unit] controls`).
+    controls: bool,
 }
 
 /// A serving Hyperliquid venue: what its process's control API serves, and
@@ -109,6 +111,7 @@ fn open(cfg: &Unit, row: &VenueSection) -> Result<Opened> {
         sim: Arc::new(engine.sim),
         cursor: engine.cursor,
         api_client,
+        controls: cfg.unit.controls,
     })
 }
 
@@ -148,7 +151,7 @@ impl Opened {
             "hyperliquid venue running"
         );
         Ok(Running {
-            routes: crate::api::control_router(state.clone()),
+            routes: crate::api::control_router(state.clone(), self.controls),
             control: state,
             sim: self.sim,
             api,

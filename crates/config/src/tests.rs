@@ -405,3 +405,23 @@ mod design_assertions {
         is_normal::<crate::ConfigError>();
     }
 }
+
+/// Law: no deployed unit serves its operator controls (the routes that write a
+/// price, a book, a funding rate, a stall, an account or a clock): every
+/// tracked unit leaves `[unit] controls` unset, and unset reads as off (the
+/// owner's order, 2026-12-11: the mirror's prices follow reality 1:1).
+#[test]
+fn no_deployed_unit_serves_its_operator_controls() {
+    let units = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(units).unwrap() {
+        let path = entry.unwrap().path().join("unit.toml");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        assert!(doc["unit"].get("controls").is_none(), "{} turns its controls on", path.display());
+        seen += 1;
+    }
+    assert!(seen >= 6, "the tracked units: {seen}");
+    let meta: UnitMeta = toml::from_str("name = \"x\"\nkind = \"venue\"\nnamespace = \"n\"").unwrap();
+    assert!(!meta.controls, "unset reads as off");
+}

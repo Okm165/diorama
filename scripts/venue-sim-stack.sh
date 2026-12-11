@@ -43,6 +43,9 @@ write_unit() { # write_unit <path>
 [unit]
 name = "hyperliquid"
 kind = "venue"
+# A proof's own stack: its control routes (orders, books, stalls) are what it
+# drives (\`[unit] controls\`, off in the deployed units).
+controls = true
 namespace = "venue-order-proof"
 
 [venue]

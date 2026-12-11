@@ -23,14 +23,22 @@ struct FeedState {
     bridge: Option<Arc<FeedBridge>>,
 }
 
-/// The feed bridge's routes, with their own state (the engine merges them).
+/// The feed bridge's routes, with their own state (the engine merges them):
+/// the list and the resume always; the override and the pause (which hold a
+/// feed away from its source) only when the unit's `[unit] controls` says so.
 pub(crate) fn admin_routes(ctx: Arc<Ctx>, bridge: Option<Arc<FeedBridge>>) -> Router {
-    Router::new()
+    let controls = ctx.controls;
+    let routes = Router::new()
         .route("/admin/feed", get(feed_list))
-        .route("/admin/feed/pause", post(feed_pause))
-        .route("/admin/feed/resume", post(feed_resume))
-        .route("/admin/feed/override", post(feed_override))
-        .with_state(FeedState { ctx, bridge })
+        .route("/admin/feed/resume", post(feed_resume));
+    let routes = if controls {
+        routes
+            .route("/admin/feed/pause", post(feed_pause))
+            .route("/admin/feed/override", post(feed_override))
+    } else {
+        routes
+    };
+    routes.with_state(FeedState { ctx, bridge })
 }
 
 /// `/admin/feed` — the bridged feeds and their state.
