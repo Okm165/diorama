@@ -199,6 +199,9 @@ impl Protocol for MarketStream {
                 self.feed.put_market_trades(data);
                 Frame::Data
             }
+            // The venue's per-IP subscription limit (measured 2026-12-11 at
+            // a pod's restart, its predecessor's socket still counted).
+            WsMessage::Error { data } if data.starts_with("Cannot subscribe to more than") => Frame::Saturated,
             WsMessage::Error { data } => match classify_subscription_error(live.iter().map(Stream::coin), &data) {
                 // One refused coin is not the lane's failure: allMids and
                 // every other stream stay live, the REST poller backfills the
@@ -550,6 +553,20 @@ mod tests {
             classify_subscription_error(coins(), "unknown dex xyz"),
             SubscriptionFailure::Session(_)
         ));
+    }
+
+    /// Law: the venue's per-IP subscription limit (its error at a pod's
+    /// restart, the predecessor's socket still counted, 2026-12-11) keeps the
+    /// session: the undelivered subscriptions are dropped and subscribing
+    /// pauses, where it used to fail and reconnect the whole socket.
+    #[test]
+    fn the_venues_subscription_limit_pauses_rather_than_fails() {
+        let client = client();
+        let mut state = SessionState::default();
+        let _ = frames(&client, &mut state, crate::now_ms());
+        let handled = handle(&client, &mut state, r#"{"channel":"error","data":"Cannot subscribe to more than 1000 channels."}"#);
+        assert!(matches!(handled, diorama_follow::Handled::Saturated(_)), "{handled:?}");
+        assert!(state.live().is_empty(), "nothing had delivered: every subscription dropped");
     }
 
     /// A refused coin leaves the live set and the relay does not ask for it

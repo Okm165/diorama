@@ -110,9 +110,18 @@ pub enum Frame<S> {
     /// The venue is closing the socket on purpose (a server going down for a
     /// deploy): the session was served, and the follower reconnects at once.
     Closing,
+    /// The venue holds as many subscriptions for the IP as it allows (another
+    /// socket of the IP still counted: a pod's predecessor in its last
+    /// seconds): the subscriptions that never delivered are taken as refused,
+    /// and adding more waits [`SATURATED_PAUSE`]; the session is kept.
+    Saturated,
     /// A pong, an acknowledgement, an unknown channel: alive, not data.
     Control,
 }
+
+/// How long a socket adds no subscription after the venue said the IP holds
+/// all it allows.
+pub const SATURATED_PAUSE: Duration = Duration::from_secs(10);
 
 /// What happened to a socket, told to the venue's [`Protocol::observe`].
 #[derive(Debug)]
@@ -142,6 +151,9 @@ pub enum Handled<S> {
     Failed(String),
     /// The venue is closing the socket on purpose.
     Closing,
+    /// The venue holds all the subscriptions it allows the IP: these, never
+    /// delivered, were dropped, and subscribing pauses.
+    Saturated(Vec<S>),
     /// Alive, but not data.
     Quiet,
 }
@@ -164,6 +176,9 @@ pub struct Socket<P: Protocol> {
     resync: BTreeSet<P::Stream>,
     /// The opening subscriptions held.
     opened: u32,
+    /// No subscription is added before this (ms): the venue said the IP is
+    /// full.
+    paused_until: u64,
     /// Whether the socket delivered data (a healthy endpoint, whatever
     /// happens next).
     delivered: bool,
@@ -178,6 +193,7 @@ impl<P: Protocol> Default for Socket<P> {
             seen: BTreeSet::new(),
             resync: BTreeSet::new(),
             opened: 0,
+            paused_until: 0,
             delivered: false,
             venue: P::Socket::default(),
         }
@@ -236,6 +252,9 @@ impl<P: Protocol> Socket<P> {
             self.apply(protocol, meter, op);
         }
         for op in plan(&protocol.desired(now_ms), &self.live) {
+            if matches!(op, Op::Subscribe(_)) && now_ms < self.paused_until {
+                break;
+            }
             let frame = protocol.request(&op).map_err(StreamError::Encode)?;
             if !admit(&op, meter, now_ms) {
                 break;
@@ -294,6 +313,16 @@ impl<P: Protocol> Socket<P> {
             }
             Frame::Failed(error) => Handled::Failed(error),
             Frame::Closing => Handled::Closing,
+            Frame::Saturated => {
+                let unseen: Vec<P::Stream> = self.live.iter().filter(|s| !self.seen.contains(*s)).cloned().collect();
+                for stream in &unseen {
+                    if self.drop_stream(protocol, stream) {
+                        meter.unsubscribed(1);
+                    }
+                }
+                self.paused_until = now_ms.saturating_add(u64::try_from(SATURATED_PAUSE.as_millis()).unwrap_or(u64::MAX));
+                Handled::Saturated(unseen)
+            }
             Frame::Control => Handled::Quiet,
         }
     }

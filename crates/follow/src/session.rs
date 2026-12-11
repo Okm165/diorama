@@ -333,6 +333,10 @@ impl<P: Protocol> Follower<P> {
                 None
             }
             Handled::Failed(error) => Some(Outcome::Failed(StreamError::Refused(error))),
+            Handled::Saturated(dropped) => {
+                tracing::warn!(endpoint = %diorama_anvil::endpoint_label(at.url), dropped = dropped.len(), "the venue holds all the subscriptions it allows the IP; the undelivered ones dropped, subscribing paused");
+                None
+            }
             Handled::Closing => {
                 tracing::info!(endpoint = %diorama_anvil::endpoint_label(at.url), "the venue is closing the websocket; reconnecting");
                 Some(Outcome::Served)

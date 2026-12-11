@@ -51,6 +51,7 @@ impl Protocol for Toy {
             "refuse" => Frame::Refused(vec![n]),
             "fail" => Frame::Failed(n.to_string()),
             "closing" => Frame::Closing,
+            "full" => Frame::Saturated,
             _ => Frame::Control,
         }
     }
@@ -183,4 +184,22 @@ fn a_ping_frame_is_not_a_counted_message() {
     assert_eq!(socket.ping(&Toy::default(), &meter, 0).unwrap(), None, "a message waits");
     let framed = Toy { frame_ping: true, ..Toy::default() };
     assert_eq!(socket.ping(&framed, &meter, 0).unwrap(), Some(Keepalive::Frame));
+}
+
+/// Law: when the venue says the IP holds all the subscriptions it allows,
+/// the streams that never delivered are dropped (their slots freed), the
+/// delivering ones kept, and no subscription is added for the pause; after
+/// it, the wanted set is subscribed again.
+#[test]
+fn a_full_ip_drops_the_undelivered_and_pauses_subscribing() {
+    let toy = toy([1, 2, 3]);
+    let meter = Meter::new(limits(10, 100), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap().len(), 3);
+    socket.handle(&toy, &meter, "of 1", 0);
+    assert_eq!(socket.handle(&toy, &meter, "full", 1_000), Handled::Saturated(vec![2, 3]));
+    assert_eq!(socket.live().iter().copied().collect::<Vec<_>>(), [1], "the delivering one kept");
+    assert_eq!(meter.open().1, 1, "the dropped ones' slots freed");
+    assert!(socket.sync(&toy, &meter, 1_000 + 9_999).unwrap().is_empty(), "paused");
+    assert_eq!(socket.sync(&toy, &meter, 1_000 + 10_000).unwrap(), ["sub 2", "sub 3"], "after the pause");
 }
