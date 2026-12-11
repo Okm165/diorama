@@ -4,6 +4,9 @@
 //!
 //! - `GET /api/v1/candles?market_id=&resolution=&start_timestamp=&end_timestamp=&count_back=`
 //!   (`{"code":200,"r":"1m","c":[{t,o,h,l,c,v,V,i}...]}`)
+//! - `GET /api/v1/markPriceCandles?market_id=&resolution=&start_timestamp=&end_timestamp=&count_back=&connect_opens=`
+//!   (`{"code":200,"r":"1m","c":[{t,o,h,l,c,sc}...]}`; measured 2026-12-11,
+//!   the venue's answer through CloudFront as the trade candles')
 //! - `GET /api/v1/recentTrades?market_id=&limit=` (`{"code":200,"trades":[...]}`)
 //!
 //! Why: a reader draws a venue's chart from the venue's own API (the consumer
@@ -121,16 +124,27 @@ fn key(path: &str, params: &BTreeMap<String, String>, period_ms: u64) -> String 
     key
 }
 
-/// `GET /api/v1/candles`, relayed for a listed market.
-async fn candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
+/// A candle history at `path` (trade or mark-price candles), relayed for a
+/// listed market and cached for one period of its resolution.
+async fn candle_history(relay: &Relay, path: &str, params: &BTreeMap<String, String>, query: Option<String>) -> Response {
     if !relay.listed(params.get("market_id")) {
         return Error::rejected_with(INVALID_PARAM, "market_id").into_response();
     }
     let Some(period) = params.get("resolution").and_then(|r| period_ms(r)) else {
         return Error::rejected_with(INVALID_PARAM, "resolution").into_response();
     };
-    let key = key("/api/v1/candles", &params, period);
-    relay.answer("/api/v1/candles", &query.unwrap_or_default(), key, period).await
+    let key = key(path, params, period);
+    relay.answer(path, &query.unwrap_or_default(), key, period).await
+}
+
+/// `GET /api/v1/candles`, relayed for a listed market.
+async fn candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
+    candle_history(&relay, "/api/v1/candles", &params, query).await
+}
+
+/// `GET /api/v1/markPriceCandles`, relayed for a listed market.
+async fn mark_price_candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
+    candle_history(&relay, "/api/v1/markPriceCandles", &params, query).await
 }
 
 /// `GET /api/v1/recentTrades`, relayed for a listed market, cached for one
@@ -148,6 +162,7 @@ async fn recent_trades(State(relay): State<Arc<Relay>>, Query(params): Query<BTr
 pub fn router(relay: Arc<Relay>) -> Router {
     Router::new()
         .route("/api/v1/candles", get(candles))
+        .route("/api/v1/markPriceCandles", get(mark_price_candles))
         .route("/api/v1/recentTrades", get(recent_trades))
         .with_state(relay)
 }

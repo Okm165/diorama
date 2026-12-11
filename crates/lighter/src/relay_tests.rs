@@ -17,16 +17,18 @@ const WINDOW: &str = "market_id=0&resolution=1m&start_timestamp=1796976000000&en
 async fn fake_lighter() -> (String, Arc<Mutex<Vec<String>>>) {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let log = seen.clone();
-    let app = Router::new().route(
-        "/api/v1/candles",
+    let answer = |path: &'static str, log: Arc<Mutex<Vec<String>>>| {
         get(move |RawQuery(query): RawQuery| {
             let log = log.clone();
             async move {
-                log.lock().unwrap().push(query.unwrap_or_default());
+                log.lock().unwrap().push(format!("{path}?{}", query.unwrap_or_default()));
                 ([(header::CONTENT_TYPE, "application/json; charset=utf-8")], CANDLES)
             }
-        }),
-    );
+        })
+    };
+    let app = Router::new()
+        .route("/api/v1/candles", answer("/api/v1/candles", log.clone()))
+        .route("/api/v1/markPriceCandles", answer("/api/v1/markPriceCandles", log));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -61,7 +63,7 @@ async fn a_followed_markets_candles_are_real_lighters_for_the_same_window() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, CANDLES, "the venue's answer, unchanged");
     assert_eq!(headers["x-cache"], "Miss from cloudfront");
-    assert_eq!(*seen.lock().unwrap(), vec![WINDOW.to_string()], "the venue asked for the same window");
+    assert_eq!(*seen.lock().unwrap(), vec![format!("/api/v1/candles?{WINDOW}")], "the venue asked for the same window");
     let (_, again, body) = get_path(&relay, &format!("/api/v1/candles?{WINDOW}")).await;
     assert_eq!((body.as_str(), &again["x-cache"]), (CANDLES, &HeaderValue::from_static("Hit from cloudfront")));
     assert!(again.contains_key(header::AGE), "a cached answer states its age");
@@ -103,4 +105,23 @@ fn a_window_is_keyed_on_its_resolutions_grid() {
     let params = |end: u64| BTreeMap::from([("end_timestamp".to_string(), end.to_string()), ("market_id".to_string(), "0".to_string())]);
     assert_eq!(key("/c", &params(1_796_976_059_999), 60_000), key("/c", &params(1_796_976_000_001), 60_000));
     assert_ne!(key("/c", &params(1_796_976_060_000), 60_000), key("/c", &params(1_796_976_000_001), 60_000));
+}
+
+/// Law: mark-price candles are relayed as the trade candles are: the venue's
+/// answer at its own path with the same parameters, cached for the
+/// resolution's period (a second read within it is a hit, no request), and
+/// a market Lighter does not list refused without asking the venue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mark_price_candles_are_relayed_as_the_trade_candles() {
+    let (url, seen) = fake_lighter().await;
+    let relay = relay(&url);
+    let uri = format!("/api/v1/markPriceCandles?{WINDOW}");
+    let (status, headers, body) = get_path(&relay, &uri).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, CANDLES));
+    assert_eq!(headers["x-cache"], "Miss from cloudfront");
+    let (_, again, _) = get_path(&relay, &uri).await;
+    assert_eq!(again["x-cache"], "Hit from cloudfront");
+    let (status, _, _) = get_path(&relay, "/api/v1/markPriceCandles?market_id=999&resolution=1m&start_timestamp=0&end_timestamp=1&count_back=1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(*seen.lock().unwrap(), [format!("/api/v1/markPriceCandles?{WINDOW}")], "one request, at the venue's path");
 }
