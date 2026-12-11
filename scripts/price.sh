@@ -738,7 +738,7 @@ ramp() {
       back+=("${start[$asset]}" "$(echo "$row" | jq -r .live_oracle)")
     done
     steps=$(python3 -I scripts/price_path.py "$PATH_FILE" --back "$steps" "${back[@]}") || die "the walk back's steps from $PATH_FILE"
-    echo "  ramp: in $PATH_FILE's order (feeds, pools, chain 1's next block, venues), every asset of it in each step, each step at most half its spread bound"
+    echo "  ramp: in $PATH_FILE's order (venues, pools in one transaction, feeds), every asset of it in each step, each step at most half its spread bound"
   fi
   echo "  ramp: ${!start[*]} back to the source in $steps steps over ${RAMP_SECS} s (INSTANT=1 hands back at once)"
   for i in $(seq 1 $((steps - 1))); do
