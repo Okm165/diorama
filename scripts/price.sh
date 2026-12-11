@@ -629,7 +629,7 @@ path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
   echo "== $(now)  ${assets[*]} along $PATH_FILE in $((n - 1)) steps$resumed over $total s, MODE=$mode"
   for ((col = 0; col < ${#assets[@]}; col++)); do
     asset=${assets[col]}; resolve "$asset"
-    echo "  $asset: from ${refs[col]} to $(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}') ($(path_asset "$asset" | jq -r .to_pct) %, steps of at most $(path_asset "$asset" | jq -r '.max_step * 100000 | round / 1000') %); venue ${MARKETS}; feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped: $(path_asset "$asset" | jq -r '.step_pools | join(", ")')"
+    echo "  $asset: from ${refs[col]} to $(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}') ($(path_asset "$asset" | jq -r .to_pct) %, $(path_plan | jq -r --argjson m "$(path_asset "$asset" | jq '.max_step')" 'if .jump then "a JUMP: each close one step, the spread-bound step waived; walked back in steps of at most \($m * 100000 | round / 1000) %" else "steps of at most \($m * 100000 | round / 1000) %" end')); venue ${MARKETS}; feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped: $(path_asset "$asset" | jq -r '.step_pools | join(", ")')"
     check_move "$(echo "$steps" | awk -v c=$((col * 2 + 3)) '{print $c}' | sort -g | head -1)"
   done
   echo "  held still: $(path_plan | jq -r '.hold_pools | join(", ")')"

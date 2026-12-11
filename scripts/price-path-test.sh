@@ -19,7 +19,10 @@
 #      cut path still holds;
 #   5. a path's pool hold outlives a path slower than planned: it lasts far
 #      past three times the path and its walk back, and ends only by the
-#      reset's release, which a reset that fails on its own still sends.
+#      reset's release, which a reset that fails on its own still sends;
+#   6. a jump file (`jump = true`) is one step per close, whatever its size,
+#      `minute_secs` apart, ending exactly at its target, and its walk back
+#      still takes the asset's step (half its spread bound).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -37,6 +40,8 @@ spec = price_path.load(file)
 rows = [list(map(float, l.split())) for l in subprocess.run(
     ["python3", "-I", "scripts/price_path.py", file], capture_output=True, text=True, check=True).stdout.splitlines()]
 assert rows[0] == [0.0] + [0.0] * len(spec["asset"]), f"the first step {rows[0]} is not the reference"
+if spec.get("jump"):
+    sys.exit(0)  # a jump's steps are law 6's
 for t0, t1 in zip(rows, rows[1:]):
     assert t1[0] - t0[0] >= spec["min_step_secs"] - 0.5, f"steps {t1[0] - t0[0]} s apart at +{t1[0]} s"
 for col, asset in enumerate(spec["asset"], start=1):
@@ -196,4 +201,32 @@ for a in $(echo "$plan" | jq -r '.assets[].name'); do
   grep -q "^release $a\$" "$holdlog" || fail "a reset that failed on its own left $a held: $(tr '\n' ';' < "$holdlog")"
 done
 echo "  holds: a path's pool hold lasts $seconds s against $planned s planned, and a failed reset releases it"
-echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset"
+# 6. A jump file: one step per close, whatever its size; its walk back takes the asset's step.
+jumps=0
+for file in "${files[@]}"; do
+  [ "$(python3 -I scripts/price_path.py "$file" --json | jq '.jump')" = true ] || continue
+  jumps=$((jumps + 1))
+  python3 -I - "$file" <<'PY' || fail "$file: its jump"
+import subprocess, sys
+sys.path.insert(0, "scripts")
+import price_path
+file = sys.argv[1]
+spec = price_path.load(file)
+rows = [list(map(float, l.split())) for l in subprocess.run(
+    ["python3", "-I", "scripts/price_path.py", file], capture_output=True, text=True, check=True).stdout.splitlines()]
+assert len(rows) == len(spec["path"]), f"{len(rows) - 1} steps for {len(spec['path']) - 1} closes"
+for m, row in enumerate(rows):
+    assert row[0] == m * spec["minute_secs"], f"step {m} at +{row[0]} s, not +{m * spec['minute_secs']}"
+for col, asset in enumerate(spec["asset"], start=1):
+    scale = asset["to_pct"] / spec["path"][-1]
+    want = [round(p * scale, 4) for p in spec["path"]]
+    want[-1] = asset["to_pct"]
+    assert [r[col] for r in rows] == want, f"{asset['name']}: {[r[col] for r in rows]} are not its closes {want}"
+    end = 1 + asset["to_pct"] / 100
+    back = price_path.back_steps(spec, [(end, 1.0)], 1)
+    assert (1 / end) ** (1 / back) - 1 <= asset["max_step"] + 1e-9, f"{asset['name']}: a walk-back step over its max_step"
+print(f"  jump {file}: {len(rows) - 1} step(s) to {spec['asset'][0]['to_pct']} %, walked back in {back} steps")
+PY
+done
+[ "$jumps" -ge 1 ] || fail "no path file is a jump"
+echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset; a jump is one step per close"

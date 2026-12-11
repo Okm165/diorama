@@ -12,6 +12,11 @@ stated: half the asset's `spread_bound` (the sources a reader confirms its
 price across stand one step apart for up to a fork block; the other half is
 their calm offset). The walk back takes the same rule (`back_steps`).
 
+A file with `jump = true` is a gap, not a fall: each close is ONE step,
+`minute_secs` apart, whatever its size, and `max_step` binds only its walk
+back. For the block between the venues' move and the feeds' the reader sees
+the sources a whole jump apart: that is the scenario.
+
 Usage: price_path.py <file>                    the steps: `<offset> <pct>...` (assets in file order)
        price_path.py <file> --json             and the planes
        price_path.py <file> --targets <ref>... each step's prices from each asset's reference:
@@ -41,6 +46,8 @@ def load(path):
         sys.exit(f"{path}: `path` starts at 0 and ends away from it")
     if spec["min_step_secs"] < 1 or spec["minute_secs"] < spec["min_step_secs"]:
         sys.exit(f"{path}: min_step_secs >= 1, minute_secs >= min_step_secs")
+    if not isinstance(spec.get("jump", False), bool):
+        sys.exit(f"{path}: `jump` is true or false")
     held = set(map(str.lower, spec["hold_pools"]))
     names = set()
     for asset in spec["asset"]:
@@ -89,6 +96,11 @@ def steps(spec):
         row[-1] = asset["to_pct"]
         levels.append(row)
     out, t = [(0, [0.0] * len(assets))], 0.0
+    if spec.get("jump", False):
+        for m in range(1, len(spec["path"])):
+            out.append((m * spec["minute_secs"], [round(row[m], 4) for row in levels]))
+        out[-1] = (out[-1][0], [a["to_pct"] for a in assets])
+        return out
     for m in range(len(spec["path"]) - 1):
         moves = [math.log1p(row[m + 1] / 100) - math.log1p(row[m] / 100) for row in levels]
         k = max(1, max(math.ceil(abs(mv) / math.log1p(a["max_step"]) - 1e-12) for mv, a in zip(moves, assets)))
@@ -117,6 +129,7 @@ def targets(spec, refs):
 def plan_json(spec):
     return {
         "assets": [{key: a[key] for key in ASSET_KEYS + ("max_step",)} for a in spec["asset"]],
+        "jump": spec.get("jump", False),
         "hold_pools": spec["hold_pools"],
         "steps": steps(spec),
     }

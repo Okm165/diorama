@@ -1,0 +1,31 @@
+# L3a: ETH jumping 20 % down in ONE step, a gap and not a fall, for
+# `make price-path FILE=config/paths/eth-jump-20.toml`
+# (scripts/price.sh `path`; scripts/price_path.py turns it into steps).
+#
+# The jump: from ETH's live price when it fires (the path's reference, read then) to exactly 0.800 of
+# it, in one step (`jump = true`: each close is one step, whatever its size). Step 0 holds every plane
+# at the live price; 12 s later step 1 moves them all: the venues first (price discovery leads), then
+# the pool in one transaction (one block of the Ethereum fork: the keeper's swap cap there is 5,000
+# bps, so a 20 % move is one swap), then the feeds. For that block a reader sees the venues 20 % from
+# the oracle: that is the scenario. The walk back (`make price-reset`) takes the asset's ordinary step,
+# half its spread bound, in the same order.
+#
+# What it moves is every plane that reads ETH: the venues' ETH markets (every venue that lists ETH:
+# Hyperliquid and Lighter: mark, oracle and book), chain 1's USDC/WETH pool, and every feed of ETH
+# (Aave's ETH/USD, the source the lender's oracle reads; the guard's WETH/USD on chain 1; ETH/USD on
+# chain 999). BTC and every other asset stay live. No pool is held: WBTC/WETH, which also prices ETH,
+# is left to the arbitrageur, which trades it to the new BTC/ETH ratio as one would on mainnet (ruled
+# 2026-12-11; the consumer reads none of it).
+jump = true
+min_step_secs = 12
+minute_secs = 12
+# The closes, in % of the first.
+path = [0.0, -20.0]
+hold_pools = []
+
+[[asset]]
+name = "WETH"
+to_pct = -20.0
+spread_bound = 0.0071
+feeds = ["1 ETH/USD (Aave)", "1 WETH/USD (guard)", "999 ETH/USD"]
+step_pools = ["0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"]
