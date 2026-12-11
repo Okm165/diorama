@@ -6,12 +6,20 @@
 //! [`Meter`] of that upstream: the follower's REST reads and stream, the
 //! relays of market data, the incidental reads.
 //!
-//! Two classes share it. The follower ([`Class::Follow`]) may spend the whole
-//! budget; a relay ([`Class::Relay`]) only what the follower's reserved share
-//! leaves (`limit − reserve`), so however many readers ask, the follower is
-//! never starved and the IP stays inside the venue's limit. A spend that does
-//! not fit is refused, never queued: the caller skips (the follower's next
-//! pass retries) or answers the venue's own 429.
+//! Two classes share it, each with its share. The relays ([`Class::Relay`])
+//! together spend at most `limit − reserve` a minute, so however many
+//! readers ask, the follower's reserve is never theirs; the follower
+//! ([`Class::Follow`]) may spend whatever the minute has left, its reserve
+//! and any of the relays' share they leave unused. Every spend also keeps
+//! the IP's whole minute within the venue's limit. A spend that does not fit
+//! is refused, never queued: the caller skips (the follower's next pass
+//! retries) or answers the venue's own 429.
+//!
+//! The relays' share is counted on their own spend, not on the IP's total:
+//! counted on the total (as first built, 74ac0bd), a follower spending past
+//! its reserve left the relays nothing (measured 2026-12-11 14:1xZ on the
+//! Hyperliquid sim: the follower at 644 of 1,200 a minute, the relays' cap
+//! 600 on the total, 22 of 35 candle reads answered 429).
 //!
 //! Pure: no IO and no clock; time is handed in (`now_ms`).
 use std::collections::VecDeque;
@@ -75,6 +83,8 @@ pub struct Meter {
     /// The follower's reserved share of the REST minute.
     reserve: u64,
     rest: Mutex<Window>,
+    /// The relays' own spends (their share is counted on these).
+    relayed: Mutex<Window>,
     connects: Mutex<Window>,
     messages: Mutex<Window>,
     /// Open connections and held subscriptions.
@@ -90,6 +100,7 @@ impl Meter {
             limits,
             reserve: reserve.min(limits.rest_per_minute),
             rest: Mutex::default(),
+            relayed: Mutex::default(),
             connects: Mutex::default(),
             messages: Mutex::default(),
             open: Mutex::default(),
@@ -102,24 +113,27 @@ impl Meter {
         self.limits
     }
 
-    /// What relays may spend of the REST minute (`limit − reserve`).
+    /// What relays may spend of the REST minute, together (`limit −
+    /// reserve`).
     #[must_use]
     pub fn relay_share(&self) -> u64 {
-        self.rest_cap(Class::Relay)
-    }
-
-    /// What `class` may spend of the REST minute.
-    fn rest_cap(&self, class: Class) -> u64 {
-        match class {
-            Class::Follow => self.limits.rest_per_minute,
-            Class::Relay => self.limits.rest_per_minute - self.reserve,
-        }
+        self.limits.rest_per_minute - self.reserve
     }
 
     /// Spend `weight` of REST for `class` at `now_ms`; `false` when it does not
-    /// fit (the caller skips or answers the venue's 429).
+    /// fit (the caller skips or answers the venue's 429). A relay's spend must
+    /// fit the relays' share and the IP's minute; the follower's the IP's
+    /// minute.
     pub fn try_rest(&self, weight: u64, class: Class, now_ms: u64) -> bool {
-        self.rest.lock().unwrap_or_else(PoisonError::into_inner).try_spend(now_ms, weight, self.rest_cap(class))
+        let mut rest = self.rest.lock().unwrap_or_else(PoisonError::into_inner);
+        if rest.used(now_ms).saturating_add(weight) > self.limits.rest_per_minute {
+            return false;
+        }
+        if class == Class::Relay && !self.relayed.lock().unwrap_or_else(PoisonError::into_inner).try_spend(now_ms, weight, self.relay_share()) {
+            return false;
+        }
+        rest.0.push_back((now_ms, weight));
+        true
     }
 
     /// The REST weight spent in the minute before `now_ms` (the gauge).
@@ -214,6 +228,21 @@ mod tests {
         assert_eq!(followed, 50, "the follower's reserve, whole");
         assert_eq!(meter.rest_used(1_000), 60, "the venue's limit, never passed");
         assert!(meter.try_rest(1, Class::Relay, 61_000), "a minute later");
+    }
+
+    /// Law: the relays keep their share while the follower spends its
+    /// reserve: a follower that spent its 50 first leaves the relays their 10
+    /// (counted on the total, they had none: the Hyperliquid sim's candles,
+    /// 2026-12-11); a follower past its reserve leaves them only what the
+    /// venue's limit still holds.
+    #[test]
+    fn the_relays_keep_their_share_while_the_follower_spends_its_reserve() {
+        let meter = Meter::new(LIMITS, 50);
+        assert_eq!((0..50).filter(|_| meter.try_rest(1, Class::Follow, 0)).count(), 50);
+        assert_eq!((0..100).filter(|_| meter.try_rest(1, Class::Relay, 0)).count(), 10, "the relays' whole share");
+        let meter = Meter::new(LIMITS, 50);
+        assert_eq!((0..55).filter(|_| meter.try_rest(1, Class::Follow, 0)).count(), 55);
+        assert_eq!((0..100).filter(|_| meter.try_rest(1, Class::Relay, 0)).count(), 5, "the venue's limit holds");
     }
 
     /// Law: the websocket's limits hold across connections: open connections,
