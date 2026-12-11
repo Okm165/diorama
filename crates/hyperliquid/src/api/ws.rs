@@ -39,7 +39,7 @@ use crate::wire::{
     SpotClearinghouseState, UserAbstraction,
 };
 use alloy_primitives::Address;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -330,7 +330,50 @@ pub async fn ws(
     State(state): State<Arc<ApiState>>,
     upgrade: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| session(state, socket))
+    upgrade.on_upgrade(move |socket| diorama_follow::serve::session(state, socket))
+}
+
+/// Hyperliquid's channels on the served session both sims share
+/// (`diorama_follow::serve`): no greeting, the account automaton's tick, the
+/// feed's change signal coalesced over the venue's 25 ms, a coin's book
+/// warmed before its subscription is admitted.
+impl diorama_follow::serve::Served for ApiState {
+    type Live = Live;
+
+    fn greeting(&self) -> Option<String> {
+        None
+    }
+
+    fn push_every(&self) -> std::time::Duration {
+        self.push_interval
+    }
+
+    fn coalesce(&self) -> std::time::Duration {
+        MARKET_COALESCE
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.feed.subscribe_changes()
+    }
+
+    fn warm(&self, text: &str) -> impl std::future::Future<Output = ()> + Send {
+        warm(text, self)
+    }
+
+    fn request(&self, text: &str, subs: &mut Vec<Live>) -> Option<String> {
+        match request_reply(text, subs, self) {
+            WsPush::Silent => None,
+            reply => serde_json::to_string(&reply).ok(),
+        }
+    }
+
+    fn pushes(&self, live: &mut Live, now_ms: u64) -> Vec<String> {
+        pushes(live, self, now_ms)
+    }
+
+    fn is_market(&self, live: &Live) -> bool {
+        is_market(&live.sub)
+    }
 }
 
 /// What a live subscription remembers between pushes: the previous state the
@@ -372,7 +415,7 @@ struct OrderMem {
 }
 
 /// One live subscription and what it remembers.
-pub(crate) struct Live {
+pub struct Live {
     sub: Subscription,
     mem: Mem,
     /// The upstream relay lease: the coin's book stays wanted while this
@@ -407,77 +450,6 @@ async fn warm(text: &str, state: &ApiState) {
     }
 }
 
-/// One connection: read requests, push a subscription's first frame right
-/// after its ack (the real venue does), and push every live channel on the
-/// account automaton's tick. A whole-state market frame is deduplicated, a
-/// diffing channel compares with its own previous state, and an unchanged
-/// tick sends nothing.
-#[allow(clippy::too_many_lines)] // one select loop: the arms are the session
-async fn session(state: Arc<ApiState>, mut socket: WebSocket) {
-    let mut subs: Vec<Live> = Vec::new();
-    let mut tick = tokio::time::interval(state.push_interval);
-    let mut changes = state.feed.subscribe_changes();
-    // When the pending market flush is due: set by the first change of a
-    // burst, cleared by the flush that composes it (25 ms, the documented
-    // coalescing window — the venue does not stream per-write).
-    let mut flush_at: Option<tokio::time::Instant> = None;
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                if !push_channels(&mut socket, &mut subs, &state, false).await
-                    || !push_channels(&mut socket, &mut subs, &state, true).await
-                {
-                    return;
-                }
-            }
-            signal = changes.changed() => {
-                if signal.is_err() {
-                    return;
-                }
-                if flush_at.is_none() {
-                    flush_at = Some(tokio::time::Instant::now() + MARKET_COALESCE);
-                }
-            }
-            () = async {
-                match flush_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                flush_at = None;
-                if !push_channels(&mut socket, &mut subs, &state, true).await {
-                    return;
-                }
-            }
-            msg = socket.recv() => {
-                let Some(Ok(Message::Text(text))) = msg else {
-                    if msg.is_none() || matches!(msg, Some(Err(_))) { return; }
-                    continue; // binary/ping/pong frames: nothing to answer
-                };
-                warm(&text, &state).await;
-                let before = subs.len();
-                let reply = request_reply(&text, &mut subs, &state);
-                if matches!(reply, WsPush::Silent) {
-                    continue;
-                }
-                let Ok(reply_text) = serde_json::to_string(&reply) else { continue };
-                if socket.send(Message::Text(reply_text.into())).await.is_err() {
-                    return;
-                }
-                if subs.len() > before {
-                    if let Some(live) = subs.last_mut() {
-                        for frame in pushes(live, &state, crate::now_ms()) {
-                            if socket.send(Message::Text(frame.into())).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// The market channels ride the feed's change signal (coalesced); every
 /// account channel stays on the automaton's tick.
 fn is_market(sub: &Subscription) -> bool {
@@ -494,29 +466,6 @@ fn is_market(sub: &Subscription) -> bool {
 
 /// The coalescing window for a market change burst (the venue's own cadence).
 const MARKET_COALESCE: std::time::Duration = std::time::Duration::from_millis(25);
-
-/// Push one tick's frames for every live subscription. One clock read per
-/// tick: every channel in it serves the same instant (a scripted book is
-/// stamped with it). `false` when the socket is gone.
-async fn push_channels(
-    socket: &mut WebSocket,
-    subs: &mut [Live],
-    state: &ApiState,
-    market: bool,
-) -> bool {
-    let now = crate::now_ms();
-    for live in subs.iter_mut() {
-        if is_market(&live.sub) != market {
-            continue;
-        }
-        for frame in pushes(live, state, now) {
-            if socket.send(Message::Text(frame.into())).await.is_err() {
-                return false;
-            }
-        }
-    }
-    true
-}
 
 /// The venue's answer to a request it cannot parse: the request text echoed.
 fn parse_error(text: &str) -> WsPush {

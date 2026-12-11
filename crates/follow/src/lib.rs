@@ -1,4 +1,5 @@
-//! `diorama-follow` — the tape follower every venue sim shares.
+//! `diorama-follow` — the tape every venue sim shares: followed from the
+//! real venue, and served to the sim's own clients ([`serve`]).
 //!
 //! A venue sim follows its real venue's market data the way a client of the
 //! venue does: one websocket session to the venue's stream, its subscriptions
@@ -22,6 +23,7 @@
 //! the same meter, as the follower.
 pub mod error;
 pub mod interest;
+pub mod serve;
 pub mod session;
 pub mod stream;
 

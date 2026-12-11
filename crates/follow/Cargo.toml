@@ -7,6 +7,7 @@ license.workspace = true
 description = "The tape follower every venue sim shares: one websocket session to the real venue under the upstream IP's meter, its venue's frames behind a Protocol"
 
 [dependencies]
+axum = { workspace = true, features = ["ws"] }
 diorama-anvil = { path = "../anvil" }
 diorama-market = { path = "../market" }
 futures-util = { workspace = true }
