@@ -23,11 +23,12 @@
 //! ([`MAX_STREAMS`]). The relay is pure bookkeeping: it computes the desired
 //! stream set; the shared follower (`diorama_follow`, driven through
 //! `feed::ws`) diffs it against what a socket carries and performs the sends.
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
-
-/// How long a coin stays wanted after its last user left.
-pub(crate) const GRACE_MS: u64 = 30_000;
+use diorama_follow::interest::{Interest, Refusals};
+pub(crate) use diorama_follow::interest::Lease;
+#[cfg(test)]
+pub(crate) use diorama_follow::interest::{GRACE_MS, REFUSAL_COOLDOWN_MS};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// The ceiling on the socket's streams (the venue allows 1000 per IP; the
 /// allMids stream and other sockets of the same IP share that limit).
@@ -36,10 +37,6 @@ pub(crate) const MAX_STREAMS: usize = 850;
 /// The most book streams at once (a lease or touch beyond it waits: REST
 /// serves its book).
 pub(crate) const MAX_BOOKS: usize = 300;
-
-/// A refused coin is not retried for this long (a stream the venue refused
-/// would otherwise be re-sent every plan).
-pub(crate) const REFUSAL_COOLDOWN_MS: u64 = 5 * 60_000;
 
 /// One upstream stream. The coin is the venue's name (`BTC`, `xyz:TSLA`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,120 +58,36 @@ impl Stream {
     }
 }
 
-#[derive(Debug, Default)]
-struct Interest {
-    /// Live leases (downstream subscriptions) on the coin.
-    leases: usize,
-    /// The last lease release or touch (ms).
-    touched_at: u64,
-}
-
-#[derive(Debug, Default)]
-struct State {
-    interest: BTreeMap<String, Interest>,
-    refused: BTreeMap<Stream, u64>,
-}
-
-/// The coins someone needs, with the subscription manager's rules.
+/// The coins someone needs (`diorama_follow::interest`, shared with the
+/// Lighter sim) and the streams the venue refused, with Hyperliquid's own
+/// rule for which streams the socket carries ([`Relay::desired`]).
 #[derive(Debug, Default)]
 pub(crate) struct Relay {
-    state: Mutex<State>,
-}
-
-/// A held interest in a coin (a downstream websocket subscription). Dropping
-/// it releases the interest and starts the grace window.
-#[derive(Debug)]
-pub(crate) struct Lease {
-    relay: Arc<Relay>,
-    coin: String,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.relay.release(&self.coin, crate::now_ms());
-    }
+    interest: Arc<Interest>,
+    refusals: Refusals<Stream>,
 }
 
 impl Relay {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Keep `coin` wanted for the grace window from `now_ms`.
     pub(crate) fn touch(&self, coin: &str, now_ms: u64) {
-        let mut state = self.state();
-        let interest = state.interest.entry(coin.to_string()).or_default();
-        interest.touched_at = interest.touched_at.max(now_ms);
+        self.interest.touch(coin, now_ms);
     }
 
     /// Hold `coin` wanted until the lease is dropped.
-    pub(crate) fn lease(self: &Arc<Self>, coin: &str, now_ms: u64) -> Lease {
-        let mut state = self.state();
-        let interest = state.interest.entry(coin.to_string()).or_default();
-        interest.leases += 1;
-        interest.touched_at = interest.touched_at.max(now_ms);
-        drop(state);
-        Lease {
-            relay: Arc::clone(self),
-            coin: coin.to_string(),
-        }
+    pub(crate) fn lease(&self, coin: &str, now_ms: u64) -> Lease {
+        self.interest.lease(coin, now_ms)
     }
 
-    fn release(&self, coin: &str, now_ms: u64) {
-        let mut state = self.state();
-        if let Some(interest) = state.interest.get_mut(coin) {
-            interest.leases = interest.leases.saturating_sub(1);
-            interest.touched_at = interest.touched_at.max(now_ms);
-        }
-    }
-
-    /// Whether `coin` is wanted at `now_ms` (a lease, or a touch inside the
-    /// grace window).
-    #[cfg(test)]
-    pub(crate) fn is_wanted(&self, coin: &str, now_ms: u64) -> bool {
-        self.state()
-            .interest
-            .get(coin)
-            .is_some_and(|interest| Self::wanted_at(interest, now_ms))
-    }
-
-    fn wanted_at(interest: &Interest, now_ms: u64) -> bool {
-        interest.leases > 0 || now_ms.saturating_sub(interest.touched_at) <= GRACE_MS
-    }
-
-    /// The wanted coins at `now_ms`, most important first (a leased coin
-    /// before a touched one, then the most recently touched), plus the coins
-    /// whose grace just ran out (dropped from the table: their cached book
-    /// goes with them).
+    /// The wanted coins at `now_ms`, most important first, and the ones whose
+    /// grace just ran out (their cached book goes with them).
     pub(crate) fn sweep(&self, now_ms: u64) -> (Vec<String>, Vec<String>) {
-        let mut state = self.state();
-        let mut expired = Vec::new();
-        state.interest.retain(|coin, interest| {
-            let keep = Self::wanted_at(interest, now_ms);
-            if !keep {
-                expired.push(coin.clone());
-            }
-            keep
-        });
-        let mut wanted: Vec<(&String, &Interest)> = state.interest.iter().collect();
-        wanted.sort_by(|(ca, a), (cb, b)| {
-            (b.leases > 0)
-                .cmp(&(a.leases > 0))
-                .then(b.touched_at.cmp(&a.touched_at))
-                .then(ca.cmp(cb))
-        });
-        let wanted = wanted.into_iter().map(|(coin, _)| coin.clone()).collect();
-        (wanted, expired)
+        self.interest.sweep(now_ms)
     }
 
     /// The venue refused a stream: keep it out of the desired set for the
     /// cooldown.
     pub(crate) fn refuse(&self, stream: Stream, now_ms: u64) {
-        self.state()
-            .refused
-            .insert(stream, now_ms.saturating_add(REFUSAL_COOLDOWN_MS));
+        self.refusals.refuse(stream, now_ms);
     }
 
     /// The streams the socket should carry: a context for every permanent
@@ -187,13 +100,11 @@ impl Relay {
         wanted: &[String],
         now_ms: u64,
     ) -> BTreeSet<Stream> {
-        let mut state = self.state();
-        state.refused.retain(|_, until| *until > now_ms);
-        let refused = &state.refused;
+        let refused = self.refusals.current(now_ms);
         let mut out: BTreeSet<Stream> = BTreeSet::new();
         for coin in permanent_ctx.iter().chain(wanted) {
             let stream = Stream::Ctx(coin.clone());
-            if out.len() < MAX_STREAMS && !refused.contains_key(&stream) {
+            if out.len() < MAX_STREAMS && !refused.contains(&stream) {
                 out.insert(stream);
             }
         }
@@ -203,7 +114,7 @@ impl Relay {
             if books >= MAX_BOOKS || out.len() >= MAX_STREAMS {
                 break;
             }
-            if !refused.contains_key(&stream) {
+            if !refused.contains(&stream) {
                 out.insert(stream);
                 books += 1;
             }
@@ -216,7 +127,7 @@ impl Relay {
             if tapes >= MAX_BOOKS || out.len() >= MAX_STREAMS {
                 break;
             }
-            if !refused.contains_key(&stream) {
+            if !refused.contains(&stream) {
                 out.insert(stream);
                 tapes += 1;
             }
@@ -231,47 +142,6 @@ mod tests {
 
     fn coins(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_string()).collect()
-    }
-
-    #[test]
-    fn a_touch_keeps_a_coin_wanted_for_the_grace_window_only() {
-        let relay = Relay::default();
-        relay.touch("xyz:TSLA", 1_000);
-        assert!(relay.is_wanted("xyz:TSLA", 1_000 + GRACE_MS));
-        assert!(!relay.is_wanted("xyz:TSLA", 1_001 + GRACE_MS));
-        let (wanted, expired) = relay.sweep(1_001 + GRACE_MS);
-        assert!(wanted.is_empty());
-        assert_eq!(expired, ["xyz:TSLA"], "the cached book goes with it");
-        assert!(relay.sweep(2_000 + GRACE_MS).1.is_empty(), "reaped once");
-    }
-
-    /// Two downstream users of one coin refcount: the coin stays wanted until
-    /// the last lease is dropped, then for the grace window.
-    #[test]
-    fn leases_refcount_and_the_grace_starts_after_the_last_one() {
-        let relay = Arc::new(Relay::default());
-        let a = relay.lease("BTC", 1_000);
-        let b = relay.lease("BTC", 2_000);
-        let far = 1_000 + 10 * GRACE_MS;
-        assert!(relay.is_wanted("BTC", far), "leased: never idles out");
-        drop(a);
-        assert!(relay.is_wanted("BTC", far), "one lease left");
-        drop(b);
-        // The drop stamped the real clock (`now_ms`); the grace is measured
-        // from that release, not from the lease's start.
-        let released = crate::now_ms();
-        assert!(relay.is_wanted("BTC", released + GRACE_MS - 1_000));
-        assert!(!relay.is_wanted("BTC", released + GRACE_MS + 1_000));
-    }
-
-    #[test]
-    fn leased_coins_rank_before_touched_ones_then_by_recency() {
-        let relay = Arc::new(Relay::default());
-        relay.touch("OLD", 1_000);
-        relay.touch("NEW", 5_000);
-        let _held = relay.lease("HELD", 100);
-        let (wanted, _) = relay.sweep(6_000);
-        assert_eq!(wanted, ["HELD", "NEW", "OLD"]);
     }
 
     #[test]

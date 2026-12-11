@@ -14,9 +14,14 @@
 //! rotates endpoints, keeps the deadlines and backs off ([`session::Follower`],
 //! the IO).
 //!
+//! What is wanted is by demand ([`interest`]): a market's streams are carried
+//! while someone needs it, and a stream the venue refused waits out a
+//! cooldown.
+//!
 //! REST stays each venue's for its listing and a resync; its reads spend from
 //! the same meter, as the follower.
 pub mod error;
+pub mod interest;
 pub mod session;
 pub mod stream;
 

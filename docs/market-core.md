@@ -34,6 +34,7 @@ silent.
 | `PremiumRule`, `PremiumWindow`, `impact_price` | `market::premium` | a funding rate from the book's premium over the index (Lighter's) |
 | `Meter`, `UpstreamLimits`, `Class` | `market::meter` | one upstream IP's budget from the venue's published limits (REST weight a minute; websocket connections, new connections a minute, subscriptions, client messages a minute); the follower may spend the whole REST minute, a relay only what the follower's reserve leaves |
 | `Protocol`, `Socket`, `Op`, `Frame`, `Event`, `Follower` | `follow::{stream, session}` | a venue's websocket wire (implemented once per venue), the venue-independent socket and the session over it |
+| `Interest`, `Lease`, `Refusals` | `follow::interest` | what a sim wants streamed, by demand: a market leased by a downstream subscription or touched by an order, a position or a read, for a grace after its last user; a refused stream's cooldown |
 | `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
 | `NonceRule`, `NonceBook`, `NonceRefusal` | `market::signer` | the replay rule a signer's nonces are held to (Hyperliquid's window of the 100 highest within two days back and one ahead; Lighter's sequence per API key from 0), one book per signer, refused in each venue's words |
 | `AccountId`, `Scope` (collateral) | `market::id`, `market::scope` | an account whatever key its venue uses (`Evm`, `Index`); one clearinghouse of an account |
