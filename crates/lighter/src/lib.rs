@@ -44,6 +44,7 @@ pub mod listing;
 pub mod market;
 pub mod poseidon;
 pub mod render;
+pub mod relay;
 pub mod rules;
 pub mod service;
 pub mod signature;

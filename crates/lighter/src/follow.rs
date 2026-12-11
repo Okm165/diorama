@@ -37,6 +37,12 @@ use std::time::Duration;
 /// One minute: the premium's sampling grid.
 const MINUTE_MS: u64 = 60_000;
 
+/// Lighter's unauthenticated request budget: requests a rolling minute per
+/// IP (<https://docs.lighter.xyz/api>, rate limits). The follow loop is paced
+/// to the unit's `source_requests_per_minute` of it; the relay of market data
+/// spends the rest ([`crate::relay::share`]).
+pub const SOURCE_PER_MINUTE: u32 = 60;
+
 /// How the source is read.
 #[derive(Debug, Clone)]
 pub struct FollowPolicy {

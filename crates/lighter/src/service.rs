@@ -73,13 +73,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
     tokio::spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
-    let addr = format!("{}:{}", row.api.addr, row.api.port);
-    let router = crate::api::router(venue.clone());
-    let api = tokio::spawn(async move {
-        if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", diorama_config::served::Requests::Api, addr, router).await {
-            tracing::error!(error = %e, "lighter api stopped");
-        }
-    });
+    let api = spawn_api(row, venue.clone(), market, crate::relay::share(params.source_requests_per_minute))?;
     tracing::info!(
         markets = %row.source.markets.join(" "),
         api = %format!("{}:{}", row.api.addr, row.api.port),
@@ -88,6 +82,20 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         "lighter venue running"
     );
     Ok(Running { control: venue, api })
+}
+
+/// The venue's API: its own routes and the relay of the venue's market data
+/// (`crate::relay`, spending `share` requests a minute of the source's
+/// budget), served on the row's address. IO: the listener (a spawned task).
+fn spawn_api(row: &VenueSection, venue: Arc<Venue>, market: Arc<LighterMarket>, share: u32) -> Result<tokio::task::JoinHandle<()>> {
+    let addr = format!("{}:{}", row.api.addr, row.api.port);
+    let relay = crate::relay::Relay::new(market, row.source.rest.primary(), share, Duration::from_secs(row.source.timeout_secs))?;
+    let router = crate::api::router(venue).merge(crate::relay::router(Arc::new(relay)));
+    Ok(tokio::spawn(async move {
+        if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", diorama_config::served::Requests::Api, addr, router).await {
+            tracing::error!(error = %e, "lighter api stopped");
+        }
+    }))
 }
 
 /// The venue's deployment figures: its LLP, its recorded withdrawal delay,
