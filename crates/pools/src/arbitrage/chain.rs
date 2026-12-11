@@ -6,11 +6,11 @@
 //! `POST /admin/deal` as the faucet — now made from one place, and sized
 //! first: the quoter answers the exact input a move takes, so a move that
 //! cannot be funded is refused before anything is sent.
-use super::{Chain, Fault, Leg, PoolFacts, Reach};
+use super::{Chain, Fault, Leg, PoolFacts, Reach, Swap};
 use crate::error::{Error, Result};
 use alloy_primitives::aliases::{U160, U24};
 use alloy_primitives::ruint::UintTryFrom;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_sol_types::{sol, SolCall};
 use diorama_anvil::Rpc;
@@ -52,6 +52,7 @@ sol! {
 
     interface SwapRouter {
         function exactInputSingle(ExactInputSingleParams params) external payable returns (uint256 amountOut);
+        function multicall(bytes[] data) external payable returns (bytes[] results);
     }
 
     struct QuoteExactOutputSingleParams {
@@ -200,19 +201,46 @@ impl AnvilChain {
     async fn send_swap(&self, leg: Leg, amount_in: U256, target: U256) -> Result<()> {
         self.ensure_gas().await?;
         self.ensure_allowance(leg.token_in, amount_in).await?;
-        let swap = SwapRouter::exactInputSingleCall {
-            params: ExactInputSingleParams {
-                tokenIn: leg.token_in,
-                tokenOut: leg.token_out,
-                fee: U24::from(leg.fee_pips),
-                recipient: self.account,
-                amountIn: amount_in,
-                // The price limit is the bound on what this swap may pay.
-                amountOutMinimum: U256::ZERO,
-                sqrtPriceLimitX96: limit(target)?,
-            },
-        };
+        let swap = self.exact_input_single(Swap { leg, amount_in, limit: target })?;
         self.send(self.router, swap.abi_encode()).await
+    }
+
+    /// Every swap in one transaction: the router's `multicall` of their
+    /// `exactInputSingle` calls, each paying from the account as it would
+    /// alone. IO: the gas stipend, an approval when one is short, one write.
+    async fn send_swaps(&self, swaps: Vec<Swap>) -> Result<()> {
+        self.ensure_gas().await?;
+        let mut offered: Vec<(Address, U256)> = Vec::new();
+        for swap in &swaps {
+            match offered.iter_mut().find(|(token, _)| *token == swap.leg.token_in) {
+                Some((_, amount)) => *amount = (*amount).max(swap.amount_in),
+                None => offered.push((swap.leg.token_in, swap.amount_in)),
+            }
+        }
+        for (token, amount) in offered {
+            self.ensure_allowance(token, amount).await?;
+        }
+        let data = swaps
+            .into_iter()
+            .map(|swap| Ok(Bytes::from(self.exact_input_single(swap)?.abi_encode())))
+            .collect::<Result<Vec<_>>>()?;
+        self.send(self.router, SwapRouter::multicallCall { data }.abi_encode()).await
+    }
+
+    /// One swap's call: up to its amount, the price limit the bound on what
+    /// it may pay (no minimum output). Pure.
+    fn exact_input_single(&self, swap: Swap) -> Result<SwapRouter::exactInputSingleCall> {
+        Ok(SwapRouter::exactInputSingleCall {
+            params: ExactInputSingleParams {
+                tokenIn: swap.leg.token_in,
+                tokenOut: swap.leg.token_out,
+                fee: U24::from(swap.leg.fee_pips),
+                recipient: self.account,
+                amountIn: swap.amount_in,
+                amountOutMinimum: U256::ZERO,
+                sqrtPriceLimitX96: limit(swap.limit)?,
+            },
+        })
     }
 }
 
@@ -264,6 +292,10 @@ impl Chain for AnvilChain {
     fn swap(&self, leg: Leg, amount_in: U256, target: U256) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.send_swap(leg, amount_in, target))
     }
+
+    fn swap_together(&self, swaps: Vec<Swap>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.send_swaps(swaps))
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +318,8 @@ mod tests {
         assert_eq!(SwapRouter::exactInputSingleCall::SELECTOR, [0x04, 0xe4, 0x5a, 0xaf]);
         // quoteExactOutputSingle((address,address,uint256,uint24,uint160))
         assert_eq!(Quoter::quoteExactOutputSingleCall::SELECTOR, [0xbd, 0x21, 0x70, 0x4a]);
+        // multicall(bytes[]) (`cast sig`): SwapRouter02's bundle of calls
+        assert_eq!(SwapRouter::multicallCall::SELECTOR, [0xac, 0x96, 0x50, 0xd8]);
     }
 
     /// The refill is the engine's own faucet request: the body this module

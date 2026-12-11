@@ -103,6 +103,8 @@ struct FakeState {
     unmined_swaps: u32,
     /// The sizes (bps of price) the swaps were sent at, mined or not.
     sent_steps: Vec<u32>,
+    /// The pools of each bundle sent ([`Chain::swap_together`]), in order.
+    bundles: Vec<Vec<Address>>,
 }
 
 /// A pool whose liquidity is constant across the range a test moves it, a
@@ -270,11 +272,31 @@ impl Chain for FakeChain {
         if let Some(spl) = past_limit(&state.pools[&leg.pool], &leg, target) {
             return Box::pin(async move { Err(spl) });
         }
+        Self::apply(&mut state, leg, amount_in, target);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn swap_together(&self, swaps: Vec<Swap>) -> BoxFuture<'_, Result<()>> {
+        let mut state = self.state();
+        state.bundles.push(swaps.iter().map(|swap| swap.leg.pool).collect());
+        // One transaction: a leg that reverts reverts them all.
+        if let Some(refused) = swaps.iter().find_map(|swap| past_limit(&state.pools[&swap.leg.pool], &swap.leg, swap.limit)) {
+            return Box::pin(async move { Err(refused) });
+        }
+        for swap in swaps {
+            Self::apply(&mut state, swap.leg, swap.amount_in, swap.limit);
+        }
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+impl FakeChain {
+    /// A mined swap: the pool moves to the limit, or part of the way when
+    /// the input is short of the move, and the account pays what it spent.
+    fn apply(state: &mut FakeState, leg: Leg, amount_in: U256, target: U256) {
         let need = Self::need(&state.pools[&leg.pool], target);
         let spent = need.min(amount_in);
         let pool = state.pools.get_mut(&leg.pool).expect("the pool");
-        // The price limit ends the swap; an input short of the move ends it
-        // first, part of the way there.
         pool.sqrt = if spent == need {
             target
         } else if target > pool.sqrt {
@@ -285,7 +307,6 @@ impl Chain for FakeChain {
         let held = state.balances.entry(leg.token_in).or_default();
         *held -= spent;
         state.swaps.push((leg.pool, leg.token_in, spent));
-        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -611,6 +632,42 @@ async fn a_step_to_a_price_is_exact_and_sends_nothing_twice() {
     let again = world.arbitrageur.step("WHYPE", Some(d("52"))).await.expect("a no-op");
     assert!(!again.swapped);
     assert_eq!(world.chain.swaps(), 1);
+}
+
+/// Law: a joint step moves every pool in ONE transaction. Chain 1's
+/// USDC/WETH and WBTC/WETH pools stepped together are both at their prices
+/// after one bundle carrying both swaps, and no swap is sent alone
+/// (2026-12-10 23:03Z: two pools swapped one by one took a 12 s block each,
+/// 41.9 s a step against 13 s planned).
+#[tokio::test]
+async fn a_joint_step_moves_every_pool_in_one_transaction() {
+    let mainnet = mainnet_chain();
+    let feed = venue("62.20", "0.998975");
+    let lane = Arbitrageur::from_table(&two_chain_table(), ("1", mainnet.clone() as Arc<dyn Chain>), feed).expect("chain 1");
+    let wanted = [("WETH".to_string(), d("1690")), ("WBTC".to_string(), d("52.8"))];
+    let moved = lane.step_together(&wanted).await.expect("moved");
+    assert_eq!(mainnet.state().bundles, vec![vec![WETH_POOL, WBTC_POOL]], "one transaction, both swaps");
+    assert!(mainnet.state().sent_steps.is_empty(), "no swap sent alone");
+    let at = |price: &str, orientation| math::sqrt_price_for(d(price), orientation).expect("a limit");
+    assert_eq!(mainnet.sqrt_price(WETH_POOL).await.expect("slot0"), at("1690", WETH_ORIENTATION));
+    assert_eq!(mainnet.sqrt_price(WBTC_POOL).await.expect("slot0"), at("52.8", WBTC_ORIENTATION));
+    assert!(moved.iter().all(|m| m.swapped && m.complete && m.steps == 1), "{moved:?}");
+}
+
+/// Law: a joint step wider than one swap (`max_step_bps`, 200 here) is
+/// never left short: the bundle carries each pool's first swap, the rest
+/// is settled alone, and each move counts every swap it took.
+#[tokio::test]
+async fn a_joint_step_wider_than_one_swap_settles_the_rest_alone() {
+    let mainnet = mainnet_chain();
+    let lane = Arbitrageur::from_table(&two_chain_table(), ("1", mainnet.clone() as Arc<dyn Chain>), venue("62.20", "0.998975")).expect("chain 1");
+    let wanted = [("WETH".to_string(), d("1600")), ("WBTC".to_string(), d("55"))];
+    let moved = lane.step_together(&wanted).await.expect("moved");
+    assert_eq!(mainnet.state().bundles, vec![vec![WETH_POOL, WBTC_POOL]], "the first swaps bundled");
+    let at = |price: &str, orientation| math::sqrt_price_for(d(price), orientation).expect("a limit");
+    assert_eq!(mainnet.sqrt_price(WETH_POOL).await.expect("slot0"), at("1600", WETH_ORIENTATION));
+    assert_eq!(mainnet.sqrt_price(WBTC_POOL).await.expect("slot0"), at("55", WBTC_ORIENTATION));
+    assert!(moved.iter().all(|m| m.swapped && m.complete && m.steps > 1), "{moved:?}");
 }
 
 // ---- inventory ------------------------------------------------------------

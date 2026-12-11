@@ -7,6 +7,7 @@
 //! | `GET /readyz` | | 200 once every kept pool is read from its chain and has a price to be held to; 503 naming each that has not (readiness) |
 //! | `GET /control/arbitrage` | | every declared pool against its reference, the holds, the inventory |
 //! | `POST /control/arbitrage/step` | `{"pool": "WHYPE", "price": "52"}` | swap the pool to `price`; without `price`, to the venue's price now |
+//! | `POST /control/arbitrage/steps` | `{"pools": [{"pool": "0x88e6…", "price": "1239.1"}, {"pool": "0x99ac…", "price": "41632.5"}]}` | the joint step: every pool (all on one chain) to its price, their swaps in one transaction, so one block shows them all; a pool left short is settled alone after it |
 //! | `POST /control/arbitrage/hold` | `{"pool": "WHYPE", "seconds": 600, "reason": "…"}` | the arbitrageur leaves the pool alone until the expiry |
 //! | `POST /control/arbitrage/release` | `{"pool": "WHYPE"}` | end the hold now |
 //! | `POST /control/arbitrage/pass` | `{}` | one pass on every chain now: every pool outside its fee band is traded back |
@@ -31,6 +32,7 @@ pub(crate) fn router(state: Arc<Arbitrageurs>) -> Router {
         .route("/readyz", get(readyz))
         .route("/control/arbitrage", get(status))
         .route("/control/arbitrage/step", post(step))
+        .route("/control/arbitrage/steps", post(steps))
         .route("/control/arbitrage/pass", post(pass))
         .route("/control/arbitrage/check", post(check))
         .route("/control/arbitrage/hold", post(hold))
@@ -102,6 +104,48 @@ pub(crate) async fn step(
         .step(&req.pool, req.price)
         .await?;
     Ok(Json(moved))
+}
+
+/// The joint step's body: every pool with its price.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepsRequest {
+    pub pools: Vec<PoolPrice>,
+}
+
+/// One pool of a joint step and the price to put it at (required: a joint
+/// step is a scenario's, never the venue's price now).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PoolPrice {
+    pub pool: String,
+    pub price: Decimal,
+}
+
+/// `POST /control/arbitrage/steps` — the path verb's joint step: every pool
+/// to its price in one transaction. The pools must share one chain: one
+/// transaction lands on one chain. IO: the lane's chain.
+pub(crate) async fn steps(
+    State(state): State<Arc<Arbitrageurs>>,
+    Json(req): Json<StepsRequest>,
+) -> Result<Json<Vec<Move>>> {
+    let Some(first) = req.pools.first() else {
+        return Err(Error::bad_request("give at least one pool"));
+    };
+    if req.pools.iter().any(|p| p.price <= Decimal::ZERO) {
+        return Err(Error::bad_request("every price must be positive"));
+    }
+    let lane = state.lane(&first.pool)?;
+    for p in &req.pools {
+        if !Arc::ptr_eq(state.lane(&p.pool)?, lane) {
+            return Err(Error::bad_request(format!(
+                "the pools of one joint step share one chain: {} is not on {}'s",
+                p.pool, first.pool
+            )));
+        }
+    }
+    let moves: Vec<(String, Decimal)> = req.pools.iter().map(|p| (p.pool.clone(), p.price)).collect();
+    Ok(Json(lane.step_together(&moves).await?))
 }
 
 #[derive(Debug, Deserialize)]

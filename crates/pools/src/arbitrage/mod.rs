@@ -54,12 +54,14 @@ mod chain;
 mod check;
 mod math;
 mod report;
+mod together;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use chain::AnvilChain;
 pub(crate) use check::{Checked, NewPrice};
 pub(crate) use report::{HoldStatus, Move, Statuses};
+pub(crate) use together::Swap;
 
 use crate::error::{Error, Result};
 use crate::prices::Prices;
@@ -156,6 +158,9 @@ pub(crate) trait Chain: Send + Sync {
     fn refill(&self, token: Address, amount: U256) -> BoxFuture<'_, Result<()>>;
     /// Swap up to `amount_in` along `leg`, stopping at the price limit.
     fn swap(&self, leg: Leg, amount_in: U256, target: U256) -> BoxFuture<'_, Result<()>>;
+    /// Every swap in ONE transaction, each as [`Chain::swap`] would make it:
+    /// one block shows them all, and a revert of any undoes them all.
+    fn swap_together(&self, swaps: Vec<Swap>) -> BoxFuture<'_, Result<()>>;
 }
 
 /// What the arbitrageur could not do. Each names what an operator changes.
