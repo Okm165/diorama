@@ -34,8 +34,13 @@ verify_signatures = true
 # someone needs), and its REST API for the listing (`orderBookDetails`, every
 # `poll_interval_ms`) and the reconciliation of a quote or a book the stream
 # left older than that. `markets` are the books always kept streamed (the ones
-# the deployment trades); any other listed perp's book streams while it is
-# needed (an order, a position, a read).
+# the deployment trades: the owner's listing of 2026-12-11, the 30 crypto
+# perps of both venues with the deepest open interest on the thinner one);
+# any other listed perp's book streams while it is needed (an order, a
+# position, a read). On the venue's /stream that is market_stats/all and an
+# order_book and a trade channel a kept market: 61 of the IP's 1,000
+# subscriptions, 61 of its 200 client messages a minute at connect (the
+# keepalive is a ping frame, not counted), no account channel.
 [venue.source]
 rest = "@lighter_rest"
 ws = "@lighter_stream"
@@ -43,10 +48,13 @@ poll_interval_ms = 8000
 timeout_secs = 10
 # The follower's reserved share of the upstream IP's REST minute (Lighter's 60
 # a minute): the listing's 7.5 a minute, the stream's connection, the
-# withdrawal-delay read and, while the stream is down, the reconciliation of
-# the kept books (7 every 8 s); relays get the other 10.
-reserve_per_minute = 50
-markets = ["ETH", "BTC", "SOL", "HYPE", "ZEC", "XRP", "DOGE"]
+# withdrawal-delay read and its funding-history reads after a restart, with
+# room for book resyncs; the relays (candles, mark-price candles, recent
+# trades: history reads) get the other 30, and the follower any of theirs
+# they leave unused. While the stream is down the kept books' resync wants
+# more than the minute holds, and is served as the meter allows.
+reserve_per_minute = 30
+markets = ["BTC", "ETH", "LIT", "HYPE", "ZEC", "SOL", "NEAR", "AAVE", "BNB", "XRP", "XMR", "VVV", "ENA", "PUMP", "PAXG", "ZRO", "ADA", "WLD", "LINK", "GRAM", "STRK", "GRASS", "DOGE", "AVAX", "WLFI", "UNI", "LDO", "XTEN", "SUI", "MON"]
 spot_markets = []
 
 [venue.adapter]
