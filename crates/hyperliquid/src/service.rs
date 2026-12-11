@@ -39,35 +39,14 @@ pub struct Running {
     tasks: tokio::task::JoinSet<()>,
 }
 
-/// How long the stop waits for the venue's tasks to end before it saves
-/// anyway: an aborted task ends at its next await, so only one inside a
-/// blocking call (a save's fsync) takes longer.
-const STOP_TASKS_WITHIN: Duration = Duration::from_secs(5);
-
 impl Running {
-    /// Stop the venue, then save it ([`stop_then_save`]). IO: the engine's
-    /// file.
+    /// Stop the venue, then save it once, as every venue stops
+    /// (`diorama_devnet::venue_store::stop_then_save`). IO: the engine's file.
     pub async fn stop(self) -> Result<()> {
         self.api.abort();
-        stop_then_save(self.tasks, &self.sim).await
+        let sim = self.sim;
+        Ok(diorama_devnet::venue_store::stop_then_save(self.tasks, "hyperliquid", || sim.save()).await?)
     }
-}
-
-/// Abort every task and wait for them (at most [`STOP_TASKS_WITHIN`]), then
-/// save the engine once: the final save is the last write, and no bridge pass
-/// is half way through a block when it is taken. The stop is logged with how
-/// long each half took, so a slow exit names its cause. IO: the engine's file.
-async fn stop_then_save(mut tasks: tokio::task::JoinSet<()>, sim: &crate::sim::Sim) -> Result<()> {
-    let started = std::time::Instant::now();
-    tasks.abort_all();
-    let stopped = tokio::time::timeout(STOP_TASKS_WITHIN, async { while tasks.join_next().await.is_some() {} })
-        .await
-        .is_ok();
-    let tasks_ms = started.elapsed().as_millis();
-    let saving = std::time::Instant::now();
-    let saved = sim.save();
-    tracing::info!(tasks_stopped = stopped, tasks_ms, save_ms = saving.elapsed().as_millis(), saved = saved.is_ok(), "hyperliquid venue stopped, then saved");
-    Ok(saved?)
 }
 
 /// Start the venue from its unit: build its planes, then start its tasks and
@@ -336,7 +315,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         log.lock().unwrap().clear();
-        stop_then_save(tasks, &sim).await.expect("saved");
+        diorama_devnet::venue_store::stop_then_save(tasks, "hyperliquid", || sim.save()).await.expect("saved");
         let log = log.lock().unwrap().clone();
         assert_eq!(log.last(), Some(&"saved"), "the final save is the last write: {log:?}");
         assert!(log.contains(&"task ended"), "the task was ended: {log:?}");

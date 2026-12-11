@@ -22,13 +22,19 @@ use std::time::Duration;
 pub struct Running {
     /// The venue as the process's venue-neutral control routes drive it.
     pub control: Arc<dyn VenueControl>,
-    api: tokio::task::JoinHandle<()>,
+    venue: Arc<Venue>,
+    /// Every task the venue started (the stream, the REST loop, the delay
+    /// read, the tick, the gateway, the API): stopped before the final save.
+    tasks: tokio::task::JoinSet<()>,
 }
 
 impl Running {
-    /// Stop the API (the engine persists on every tick).
-    pub fn stop(self) {
-        self.api.abort();
+    /// Stop every task, then save the engine once, as every venue stops
+    /// (`diorama_devnet::venue_store::stop_then_save`); the venue's own state
+    /// is written at each change. IO: the engine's file.
+    pub async fn stop(self) -> Result<()> {
+        let venue = self.venue;
+        Ok(diorama_devnet::venue_store::stop_then_save(self.tasks, "lighter", || venue.sim.save()).await?)
     }
 }
 
@@ -58,23 +64,24 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let timeout = Duration::from_secs(row.source.timeout_secs);
     let source = Arc::new(RestSource::new(row.source.rest.primary(), timeout, meter.clone(), params.book_depth)?);
     market.attach_rest(source.clone());
-    tokio::spawn(Follow::new(market.clone(), source, Duration::from_millis(row.source.poll_interval_ms)).run());
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(Follow::new(market.clone(), source, Duration::from_millis(row.source.poll_interval_ms)).run());
     let depth = usize::try_from(params.book_depth).unwrap_or(usize::MAX);
-    tokio::spawn(crate::stream::client(market.clone(), ws_pool(cfg, row)?, meter.clone(), depth).run());
+    tasks.spawn(crate::stream::client(market.clone(), ws_pool(cfg, row)?, meter.clone(), depth).run());
     tracing::info!(
         seconds = venue.withdrawal_delay_ms() / 1000,
         source = %venue.withdrawal_delay_source(),
         "lighter: withdrawal delay in force at boot; the venue's own is read every minute"
     );
     let delay = DelaySource::new(row.source.rest.primary(), timeout, meter.clone())?;
-    tokio::spawn(crate::delay::follow(venue.clone(), delay));
-    spawn_tick(venue.clone(), Duration::from_millis(row.tick_interval_ms));
+    tasks.spawn(crate::delay::follow(venue.clone(), delay));
+    spawn_tick(&mut tasks, venue.clone(), Duration::from_millis(row.tick_interval_ms));
     // The gateway's log reads split under its chain's range (the endpoint
     // refuses a wider one, as the real one does).
     let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
-    tokio::spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
-    let api = spawn_api(row, venue.clone(), market, meter)?;
+    tasks.spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
+    spawn_api(&mut tasks, row, venue.clone(), (market, meter))?;
     tracing::info!(
         kept = %row.source.markets.join(" "),
         api = %format!("{}:{}", row.api.addr, row.api.port),
@@ -83,21 +90,22 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         gateway = %diorama_anvil::endpoint_label(&gateway.rpc),
         "lighter venue running"
     );
-    Ok(Running { control: venue, api })
+    Ok(Running { control: venue.clone(), venue, tasks })
 }
 
 /// The venue's API: its own routes and the relay of the venue's market data
 /// (`crate::relay`, spending the relays' share of the upstream's `meter`),
-/// served on the row's address. IO: the listener (a spawned task).
-fn spawn_api(row: &VenueSection, venue: Arc<Venue>, market: Arc<LighterMarket>, meter: Arc<diorama_market::meter::Meter>) -> Result<tokio::task::JoinHandle<()>> {
+/// served on the row's address. IO: the listener (a task of the venue's).
+fn spawn_api(tasks: &mut tokio::task::JoinSet<()>, row: &VenueSection, venue: Arc<Venue>, (market, meter): (Arc<LighterMarket>, Arc<diorama_market::meter::Meter>)) -> Result<()> {
     let addr = format!("{}:{}", row.api.addr, row.api.port);
     let relay = crate::relay::Relay::new(market, row.source.rest.primary(), meter, Duration::from_secs(row.source.timeout_secs))?;
     let router = crate::api::router(venue).merge(crate::relay::router(Arc::new(relay)));
-    Ok(tokio::spawn(async move {
+    tasks.spawn(async move {
         if let Err(e) = diorama_devnet::engine::serve_router::<crate::Error>("lighter api", diorama_config::served::Requests::Api, addr, router).await {
             tracing::error!(error = %e, "lighter api stopped");
         }
-    }))
+    });
+    Ok(())
 }
 
 /// The venue's deployment figures: its LLP, its recorded withdrawal delay,
@@ -128,8 +136,8 @@ fn ws_pool(cfg: &Unit, row: &VenueSection) -> Result<diorama_anvil::EndpointPool
 /// The engine's self-advance: funding, liquidations, persist; and a market
 /// an account holds or rests an order on keeps its book wanted, however long
 /// it sits idle.
-fn spawn_tick(venue: Arc<Venue>, tick: Duration) {
-    tokio::spawn(async move {
+fn spawn_tick(tasks: &mut tokio::task::JoinSet<()>, venue: Arc<Venue>, tick: Duration) {
+    tasks.spawn(async move {
         let mut ticker = tokio::time::interval(tick);
         loop {
             ticker.tick().await;

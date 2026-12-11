@@ -15,6 +15,11 @@
 //! **The plane file.** A venue's scenario-held prices and its journal
 //! (`diorama_market::plane`): [`PlaneFile`] loads and writes them, one write
 //! at a time.
+//!
+//! **The stop.** Every venue stops the same way ([`stop_then_save`]): every
+//! task it started (its follower, its boundary, its tick, its API) is aborted
+//! and awaited, then the engine is saved once, so the final save is the last
+//! write and no boundary pass is half way through a block when it is taken.
 use crate::store;
 use crate::{Error, Result};
 use diorama_market::engine::{Saver, Sim, SimState};
@@ -26,6 +31,29 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// How long a venue's stop waits for its tasks to end before it saves
+/// anyway: an aborted task ends at its next await, so only one inside a
+/// blocking call (a save's fsync) takes longer.
+pub const STOP_TASKS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Abort every task in `tasks` and wait for them (at most
+/// [`STOP_TASKS_WITHIN`]), then `save` once. Logged with how long each half
+/// took, so a slow exit names its cause. IO: what `save` writes.
+///
+/// # Errors
+/// The save's.
+pub async fn stop_then_save<E>(mut tasks: tokio::task::JoinSet<()>, venue: &str, save: impl FnOnce() -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+    let started = Instant::now();
+    tasks.abort_all();
+    let stopped = tokio::time::timeout(STOP_TASKS_WITHIN, async { while tasks.join_next().await.is_some() {} }).await.is_ok();
+    let tasks_ms = started.elapsed().as_millis();
+    let saving = Instant::now();
+    let saved = save();
+    tracing::info!(venue, tasks_stopped = stopped, tasks_ms, save_ms = saving.elapsed().as_millis(), saved = saved.is_ok(), "venue stopped, then saved");
+    saved
+}
 
 /// The engine file's name in faults.
 const ENGINE: &str = "venue engine state";
@@ -288,5 +316,37 @@ mod tests {
         let again = PlaneFile::new(Some(path), "plane").load().unwrap();
         assert_eq!((again.overrides(), again.journal().len()), (plane.overrides(), 1));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Law: a venue's stop ends every task it started before it saves, and
+    /// saves once: nothing the tasks do lands after the save.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_every_task_before_its_one_save() {
+        use std::sync::atomic::AtomicUsize;
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let ticks = ticks.clone();
+            tasks.spawn(async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let saves = AtomicUsize::new(0);
+        let mut at_save = 0;
+        stop_then_save(tasks, "test", || {
+            saves.fetch_add(1, Ordering::Relaxed);
+            at_save = ticks.load(Ordering::Relaxed);
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(saves.load(Ordering::Relaxed), 1);
+        assert!(at_save > 0);
+        assert_eq!(ticks.load(Ordering::Relaxed), at_save, "no task ran after the save");
     }
 }
