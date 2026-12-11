@@ -22,7 +22,11 @@
 #      reset's release, which a reset that fails on its own still sends;
 #   6. a jump file (`jump = true`) is one step per close, whatever its size,
 #      `minute_secs` apart, ending exactly at its target, and its walk back
-#      still takes the asset's step (half its spread bound).
+#      takes the file's `back_step` when it states one, else the asset's
+#      step (half its spread bound);
+#   7. a path starts from where an earlier path left its asset held, from
+#      the held price, counts its walk back to the live source, and still
+#      refuses a hold that is not a path's.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -224,9 +228,37 @@ for col, asset in enumerate(spec["asset"], start=1):
     assert [r[col] for r in rows] == want, f"{asset['name']}: {[r[col] for r in rows]} are not its closes {want}"
     end = 1 + asset["to_pct"] / 100
     back = price_path.back_steps(spec, [(end, 1.0)], 1)
-    assert (1 / end) ** (1 / back) - 1 <= asset["max_step"] + 1e-9, f"{asset['name']}: a walk-back step over its max_step"
+    step = spec.get("back_step", asset["max_step"])
+    assert (1 / end) ** (1 / back) - 1 <= step + 1e-9, f"{asset['name']}: a walk-back step over {step}"
+    assert (1 / end) ** (1 / (back - 1)) - 1 > step, f"{asset['name']}: {back} walk-back steps where fewer of at most {step} do"
 print(f"  jump {file}: {len(rows) - 1} step(s) to {spec['asset'][0]['to_pct']} %, walked back in {back} steps")
 PY
 done
 [ "$jumps" -ge 1 ] || fail "no path file is a jump"
-echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset; a jump is one step per close"
+# 7. A path continues from an earlier path's hold; a hold that is not a path's is refused.
+first_jump=""
+for f in "${files[@]}"; do
+  [ "$(python3 -I scripts/price_path.py "$f" --json | jq '.jump')" = true ] && { first_jump=$f; break; }
+done
+chain_case() { # chain_case <held reason> -> the path's output, or its refusal
+  (
+    CONF=config/scenario.toml; PATH_PLAN=""; SCENARIOS="x"; HELD_BY="$1"
+    die() { echo "die: $*"; exit 1; }
+    eval "$(sed -n '/^conf_in() {/,/^}/p; /^conf() {/p; /^assets() {/p; /^row_of_market() {/,/^}/p; /^py() {/p; /^resolve() {/,/^}/p; /^feeds() {/,/^}/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^path_asset() {/p; /^continues_path() {/,/^}/p; /^path() {/,/^}/p' scripts/price.sh)"
+    now() { echo T; }; check_mode() { :; }; need_scenarios() { :; }; scenarios() { :; }; check_move() { :; }
+    held_row() { jq -cn --arg r "$HELD_BY" '{scope: "asset", reason: $r, live_oracle: "1450"}'; }
+    reference() { echo 1160.28; }
+    path "$first_jump" market 1
+  ) 2>&1
+}
+out=$(chain_case "make price-path FILE=$first_jump step 1/1") || true
+echo "$out" | grep -q "continues from the held price" && echo "$out" | grep -q "dry run: nothing was moved" \
+  || fail "a path did not continue from an earlier path's hold: $(echo "$out" | tr '\n' ';' | cut -c1-200)"
+echo "$out" | grep -qE "step +1 .* 928\.224" || fail "the continued path is not priced from the held 1160.28: $(echo "$out" | grep step | tr '\n' ';')"
+want_back=$(python3 -I scripts/price_path.py "$first_jump" --back 1 928.224 1450)
+echo "$out" | grep -qE "back \(.*\): $want_back steps .*still 1450" \
+  || fail "the walk back is not counted to the live source 1450 ($want_back steps): $(echo "$out" | grep back)"
+out=$(chain_case "make price ASSET=WETH PCT=-10") || true
+echo "$out" | grep -q "^die: .*already held by a scenario" || fail "a hold that is not a path's was not refused: $(echo "$out" | tr '\n' ';' | cut -c1-200)"
+echo "  chain: a path continues from an earlier path's hold at the held price; a hold by hand is refused"
+echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset; a jump is one step per close; a path continues from an earlier path's hold"

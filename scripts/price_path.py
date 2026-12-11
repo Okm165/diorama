@@ -12,6 +12,11 @@ stated: half the asset's `spread_bound` (the sources a reader confirms its
 price across stand one step apart for up to a fork block; the other half is
 their calm offset). The walk back takes the same rule (`back_steps`).
 
+A file may state `back_step`, the walk back's largest relative step, with its
+reason beside it: the walk back only restores the tape, and a larger step there
+shortens it (L3b's 1 %, 2026-12-11). Without it the walk back takes each asset's
+`max_step`.
+
 A file with `jump = true` is a gap, not a fall: each close is ONE step,
 `minute_secs` apart, whatever its size, and `max_step` binds only its walk
 back. For the block between the venues' move and the feeds' the reader sees
@@ -48,6 +53,8 @@ def load(path):
         sys.exit(f"{path}: min_step_secs >= 1, minute_secs >= min_step_secs")
     if not isinstance(spec.get("jump", False), bool):
         sys.exit(f"{path}: `jump` is true or false")
+    if "back_step" in spec and not 0 < spec["back_step"] <= 0.02:
+        sys.exit(f"{path}: `back_step` in (0, 2 %]")
     held = set(map(str.lower, spec["hold_pools"]))
     names = set()
     for asset in spec["asset"]:
@@ -82,7 +89,8 @@ def back_steps(spec, pairs, at_least):
     order) exceeds its `max_step`. Pure."""
     need = at_least
     for asset, (start, live) in zip(spec["asset"], pairs):
-        need = max(need, math.ceil(abs(math.log(live / start)) / math.log1p(asset["max_step"]) - 1e-12))
+        step = spec.get("back_step", asset["max_step"])
+        need = max(need, math.ceil(abs(math.log(live / start)) / math.log1p(step) - 1e-12))
     return need
 
 
@@ -130,6 +138,7 @@ def plan_json(spec):
     return {
         "assets": [{key: a[key] for key in ASSET_KEYS + ("max_step",)} for a in spec["asset"]],
         "jump": spec.get("jump", False),
+        "back_step": spec.get("back_step"),
         "hold_pools": spec["hold_pools"],
         "steps": steps(spec),
     }

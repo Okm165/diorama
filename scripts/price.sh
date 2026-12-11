@@ -596,9 +596,23 @@ pools_step() { # pools_step '{"pools": [{"pool": <address>, "price": <price>}...
 # One asset's step (the walk back of a one-asset path, the tests).
 path_step() { path_step_all "$3" "$4" "$1" "$2"; }
 
+# A path may start where an earlier path left an asset held (a jump after a
+# jump, L3b after L3a), from the held price, when every pool the earlier path
+# held this one holds too: the reset of this path then releases all of it,
+# its walk back starting from this path's bottom. Any other hold (a move by
+# hand, a scenario not a path's) is refused as before.
+continues_path() { # continues_path <the held venue's reason>
+  local earlier
+  case "$1" in "make price-path FILE="*) ;; *) return 1 ;; esac
+  earlier=$(echo "$1" | sed -E 's/^make price-path FILE=([^ ]+).*/\1/')
+  [ -f "$earlier" ] || return 1
+  python3 -I scripts/price_path.py "$earlier" --json \
+    | jq -e --argjson mine "$(path_plan | jq '.hold_pools | map(ascii_downcase)')" '((.hold_pools | map(ascii_downcase)) - $mine) | length == 0' >/dev/null
+}
+
 path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
-  local mode="${2:-market}" dry="${3:-}" from="${4:-0}" asset n total i offset rest last="" pool t0 left col
-  local -a assets refs pairs cells
+  local mode="${2:-market}" dry="${3:-}" from="${4:-0}" asset n total i offset rest last="" pool t0 left col by
+  local -a assets refs sources pairs cells
   PATH_FILE="$1"
   [ -n "$PATH_FILE" ] && [ -f "$PATH_FILE" ] || die "give FILE=<a path file> (config/paths/)"
   [[ "$from" =~ ^[0-9]+$ ]] || die "FROM is a step number, not '$from'"
@@ -609,8 +623,14 @@ path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
     resolve "$asset"
     [ -n "$MARKETS" ] && [ -n "$HOME_VENUE" ] || die "$asset has no venue market: a path moves the venue first"
     [ "$from" != 0 ] && continue
-    [ -z "$(held_row "${MARKETS%% *}")" ] || die "${MARKETS%% *} is already held by a scenario: make price-reset ASSET=$asset first"
+    by=$(held_row "${MARKETS%% *}" | jq -r '.reason // ""')
+    if [ -n "$(held_row "${MARKETS%% *}")" ]; then
+      continues_path "$by" || die "${MARKETS%% *} is already held by a scenario (${by:-no reason}): make price-reset ASSET=$asset first"
+      echo "  ${MARKETS%% *} is held by $by: this path continues from the held price"
+    fi
     refs+=("$(reference)")
+    # Where the walk back ends: the live source (a held asset's), not the held price.
+    sources+=("$(held_row "${MARKETS%% *}" | jq -r '.live_oracle // empty' | grep . || echo "${refs[-1]}")")
   done
   if [ "$from" != 0 ]; then
     # A resume prices every step from the references the path started from
@@ -629,15 +649,15 @@ path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
   echo "== $(now)  ${assets[*]} along $PATH_FILE in $((n - 1)) steps$resumed over $total s, MODE=$mode"
   for ((col = 0; col < ${#assets[@]}; col++)); do
     asset=${assets[col]}; resolve "$asset"
-    echo "  $asset: from ${refs[col]} to $(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}') ($(path_asset "$asset" | jq -r .to_pct) %, $(path_plan | jq -r --argjson m "$(path_asset "$asset" | jq '.max_step')" 'if .jump then "a JUMP: each close one step, the spread-bound step waived; walked back in steps of at most \($m * 100000 | round / 1000) %" else "steps of at most \($m * 100000 | round / 1000) %" end')); venue ${MARKETS}; feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped: $(path_asset "$asset" | jq -r '.step_pools | join(", ")')"
+    echo "  $asset: from ${refs[col]} to $(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}') ($(path_asset "$asset" | jq -r .to_pct) %, $(path_plan | jq -r --argjson m "$(path_asset "$asset" | jq '.max_step')" 'if .jump then "a JUMP: each close one step, the spread-bound step waived; walked back in steps of at most \((.back_step // $m) * 100000 | round / 1000) %" else "steps of at most \($m * 100000 | round / 1000) %" end')); venue ${MARKETS}; feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped: $(path_asset "$asset" | jq -r '.step_pools | join(", ")')"
     check_move "$(echo "$steps" | awk -v c=$((col * 2 + 3)) '{print $c}' | sort -g | head -1)"
   done
   echo "  held still: $(path_plan | jq -r '.hold_pools | join(", ")')"
   if [ -n "$dry" ]; then
     echo "$steps" | awk -v f="$from" '{ printf "  step %2d  +%4d s", NR - 1 + f, $1; for (c = 2; c <= NF; c += 2) printf "  %8.4f %% %s", $c, $(c + 1); printf "\n" }'
     local back=()
-    for ((col = 0; col < ${#assets[@]}; col++)); do back+=("$(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}')" "${refs[col]}"); done
-    echo "  back (make price-reset ASSET=${assets[0]}, every asset of the path): $(python3 -I scripts/price_path.py "$PATH_FILE" --back "${RAMP_STEPS:-1}" "${back[@]}") steps over ${RAMP_SECS:-0} s, in this order, if the sources are still ${refs[*]}"
+    for ((col = 0; col < ${#assets[@]}; col++)); do back+=("$(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}')" "${sources[col]:-${refs[col]}}"); done
+    echo "  back (make price-reset ASSET=${assets[0]}, every asset of the path): $(python3 -I scripts/price_path.py "$PATH_FILE" --back "${RAMP_STEPS:-1}" "${back[@]}") steps of at most $(path_plan | jq -r --argjson m "$(path_asset "${assets[0]}" | jq '.max_step')" '(.back_step // $m) * 100000 | round / 1000') % over ${RAMP_SECS:-0} s, in this order, if the sources are still ${sources[*]:-${refs[*]}}"
     echo "  dry run: nothing was moved"
     return 0
   fi
