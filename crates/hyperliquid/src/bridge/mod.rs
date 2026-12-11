@@ -462,7 +462,7 @@ impl Bridge {
         // visible from the EVM side; one batch per block is the usual case.
         let mut calls = self.corewriter_calls(&block, traces.as_deref()).await?;
         calls.sort_by_key(|(_, action)| action_rank(action));
-        let (calls, refused) = callers_eligible(&pre_block, calls);
+        let (calls, refused) = callers_eligible(&pre_block, &linked_contracts(&tokens), calls);
         if refused > 0 {
             self.metrics.inc_refusals_by(refused as u64);
             tracing::warn!(
@@ -1314,11 +1314,13 @@ fn needs_stipend(balance: U256, stipend: U256) -> bool {
 /// the calls through this — pure, so the rule is testable without a chain.
 fn callers_eligible(
     pre_block: &std::collections::HashSet<Address>,
+    linked: &std::collections::HashSet<Address>,
     calls: Vec<(Address, CoreAction)>,
 ) -> (Vec<(Address, CoreAction)>, usize) {
     let mut refused = 0;
     let eligible = calls
         .into_iter()
+        .filter(|call| !deposit_forward(linked, call))
         .filter(|(caller, _)| {
             let known = pre_block.contains(caller);
             if !known {
@@ -1328,6 +1330,24 @@ fn callers_eligible(
         })
         .collect();
     (eligible, refused)
+}
+
+/// The tokens' linked EVM contracts (spotMeta's `evmContract`): for USDC,
+/// Circle's CoreDepositWallet. Pure.
+fn linked_contracts(tokens: &[system::TokenInfo]) -> std::collections::HashSet<Address> {
+    tokens.iter().filter_map(|token| token.evm.map(|evm| evm.address)).collect()
+}
+
+/// Whether a CoreWriter action is a deposit's own forward: a token's linked
+/// contract's `send asset`, Circle's CoreDepositWallet moving a deposit from
+/// its own spot balance to the recipient's dex (its `_sendAsset`). Hyperliquid
+/// executes it: it is the deposit, from an account HyperCore has. The sim has
+/// already credited the recipient on that dex from the deposit's route
+/// (`apply_credits`), so the forward is neither applied twice nor a refusal of
+/// an action from a missing account (2026-12-11 05:47:55Z, block 53,584,873:
+/// a 2,064.90 USDC deposit's forward warned as one). Pure.
+fn deposit_forward(linked: &std::collections::HashSet<Address>, (caller, action): &(Address, CoreAction)) -> bool {
+    matches!(action, CoreAction::SendAsset { .. }) && linked.contains(caller)
 }
 
 fn action_rank(action: &CoreAction) -> u8 {
@@ -1723,6 +1743,7 @@ mod tests {
         let pre: HashSet<Address> = [known].into_iter().collect();
         let (eligible, refused) = callers_eligible(
             &pre,
+            &HashSet::new(),
             vec![
                 (known, CoreAction::Malformed),
                 (fresh, CoreAction::Malformed),
@@ -1731,6 +1752,31 @@ mod tests {
         assert_eq!(refused, 1, "the same-block initialization still refuses");
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[0].0, known);
+    }
+
+    /// Law: a deposit's own forward, the linked contract's `send asset`
+    /// (Circle's CoreDepositWallet moving the deposit to the recipient's dex),
+    /// is neither applied again nor counted as a refusal; the same action from
+    /// an account HyperCore lacks still is refused (2026-12-11 05:47:55Z: a
+    /// 2,064.90 USDC deposit's forward was warned as an action from a missing
+    /// account).
+    #[test]
+    fn a_deposits_own_forward_is_not_a_refusal() {
+        use std::collections::HashSet;
+        let wallet = Address::repeat_byte(0x6b);
+        let fresh = Address::repeat_byte(0x0b);
+        let forward = || CoreAction::SendAsset {
+            destination: Address::repeat_byte(0xc3),
+            sub_account: Address::ZERO,
+            source_dex: u32::MAX,
+            destination_dex: 0,
+            token: 0,
+            wei: 206_490_000_000,
+        };
+        let linked: HashSet<Address> = [wallet].into_iter().collect();
+        let (eligible, refused) = callers_eligible(&HashSet::new(), &linked, vec![(wallet, forward()), (fresh, forward())]);
+        assert_eq!(refused, 1, "only the missing account's action is a refusal");
+        assert!(eligible.is_empty(), "the forward is not applied again: {eligible:?}");
     }
 
     #[test]
