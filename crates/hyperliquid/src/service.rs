@@ -248,6 +248,9 @@ fn spawn_tick(tasks: &mut tokio::task::JoinSet<()>, sim: &Arc<crate::sim::Sim>, 
     let tick_feed = feed.clone();
     let tick_sim = sim.clone();
     tasks.spawn(async move {
+        // The hours missed while the venue was down charge the rate the venue
+        // paid, read back before the first charge (`diorama_follow::funding`).
+        tick_feed.backfill_funding(&tick_sim).await;
         let mut ticker = tokio::time::interval(tick);
         loop {
             ticker.tick().await;

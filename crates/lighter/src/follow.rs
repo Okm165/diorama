@@ -62,6 +62,29 @@ struct SimpleOrder {
     remaining_base_amount: Decimal,
 }
 
+/// `fundings` (`Fundings`; the fields read).
+#[derive(Debug, Deserialize)]
+struct Fundings {
+    fundings: Vec<PaidRate>,
+}
+
+/// One hour's paid funding (`Funding`): `timestamp` in seconds, `rate` in
+/// percent, `direction` the side that pays.
+#[derive(Debug, Deserialize)]
+struct PaidRate {
+    timestamp: u64,
+    rate: Decimal,
+    direction: String,
+}
+
+impl PaidRate {
+    /// `(boundary_ms, rate)`, the rate a signed fraction. Pure.
+    fn signed(self) -> (u64, Decimal) {
+        let rate = self.rate / Decimal::ONE_HUNDRED;
+        (self.timestamp.saturating_mul(1_000), if self.direction == "short" { -rate } else { rate })
+    }
+}
+
 /// `orderBookOrders` (`OrderBookOrders`; the fields read).
 #[derive(Debug, Deserialize)]
 struct OrderBookOrders {
@@ -91,6 +114,26 @@ impl RestSource {
     pub async fn listing(&self) -> Result<Listing> {
         let details: serde_json::Value = self.get("/api/v1/orderBookDetails", &[]).await?;
         Listing::parse(&details)
+    }
+
+    /// The rates the venue paid for `market_id` at each hour from `from_ms`
+    /// to `to_ms` (`GET /api/v1/fundings`, resolution `1h`), as
+    /// `(boundary_ms, rate)`: the venue's `rate` is percent an hour and
+    /// unsigned, its `direction` the side that pays, so a fraction signed
+    /// positive when longs pay (measured 2026-12-11: ETH's `0.0009` at
+    /// 1796983200 is `market_stats`' `funding_rate` for that hour). IO: one
+    /// metered request.
+    pub async fn paid_rates(&self, market_id: u16, (from_ms, to_ms): (u64, u64)) -> Result<Vec<(u64, Decimal)>> {
+        let hours = to_ms.saturating_sub(from_ms) / 3_600_000 + 1;
+        let query = [
+            ("market_id", market_id.to_string()),
+            ("resolution", "1h".to_string()),
+            ("start_timestamp", from_ms.to_string()),
+            ("end_timestamp", to_ms.to_string()),
+            ("count_back", hours.to_string()),
+        ];
+        let fundings: Fundings = self.get("/api/v1/fundings", &query).await?;
+        Ok(fundings.fundings.into_iter().map(PaidRate::signed).collect())
     }
 
     /// `detail`'s book as its best resting orders, stamped with the time it
@@ -239,6 +282,17 @@ mod tests {
         let meter = Arc::new(Meter::new(LIMITS, 50));
         let source = Arc::new(RestSource::new("http://127.0.0.1:1", Duration::from_secs(1), meter, 250).unwrap());
         Follow::new(market, source, Duration::from_secs(8))
+    }
+
+    /// Law: Lighter's paid funding reads as a signed fraction an hour at its
+    /// boundary: percent divided by 100, negative when shorts pay (the live
+    /// `fundings` shape, 2026-12-11).
+    #[test]
+    fn a_paid_rate_reads_as_a_signed_fraction_at_its_boundary() {
+        let body = r#"{"code":200,"resolution":"1h","fundings":[{"timestamp":1796983200,"value":"0.01308987","rate":"0.0009","direction":"long"},{"timestamp":1796986800,"value":"0.0073","rate":"0.0005","direction":"short"}]}"#;
+        let fundings: Fundings = serde_json::from_str(body).unwrap();
+        let rates: Vec<(u64, Decimal)> = fundings.fundings.into_iter().map(PaidRate::signed).collect();
+        assert_eq!(rates, [(1_796_983_200_000, dec("0.000009")), (1_796_986_800_000, dec("-0.000005"))]);
     }
 
     /// The live `orderBookOrders` shape aggregates into levels, best first.

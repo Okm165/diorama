@@ -1664,6 +1664,7 @@ dependencies = [
  "diorama-devnet",
  "diorama-market",
  "futures-util",
+ "rust_decimal",
  "serde_json",
  "thiserror",
  "tokio",

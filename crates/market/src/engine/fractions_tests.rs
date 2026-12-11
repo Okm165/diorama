@@ -527,3 +527,37 @@ fn the_admission_holds_resting_minimums_and_the_fat_finger_band() {
     assert_eq!(refusal(&order(false, "1", "95", Tif::Gtc), Priced::Limit), None, "100 × 0.95");
     assert_eq!(refusal(&order(false, "1", "94.99", Tif::Gtc), Priced::Limit), Some(Refusal::FatFinger));
 }
+
+
+/// Law: the funding a restart may have missed starts at the oldest time an
+/// account holding a position was funded to, and names the coins held; an
+/// account with no position, or no position at all, adds nothing.
+#[test]
+fn the_funding_gap_starts_at_the_oldest_funded_position() {
+    let sim = Sim::new(super::SimState::default(), None, (1024, rules()), clock);
+    assert_eq!(sim.funding_gap().unwrap(), None, "nothing held");
+    let held = |funded: u64, coin: &str| {
+        let mut account = super::account::Account { perps: super::account::default_perps(Decimal::ZERO, funded), ..Default::default() };
+        let position = super::account::Position {
+            szi: Decimal::ONE,
+            entry_px: dec("100"),
+            leverage: MarginMode::Cross,
+            leverage_value: 10,
+            margin_used: Decimal::from(10),
+            isolated_margin: Decimal::ZERO,
+            funding_all_time: Decimal::ZERO,
+            funding_since_open: Decimal::ZERO,
+            funding_since_change: Decimal::ZERO,
+        };
+        account.positions.insert(coin.into(), position);
+        account
+    };
+    sim.with_state(|state| {
+        state.accounts.insert(AccountId::Index(1), held(7_000, "ETH"));
+        state.accounts.insert(AccountId::Index(2), held(5_000, "BTC"));
+        state.accounts.insert(AccountId::Index(3), super::account::Account { perps: super::account::default_perps(Decimal::ZERO, 1_000), ..Default::default() });
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sim.funding_gap().unwrap(), Some((5_000, vec!["BTC".to_string(), "ETH".to_string()])));
+}

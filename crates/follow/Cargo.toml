@@ -12,6 +12,7 @@ diorama-anvil = { path = "../anvil" }
 diorama-devnet = { path = "../devnet" }
 diorama-market = { path = "../market" }
 futures-util = { workspace = true }
+rust_decimal = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

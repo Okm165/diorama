@@ -29,6 +29,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockW
 /// One funding hour: the grid the rate history is kept over (three hours).
 const FUNDING_HOUR_MS: u64 = 3_600_000;
 
+/// The paid rates kept a coin: a week of hourly boundaries.
+pub const PAID_KEPT: usize = 7 * 24;
+
 /// An owned mark and oracle.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PriceOverride {
@@ -115,6 +118,12 @@ impl Overrides {
 struct Live {
     quotes: BTreeMap<String, Quote>,
     quote_at: BTreeMap<String, u64>,
+    /// Each coin's rate the venue **paid** at a boundary, read back from its
+    /// own history (Hyperliquid's `fundingHistory`, Lighter's `fundings`) for
+    /// the boundaries a sim was down across: the exact charge, where the
+    /// samples below are only the estimate in force. The newest
+    /// [`PAID_KEPT`] a coin.
+    paid: BTreeMap<String, BTreeMap<u64, Decimal>>,
     /// Each coin's published funding-rate **step history** — `(at_ms, rate)`
     /// ascending, the rate in force from `at_ms` until the next sample. A
     /// venue's served rate is the running estimate of the current interval's
@@ -617,10 +626,23 @@ impl PricePlane {
         self.live().quotes.get(coin).map(|q| q.funding)
     }
 
-    /// The live funding rate in force at `boundary_ms` (`None` with no
-    /// sample from before it: a boot, a gap).
+    /// The funding rate charged at `boundary_ms`: the rate the venue paid
+    /// there when its history was read back, else the live rate in force at
+    /// it (`None` with neither: a boot, a gap whose history was not read).
     pub fn funding_at(&self, coin: &str, boundary_ms: u64) -> Option<Decimal> {
-        self.live().rate_at(coin, boundary_ms)
+        let live = self.live();
+        live.paid.get(coin).and_then(|paid| paid.get(&boundary_ms).copied()).or_else(|| live.rate_at(coin, boundary_ms))
+    }
+
+    /// Keep the rates the venue paid for `coin` at each boundary (read back
+    /// from its own history), the newest [`PAID_KEPT`] kept.
+    pub fn put_paid_rates(&self, coin: &str, rates: impl IntoIterator<Item = (u64, Decimal)>) {
+        let mut live = self.live_mut();
+        let paid = live.paid.entry(coin.to_owned()).or_default();
+        paid.extend(rates);
+        while paid.len() > PAID_KEPT {
+            paid.pop_first();
+        }
     }
 
     /// Whether `coin`'s funding rate is owned and in force at `now_ms`.
@@ -949,5 +971,18 @@ mod tests {
         plane.put_book(book, 1_000);
         assert_eq!(plane.serving(&eth, false, 2_000, 30_000), Ok(()), "a live book while the follower is down");
         assert!(plane.serving(&eth, true, 40_000, 30_000).unwrap_err().starts_with("market plane stale"));
+    }
+
+    /// Law: at a boundary the venue's paid rate (read back) wins over the
+    /// sampled estimate; elsewhere the estimate in force stands.
+    #[test]
+    fn a_paid_rate_wins_at_its_boundary() {
+        let plane = PricePlane::default();
+        let hour = FUNDING_HOUR_MS;
+        plane.put_quote("ETH", quote(100), hour - 10);
+        assert_eq!(plane.funding_at("ETH", hour), Some(Decimal::new(125, 7)), "the estimate in force");
+        plane.put_paid_rates("ETH", [(hour, Decimal::new(9, 6))]);
+        assert_eq!(plane.funding_at("ETH", hour), Some(Decimal::new(9, 6)), "the venue's paid rate");
+        assert_eq!(plane.funding_at("ETH", 2 * hour), Some(Decimal::new(125, 7)), "no paid rate there: the estimate");
     }
 }

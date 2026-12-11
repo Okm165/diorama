@@ -234,4 +234,19 @@ mod tests {
         );
         assert_eq!(account.perp_balance(""), dec("-0.2"));
     }
+
+    /// Law: a position held across hours the sim was down is charged each
+    /// boundary the rate the venue paid there (read back into the plane),
+    /// not the current one: −1 × 100 × (0.002 + 0.003) over two hours where
+    /// the current rate is 0.001.
+    #[test]
+    fn a_missed_hour_is_charged_the_rate_the_venue_paid() {
+        let feed = Fixture::new(vec![fractions_market("ETH", ["0.05", "0.02", "0.012", "0.008"])]);
+        // The quote lands after the gap: no sample from before either boundary.
+        feed.plane().put_quote("ETH", Quote { mark: dec("100"), oracle: dec("100"), funding: dec("0.001") }, 3 * HOUR_MS);
+        feed.plane().put_paid_rates("ETH", [(2 * HOUR_MS, dec("0.002")), (3 * HOUR_MS, dec("0.003"))]);
+        let mut account = hourly_account();
+        assert_eq!(accrue_funding(&mut account, &feed, 3 * HOUR_MS + 1, HOUR_MS).unwrap(), 2);
+        assert_eq!(account.perp_balance(""), dec("-0.5"), "the paid rates, not the current 0.001 twice (-0.2)");
+    }
 }

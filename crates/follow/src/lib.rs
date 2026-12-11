@@ -24,6 +24,7 @@
 //! is the venue's own answer, relayed through one cache with its age stated
 //! ([`relay`]), spending only what the follower's reserve leaves.
 pub mod error;
+pub mod funding;
 pub mod interest;
 pub mod metrics;
 pub mod relay;

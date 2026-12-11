@@ -235,6 +235,29 @@ impl LighterMarket {
         self.rest.get().map_or_else(String::new, |rest| self.follow.render("lighter", rest.meter(), now_ms))
     }
 
+    /// Read back the rates the venue paid at the boundaries a restart missed
+    /// for the markets `sim` holds (`diorama_follow::funding`), before the
+    /// tick charges them. IO: one metered REST read per market held.
+    pub async fn backfill_funding(&self, sim: &diorama_market::engine::Sim) {
+        let (Ok(Some((from, coins))), Some(rest), Some(listing)) = (sim.funding_gap(), self.rest.get(), self.listing()) else {
+            return;
+        };
+        let now = crate::now_ms();
+        let fetch = |coin: String, from: u64| {
+            let id = listing.by_symbol(&coin).map(|l| l.detail.market_id);
+            async move {
+                match rest.paid_rates(id?, (from, now)).await {
+                    Ok(rates) => Some(rates),
+                    Err(e) => {
+                        tracing::warn!(market = %coin, error = %e, "lighter: the venue's funding history did not answer");
+                        None
+                    }
+                }
+            }
+        };
+        diorama_follow::funding::backfill_paid_rates(&self.plane, &coins, (from, now), fetch).await;
+    }
+
     /// The REST source a book needed before its stream delivers is read from.
     pub fn attach_rest(&self, rest: Arc<RestSource>) {
         let _ = self.rest.set(rest);

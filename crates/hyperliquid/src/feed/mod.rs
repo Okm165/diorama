@@ -902,6 +902,32 @@ impl MarketFeed {
         let _ = self.rest.set(rest);
     }
 
+    /// Read back the rates the venue paid at the boundaries a restart missed
+    /// for the coins `sim` holds (`diorama_follow::funding`), before the
+    /// tick charges them: `fundingHistory`, each row's `time` a few ms past
+    /// its hour (measured 2026-12-11: 1796983200004), its `fundingRate` the
+    /// signed fraction. IO: one metered REST read per coin held.
+    pub(crate) async fn backfill_funding(&self, sim: &crate::sim::Sim) {
+        let (Ok(Some((from, coins))), Some(rest)) = (sim.funding_gap(), self.rest.get()) else {
+            return;
+        };
+        let fetch = |coin: String, from: u64| async move {
+            if !self.meter.try_rest(limits::weight::HEAVY, Class::Follow, crate::now_ms()) {
+                tracing::warn!(coin = %coin, "hyperliquid: the funding history read skipped at the meter");
+                return None;
+            }
+            let req = InfoRequest::FundingHistory { _coin: coin.clone(), _start_time: from, _end_time: None };
+            match rest.info::<Vec<PaidFunding>>(&req).await {
+                Ok(rows) => Some(rows.into_iter().map(PaidFunding::at_boundary).collect()),
+                Err(e) => {
+                    tracing::warn!(coin = %coin, error = %e, "hyperliquid: the venue's funding history did not answer");
+                    None
+                }
+            }
+        };
+        diorama_follow::funding::backfill_paid_rates(&self.plane, &coins, (from, crate::now_ms()), fetch).await;
+    }
+
     /// The coin's book, fetching it from the venue once when it is not cached
     /// (or is older than the freshness window). `None` for a coin no dex
     /// lists, a feed with no venue client, a spent request budget, or a venue
@@ -1656,6 +1682,22 @@ fn market_fault(error: crate::error::Error) -> diorama_market::Error {
     }
 }
 
+/// One row of `fundingHistory` (the fields read).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct PaidFunding {
+    #[serde(rename = "fundingRate")]
+    rate: Decimal,
+    time: u64,
+}
+
+impl PaidFunding {
+    /// `(boundary_ms, rate)`: the row's hour, its rate. Pure.
+    pub(crate) fn at_boundary(self) -> (u64, Decimal) {
+        let hour = diorama_follow::funding::HOUR_MS;
+        (self.time / hour * hour, self.rate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The change signal: every market write bumps the version (the websocket
@@ -2393,5 +2435,13 @@ mod tests {
             !feed.all_mids().0.contains_key("xyz:TSLA"),
             "an owned builder price is not a default-dex mid"
         );
+    }
+
+    /// Law: a `fundingHistory` row lands on its hour (its `time` is a few
+    /// ms past it: measured 2026-12-11, 1796983200004) at its signed rate.
+    #[test]
+    fn a_paid_funding_row_lands_on_its_hour() {
+        let row: PaidFunding = serde_json::from_str(r#"{"coin":"ETH","fundingRate":"-0.0000125","premium":"-0.0003951842","time":1796983200004}"#).unwrap();
+        assert_eq!(row.at_boundary(), (1_796_983_200_000, Decimal::new(-125, 7)));
     }
 }

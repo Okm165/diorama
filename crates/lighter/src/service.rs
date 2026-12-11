@@ -167,6 +167,16 @@ fn spawn_heartbeat(tasks: &mut tokio::task::JoinSet<()>, venue: Arc<Venue>, sour
 /// it sits idle.
 fn spawn_tick(tasks: &mut tokio::task::JoinSet<()>, venue: Arc<Venue>, tick: Duration) {
     tasks.spawn(async move {
+        // The hours missed while the venue was down charge the rate the venue
+        // paid, read back before the first charge (`diorama_follow::funding`).
+        // The listing comes first: the history is read by market id.
+        for _ in 0..30 {
+            if venue.market.listing().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        venue.market.backfill_funding(&venue.sim).await;
         let mut ticker = tokio::time::interval(tick);
         loop {
             ticker.tick().await;

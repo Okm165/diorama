@@ -352,6 +352,29 @@ impl Sim {
         })
     }
 
+    /// The funding a restart may have missed: the oldest time an account
+    /// holding a position was last funded to, and the coins held (`None`
+    /// with no position). The venue reads its paid rates back from there
+    /// before its tick charges the boundaries crossed (`PricePlane::
+    /// put_paid_rates`).
+    pub fn funding_gap(&self) -> Result<Option<(u64, Vec<String>)>> {
+        self.with_state(|state| {
+            let mut from: Option<u64> = None;
+            let mut coins: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for account in state.accounts.values() {
+                let held: Vec<&String> = account.positions.iter().filter(|(_, p)| !p.szi.is_zero()).map(|(coin, _)| coin).collect();
+                if held.is_empty() {
+                    continue;
+                }
+                coins.extend(held.into_iter().cloned());
+                for ledger in account.perps.values() {
+                    from = Some(from.map_or(ledger.funded_at_ms, |f| f.min(ledger.funded_at_ms)));
+                }
+            }
+            Ok(from.map(|from| (from, coins.into_iter().collect())))
+        })
+    }
+
     /// The scenario clock's offset from wall time, in milliseconds.
     ///
     /// Scenario time ([`Self::clock`]) drives funding boundaries and liquidation
