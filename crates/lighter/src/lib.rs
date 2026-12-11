@@ -16,6 +16,8 @@
 //!   published funding rate, and the order books someone needs;
 //! - [`follow`]: Lighter's REST market data: the listing of every perp, and
 //!   the reconciliation of a quote or a book the stream left stale;
+//! - [`serve`]: the sim's own `/stream` to its clients (`order_book`,
+//!   `market_stats`, `trade`), on the session both sims share;
 //! - [`state`], [`tx`], [`venue`]: the accounts Lighter keys by index, their
 //!   nonces, the transactions `sendTx` executes and the orders they placed;
 //! - [`trades`]: the public trade record (`GET /api/v1/trades`), a
@@ -52,6 +54,7 @@ pub mod poseidon;
 pub mod render;
 pub mod relay;
 pub mod rules;
+pub mod serve;
 pub mod service;
 pub mod signature;
 pub mod state;

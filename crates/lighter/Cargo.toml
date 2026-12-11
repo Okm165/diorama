@@ -20,7 +20,7 @@ diorama-follow = { path = "../follow" }
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-rpc-types-eth = { workspace = true }
 alloy-sol-types = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
 # A transaction's `Sig` is Go's encoding of bytes: base64.
 base64 = { workspace = true }
 # An ECDSA API key's signature is verified against its registered public key

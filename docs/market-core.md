@@ -33,6 +33,7 @@ silent.
 | `Reference` | `market::reference` | a market's reference price read off a venue's plane (what the pool keeper holds pools and prints to) |
 | `Meter`, `UpstreamLimits`, `Class` | `market::meter` | one upstream IP's budget from the venue's published limits (REST weight a minute; websocket connections, new connections a minute, subscriptions, client messages a minute); the follower may spend the whole REST minute, a relay only what the follower's reserve leaves |
 | `Protocol`, `Socket`, `Op`, `Frame`, `Event`, `Follower` | `follow::{stream, session}` | a venue's websocket wire (implemented once per venue), the venue-independent socket and the session over it |
+| `Served`, `session` | `follow::serve` | a venue's served websocket channels, and the one session loop both sims serve their clients on |
 | `Interest`, `Lease`, `Refusals` | `follow::interest` | what a sim wants streamed, by demand: a market leased by a downstream subscription or touched by an order, a position or a read, for a grace after its last user; a refused stream's cooldown |
 | `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
 | `NonceRule`, `NonceBook`, `NonceRefusal` | `market::signer` | the replay rule a signer's nonces are held to (Hyperliquid's window of the 100 highest within two days back and one ahead; Lighter's sequence per API key from 0), one book per signer, refused in each venue's words |
@@ -126,7 +127,7 @@ Around them it keeps its own live source, served API and chain boundary:
 | `Market` | `feed::MarketFeed` | `market::LighterMarket` |
 | `VenueControl` | `api::ApiState` | `venue::Venue` (deal and reset refused: its accounts hold only its gateway's deposits) |
 | live source | `feed/{rest, ws, relay, l2, dex}`: its wire (`ws::MarketStream`) on the shared follower, with a REST backfill, both spending the upstream meter | `stream.rs`: its wire (`stream::MarketStream`: `market_stats/all`, `order_book/{id}` by demand) on the shared follower; `follow.rs`: the REST listing and the reconciliation of a stale quote or book; both spending the upstream meter |
-| served API | `/info`, `/exchange`, `/ws` | Lighter's REST paths (below) |
+| served API | `/info`, `/exchange`, `/ws` (on the shared served session, `follow::serve`) | Lighter's REST paths and `/stream` (below; on the same session) |
 | chain boundary | `bridge/`: HyperEVM (V) system addresses, CoreWriter, precompiles | `gateway.rs`: `ZkLighter` on the Ethereum fork (T) |
 
 The plan named `Follow`, `Wire` and `Gateway` as traits. They were not
@@ -322,6 +323,7 @@ market's decimals.
 | `GET /api/v1/withdrawalDelay` | `{seconds}`: the batch interval |
 | `GET /api/v1/deposit/history?account_index=&l1_address=&cursor=&filter=` | `DepositHistory {code, deposits: [{id, amount, timestamp, status, l1_tx_hash, asset_id}], cursor}` (auth) |
 | `GET /api/v1/withdraw/history?account_index=&cursor=&filter=` | `WithdrawHistory {code, withdraws: [{id, amount, timestamp, status (pending, then claimable), type (secure), l1_tx_hash, l2_tx_hash, l1_claim_tx_hash, l1_claim_amount, asset_id}], cursor}` (auth) |
+| `GET /stream` (websocket) | `connected {session_id}`; `order_book/{id}` (the served book, then the changed levels, a removed one at size zero, `begin_nonce` the previous `nonce`), `market_stats/{id}` and `market_stats/all` (the venue's entries, the plane's mark, index and rate over them; then the changed markets), `trade/{id}` (the venue's tape: the last 50 trades and liquidations, then each new batch); `ping` → `pong`; `unsubscribed`; errors `30000 Invalid Json`, `30002 Not Subscribed to : …`, `30003 Already Subscribed to : …`, `30005 Invalid Channel[:  (marketId)]`, as measured on the venue 2026-12-11 |
 | `GET /api/v1/tokens?account_index=`; `POST /api/v1/tokens/create`; `POST /api/v1/tokens/revoke` | `RespGetApiTokens {code, api_tokens: [ApiToken]}`; `RespPostApiToken {code, …ApiToken}`; `RespRevokeApiToken {code, token_id, revoked}`; `ApiToken {token_id, api_token, name, account_index, expiry, sub_account_access, revoked, scopes}` |
 | `GET /` | `{status, network_id, timestamp}`: Lighter mainnet's status document (network 1, the clock in unix seconds) |
 

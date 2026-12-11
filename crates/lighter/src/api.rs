@@ -30,6 +30,7 @@
 //! - `GET  /api/v1/tokens?account_index=`; `POST /api/v1/tokens/create` (form:
 //!   `name`, `account_index`, `expiry`, `sub_account_access`, `scopes`);
 //!   `POST /api/v1/tokens/revoke` (form: `token_id`, `account_index`)
+//! - `GET  /stream`: the websocket (`crate::serve`)
 //! - `GET  /` (the status document: `status`, `network_id`, `timestamp`)
 use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_AUTH, INVALID_PARAM, TX_NOT_FOUND};
 use crate::signature::{ApiKey, Token};
@@ -84,6 +85,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/tokens", get(tokens))
         .route("/api/v1/tokens/create", post(tokens_create))
         .route("/api/v1/tokens/revoke", post(tokens_revoke))
+        .route("/stream", get(stream))
         .with_state(venue)
 }
 
@@ -672,6 +674,12 @@ async fn tokens_revoke(State(venue): State<Arc<Venue>>, headers: HeaderMap, Form
         token_id: i64::try_from(token_id).unwrap_or(i64::MAX),
         revoked: true,
     }))
+}
+
+/// `GET /stream`: the venue's websocket, on the session both sims share.
+async fn stream(State(venue): State<Arc<Venue>>, upgrade: axum::extract::ws::WebSocketUpgrade) -> axum::response::Response {
+    let server = Arc::new(crate::serve::StreamServer::new(venue.market.clone()));
+    upgrade.on_upgrade(move |socket| diorama_follow::serve::session(server, socket))
 }
 
 /// Lighter mainnet's network id, as its status document names it.

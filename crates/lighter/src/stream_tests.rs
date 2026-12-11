@@ -65,7 +65,10 @@ fn a_gap_resubscribes_the_book_and_an_update_before_its_snapshot_waits() {
     let meter = meter();
     let mut socket = Socket::<MarketStream>::default();
     let now = crate::now_ms();
-    assert_eq!(socket.sync(&lane, &meter, now).unwrap(), [r#"{"type":"subscribe","channel":"order_book/0"}"#]);
+    assert_eq!(
+        socket.sync(&lane, &meter, now).unwrap(),
+        [r#"{"type":"subscribe","channel":"order_book/0"}"#, r#"{"type":"subscribe","channel":"trade/0"}"#]
+    );
     socket.handle(&lane, &meter, &update(10, 11, "", r#"{"price":"99.00","size":"7.0"}"#), now);
     assert!(socket.pending_resync().is_empty(), "no snapshot yet: the update waits");
     assert!(lane.market.book("ETH", now).is_none());
@@ -98,9 +101,9 @@ fn market_stats_quote_every_perp_at_the_venues_published_rate() {
     assert_eq!(market.mark("BROKEN"), None, "a market that does not parse is skipped, not the push");
 }
 
-/// Law: the socket carries the kept books always and a needed one while it
-/// is needed (after its grace it is unsubscribed); a market Lighter does not
-/// list is never subscribed.
+/// Law: the socket carries the kept markets' books and tapes always and a
+/// needed one's while it is needed (after its grace they are unsubscribed); a
+/// market Lighter does not list is never subscribed.
 #[test]
 fn the_books_streamed_are_the_kept_and_the_needed_ones() {
     let lane = lane();
@@ -111,12 +114,13 @@ fn the_books_streamed_are_the_kept_and_the_needed_ones() {
     listing.markets.push(btc);
     lane.market.put_listing(listing);
     let now = crate::now_ms();
-    assert_eq!(lane.desired(now), [Channel::Book(0)].into_iter().collect());
+    let eth = || [Channel::Book(0), Channel::Trades(0)];
+    assert_eq!(lane.desired(now), eth().into_iter().collect());
     assert!(lane.market.want_book("BTC", now));
     assert!(!lane.market.want_book("NOPE", now), "not listed: never subscribed");
-    assert_eq!(lane.desired(now), [Channel::Book(0), Channel::Book(1)].into_iter().collect());
+    assert_eq!(lane.desired(now), eth().into_iter().chain([Channel::Book(1), Channel::Trades(1)]).collect());
     let after = now + diorama_follow::interest::GRACE_MS + 1;
-    assert_eq!(lane.desired(after), [Channel::Book(0)].into_iter().collect(), "the grace ran out");
+    assert_eq!(lane.desired(after), eth().into_iter().collect(), "the grace ran out");
 }
 
 /// A shutdown push ends the session as served (the follower reconnects).
@@ -204,4 +208,25 @@ async fn the_lane_follows_lighter_and_resubscribes_after_a_reconnect() {
         assert!(on("market_stats/all") && on(r#""subscribe","channel":"order_book/0""#), "connection {id}: {log:?}");
     }
     task.abort();
+}
+
+/// Law: the venue's tape is kept per market in arrival order, a trade the
+/// venue sends twice (the subscription's recent trades, then an update) kept
+/// once, and the raw `market_stats` entries kept for serving.
+#[test]
+fn the_tape_and_the_stats_are_kept_as_the_venue_sent_them() {
+    let lane = lane();
+    let meter = meter();
+    let mut socket = Socket::<MarketStream>::default();
+    let now = crate::now_ms();
+    let trade = |id: u64, px: &str| format!(r#"{{"trade_id":{id},"market_id":0,"size":"1.0","price":"{px}","type":"trade"}}"#);
+    let push = |kind: &str, trades: &str| format!(r#"{{"channel":"trade:0","liquidation_trades":[],"nonce":1,"trades":[{trades}],"type":"{kind}/trade"}}"#);
+    socket.handle(&lane, &meter, &push("subscribed", &format!("{},{}", trade(1, "100"), trade(2, "101"))), now);
+    socket.handle(&lane, &meter, &push("update", &format!("{},{}", trade(2, "101"), trade(3, "102"))), now);
+    let (trades, last) = lane.market.trades_after(0, 0);
+    assert_eq!(trades.iter().map(|t| t["trade_id"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(lane.market.trades_after(0, last).0.len(), 0, "nothing after the newest");
+    let stats = r#"{"channel":"market_stats:all","market_stats":{"0":{"symbol":"ETH","market_id":0,"index_price":"100","mark_price":"100","current_funding_rate":"0.0011","open_interest":"7"}},"type":"update/market_stats"}"#;
+    socket.handle(&lane, &meter, stats, now);
+    assert_eq!(lane.market.stats(0).unwrap()["open_interest"], "7");
 }

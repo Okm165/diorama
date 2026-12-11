@@ -21,6 +21,10 @@
 //!   the subscription just dropped) waits for the snapshot, so one gap never
 //!   becomes two. The served book is the top `book_depth` levels a side;
 //!   Lighter names no order count per level, so each level reads as one order.
+//! - `trade/{market_id}` with each book wanted: the venue's tape (trades and
+//!   liquidation trades), kept for the served `trade` channel
+//!   (`crate::serve`); each `market_stats` entry is kept as the venue sent
+//!   it, for the served `market_stats` channel.
 //!
 //! The socket is kept alive with websocket ping frames (the docs: one frame
 //! every two minutes; a ping frame is not counted against the 200 messages a
@@ -57,6 +61,8 @@ const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub enum Channel {
     /// `order_book/{market_id}`.
     Book(u16),
+    /// `trade/{market_id}`.
+    Trades(u16),
 }
 
 impl Channel {
@@ -64,6 +70,7 @@ impl Channel {
     fn name(&self) -> String {
         match self {
             Self::Book(id) => format!("order_book/{id}"),
+            Self::Trades(id) => format!("trade/{id}"),
         }
     }
 }
@@ -88,6 +95,15 @@ enum Push {
     /// market that does not parse is skipped, never the whole push).
     #[serde(rename = "subscribed/market_stats", alias = "update/market_stats")]
     Stats { market_stats: BTreeMap<String, serde_json::Value> },
+    /// `trade/{id}`: the subscription's recent trades, then each new batch.
+    #[serde(rename = "subscribed/trade", alias = "update/trade")]
+    Trades {
+        channel: String,
+        #[serde(default)]
+        trades: Vec<serde_json::Value>,
+        #[serde(default)]
+        liquidation_trades: Vec<serde_json::Value>,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
     #[serde(other)]
@@ -232,8 +248,8 @@ impl Protocol for MarketStream {
             .wanted_markets(now_ms)
             .iter()
             .filter_map(|symbol| listing.by_symbol(symbol))
-            .map(|listed| Channel::Book(listed.detail.market_id))
             .take(MAX_BOOKS)
+            .flat_map(|listed| [Channel::Book(listed.detail.market_id), Channel::Trades(listed.detail.market_id)])
             .collect()
     }
 
@@ -263,14 +279,27 @@ impl Protocol for MarketStream {
                 self.fold_stats(&market_stats, now_ms);
                 Frame::Data
             }
+            Push::Trades { channel, trades, liquidation_trades } => {
+                let Some(id) = market_id(&channel) else {
+                    return Frame::Control;
+                };
+                self.market.put_trades(id, &trades);
+                self.market.put_trades(id, &liquidation_trades);
+                self.market.changed();
+                Frame::Of(Channel::Trades(id))
+            }
             Push::Shutdown => Frame::Closing,
             Push::Other => Frame::Control,
         }
     }
 
     fn forget(&self, ladders: &mut Ladders, channel: &Channel) {
-        let Channel::Book(id) = channel;
-        ladders.books.remove(id);
+        match channel {
+            Channel::Book(id) => {
+                ladders.books.remove(id);
+            }
+            Channel::Trades(_) => {}
+        }
     }
 
     fn observe(&self, event: Event<'_, Channel>) {
@@ -283,7 +312,10 @@ impl Protocol for MarketStream {
                 };
                 let symbols: Vec<&str> = channels
                     .into_iter()
-                    .filter_map(|Channel::Book(id)| listing.by_id(*id))
+                    .filter_map(|channel| match channel {
+                        Channel::Book(id) => listing.by_id(*id),
+                        Channel::Trades(_) => None,
+                    })
                     .map(|listed| listed.detail.symbol.as_str())
                     .collect();
                 if !self.market.plane().stalled(now_ms) {
@@ -324,6 +356,7 @@ impl MarketStream {
         if let (Some(symbol), Some(ladder)) = (listed, ladders.books.get(&id)) {
             if !self.market.plane().stalled(now_ms) {
                 self.market.plane().put_book(ladder.book(&symbol, self.depth, now_ms), now_ms);
+                self.market.changed();
             }
         }
         Frame::Of(Channel::Book(id))
@@ -334,11 +367,14 @@ impl MarketStream {
         if self.market.plane().stalled(now_ms) {
             return;
         }
-        for entry in stats.values() {
+        for (id, entry) in stats {
             let Ok(stats) = WireStats::deserialize(entry) else {
                 tracing::debug!("lighter stream: a market's stats did not parse; skipped");
                 continue;
             };
+            if let Ok(id) = id.parse::<u16>() {
+                self.market.put_stats(id, entry.clone());
+            }
             let quote = Quote {
                 mark: stats.mark_price,
                 oracle: stats.index_price,
@@ -346,6 +382,7 @@ impl MarketStream {
             };
             self.market.plane().put_quote(&stats.symbol, quote, now_ms);
         }
+        self.market.changed();
     }
 }
 

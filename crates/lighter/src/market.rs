@@ -16,7 +16,7 @@
 use crate::error::Result;
 use crate::follow::RestSource;
 use crate::listing::{Listing, USDC, USDC_DECIMALS};
-use diorama_follow::interest::Interest;
+use diorama_follow::interest::{Interest, Lease};
 use diorama_market::book::{Book, BookAge, Consumption};
 use diorama_devnet::venue_store::PlaneFile;
 use diorama_market::hold::Hold;
@@ -24,8 +24,20 @@ use diorama_market::instrument::Registry;
 use diorama_market::market::{Market, SpotPair, SpotToken};
 use diorama_market::plane::{PriceOverride, PricePlane};
 use rust_decimal::Decimal;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+
+/// The trades kept per market for the served `trade` channel.
+pub const TAPE: usize = 1_000;
+
+/// One market's tape: the venue's trades as it sent them, numbered in the
+/// order they arrived (the venue's `trade_id` is not an arrival order).
+#[derive(Debug, Default)]
+struct Tape {
+    trades: VecDeque<(u64, serde_json::Value)>,
+    next: u64,
+}
 
 const ARTIFACT: &str = "lighter market overrides";
 
@@ -40,6 +52,12 @@ pub struct LighterMarket {
     /// The venue's REST source, for a book needed before its stream
     /// delivers (attached by the service; a harness runs without one).
     rest: OnceLock<Arc<RestSource>>,
+    /// Each market's latest `market_stats` entry as the venue sent it.
+    stats: RwLock<BTreeMap<u16, serde_json::Value>>,
+    /// Each streamed market's tape.
+    tapes: Mutex<BTreeMap<u16, Tape>>,
+    /// Bumped on every live write: the served stream's change signal.
+    changes: tokio::sync::watch::Sender<u64>,
     /// Where the owned values and the journal persist.
     file: PlaneFile,
 }
@@ -65,6 +83,9 @@ impl LighterMarket {
             kept,
             interest: Arc::default(),
             rest: OnceLock::new(),
+            stats: RwLock::new(BTreeMap::new()),
+            tapes: Mutex::new(BTreeMap::new()),
+            changes: tokio::sync::watch::channel(0).0,
             file: PlaneFile::new(None, ARTIFACT),
         }
     }
@@ -133,6 +154,69 @@ impl LighterMarket {
         let mut out = self.kept.clone();
         out.extend(wanted.into_iter().filter(|s| !self.kept.contains(s)));
         out
+    }
+
+    /// Hold `symbol`'s book and tape wanted for as long as the lease lives (a
+    /// downstream subscription). `None` for a market Lighter does not list.
+    pub fn lease(&self, symbol: &str) -> Option<Lease> {
+        self.is_listed(symbol).then(|| self.interest.lease(symbol, crate::now_ms()))
+    }
+
+    /// A live write landed: the served stream's subscribers look again.
+    pub fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// The served stream's change signal.
+    #[must_use]
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Keep market `id`'s latest `market_stats` entry, as the venue sent it.
+    pub fn put_stats(&self, id: u16, entry: serde_json::Value) {
+        self.stats.write().unwrap_or_else(PoisonError::into_inner).insert(id, entry);
+    }
+
+    /// Market `id`'s latest `market_stats` entry, if the venue sent one.
+    #[must_use]
+    pub fn stats(&self, id: u16) -> Option<serde_json::Value> {
+        self.stats.read().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
+    }
+
+    /// Every market's latest `market_stats` entry.
+    #[must_use]
+    pub fn all_stats(&self) -> BTreeMap<u16, serde_json::Value> {
+        self.stats.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Append the venue's `trades` of market `id` to its tape (one already on
+    /// it, by `trade_id`, is skipped), the oldest past [`TAPE`] dropped.
+    pub fn put_trades(&self, id: u16, trades: &[serde_json::Value]) {
+        let mut tapes = self.tapes.lock().unwrap_or_else(PoisonError::into_inner);
+        let tape = tapes.entry(id).or_default();
+        for trade in trades {
+            if tape.trades.iter().any(|(_, kept)| kept["trade_id"] == trade["trade_id"]) {
+                continue;
+            }
+            tape.next = tape.next.wrapping_add(1);
+            tape.trades.push_back((tape.next, trade.clone()));
+            while tape.trades.len() > TAPE {
+                tape.trades.pop_front();
+            }
+        }
+    }
+
+    /// Market `id`'s trades that arrived after number `after`, in arrival
+    /// order, with the newest number (`after` when none).
+    #[must_use]
+    pub fn trades_after(&self, id: u16, after: u64) -> (Vec<serde_json::Value>, u64) {
+        let tapes = self.tapes.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tape) = tapes.get(&id) else {
+            return (Vec::new(), after);
+        };
+        let trades: Vec<serde_json::Value> = tape.trades.iter().filter(|(n, _)| *n > after).map(|(_, t)| t.clone()).collect();
+        (trades, tape.next.max(after))
     }
 
     /// The REST source a book needed before its stream delivers is read from.
