@@ -15,6 +15,7 @@ silent.
 |---|---|---|
 | `crates/market` (`diorama-market`) | the engine and every concept below | no: time is handed in, persistence is the adapter's `Saver`; a test holds its manifest to pure dependencies |
 | `crates/hyperliquid` (`diorama-hyperliquid`) | Hyperliquid: its rules (`rules.rs`), its listing (`instruments.rs`), its live source (`feed/`), its API (`api/`, `wire.rs`, `render.rs`), its chain boundary (`bridge/`), its verbs over the engine (`sim/`); its start (`service.rs`: `open`, then `serve` over the process's price authority) | yes |
+| `crates/follow` (`diorama-follow`) | the tape follower both venues share: the websocket session to the real venue (`session::Follower`: endpoints, deadlines, backoff), what one socket carries and the requests that bring it to what is wanted (`stream::Socket`), all spent from the upstream IP's meter; a venue supplies only its wire (`stream::Protocol`) | yes (the session) |
 | `crates/venues` (`diorama-venues`) | the venue process, one pod per venue unit: its `[venue]` started by its protocol's adapter (`adapters.rs`, the one dispatch), and its control API (`control/`): the venue-neutral routes over the adapter's `VenueControl`, the venue's own routes merged in | no (its adapters do) |
 | `crates/lighter` (`diorama-lighter`) | Lighter: its rules, listing, market, live source, API and Ethereum gateway | yes |
 
@@ -31,6 +32,8 @@ silent.
 | `VenueControl` | `market::control` | a venue as its own control API drives it: price holds on its book, probes, metrics, a deal, a reset |
 | `Reference` | `market::reference` | a market's reference price read off a venue's plane (what the pool keeper holds pools and prints to) |
 | `PremiumRule`, `PremiumWindow`, `impact_price` | `market::premium` | a funding rate from the book's premium over the index (Lighter's) |
+| `Meter`, `UpstreamLimits`, `Class` | `market::meter` | one upstream IP's budget from the venue's published limits (REST weight a minute; websocket connections, new connections a minute, subscriptions, client messages a minute); the follower may spend the whole REST minute, a relay only what the follower's reserve leaves |
+| `Protocol`, `Socket`, `Op`, `Frame`, `Event`, `Follower` | `follow::{stream, session}` | a venue's websocket wire (implemented once per venue), the venue-independent socket and the session over it |
 | `Market` | `market::market` | a venue's market as the engine reads it: its plane and its listing |
 | `NonceRule`, `NonceBook`, `NonceRefusal` | `market::signer` | the replay rule a signer's nonces are held to (Hyperliquid's window of the 100 highest within two days back and one ahead; Lighter's sequence per API key from 0), one book per signer, refused in each venue's words |
 | `AccountId`, `Scope` (collateral) | `market::id`, `market::scope` | an account whatever key its venue uses (`Evm`, `Index`); one clearinghouse of an account |
@@ -123,7 +126,7 @@ Around them it keeps its own live source, served API and chain boundary:
 |---|---|---|
 | `Market` | `feed::MarketFeed` | `market::LighterMarket` |
 | `VenueControl` | `api::ApiState` | `venue::Venue` (deal and reset refused: its accounts hold only its gateway's deposits) |
-| live source | `feed/{rest, ws, relay, l2, dex}`: WS pushes with a REST backfill under a rate budget | `follow.rs`: REST polls of `orderBookDetails` and `orderBookOrders` |
+| live source | `feed/{rest, ws, relay, l2, dex}`: its wire (`ws::MarketStream`) on the shared follower, with a REST backfill, both spending the upstream meter | `follow.rs`: REST polls of `orderBookDetails` and `orderBookOrders`, spending the upstream meter |
 | served API | `/info`, `/exchange`, `/ws` | Lighter's REST paths (below) |
 | chain boundary | `bridge/`: HyperEVM (V) system addresses, CoreWriter, precompiles | `gateway.rs`: `ZkLighter` on the Ethereum fork (T) |
 

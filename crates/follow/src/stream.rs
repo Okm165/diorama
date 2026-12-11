@@ -1,0 +1,350 @@
+//! The venue-independent half of a followed websocket: what one socket
+//! carries, and the requests that bring it to what the venue's follower
+//! wants, inside the venue's limits.
+//!
+//! A socket starts with an empty live set, so a reconnect resubscribes the
+//! whole wanted set with no extra code. Each sync diffs the wanted streams
+//! against the live ones ([`plan`]: unsubscribes first, they free slots) and
+//! sends only what the upstream IP's meter admits: a subscribe needs a
+//! subscription slot and a client message, an unsubscribe a message; the rest
+//! waits for the next sync. A stream whose sequence broke is unsubscribed and
+//! subscribed again for a fresh snapshot; a stream the venue refused leaves
+//! the live set and its slot is freed. Pure: the time is handed in; the only
+//! shared state touched is the meter and what the venue's [`Protocol`] folds.
+use crate::error::StreamError;
+use diorama_market::meter::Meter;
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::time::Duration;
+
+/// One venue's websocket wire, implemented once per venue in its adapter:
+/// its frames, how a push decodes and folds into the sim, which streams the
+/// sim wants. Everything else about following the venue is the shared
+/// [`Socket`] and [`crate::Follower`].
+pub trait Protocol: Send + Sync + 'static {
+    /// One upstream subscription (a channel of a market), in the venue's
+    /// terms.
+    type Stream: Ord + Clone + Debug + Send + Sync + 'static;
+    /// What one socket of the venue keeps beside its live set (the books its
+    /// diffs apply to). A fresh socket starts from the default.
+    type Socket: Default + Send;
+    /// The venue's keepalive cadence: a ping is sent this often.
+    const PING_EVERY: Duration;
+    /// The longest silence of a healthy socket of this venue: its own bound
+    /// on the server's sends, with a margin. Past it the socket is half-open.
+    const IDLE: Duration;
+
+    /// The subscriptions every socket opens with, whatever is wanted (a
+    /// venue-wide channel).
+    ///
+    /// # Errors
+    /// A frame that does not encode.
+    fn opening(&self) -> Result<Vec<String>, serde_json::Error>;
+
+    /// The venue's keepalive frame.
+    ///
+    /// # Errors
+    /// A frame that does not encode.
+    fn ping(&self) -> Result<String, serde_json::Error>;
+
+    /// The streams the sim wants carried at `now_ms`.
+    fn desired(&self, now_ms: u64) -> BTreeSet<Self::Stream>;
+
+    /// The frame of one change of the live set.
+    ///
+    /// # Errors
+    /// A frame that does not encode.
+    fn request(&self, op: &Op<Self::Stream>) -> Result<String, serde_json::Error>;
+
+    /// Decode one text frame, fold its data into the sim, and say what it
+    /// was. `live` is what the socket carries (a refusal names one of it).
+    fn fold(
+        &self,
+        text: &str,
+        live: &BTreeSet<Self::Stream>,
+        socket: &mut Self::Socket,
+        now_ms: u64,
+    ) -> Frame<Self::Stream>;
+
+    /// Forget what the socket kept for `stream`: it left the live set.
+    fn forget(&self, socket: &mut Self::Socket, stream: &Self::Stream);
+
+    /// What happened to the socket, for the sim's gauges, freshness and
+    /// refusals.
+    fn observe(&self, event: Event<'_, Self::Stream>);
+}
+
+/// One change of a socket's live set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op<S> {
+    Subscribe(S),
+    Unsubscribe(S),
+}
+
+/// What one decoded frame was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame<S> {
+    /// Data that updated the sim, of no stream the socket tracks one by one
+    /// (a venue-wide channel, a context).
+    Data,
+    /// Data of this stream: it is delivering.
+    Of(S),
+    /// The stream's sequence broke (a diff with no snapshot, a gap): it is
+    /// resubscribed for a fresh snapshot.
+    Resync(S),
+    /// The venue refused these streams; the socket keeps serving the others.
+    Refused(Vec<S>),
+    /// The venue refused the session itself: the endpoint is rotated.
+    Failed(String),
+    /// A pong, an acknowledgement, an unknown channel: alive, not data.
+    Control,
+}
+
+/// What happened to a socket, told to the venue's [`Protocol::observe`].
+#[derive(Debug)]
+pub enum Event<'a, S> {
+    /// The socket delivered its first data.
+    Live,
+    /// The socket is gone; the follower reconnects.
+    Down,
+    /// The live set after a sync.
+    Synced(&'a BTreeSet<S>),
+    /// These streams have delivered and the socket is delivering: they are
+    /// current at the time given, though nothing new was pushed (a venue
+    /// pushes a book on change only).
+    Current(Vec<&'a S>, u64),
+    /// The venue refused this stream at the time given.
+    Refused(&'a S, u64),
+}
+
+/// What one text frame did to the socket.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Handled<S> {
+    /// Data was folded; `first` when it was the socket's first.
+    Data { first: bool },
+    /// The venue refused these streams (already out of the live set).
+    Refused(Vec<S>),
+    /// The venue refused the session.
+    Failed(String),
+    /// Alive, but not data.
+    Quiet,
+}
+
+/// The diff from a socket's live set to the wanted one: unsubscribes first
+/// (they free slots), then subscribes, each in the set's order. Pure.
+pub fn plan<S: Ord + Clone>(desired: &BTreeSet<S>, live: &BTreeSet<S>) -> Vec<Op<S>> {
+    let mut ops: Vec<Op<S>> = live.difference(desired).cloned().map(Op::Unsubscribe).collect();
+    ops.extend(desired.difference(live).cloned().map(Op::Subscribe));
+    ops
+}
+
+/// What one socket carries and has seen. A fresh socket carries nothing.
+pub struct Socket<P: Protocol> {
+    /// The streams subscribed (as sent).
+    live: BTreeSet<P::Stream>,
+    /// The live streams that delivered at least one frame.
+    seen: BTreeSet<P::Stream>,
+    /// Streams whose sequence broke: the next sync resubscribes them.
+    resync: BTreeSet<P::Stream>,
+    /// The opening subscriptions held.
+    opened: u32,
+    /// Whether the socket delivered data (a healthy endpoint, whatever
+    /// happens next).
+    delivered: bool,
+    /// The venue's own per-socket state.
+    venue: P::Socket,
+}
+
+impl<P: Protocol> Default for Socket<P> {
+    fn default() -> Self {
+        Self {
+            live: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            resync: BTreeSet::new(),
+            opened: 0,
+            delivered: false,
+            venue: P::Socket::default(),
+        }
+    }
+}
+
+impl<P: Protocol> Socket<P> {
+    /// The opening frames, if the meter admits their subscriptions and
+    /// messages; `None` when it does not (do not open now).
+    ///
+    /// # Errors
+    /// A frame that does not encode.
+    pub fn open(&mut self, protocol: &P, meter: &Meter, now_ms: u64) -> Result<Option<Vec<String>>, StreamError> {
+        let frames = protocol.opening().map_err(StreamError::Encode)?;
+        let n = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+        if !meter.try_subscribe(n) {
+            return Ok(None);
+        }
+        if meter.take_messages(n, now_ms) < n {
+            meter.unsubscribed(n);
+            return Ok(None);
+        }
+        self.opened = n;
+        Ok(Some(frames))
+    }
+
+    /// The keepalive frame, if the meter admits one more message; `None`
+    /// skips this ping (the next one is a cadence away).
+    ///
+    /// # Errors
+    /// A frame that does not encode.
+    pub fn ping(&self, protocol: &P, meter: &Meter, now_ms: u64) -> Result<Option<String>, StreamError> {
+        let ping = protocol.ping().map_err(StreamError::Encode)?;
+        Ok((meter.take_messages(1, now_ms) == 1).then_some(ping))
+    }
+
+    /// The frames that bring the live set to the wanted one, as far as the
+    /// meter admits (the rest waits for the next sync). Updates the live set
+    /// as if the frames were sent, and tells the protocol the result.
+    ///
+    /// # Errors
+    /// A frame that does not encode.
+    pub fn sync(&mut self, protocol: &P, meter: &Meter, now_ms: u64) -> Result<Vec<String>, StreamError> {
+        let mut frames = Vec::new();
+        for stream in std::mem::take(&mut self.resync) {
+            if !self.live.contains(&stream) {
+                continue;
+            }
+            let op = Op::Unsubscribe(stream);
+            let frame = protocol.request(&op).map_err(StreamError::Encode)?;
+            if !admit(&op, meter, now_ms) {
+                break;
+            }
+            frames.push(frame);
+            self.apply(protocol, meter, op);
+        }
+        for op in plan(&protocol.desired(now_ms), &self.live) {
+            let frame = protocol.request(&op).map_err(StreamError::Encode)?;
+            if !admit(&op, meter, now_ms) {
+                break;
+            }
+            frames.push(frame);
+            self.apply(protocol, meter, op);
+        }
+        protocol.observe(Event::Synced(&self.live));
+        Ok(frames)
+    }
+
+    /// One admitted change, applied to the live set.
+    fn apply(&mut self, protocol: &P, meter: &Meter, op: Op<P::Stream>) {
+        match op {
+            Op::Subscribe(stream) => {
+                self.live.insert(stream);
+            }
+            Op::Unsubscribe(stream) => {
+                self.drop_stream(protocol, &stream);
+                meter.unsubscribed(1);
+            }
+        }
+    }
+
+    /// The stream leaves the socket: no longer live, seen or kept.
+    fn drop_stream(&mut self, protocol: &P, stream: &P::Stream) -> bool {
+        self.seen.remove(stream);
+        protocol.forget(&mut self.venue, stream);
+        self.live.remove(stream)
+    }
+
+    /// Fold one text frame and keep the socket's books: a delivering stream
+    /// is seen, a broken one waits for the next sync's resubscribe, a refused
+    /// one leaves the live set (its slot freed, the protocol told).
+    pub fn handle(&mut self, protocol: &P, meter: &Meter, text: &str, now_ms: u64) -> Handled<P::Stream> {
+        match protocol.fold(text, &self.live, &mut self.venue, now_ms) {
+            Frame::Of(stream) => {
+                if self.live.contains(&stream) {
+                    self.seen.insert(stream);
+                }
+                self.data()
+            }
+            Frame::Data => self.data(),
+            Frame::Resync(stream) => {
+                self.resync.insert(stream);
+                Handled::Quiet
+            }
+            Frame::Refused(streams) => {
+                for stream in &streams {
+                    if self.drop_stream(protocol, stream) {
+                        meter.unsubscribed(1);
+                    }
+                    protocol.observe(Event::Refused(stream, now_ms));
+                }
+                Handled::Refused(streams)
+            }
+            Frame::Failed(error) => Handled::Failed(error),
+            Frame::Control => Handled::Quiet,
+        }
+    }
+
+    /// Data arrived: whether it was the socket's first.
+    fn data(&mut self) -> Handled<P::Stream> {
+        let first = !self.delivered;
+        self.delivered = true;
+        Handled::Data { first }
+    }
+
+    /// The live streams that delivered: current while the socket delivers.
+    #[must_use]
+    pub fn current(&self) -> Vec<&P::Stream> {
+        self.live.iter().filter(|stream| self.seen.contains(*stream)).collect()
+    }
+
+    /// The subscriptions the socket holds (released when it closes).
+    #[must_use]
+    pub fn held(&self) -> u32 {
+        u32::try_from(self.live.len()).unwrap_or(u32::MAX).saturating_add(self.opened)
+    }
+
+    /// The streams subscribed.
+    #[must_use]
+    pub fn live(&self) -> &BTreeSet<P::Stream> {
+        &self.live
+    }
+
+    /// The live streams that delivered at least one frame.
+    #[must_use]
+    pub fn seen(&self) -> &BTreeSet<P::Stream> {
+        &self.seen
+    }
+
+    /// The streams the next sync resubscribes.
+    #[must_use]
+    pub fn pending_resync(&self) -> &BTreeSet<P::Stream> {
+        &self.resync
+    }
+
+    /// Whether the socket has delivered data.
+    #[must_use]
+    pub fn has_delivered(&self) -> bool {
+        self.delivered
+    }
+
+    /// The venue's own per-socket state.
+    pub fn venue_mut(&mut self) -> &mut P::Socket {
+        &mut self.venue
+    }
+}
+
+/// Whether the meter admits `op`: a subscribe takes a subscription slot and a
+/// message, an unsubscribe a message; nothing is taken when it does not fit.
+fn admit<S>(op: &Op<S>, meter: &Meter, now_ms: u64) -> bool {
+    let subscribe = matches!(op, Op::Subscribe(_));
+    if subscribe && !meter.try_subscribe(1) {
+        return false;
+    }
+    if meter.take_messages(1, now_ms) == 1 {
+        return true;
+    }
+    if subscribe {
+        meter.unsubscribed(1);
+    }
+    false
+}
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+pub(crate) mod tests;

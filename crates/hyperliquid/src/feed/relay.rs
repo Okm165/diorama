@@ -18,12 +18,12 @@
 //!   [`GRACE_MS`] the stream is unsubscribed.
 //!
 //! The venue allows 1000 subscriptions and 2000 sent messages per minute per
-//! IP (docs); both are budgeted well below the limit here ([`MAX_STREAMS`],
-//! [`SendBudget`]). The relay is pure bookkeeping: it computes the desired
-//! stream set and the diff against what a socket carries, and the websocket
-//! lane (`feed::ws`) performs the sends. A socket starts with an empty live
-//! set, so a reconnect resubscribes the whole desired set with no extra code.
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+//! IP (docs); the shared follower spends both from the upstream IP's meter
+//! (`diorama_market::meter`), and the desired set stays below the first here
+//! ([`MAX_STREAMS`]). The relay is pure bookkeeping: it computes the desired
+//! stream set; the shared follower (`diorama_follow`, driven through
+//! `feed::ws`) diffs it against what a socket carries and performs the sends.
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// How long a coin stays wanted after its last user left.
@@ -39,20 +39,11 @@ pub(crate) const MAX_BOOKS: usize = 300;
 
 /// A refused coin is not retried for this long (a stream the venue refused
 /// would otherwise be re-sent every plan).
-#[allow(dead_code, reason = "the ws sync loop uses the budgets (next port step)")]
 pub(crate) const REFUSAL_COOLDOWN_MS: u64 = 5 * 60_000;
-
-/// The sent-message budget window and its ceiling (the venue allows 2000
-/// messages per minute per IP across every socket; pings and the allMids
-/// subscribe are counted in too).
-#[allow(dead_code, reason = "the ws sync loop uses the budgets (next port step)")]
-const SEND_WINDOW_MS: u64 = 60_000;
-#[allow(dead_code, reason = "the ws sync loop uses the budgets (next port step)")]
-const SEND_BUDGET: usize = 1_200;
 
 /// One upstream stream. The coin is the venue's name (`BTC`, `xyz:TSLA`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Stream {
+pub enum Stream {
     Book(String),
     Ctx(String),
     /// The public trade tape: new trades only, as the venue serves them. Wanted
@@ -62,20 +53,12 @@ pub(crate) enum Stream {
 }
 
 impl Stream {
-#[allow(dead_code, reason = "the ws sync loop diffs with these (next port step)")]
+    /// The coin the stream is of.
     pub(crate) fn coin(&self) -> &str {
         match self {
             Self::Book(coin) | Self::Ctx(coin) | Self::Trades(coin) => coin,
         }
     }
-}
-
-/// One change of the socket's live set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "the ws sync loop diffs with these (next port step)")]
-pub(crate) enum Op {
-    Subscribe(Stream),
-    Unsubscribe(Stream),
 }
 
 #[derive(Debug, Default)]
@@ -188,7 +171,6 @@ impl Relay {
 
     /// The venue refused a stream: keep it out of the desired set for the
     /// cooldown.
-    #[allow(dead_code, reason = "the ws sync loop spends the budget and records refusals (next port step)")]
     pub(crate) fn refuse(&self, stream: Stream, now_ms: u64) {
         self.state()
             .refused
@@ -240,45 +222,6 @@ impl Relay {
             }
         }
         out
-    }
-}
-
-/// The diff from a socket's live set to the desired one: unsubscribes first
-/// (they free slots), then subscribes (books before contexts only by the
-/// stream order; the set order is stable).
-#[allow(dead_code, reason = "the ws sync loop diffs with these (next port step)")]
-pub(crate) fn plan(desired: &BTreeSet<Stream>, live: &BTreeSet<Stream>) -> Vec<Op> {
-    let mut ops: Vec<Op> = live
-        .difference(desired)
-        .cloned()
-        .map(Op::Unsubscribe)
-        .collect();
-    ops.extend(desired.difference(live).cloned().map(Op::Subscribe));
-    ops
-}
-
-/// The sent-message meter: a rolling window of sends, so a reconnect storm
-/// cannot exceed the venue's per-minute message limit.
-#[derive(Debug, Default)]
-#[allow(dead_code, reason = "the ws sync loop diffs with these (next port step)")]
-pub(crate) struct SendBudget {
-    sent: VecDeque<u64>,
-}
-
-impl SendBudget {
-    /// How many of `want` messages may be sent at `now_ms` (and records them).
-    #[allow(dead_code, reason = "the ws sync loop spends the budget and records refusals (next port step)")]
-    pub(crate) fn take(&mut self, now_ms: u64, want: usize) -> usize {
-        while self
-            .sent
-            .front()
-            .is_some_and(|at| now_ms.saturating_sub(*at) >= SEND_WINDOW_MS)
-        {
-            self.sent.pop_front();
-        }
-        let allowed = want.min(SEND_BUDGET.saturating_sub(self.sent.len()));
-        self.sent.extend(std::iter::repeat_n(now_ms, allowed));
-        allowed
     }
 }
 
@@ -395,37 +338,5 @@ mod tests {
         assert!(relay
             .desired(&[], &wanted, 1_000 + REFUSAL_COOLDOWN_MS + 1)
             .contains(&Stream::Book("BAD".into())));
-    }
-
-    /// The diff: unsubscribes first, then subscribes; a fresh socket (empty
-    /// live set) is a full resubscribe, which is the reconnect path.
-    #[test]
-    fn the_plan_diffs_desired_against_live_and_a_reconnect_resubscribes_all() {
-        let desired: BTreeSet<Stream> = [Stream::Ctx("A".into()), Stream::Book("B".into())]
-            .into_iter()
-            .collect();
-        let live: BTreeSet<Stream> = [Stream::Ctx("A".into()), Stream::Book("GONE".into())]
-            .into_iter()
-            .collect();
-        assert_eq!(
-            plan(&desired, &live),
-            [
-                Op::Unsubscribe(Stream::Book("GONE".into())),
-                Op::Subscribe(Stream::Book("B".into())),
-            ]
-        );
-        assert!(plan(&desired, &desired).is_empty());
-        let reconnected = plan(&desired, &BTreeSet::new());
-        assert_eq!(reconnected.len(), 2);
-        assert!(reconnected.iter().all(|op| matches!(op, Op::Subscribe(_))));
-    }
-
-    #[test]
-    fn the_send_budget_caps_a_minute_and_recovers_after_it() {
-        let mut budget = SendBudget::default();
-        assert_eq!(budget.take(0, 1_000), 1_000);
-        assert_eq!(budget.take(10, 1_000), SEND_BUDGET - 1_000, "only the rest");
-        assert_eq!(budget.take(20, 5), 0, "spent");
-        assert_eq!(budget.take(SEND_WINDOW_MS + 15, 50), 50, "the window slid");
     }
 }

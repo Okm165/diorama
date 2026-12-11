@@ -1,68 +1,40 @@
-//! The WS lane of the market plane: `allMids`, `activeAssetCtx` and `l2`
-//! pushes (the primary freshness source; the REST poller backfills a coin the
-//! socket has not updated within one poll interval).
+//! Hyperliquid's websocket wire, as the shared follower drives it
+//! (`diorama_follow`): `allMids`, `activeAssetCtx`, `l2` and `trades` pushes,
+//! the primary freshness source (the REST poller backfills a coin the socket
+//! has not updated within one poll interval).
 //!
 //! One upstream socket carries every stream (see [`crate::feed::relay`]):
-//! `allMids`, an `activeAssetCtx` for every live coin of every perp dex, and
-//! an `l2` book feed for each coin someone needs. The venue throttles the plain
-//! `l2Book` channel to one 20-level frame every 5 to 12 s, while `l2` is a
-//! snapshot plus a diff about every half second (the channel its own app
-//! uses), rebuilt into full books by [`crate::feed::l2`]. The set changes while the socket
-//! is up: a once-a-second sync diffs the desired streams against what the
-//! socket carries and sends the `subscribe`/`unsubscribe` frames (a fresh
-//! socket carries nothing, so a reconnect resubscribes the live set).
+//! `allMids` from the open, an `activeAssetCtx` for every live coin of every
+//! perp dex, and an `l2` book feed and the tape for each coin someone needs.
+//! The venue throttles the plain `l2Book` channel to one 20-level frame every
+//! 5 to 12 s, while `l2` is a snapshot plus a diff about every half second
+//! (the channel its own app uses), rebuilt into full books by
+//! [`crate::feed::l2`]. The session itself (the sync of the wanted set, the
+//! deadlines, the endpoint rotation, the upstream IP's meter) is the shared
+//! follower's; this module is only what is Hyperliquid's.
 //!
 //! Protocol facts (docs, §16.3): subscriptions are
 //! `{"method":"subscribe","subscription":{"type":…}}`; the server must send a
 //! message within 60 s, so the client pings every 30 s
-//! (`{"method":"ping"}` → `{"channel":"pong"}`); a dropped connection is
-//! re-established with exponential backoff (1 s → 30 s). Every message is a
-//! typed [`WsMessage`] — an unknown channel is ignored, never fatal.
-//!
-//! **Liveness is data, not the handshake.** A socket that accepts, subscribes
-//! and then stops pushing is the failure this lane exists to catch: the
-//! session is healthy only after the first data frame, and a data-idle
-//! deadline (2× the documented 30 s push cadence) fails the endpoint, cools it
-//! and rotates to the next one. A long-lived session that delivered data and
-//! then dropped reconnects immediately; only a failed session sleeps.
+//! (`{"method":"ping"}` → `{"channel":"pong"}`). Every message is a typed
+//! [`WsMessage`]; an unknown channel is ignored, never fatal.
 use crate::feed::l2;
-use crate::feed::relay::{self, Op, SendBudget, Stream};
+use crate::feed::relay::Stream;
 use crate::feed::MarketFeed;
 use crate::wire::{AssetCtx, L2Book};
-use diorama_anvil::{now_ms, Backoff, EndpointPool, Progress};
-use futures_util::{SinkExt, StreamExt};
+use diorama_anvil::EndpointPool;
+use diorama_follow::{Event, Follower, Frame, Op, Protocol};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
-/// The websocket handshake's budget (measured: normally well under a second,
-/// once 26 s — a slow venue-side accept). An unbounded hang would leave the
-/// lane down forever: the backoff never runs because the session never
-/// returns. 30 s keeps a slow-but-valid accept and retries a hung one.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The data-idle deadline. The venue protocol requires the server to send a
-/// message within **60 s** (docs §16.3; ADR 0006: "the server must send a
-/// message within 60 s, so the client pings every 30 s"). The old 45 s
-/// deadline was shorter than the protocol's own bound, so a compliant quiet
-/// feed was falsely rotated; 75 s leaves one full 15 s margin beyond the
-/// bound (and beyond the 30 s ping cadence).
+/// The data-idle bound. The venue requires the server to send a message
+/// within **60 s** (docs §16.3: "the server must send a message within 60 s,
+/// so the client pings every 30 s"); 75 s leaves a 15 s margin beyond it, so
+/// a compliant quiet feed is never rotated.
 const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
-
-/// The first-data budget after a successful handshake. A subscription that
-/// never starts pushing is a failed session, not a healthy idle one. It is
-/// deliberately below the 60 s server bound (a first push is expected at the
-/// feed's ~1 Hz cadence), but no longer the old 15 s race.
-const FIRST_DATA_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// The floor between reconnect attempts, even after a session that served
-/// data and then dropped. Without it a server that accepts and immediately
-/// closes becomes a hot reconnect loop (the endpoint's own cooldown only
-/// applies to *failed* sessions).
-const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// One server push (or ack). `channel` tags the payload.
 #[derive(Debug, Deserialize)]
@@ -104,31 +76,13 @@ pub(crate) struct WsAssetCtx {
     ctx: AssetCtx,
 }
 
-/// What one text frame did to the feed.
-enum Frame {
-    /// A data channel updated the cache (the session is live).
-    Data,
-    /// An `l2Book` push for this coin (data, and the coin's book stream is
-    /// now known to be delivering).
-    Book(String),
-    /// An `l2` diff that could not apply to this coin's book: the stream is
-    /// resubscribed for a fresh snapshot.
-    Resync(String),
-    /// A pong or an unknown channel: alive, but not data.
-    Control,
-    /// The venue's subscription error. A per-coin refusal is isolated (the
-    /// session keeps serving the other coins); a session-level refusal rotates.
-    Error(SubscriptionFailure),
-}
-
 /// The two classes of venue subscription error. One unknown coin must not
-/// take down the whole market lane (the old code failed the session on any
-/// `Frame::Error`), while a refused `allMids` or an unrecognized global
-/// refusal really does mean this socket cannot serve.
+/// take down the whole market lane, while a refused `allMids` or an
+/// unrecognized global refusal really does mean this socket cannot serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SubscriptionFailure {
-    /// The error names a coin the socket carries: drop that subscription's
-    /// data, keep the session and the other coins alive.
+    /// The error names a coin the socket carries: drop that coin's streams,
+    /// keep the session and the other coins alive.
     Coin(String),
     /// A session-wide refusal (allMids, rate limit, unknown protocol error).
     Session(String),
@@ -163,414 +117,62 @@ struct Ping {
     method: &'static str,
 }
 
-/// The WS client task: subscribe, fold pushes into the feed, reconnect. The
-/// URL pool is the shared [`EndpointPool`]: each reconnect starts at a random
-/// healthy endpoint, a failed handshake or an idle session moves to the next
-/// one, and the failed endpoint is cooled down for a later session.
-pub struct WsClient {
-    feed: Arc<MarketFeed>,
-    pool: EndpointPool,
-    /// The sent-message meter, shared by every session (a reconnect storm
-    /// must not exceed the venue's per-minute message limit).
-    budget: Mutex<SendBudget>,
+/// Hyperliquid's stream, as the shared follower drives it: the feed it folds
+/// into and wants streams for.
+pub struct MarketStream {
+    pub(crate) feed: Arc<MarketFeed>,
 }
 
-/// What one socket carries and has seen: the live stream set (empty on a
-/// fresh socket, which is what makes a reconnect resubscribe everything) and
-/// the books whose first frame arrived.
-#[derive(Default)]
-struct SessionState {
-    live: BTreeSet<Stream>,
-    book_seen: BTreeSet<String>,
+/// The market lane: the shared follower over Hyperliquid's stream.
+pub type WsClient = Follower<MarketStream>;
+
+/// The market lane for `feed` over the `pool`'s endpoints, spending from the
+/// feed's upstream meter (the one its REST reads spend from).
+pub fn client(feed: Arc<MarketFeed>, pool: EndpointPool) -> WsClient {
+    let meter = feed.meter.clone();
+    Follower::new(MarketStream { feed }, pool, meter)
+}
+
+/// One subscription frame, encoded. Pure.
+fn encode(method: &'static str, subscription: Subscription<'_>) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&Subscribe { method, subscription })
+}
+
+impl Protocol for MarketStream {
+    type Stream = Stream;
     /// The `l2` snapshots each book diff applies to.
-    books: l2::Rebuilder,
-    /// Books whose diffs stopped applying: the next sync unsubscribes them so
-    /// the plan subscribes again and the venue sends a fresh snapshot.
-    resync: BTreeSet<String>,
-    /// Whether the socket has delivered a data frame (it is then a healthy
-    /// endpoint whatever happens next).
-    delivered: bool,
-}
+    type Socket = l2::Rebuilder;
+    const PING_EVERY: Duration = Duration::from_secs(30);
+    const IDLE: Duration = DATA_IDLE_TIMEOUT;
 
-/// The sync cadence: the desired stream set is diffed against the socket's
-/// this often, and the delivering books are confirmed current.
-const SYNC_INTERVAL: Duration = Duration::from_secs(1);
-
-/// A book is confirmed current only while the socket delivered a frame this
-/// recently (with the context streams up that is hundreds a second).
-const CONFIRM_WINDOW: Duration = Duration::from_secs(10);
-
-/// One session's outcome: `Served` means the endpoint delivered data (a later
-/// drop is not its fault); `Failed` means it never became live, went idle, or
-/// refused the subscription.
-enum SessionOutcome {
-    Served,
-    Failed(WsError),
-}
-
-/// What one decoded frame asks the session's select loop to do.
-enum FrameAction {
-    Continue,
-    Failed(WsError),
-}
-
-/// A closed socket: served when it delivered data, a failed attempt otherwise.
-fn closed_outcome(delivered: bool) -> SessionOutcome {
-    if delivered {
-        SessionOutcome::Served
-    } else {
-        SessionOutcome::Failed(WsError::ClosedBeforeData)
-    }
-}
-
-/// A read fault: after data the session was served (the drop is the
-/// network's); before data it is a failed attempt.
-fn read_outcome(
-    url: &str,
-    delivered: bool,
-    error: tokio_tungstenite::tungstenite::Error,
-) -> SessionOutcome {
-    if delivered {
-        tracing::warn!(
-            endpoint = %diorama_anvil::endpoint_label(url),
-            error = %error,
-            "market websocket read failed; reconnecting"
-        );
-        SessionOutcome::Served
-    } else {
-        SessionOutcome::Failed(WsError::Read(error))
-    }
-}
-
-/// The sleep before retrying an all-cooling pool: the pool's own earliest
-/// cooldown, floored at 1 ms so a zero can never spin the loop.
-fn cooling_wait_ms(retry_after_ms: u64) -> u64 {
-    retry_after_ms.max(1)
-}
-
-/// The reconnect sleep: the endpoint policy's backoff, never below the floor.
-fn reconnect_delay(backoff: Duration) -> Duration {
-    backoff.max(MIN_RECONNECT_DELAY)
-}
-
-impl WsClient {
-    pub fn new(feed: Arc<MarketFeed>, pool: EndpointPool) -> Self {
-        Self {
-            feed,
-            pool,
-            budget: Mutex::new(SendBudget::default()),
-        }
+    fn opening(&self) -> Result<Vec<String>, serde_json::Error> {
+        Ok(vec![encode("subscribe", Subscription::AllMids)?])
     }
 
-    /// Run forever. Admission is the pool's: when every endpoint is cooling,
-    /// one rate-limited emergency probe is tried, then the loop waits for the
-    /// earliest cooldown instead of hammering the whole pool.
-    pub async fn run(self) {
-        // The reconnect shape is the deployment's endpoint policy: the same
-        // cooldown base/cap a failed HTTP endpoint gets, not a second copy.
-        let policy = self.pool.policy();
-        let mut backoff = Backoff::new(policy.cooldown_base(), policy.cooldown_max());
-        loop {
-            let now = now_ms();
-            let admission = self.pool.admit(now, &[]);
-            let indices = if admission.indices.is_empty() {
-                if let Some(index) = self.pool.emergency_probe(now, &[]) {
-                    vec![index]
-                } else {
-                    // The pool already names the earliest cooldown; only a
-                    // zero wait is floored (it would spin). No ceiling: the
-                    // configured `cooldown_max_ms` is the policy's own bound.
-                    tokio::time::sleep(Duration::from_millis(cooling_wait_ms(
-                        admission.retry_after_ms,
-                    )))
-                    .await;
-                    continue;
-                }
-            } else {
-                admission.indices
-            };
-
-            let mut served = false;
-            for index in indices {
-                let url = self.pool.url(index).to_string();
-                match self.session(index, &url).await {
-                    SessionOutcome::Served => {
-                        self.pool.record_success(index, now_ms());
-                        served = true;
-                        break;
-                    }
-                    SessionOutcome::Failed(error) => {
-                        self.pool.record_failure(index, now_ms());
-                        tracing::warn!(
-                            endpoint = %diorama_anvil::endpoint_label(&url),
-                            error = %error,
-                            "market websocket endpoint failed; trying the next endpoint"
-                        );
-                    }
-                }
-            }
-            self.feed.metrics.mark_ws_down();
-            self.feed.metrics.inc_ws_reconnects();
-            if served {
-                // The endpoint was live; a later close is the network's, not
-                // the endpoint's. Reset the failure backoff, but still wait
-                // the floor: an accept-then-close server must not spin.
-                backoff.record(Progress::Progressed);
-                tokio::time::sleep(reconnect_delay(backoff.delay())).await;
-                continue;
-            }
-            let delay = reconnect_delay(backoff.delay());
-            backoff.record(Progress::Stalled);
-            tokio::time::sleep(delay).await;
-        }
+    fn ping(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&Ping { method: "ping" })
     }
 
-    /// One connection: subscribe, wait for the first data frame, then read
-    /// until the socket drops or the data-idle deadline fires, syncing the
-    /// stream set once a second. A handshake or subscription failure, a
-    /// session that never delivers data, or an idle session is `Failed`
-    /// (rotate and cool); a session that delivered data and then closed is
-    /// `Served` (the endpoint is healthy).
-    #[allow(clippy::too_many_lines)] // one select loop: the protocol's states
-    async fn session(&self, index: usize, url: &str) -> SessionOutcome {
-        let (stream, _) = match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(url),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => return SessionOutcome::Failed(WsError::Connect(error)),
-            Err(_) => return SessionOutcome::Failed(WsError::ConnectTimeout),
+    fn desired(&self, now_ms: u64) -> BTreeSet<Stream> {
+        self.feed.desired_streams(now_ms)
+    }
+
+    fn request(&self, op: &Op<Stream>) -> Result<String, serde_json::Error> {
+        let (method, stream) = match op {
+            Op::Subscribe(stream) => ("subscribe", stream),
+            Op::Unsubscribe(stream) => ("unsubscribe", stream),
         };
-        let (mut sink, mut source) = stream.split();
-        let mut state = SessionState::default();
-        let all_mids = match Self::encode("subscribe", Subscription::AllMids) {
-            Ok(sub) => sub,
-            Err(error) => return SessionOutcome::Failed(error),
-        };
-        self.budget_take(1);
-        if let Err(error) = sink.send(Message::Text(all_mids.into())).await {
-            return SessionOutcome::Failed(WsError::Send(error));
-        }
-        let mut last_data = tokio::time::Instant::now();
-        let mut deadline = tokio::time::Instant::now() + FIRST_DATA_TIMEOUT;
-        let mut ping = tokio::time::interval(Duration::from_secs(30));
-        // The first tick fires immediately; consume it so the first ping is
-        // one interval after connect.
-        ping.tick().await;
-        let mut sync = tokio::time::interval(SYNC_INTERVAL);
-        sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {
-                    return SessionOutcome::Failed(if state.delivered {
-                        WsError::Idle
-                    } else {
-                        WsError::NoData
-                    });
-                }
-                _ = ping.tick() => {
-                    let ping_msg = match serde_json::to_string(&Ping { method: "ping" }) {
-                        Ok(ping) => ping,
-                        Err(error) => return SessionOutcome::Failed(WsError::Encode(error)),
-                    };
-                    self.budget_take(1);
-                    if let Err(error) = sink.send(Message::Text(ping_msg.into())).await {
-                        return SessionOutcome::Failed(WsError::Send(error));
-                    }
-                }
-                _ = sync.tick() => {
-                    // Nothing to wait on yet (no registry, so no stream): the
-                    // first-data clock starts with the first stream.
-                    if !state.delivered && state.live.is_empty() {
-                        deadline = tokio::time::Instant::now() + FIRST_DATA_TIMEOUT;
-                    }
-                    let now = crate::now_ms();
-                    let frames = match self.sync_frames(&mut state, now) {
-                        Ok(frames) => frames,
-                        Err(error) => return SessionOutcome::Failed(error),
-                    };
-                    for frame in frames {
-                        if let Err(error) = sink.send(Message::Text(frame.into())).await {
-                            return SessionOutcome::Failed(WsError::Send(error));
-                        }
-                    }
-                    if last_data.elapsed() <= CONFIRM_WINDOW {
-                        self.confirm_books(&state, now);
-                    }
-                }
-                msg = source.next() => match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        deadline = tokio::time::Instant::now() + DATA_IDLE_TIMEOUT;
-                        let frame = self.handle_text(&text, &mut state);
-                        if matches!(frame, Frame::Data | Frame::Book(_)) {
-                            last_data = tokio::time::Instant::now();
-                        }
-                        match self.handle_frame(index, url, frame, &mut state) {
-                            FrameAction::Continue => {}
-                            FrameAction::Failed(error) => return SessionOutcome::Failed(error),
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => return closed_outcome(state.delivered),
-                    Some(Ok(_)) => {} // binary/ping/pong frames: nothing to fold
-                    Some(Err(error)) => return read_outcome(url, state.delivered, error),
-                },
-            }
-        }
-    }
-
-    /// Take `want` sends from the message budget; the count actually allowed.
-    fn budget_take(&self, want: usize) -> usize {
-        self.budget
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(crate::now_ms(), want)
-    }
-
-    /// The subscribe/unsubscribe frames that bring this socket's live set to
-    /// the desired one, bounded by the send budget (the rest waits for the
-    /// next sync). Updates the live set as if the frames were sent.
-    #[allow(clippy::too_many_lines)] // one diff of the live set to the desired one: books, contexts and tapes
-    fn sync_frames(&self, state: &mut SessionState, now_ms: u64) -> Result<Vec<String>, WsError> {
-        let desired = self.feed.desired_streams(now_ms);
-        let mut frames = Vec::new();
-        // A book whose diffs stopped applying is dropped from the live set
-        // (with an unsubscribe, so the venue forgets it) and the plan below
-        // subscribes it again.
-        for coin in std::mem::take(&mut state.resync) {
-            let stream = Stream::Book(coin.clone());
-            if state.live.contains(&stream) && self.budget_take(1) == 1 {
-                frames.push(Self::encode("unsubscribe", Subscription::L2 { c: &coin })?);
-                state.live.remove(&stream);
-                state.book_seen.remove(&coin);
-                state.books.forget(&coin);
-            }
-        }
-        let ops = relay::plan(&desired, &state.live);
-        if ops.is_empty() {
-            return Ok(frames);
-        }
-        let allowed = self.budget_take(ops.len());
-        frames.reserve(allowed);
-        for op in ops.into_iter().take(allowed) {
-            let (method, stream) = match &op {
-                Op::Subscribe(stream) => ("subscribe", stream),
-                Op::Unsubscribe(stream) => ("unsubscribe", stream),
-            };
-            let subscription = match stream {
+        encode(
+            method,
+            match stream {
                 Stream::Book(coin) => Subscription::L2 { c: coin },
                 Stream::Ctx(coin) => Subscription::ActiveAssetCtx { coin },
                 Stream::Trades(coin) => Subscription::Trades { coin },
-            };
-            frames.push(Self::encode(method, subscription)?);
-            match op {
-                Op::Subscribe(stream) => {
-                    state.live.insert(stream);
-                }
-                Op::Unsubscribe(stream) => {
-                    if let Stream::Book(coin) = &stream {
-                        state.book_seen.remove(coin);
-                        state.books.forget(coin);
-                    }
-                    state.live.remove(&stream);
-                }
-            }
-        }
-        let books = state
-            .live
-            .iter()
-            .filter(|s| matches!(s, Stream::Book(_)))
-            .count() as u64;
-        // The gauge names books and contexts; the tape streams are a third
-        // channel and stay out of the context count (they are still capped by
-        // the same ceiling, see `relay::desired`).
-        let ctxs = state
-            .live
-            .iter()
-            .filter(|s| matches!(s, Stream::Ctx(_)))
-            .count() as u64;
-        self.feed.metrics.set_relay_streams(books, ctxs);
-        Ok(frames)
+            },
+        )
     }
 
-    /// The venue pushes a book on change only, so a book that has delivered
-    /// its first frame is current for as long as its stream is healthy.
-    fn confirm_books(&self, state: &SessionState, now_ms: u64) {
-        self.feed.confirm_books(
-            state.live.iter().filter_map(|s| match s {
-                Stream::Book(coin) if state.book_seen.contains(coin) => Some(coin.as_str()),
-                _ => None,
-            }),
-            now_ms,
-        );
-    }
-
-    /// Fold one decoded text frame into the cache and the lane's health.
-    fn handle_frame(
-        &self,
-        index: usize,
-        url: &str,
-        frame: Frame,
-        state: &mut SessionState,
-    ) -> FrameAction {
-        match frame {
-            Frame::Book(coin) => {
-                state.book_seen.insert(coin);
-                return self.handle_frame(index, url, Frame::Data, state);
-            }
-            Frame::Data => {
-                if !state.delivered {
-                    state.delivered = true;
-                    self.feed.metrics.mark_ws_up();
-                    self.pool.record_success(index, now_ms());
-                    tracing::info!(endpoint = %diorama_anvil::endpoint_label(url), "market websocket live");
-                }
-            }
-            Frame::Control => {}
-            Frame::Resync(coin) => {
-                tracing::debug!(coin = %coin, "l2 diff did not apply; resubscribing the book");
-                state.resync.insert(coin);
-            }
-            Frame::Error(SubscriptionFailure::Coin(coin)) => {
-                // One refused coin is not the lane's failure: the allMids and
-                // every other stream stay live. The REST poller backfills the
-                // missing coin behind the same staleness gate, and the relay
-                // does not ask for it again for a while.
-                tracing::warn!(
-                    endpoint = %diorama_anvil::endpoint_label(url),
-                    coin = %coin,
-                    "venue refused one coin subscription; keeping the session"
-                );
-                let now = crate::now_ms();
-                for stream in [
-                    Stream::Book(coin.clone()),
-                    Stream::Ctx(coin.clone()),
-                    Stream::Trades(coin),
-                ] {
-                    state.live.remove(&stream);
-                    self.feed.relay.refuse(stream, now);
-                }
-            }
-            Frame::Error(SubscriptionFailure::Session(error)) => {
-                return FrameAction::Failed(WsError::Subscription(error));
-            }
-        }
-        FrameAction::Continue
-    }
-
-    /// One subscription frame, encoded. An encode fault is a session fault
-    /// (the reconnect retries), never an empty message: a silent `""` would
-    /// leave the socket "connected" with no data flowing.
-    fn encode(method: &'static str, sub: Subscription<'_>) -> Result<String, WsError> {
-        serde_json::to_string(&Subscribe {
-            method,
-            subscription: sub,
-        })
-        .map_err(WsError::Encode)
-    }
-
-    fn handle_text(&self, text: &str, state: &mut SessionState) -> Frame {
+    fn fold(&self, text: &str, live: &BTreeSet<Stream>, books: &mut l2::Rebuilder, now_ms: u64) -> Frame<Stream> {
         let msg: WsMessage = match serde_json::from_str(text) {
             Ok(msg) => msg,
             Err(e) => {
@@ -578,45 +180,88 @@ impl WsClient {
                 return Frame::Control;
             }
         };
-        let now = crate::now_ms();
         match msg {
             WsMessage::AllMids { data } => {
-                self.feed.put_mids(data.mids, now);
+                self.feed.put_mids(data.mids, now_ms);
                 Frame::Data
             }
             WsMessage::ActiveAssetCtx { data } => {
-                self.feed.put_ctx(data.coin, data.ctx, now);
+                self.feed.put_ctx(data.coin, data.ctx, now_ms);
                 Frame::Data
             }
             WsMessage::L2Book { data } => {
                 let coin = data.coin.clone();
-                self.feed.put_book(data, now);
-                Frame::Book(coin)
+                self.feed.put_book(data, now_ms);
+                Frame::Of(Stream::Book(coin))
             }
-            WsMessage::L2 { data } => match state.books.apply(&data) {
-                Some(book) => {
-                    let coin = book.coin.clone();
-                    self.feed.put_book(book, now);
-                    Frame::Book(coin)
-                }
-                None => match l2::frame_coin(&data) {
-                    // A diff that cannot apply (no snapshot, a gap) leaves
-                    // the coin's book silently stale: ask for a fresh one.
-                    Some(coin) if state.live.contains(&Stream::Book(coin.clone())) => {
-                        Frame::Resync(coin)
-                    }
-                    _ => Frame::Control,
-                },
-            },
+            WsMessage::L2 { data } => self.fold_l2(&data, live, books, now_ms),
             WsMessage::Trades { data } => {
                 self.feed.put_market_trades(data);
                 Frame::Data
             }
-            WsMessage::Error { data } => Frame::Error(classify_subscription_error(
-                state.live.iter().map(Stream::coin),
-                &data,
-            )),
+            WsMessage::Error { data } => match classify_subscription_error(live.iter().map(Stream::coin), &data) {
+                // One refused coin is not the lane's failure: allMids and
+                // every other stream stay live, the REST poller backfills the
+                // coin, and the relay does not ask for it again for a while.
+                SubscriptionFailure::Coin(coin) => {
+                    Frame::Refused(vec![Stream::Book(coin.clone()), Stream::Ctx(coin.clone()), Stream::Trades(coin)])
+                }
+                SubscriptionFailure::Session(error) => Frame::Failed(error),
+            },
             WsMessage::Pong | WsMessage::Other => Frame::Control,
+        }
+    }
+
+    fn forget(&self, books: &mut l2::Rebuilder, stream: &Stream) {
+        if let Stream::Book(coin) = stream {
+            books.forget(coin);
+        }
+    }
+
+    fn observe(&self, event: Event<'_, Stream>) {
+        let metrics = &self.feed.metrics;
+        match event {
+            Event::Live => metrics.mark_ws_up(),
+            Event::Down => {
+                metrics.mark_ws_down();
+                metrics.inc_ws_reconnects();
+            }
+            // The gauge names books and contexts; the tape streams are a third
+            // channel and stay out of the context count (they are still capped
+            // by the same ceiling, see `relay::desired`).
+            Event::Synced(live) => {
+                let books = live.iter().filter(|s| matches!(s, Stream::Book(_))).count() as u64;
+                let ctxs = live.iter().filter(|s| matches!(s, Stream::Ctx(_))).count() as u64;
+                metrics.set_relay_streams(books, ctxs);
+            }
+            // The venue pushes a book on change only, so a book that has
+            // delivered its first frame is current for as long as its stream
+            // is healthy.
+            Event::Current(streams, now_ms) => self.feed.confirm_books(
+                streams.into_iter().filter_map(|stream| match stream {
+                    Stream::Book(coin) => Some(coin.as_str()),
+                    Stream::Ctx(_) | Stream::Trades(_) => None,
+                }),
+                now_ms,
+            ),
+            Event::Refused(stream, now_ms) => self.feed.relay.refuse(stream.clone(), now_ms),
+        }
+    }
+}
+
+impl MarketStream {
+    /// An `l2` frame: a snapshot or a diff rebuilt into the book the feed
+    /// serves; a diff that cannot apply (no snapshot, a gap) to a live book
+    /// asks for a fresh snapshot.
+    fn fold_l2(&self, data: &serde_json::Value, live: &BTreeSet<Stream>, books: &mut l2::Rebuilder, now_ms: u64) -> Frame<Stream> {
+        if let Some(book) = books.apply(data) {
+            let coin = book.coin.clone();
+            self.feed.put_book(book, now_ms);
+            return Frame::Of(Stream::Book(coin));
+        }
+        match l2::frame_coin(data) {
+            Some(coin) if live.contains(&Stream::Book(coin.clone())) => Frame::Resync(Stream::Book(coin)),
+            _ => Frame::Control,
         }
     }
 }
@@ -653,38 +298,13 @@ fn classify_subscription_error<'a>(
     SubscriptionFailure::Session(data.to_string())
 }
 
-/// The WS lane's faults (logged by the reconnect loop, never propagated).
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum WsError {
-    /// The handshake did not answer inside [`CONNECT_TIMEOUT`] (a hung
-    /// accept): a retryable failure, never an unbounded wait.
-    #[error("connecting the market websocket: no answer in {CONNECT_TIMEOUT:?}")]
-    ConnectTimeout,
-    #[error("connecting the market websocket")]
-    Connect(#[source] tokio_tungstenite::tungstenite::Error),
-    #[error("sending on the market websocket")]
-    Send(#[source] tokio_tungstenite::tungstenite::Error),
-    #[error("reading the market websocket")]
-    Read(#[source] tokio_tungstenite::tungstenite::Error),
-    #[error("encoding a websocket request")]
-    Encode(#[source] serde_json::Error),
-    /// The socket accepted and subscribed but never pushed data inside
-    /// [`FIRST_DATA_TIMEOUT`].
-    #[error("the market websocket accepted but pushed no data in {FIRST_DATA_TIMEOUT:?}")]
-    NoData,
-    /// The session was live, then stopped pushing for [`DATA_IDLE_TIMEOUT`]:
-    /// a half-open socket, not a healthy quiet market.
-    #[error("the market websocket went data-idle for {DATA_IDLE_TIMEOUT:?}")]
-    Idle,
-    #[error("the market websocket closed before its first data frame")]
-    ClosedBeforeData,
-    #[error("the venue refused a subscription: {0}")]
-    Subscription(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::relay;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Mutex;
+    use tokio_tungstenite::tungstenite::Message;
 
     #[test]
     fn messages_parse_typed_and_unknown_ignored() {
@@ -722,16 +342,6 @@ mod tests {
         assert!(matches!(ack, WsMessage::Other));
     }
 
-    #[test]
-    fn a_cooling_wait_is_the_pools_own_cooldown_not_a_shorter_ceiling() {
-        assert_eq!(cooling_wait_ms(0), 1, "a zero wait must not spin");
-        assert_eq!(
-            cooling_wait_ms(60_000),
-            60_000,
-            "a configured minute cooldown is not truncated to 30 s"
-        );
-    }
-
     fn pool() -> EndpointPool {
         EndpointPool::new(
             &["wss://example.invalid/ws".to_string()],
@@ -749,12 +359,25 @@ mod tests {
         default.universe[1].is_delisted = Some(true);
         feed.put_meta(default, 1);
         feed.put_dex_meta("xyz".to_string(), crate::sim::meta_of(&[("xyz:TSLA", 10)]), 1);
-        WsClient::new(feed, pool())
+        super::client(feed, pool())
+    }
+
+    /// The lane's stream (its protocol) and the upstream meter it spends.
+    fn stream(client: &WsClient) -> &MarketStream {
+        client.protocol()
+    }
+
+    type SessionState = diorama_follow::Socket<MarketStream>;
+
+    /// Fold one text frame on `state` as the session does.
+    fn handle(client: &WsClient, state: &mut SessionState, text: &str) -> diorama_follow::Handled<Stream> {
+        let lane = stream(client);
+        state.handle(lane, &lane.feed.meter, text, crate::now_ms())
     }
 
     #[test]
     fn subscriptions_serialize_to_the_documented_shape() {
-        let encode = |method, sub| WsClient::encode(method, sub).unwrap();
+        let encode = |method, sub| encode(method, sub).unwrap();
         assert_eq!(
             encode("subscribe", Subscription::AllMids),
             r#"{"method":"subscribe","subscription":{"type":"allMids"}}"#
@@ -771,7 +394,8 @@ mod tests {
     }
 
     fn frames(client: &WsClient, state: &mut SessionState, now: u64) -> Vec<String> {
-        client.sync_frames(state, now).unwrap()
+        let lane = stream(client);
+        state.sync(lane, &lane.feed.meter, now).unwrap()
     }
 
     fn sub(coin: &str) -> String {
@@ -801,13 +425,13 @@ mod tests {
         assert_eq!(first, [ctx_sub("BTC"), ctx_sub("xyz:TSLA")]);
         assert!(frames(&client, &mut state, now).is_empty(), "nothing new");
 
-        assert!(client.feed.want_book("xyz:TSLA"));
+        assert!(stream(&client).feed.want_book("xyz:TSLA"));
         assert_eq!(
             frames(&client, &mut state, now),
             [sub("xyz:TSLA"), trade_sub("xyz:TSLA")],
             "a wanted coin adds its book and its tape"
         );
-        assert_eq!(client.feed.metrics.relay_streams(), (1, 2));
+        assert_eq!(stream(&client).feed.metrics.relay_streams(), (1, 2));
     }
 
     /// The grace: a coin nobody needs any more is unsubscribed only after the
@@ -818,7 +442,7 @@ mod tests {
         let mut state = SessionState::default();
         let now = crate::now_ms();
         let _ = frames(&client, &mut state, now);
-        let lease = client.feed.lease_coin("BTC").unwrap();
+        let lease = stream(&client).feed.lease_coin("BTC").unwrap();
         assert_eq!(frames(&client, &mut state, now), [sub("BTC"), trade_sub("BTC")]);
         assert!(
             frames(&client, &mut state, now + 10 * relay::GRACE_MS).is_empty(),
@@ -846,7 +470,7 @@ mod tests {
     fn a_reconnect_resubscribes_the_live_set() {
         let client = client();
         let now = crate::now_ms();
-        assert!(client.feed.want_book("BTC"));
+        assert!(stream(&client).feed.want_book("BTC"));
         let mut first = SessionState::default();
         let mut before = frames(&client, &mut first, now);
         before.sort();
@@ -857,17 +481,19 @@ mod tests {
         assert_eq!(after.len(), 4, "two contexts, the wanted book and its tape");
     }
 
-    /// The send budget bounds a resubscribe burst: the rest waits for the next
-    /// sync instead of exceeding the venue's per-minute message limit.
+    /// The upstream meter bounds a resubscribe burst: the rest waits for the
+    /// next sync instead of exceeding the venue's per-minute message limit
+    /// (`feed::limits::LIMITS`, 2,000 a minute across every socket).
     #[test]
-    fn a_burst_of_subscribes_is_bounded_by_the_send_budget() {
+    fn a_burst_of_subscribes_is_bounded_by_the_venues_message_limit() {
         let client = client();
         let now = crate::now_ms();
-        client.budget_take(1_199);
+        let limit = crate::feed::limits::LIMITS.ws_messages_per_minute;
+        assert_eq!(stream(&client).feed.meter.take_messages(limit - 1, now), limit - 1);
         let mut state = SessionState::default();
         assert_eq!(frames(&client, &mut state, now).len(), 1, "one left");
-        assert_eq!(state.live.len(), 1);
-        assert!(frames(&client, &mut state, now).is_empty(), "budget spent");
+        assert_eq!(state.live().len(), 1);
+        assert!(frames(&client, &mut state, now).is_empty(), "the minute is spent");
     }
 
     /// A per-coin refusal is isolated; an allMids/global refusal rotates. This
@@ -937,30 +563,21 @@ mod tests {
         let mut state = SessionState::default();
         let now = crate::now_ms();
         let _ = frames(&client, &mut state, now);
-        state.delivered = true;
-        let action = client.handle_frame(
-            0,
-            "ws://x",
-            Frame::Error(SubscriptionFailure::Coin("xyz:TSLA".into())),
-            &mut state,
-        );
-        assert!(matches!(action, FrameAction::Continue));
-        assert!(!state.live.contains(&Stream::Ctx("xyz:TSLA".into())));
+        let handled = handle(&client, &mut state, r#"{"channel":"error","data":"Invalid subscription: activeAssetCtx xyz:TSLA"}"#);
+        assert!(matches!(handled, diorama_follow::Handled::Refused(_)), "the session is kept");
+        assert!(!state.live().contains(&Stream::Ctx("xyz:TSLA".into())));
         assert!(
             frames(&client, &mut state, now).is_empty(),
             "the refused coin is not resubscribed in the cooldown"
         );
     }
 
+    /// The idle bound is past the venue's own 60 s bound on the server's
+    /// sends: a compliant quiet feed is never rotated.
     #[test]
-    fn reconnect_never_spins_below_the_floor() {
-        assert_eq!(reconnect_delay(Duration::ZERO), MIN_RECONNECT_DELAY);
-        assert_eq!(
-            reconnect_delay(Duration::from_secs(30)),
-            Duration::from_secs(30)
-        );
-        assert!(DATA_IDLE_TIMEOUT > Duration::from_secs(60));
-        assert!(FIRST_DATA_TIMEOUT > Duration::from_secs(15));
+    fn the_idle_bound_is_past_the_venues_own() {
+        assert!(<MarketStream as Protocol>::IDLE > Duration::from_secs(60));
+        assert!(<MarketStream as Protocol>::PING_EVERY < Duration::from_secs(60));
     }
 
     /// The book is a WSS channel, not only a REST read: an `l2Book` push is
@@ -969,13 +586,10 @@ mod tests {
     #[test]
     fn an_l2_book_push_is_folded_as_a_live_book() {
         let client = client();
-        let feed = Arc::clone(&client.feed);
+        let feed = Arc::clone(&stream(&client).feed);
         let mut state = SessionState::default();
         let frame = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1700000000000,"levels":[[{"px":"100.5","sz":"1.0","n":2}],[{"px":"101.0","sz":"2.0","n":1}]],"spread":"0.5"}}"#;
-        assert!(matches!(
-            client.handle_text(frame, &mut state),
-            Frame::Book(coin) if coin == "BTC"
-        ));
+        assert_eq!(handle(&client, &mut state, frame), diorama_follow::Handled::Data { first: true });
         let book = feed
             .book("BTC", crate::now_ms())
             .expect("the pushed book is served");
@@ -991,19 +605,18 @@ mod tests {
     fn the_l2_feed_rebuilds_the_book_and_a_broken_diff_resubscribes() {
         let client = client();
         let now = crate::now_ms();
-        assert!(client.feed.want_book("BTC"));
+        assert!(stream(&client).feed.want_book("BTC"));
         let mut state = SessionState::default();
         let _ = frames(&client, &mut state, now);
-        let feed = Arc::clone(&client.feed);
+        let feed = Arc::clone(&stream(&client).feed);
         let feed_frame = |state: &mut SessionState, text: &str| {
-            let frame = client.handle_text(text, state);
-            client.handle_frame(0, "ws://x", frame, state);
+            handle(&client, state, text);
         };
         feed_frame(
             &mut state,
             r#"{"channel":"l2","data":{"s":{"coin":"BTC","time":5,"levels":[[{"px":"100","sz":"1","n":2},{"px":"99","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]]}}}"#,
         );
-        assert!(state.book_seen.contains("BTC"));
+        assert!(state.seen().contains(&Stream::Book("BTC".into())));
         feed_frame(
             &mut state,
             r#"{"channel":"l2","data":{"u":{"c":"BTC","t":6,"l":[[{"p":"100","s":"7"}],[{"p":"100.5","s":"3"}]],"r":[[1],[]]}}}"#,
@@ -1015,12 +628,12 @@ mod tests {
         assert_eq!(book.levels[1].len(), 2);
 
         // A diff for a coin the lane has no snapshot of: resubscribe it.
-        state.books.forget("BTC");
+        state.venue_mut().forget("BTC");
         feed_frame(
             &mut state,
             r#"{"channel":"l2","data":{"u":{"c":"BTC","t":7,"l":[[],[]],"r":[[],[]]}}}"#,
         );
-        assert!(state.resync.contains("BTC"));
+        assert!(state.pending_resync().contains(&Stream::Book("BTC".into())));
         assert_eq!(
             frames(&client, &mut state, now),
             [
@@ -1028,7 +641,7 @@ mod tests {
                 sub("BTC")
             ]
         );
-        assert!(state.resync.is_empty());
+        assert!(state.pending_resync().is_empty());
     }
 
     /// A book whose first frame arrived is confirmed current while the socket
@@ -1037,22 +650,21 @@ mod tests {
     fn a_delivering_book_stream_is_confirmed_a_silent_one_is_not() {
         let client = client();
         let now = crate::now_ms();
-        assert!(client.feed.want_book("BTC"));
+        assert!(stream(&client).feed.want_book("BTC"));
         let mut state = SessionState::default();
         let _ = frames(&client, &mut state, now);
         let frame = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1,"levels":[[{"px":"100","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]]}}"#;
-        let seen = client.handle_text(frame, &mut state);
-        client.handle_frame(0, "ws://x", seen, &mut state);
-        assert!(state.book_seen.contains("BTC"));
+        handle(&client, &mut state, frame);
+        assert!(state.seen().contains(&Stream::Book("BTC".into())));
         // 40 s on, with no new push, the confirmation keeps the quiet book fresh.
         let later = now + 40_000;
         assert!(matches!(
-            client.feed.book_age("BTC", later, MarketFeed::MAX_STALE_MS),
+            stream(&client).feed.book_age("BTC", later, MarketFeed::MAX_STALE_MS),
             crate::feed::BookAge::Stale(_)
         ));
-        client.confirm_books(&state, later);
+        stream(&client).observe(Event::Current(state.current(), later));
         assert_eq!(
-            client.feed.book_age("BTC", later, MarketFeed::MAX_STALE_MS),
+            stream(&client).feed.book_age("BTC", later, MarketFeed::MAX_STALE_MS),
             crate::feed::BookAge::Fresh
         );
     }
@@ -1060,8 +672,8 @@ mod tests {
     /// A fake upstream venue: accepts one websocket at a time, records every
     /// text frame it receives, answers each `activeAssetCtx`/`l2Book`
     /// subscribe with one push, and drops the first connection after a push
-    /// to exercise the reconnect. The real lane (`WsClient::run`) runs
-    /// against it end to end.
+    /// to exercise the reconnect. The real lane (the shared follower over
+    /// [`MarketStream`]) runs against it end to end.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one scripted upstream: the sequence is the test
     async fn the_lane_relays_streams_and_resubscribes_after_a_reconnect() {
@@ -1122,7 +734,7 @@ mod tests {
             diorama_anvil::PoolPolicy::default(),
         )
         .unwrap();
-        let task = tokio::spawn(WsClient::new(feed.clone(), pool).run());
+        let task = tokio::spawn(super::client(feed.clone(), pool).run());
 
         // Contexts for every coin of every dex arrive with nobody asking.
         let wait = |feed: Arc<MarketFeed>, coin: &'static str, mark: i64| async move {
@@ -1234,7 +846,7 @@ mod tests {
             diorama_anvil::PoolPolicy::default(),
         )
         .unwrap();
-        let task = tokio::spawn(WsClient::new(feed.clone(), pool).run());
+        let task = tokio::spawn(super::client(feed.clone(), pool).run());
         assert!(feed.want_book("xyz:TSLA"));
         assert!(feed.want_book("BTC"));
         tokio::time::sleep(Duration::from_secs(25)).await;

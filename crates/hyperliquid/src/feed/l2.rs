@@ -31,7 +31,7 @@ const DEPTH: usize = 20;
 /// snapshot on subscribe), so this lives in the session, never across one.
 #[derive(Default)]
 #[allow(dead_code, reason = "constructed by the ws lane when it carries an l2 stream (next port step)")]
-pub(crate) struct Rebuilder {
+pub struct Rebuilder {
     books: BTreeMap<String, L2Book>,
 }
 

@@ -1656,6 +1656,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "diorama-follow"
+version = "0.1.0"
+dependencies = [
+ "diorama-anvil",
+ "diorama-market",
+ "futures-util",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+]
+
+[[package]]
 name = "diorama-hyperliquid"
 version = "0.1.0"
 dependencies = [
@@ -1670,6 +1684,7 @@ dependencies = [
  "diorama-anvil",
  "diorama-config",
  "diorama-devnet",
+ "diorama-follow",
  "diorama-lighter",
  "diorama-market",
  "flate2",

@@ -1904,7 +1904,7 @@ mod tests {
     }
 
     /// The whole lane end-to-end, in-process: the sim's info router on a
-    /// random port and the crate's own `WsClient` subscribing — the live
+    /// random port and the crate's own market lane (`feed::ws::client`) subscribing — the live
     /// subscriber path, not just the frame shapes. The client's cache must
     /// fill from the server's pushes (mark from `activeAssetCtx`).
     #[tokio::test]
@@ -1930,7 +1930,7 @@ mod tests {
             diorama_anvil::PoolPolicy::default(),
         )
         .unwrap();
-        let client = crate::feed::ws::WsClient::new(client_feed.clone(), ws_pool);
+        let client = crate::feed::ws::client(client_feed.clone(), ws_pool);
         let task = tokio::spawn(client.run());
         // 20 s: the server pushes on a 1 Hz tick; the budget only has to
         // outlast a loaded parallel test run (the same flake class as the

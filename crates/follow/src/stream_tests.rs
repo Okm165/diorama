@@ -1,0 +1,171 @@
+use super::*;
+use diorama_market::meter::UpstreamLimits;
+use std::sync::Mutex;
+
+/// A venue of numbered streams: `want` is what the sim wants, a refused
+/// stream is no longer wanted, and every text frame is a word of the test's.
+#[derive(Default)]
+pub(crate) struct Toy {
+    pub(crate) want: Mutex<BTreeSet<u32>>,
+    pub(crate) refused: Mutex<Vec<u32>>,
+    pub(crate) downs: Mutex<u32>,
+}
+
+impl Protocol for Toy {
+    type Stream = u32;
+    type Socket = BTreeSet<u32>;
+    const PING_EVERY: Duration = Duration::from_secs(30);
+    const IDLE: Duration = Duration::from_secs(75);
+
+    fn opening(&self) -> Result<Vec<String>, serde_json::Error> {
+        Ok(vec!["open".to_string()])
+    }
+
+    fn ping(&self) -> Result<String, serde_json::Error> {
+        Ok("ping".to_string())
+    }
+
+    fn desired(&self, _now_ms: u64) -> BTreeSet<u32> {
+        self.want.lock().unwrap().clone()
+    }
+
+    fn request(&self, op: &Op<u32>) -> Result<String, serde_json::Error> {
+        Ok(match op {
+            Op::Subscribe(n) => format!("sub {n}"),
+            Op::Unsubscribe(n) => format!("unsub {n}"),
+        })
+    }
+
+    fn fold(&self, text: &str, _live: &BTreeSet<u32>, socket: &mut BTreeSet<u32>, _now_ms: u64) -> Frame<u32> {
+        let (word, n) = text.split_once(' ').unwrap_or((text, "0"));
+        let n: u32 = n.parse().unwrap_or(0);
+        match word {
+            "data" => Frame::Data,
+            "of" => {
+                socket.insert(n);
+                Frame::Of(n)
+            }
+            "gap" => Frame::Resync(n),
+            "refuse" => Frame::Refused(vec![n]),
+            "fail" => Frame::Failed(n.to_string()),
+            _ => Frame::Control,
+        }
+    }
+
+    fn forget(&self, socket: &mut BTreeSet<u32>, stream: &u32) {
+        socket.remove(stream);
+    }
+
+    fn observe(&self, event: Event<'_, u32>) {
+        match event {
+            Event::Refused(n, _) => {
+                self.want.lock().unwrap().remove(n);
+                self.refused.lock().unwrap().push(*n);
+            }
+            Event::Down => *self.downs.lock().unwrap() += 1,
+            Event::Live | Event::Synced(_) | Event::Current(..) => {}
+        }
+    }
+}
+
+pub(crate) fn limits(subscriptions: u32, messages: u32) -> UpstreamLimits {
+    UpstreamLimits {
+        rest_per_minute: 60,
+        ws_connections: 2,
+        ws_connects_per_minute: 30,
+        ws_subscriptions: subscriptions,
+        ws_messages_per_minute: messages,
+    }
+}
+
+fn toy(want: impl IntoIterator<Item = u32>) -> Toy {
+    let toy = Toy::default();
+    toy.want.lock().unwrap().extend(want);
+    toy
+}
+
+/// Law: a sync sends only what the venue's limits admit: no more
+/// subscriptions than the IP may hold, no more client messages than the
+/// minute allows; the rest waits for a later sync, and nothing it did not
+/// send is counted as live.
+#[test]
+fn a_sync_sends_only_what_the_venues_limits_admit() {
+    let toy = toy(0..10);
+    let meter = Meter::new(limits(3, 1_000), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 0", "sub 1", "sub 2"]);
+    assert_eq!(socket.held(), 3);
+    assert!(socket.sync(&toy, &meter, 1).unwrap().is_empty(), "every slot is held");
+
+    let meter = Meter::new(limits(1_000, 5), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap().len(), 5);
+    assert!(socket.sync(&toy, &meter, 1_000).unwrap().is_empty(), "the minute's messages are spent");
+    assert!(socket.ping(&toy, &meter, 1_000).unwrap().is_none(), "a ping too");
+    assert_eq!(socket.sync(&toy, &meter, 60_000).unwrap().len(), 5, "the window slid");
+    assert_eq!(socket.held(), 10);
+}
+
+/// Law: a stream whose sequence broke is unsubscribed and subscribed again
+/// (the venue sends a fresh snapshot), and what the socket kept for it is
+/// forgotten.
+#[test]
+fn a_broken_stream_is_resubscribed_for_a_fresh_snapshot() {
+    let toy = toy([1]);
+    let meter = Meter::new(limits(10, 100), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 1"]);
+    assert_eq!(socket.handle(&toy, &meter, "of 1", 0), Handled::Data { first: true });
+    assert_eq!(socket.current(), [&1]);
+    assert_eq!(socket.handle(&toy, &meter, "gap 1", 0), Handled::Quiet);
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["unsub 1", "sub 1"]);
+    assert!(socket.pending_resync().is_empty());
+    assert!(socket.seen().is_empty(), "not current until it delivers again");
+    assert!(socket.venue_mut().is_empty(), "its snapshot is forgotten");
+    assert_eq!(socket.held(), 1);
+}
+
+/// Law: a stream the venue refused leaves the live set and frees its slot
+/// (the venue does not hold it), the protocol is told, and the socket keeps
+/// serving the others.
+#[test]
+fn a_refused_stream_leaves_the_live_set_and_frees_its_slot() {
+    let toy = toy([1, 2]);
+    let meter = Meter::new(limits(1, 100), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 1"]);
+    assert_eq!(socket.handle(&toy, &meter, "refuse 1", 0), Handled::Refused(vec![1]));
+    assert!(socket.live().is_empty());
+    assert_eq!(*toy.refused.lock().unwrap(), [1]);
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 2"], "the freed slot serves the next stream");
+    assert_eq!(meter.open().1, 1);
+}
+
+/// Law: a fresh socket carries nothing, so a reconnect resubscribes the whole
+/// wanted set; the first data is the socket's first only once.
+#[test]
+fn a_reconnect_resubscribes_the_wanted_set() {
+    let toy = toy([1, 2]);
+    let meter = Meter::new(limits(10, 100), 0);
+    let mut first = Socket::<Toy>::default();
+    let before = first.sync(&toy, &meter, 0).unwrap();
+    assert_eq!(first.handle(&toy, &meter, "data", 0), Handled::Data { first: true });
+    assert_eq!(first.handle(&toy, &meter, "data", 0), Handled::Data { first: false });
+    meter.disconnected(first.held());
+    let mut second = Socket::<Toy>::default();
+    assert_eq!(second.sync(&toy, &meter, 0).unwrap(), before);
+    assert_eq!(meter.open().1, 2, "the closed socket's subscriptions were released");
+}
+
+/// The diff: unsubscribes first, then subscribes; a fresh socket (empty live
+/// set) is a full resubscribe.
+#[test]
+fn the_plan_diffs_desired_against_live_and_a_reconnect_resubscribes_all() {
+    let desired: BTreeSet<&str> = ["a", "b"].into_iter().collect();
+    let live: BTreeSet<&str> = ["a", "gone"].into_iter().collect();
+    assert_eq!(plan(&desired, &live), [Op::Unsubscribe("gone"), Op::Subscribe("b")]);
+    assert!(plan(&desired, &desired).is_empty());
+    let reconnected = plan(&desired, &BTreeSet::new());
+    assert_eq!(reconnected.len(), 2);
+    assert!(reconnected.iter().all(|op| matches!(op, Op::Subscribe(_))));
+}

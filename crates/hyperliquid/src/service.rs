@@ -189,7 +189,7 @@ fn spawn_market_plane(
         api_client,
         Duration::from_millis(source.poll_interval_ms),
     );
-    let ws = crate::feed::ws::WsClient::new(feed.clone(), ws_pool);
+    let ws = crate::feed::ws::client(feed.clone(), ws_pool);
     tasks.spawn(poller.run());
     tasks.spawn(ws.run());
 }

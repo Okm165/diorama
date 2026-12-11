@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use diorama_devnet::venue_store::PlaneFile;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// USDC's token id on the venue (spot token 0), as the transfer actions write
 /// it (`USDC:0x6d1e...`).
@@ -203,7 +203,7 @@ pub struct MarketFeed {
     plane: PricePlane,
     /// The upstream IP's meter: the poller and the on-demand reads spend as
     /// the follower, the pass-through reads as relays ([`limits::LIMITS`]).
-    pub(crate) meter: Meter,
+    pub(crate) meter: Arc<Meter>,
     pub(crate) metrics: FeedMetrics,
     /// The configured markets (books are cached for these; the staleness
     /// gauges are per-coin over this set).
@@ -240,7 +240,7 @@ impl MarketFeed {
         Ok(Self {
             cache: RwLock::new(Cache::default()),
             plane: file.load()?,
-            meter: Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2),
+            meter: Arc::new(Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2)),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
@@ -257,7 +257,7 @@ impl MarketFeed {
         Self {
             cache: RwLock::new(Cache::default()),
             plane: PricePlane::default(),
-            meter: Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2),
+            meter: Arc::new(Meter::new(limits::LIMITS, limits::LIMITS.rest_per_minute / 2)),
             metrics: FeedMetrics::new(&markets),
             markets,
             spot_markets: Vec::new(),
@@ -477,7 +477,7 @@ impl MarketFeed {
     /// (`[venue.source] reserve_per_minute`).
     #[must_use]
     pub fn with_reserve(mut self, reserve_per_minute: u64) -> Self {
-        self.meter = Meter::new(limits::LIMITS, reserve_per_minute);
+        self.meter = Arc::new(Meter::new(limits::LIMITS, reserve_per_minute));
         self
     }
 
