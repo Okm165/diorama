@@ -13,7 +13,10 @@
 #      venues lead as price discovery does, the pools and oracles follow,
 #      no asset leads another, and no other feed or pool moves;
 #   3. a path's reset walks every asset of it back together, in that order,
-#      no asset's step over half its bound, never through `apply_price`.
+#      no asset's step over half its bound, never through `apply_price`;
+#   4. a resume (FROM=<step> ORIGIN=...) starts at that step, priced from the
+#      path's own start, never from a live reference, and takes a venue the
+#      cut path still holds.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -137,4 +140,23 @@ for asset in spec["asset"]:
 PY
 
 
-echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order"
+# 4. A resume: the joint path from step 57, dry, priced from its start.
+resumelog="$tmp/resume"
+origin=(1446.47 46945)
+(
+  CONF=config/scenario.toml; PATH_PLAN=""; ORIGIN="${origin[*]}"
+  die() { echo "die: $*" >> "$resumelog"; exit 1; }
+  eval "$(sed -n '/^conf_in() {/,/^}/p; /^conf() {/p; /^assets() {/p; /^row_of_market() {/,/^}/p; /^py() {/p; /^resolve() {/,/^}/p; /^feeds() {/,/^}/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^path_asset() {/p; /^path() {/,/^}/p' scripts/price.sh)"
+  now() { echo T; }
+  check_mode() { :; }; need_scenarios() { :; }; scenarios() { :; }; check_move() { :; }
+  held_row() { echo '{"scope":"asset"}'; }
+  reference() { echo "a live reference was read" >> "$resumelog"; echo 1; }
+  path "$joint" market 1 57 >> "$resumelog"
+) || fail "the resume did not run: $(cat "$resumelog" 2>/dev/null)"
+! grep -q "live reference\|^die" "$resumelog" || fail "the resume read a live reference or refused a held venue: $(grep -E 'live|die' "$resumelog")"
+want=$(python3 -I scripts/price_path.py "$joint" --targets "${origin[@]}" | tail -n +58 | awk '{ printf "%s %s\n", $3, $5 }')
+got=$(grep -E '^  step +[0-9]+  \+' "$resumelog" | sed -E 's/^  step +[0-9]+ +\+ *[0-9]+ s//' | awk '{ printf "%s %s\n", $3, $6 }')
+[ "$(grep -E '^  step +[0-9]+  \+' "$resumelog" | head -1 | awk '{print $2}')" = 57 ] || fail "the resume does not start at step 57: $(grep -m1 'step' "$resumelog")"
+[ "$got" = "$want" ] || fail "the resume's prices are not the path's from its start: $(echo "$got" | head -2 | tr '\n' ';') vs $(echo "$want" | head -2 | tr '\n' ';')"
+echo "  resume: steps 57-$(( $(python3 -I scripts/price_path.py "$joint" | wc -l) - 1 )) priced from the start ${origin[*]}"
+echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start"

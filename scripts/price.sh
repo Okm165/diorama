@@ -79,7 +79,9 @@
 # chain 1 shows them all), then the feeds (the oracles follow), so a reader of
 # any two never sees them further apart than one step. DRY=1 prints the steps and
 # the checks and moves nothing; an interrupt stops at the last step, every
-# plane held there; `price-reset` walks back over the same planes (the file is
+# plane held there, and FROM=<step> ORIGIN="<price per asset>" resumes it at
+# that step (the step moves every plane to it, aligning any a cut left a step
+# behind); `price-reset` walks back over the same planes (the file is
 # read back from the hold's reason) and releases the pools it held.
 set -euo pipefail
 
@@ -581,24 +583,37 @@ pools_step() { # pools_step '{"pools": [{"pool": <address>, "price": <price>}...
 # One asset's step (the walk back of a one-asset path, the tests).
 path_step() { path_step_all "$3" "$4" "$1" "$2"; }
 
-path() { # path <file> <mode> <dry>
-  local mode="${2:-market}" dry="${3:-}" asset n total i=0 offset rest last="" pool t0 left col
+path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
+  local mode="${2:-market}" dry="${3:-}" from="${4:-0}" asset n total i offset rest last="" pool t0 left col
   local -a assets refs pairs cells
   PATH_FILE="$1"
   [ -n "$PATH_FILE" ] && [ -f "$PATH_FILE" ] || die "give FILE=<a path file> (config/paths/)"
+  [[ "$from" =~ ^[0-9]+$ ]] || die "FROM is a step number, not '$from'"
   check_mode "$mode"
   mapfile -t assets < <(path_assets)
   if [ "$mode" = market ]; then need_scenarios "MODE=market"; else scenarios; fi
   for asset in "${assets[@]}"; do
     resolve "$asset"
     [ -n "$MARKETS" ] && [ -n "$HOME_VENUE" ] || die "$asset has no venue market: a path moves the venue first"
+    [ "$from" != 0 ] && continue
     [ -z "$(held_row "${MARKETS%% *}")" ] || die "${MARKETS%% *} is already held by a scenario: make price-reset ASSET=$asset first"
     refs+=("$(reference)")
   done
+  if [ "$from" != 0 ]; then
+    # A resume prices every step from the references the path started from
+    # (its first line's `from`), never from where the planes are now.
+    read -r -a refs <<< "${ORIGIN:-}"
+    [ "${#refs[@]}" = "${#assets[@]}" ] || die "FROM=$from resumes from the path's own start: give ORIGIN=\"<its first line's from price, one per asset: ${assets[*]}>\""
+  fi
   local steps
   steps=$(python3 -I scripts/price_path.py "$PATH_FILE" --targets "${refs[@]}") || die "the path's steps: $steps"
-  n=$(echo "$steps" | wc -l); total=$(echo "$steps" | tail -1 | awk '{print $1}')
-  echo "== $(now)  ${assets[*]} along $PATH_FILE in $((n - 1)) steps over $total s, MODE=$mode"
+  n=$(echo "$steps" | wc -l)
+  [ "$from" -lt "$n" ] || die "FROM=$from: the path has steps 0 to $((n - 1))"
+  steps=$(echo "$steps" | tail -n +$((from + 1)) | awk -v o="$(echo "$steps" | sed -n "$((from + 1))p" | awk '{print $1}')" '{ $1 = $1 - o; print }')
+  total=$(echo "$steps" | tail -1 | awk '{print $1}'); i=$from
+  local resumed=""
+  [ "$from" = 0 ] || resumed=", resumed at step $from (every step priced from the start's ${refs[*]}); the rest"
+  echo "== $(now)  ${assets[*]} along $PATH_FILE in $((n - 1)) steps$resumed over $total s, MODE=$mode"
   for ((col = 0; col < ${#assets[@]}; col++)); do
     asset=${assets[col]}; resolve "$asset"
     echo "  $asset: from ${refs[col]} to $(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}') ($(path_asset "$asset" | jq -r .to_pct) %, steps of at most $(path_asset "$asset" | jq -r '.max_step * 100000 | round / 1000') %); venue ${MARKETS}; feeds: ${FEED_1:+chain 1 $FEED_1}${FEED_999:+ chain 999 $FEED_999}; pools stepped: $(path_asset "$asset" | jq -r '.step_pools | join(", ")')"
@@ -606,7 +621,7 @@ path() { # path <file> <mode> <dry>
   done
   echo "  held still: $(path_plan | jq -r '.hold_pools | join(", ")')"
   if [ -n "$dry" ]; then
-    echo "$steps" | awk '{ printf "  step %2d  +%4d s", NR - 1, $1; for (c = 2; c <= NF; c += 2) printf "  %8.4f %% %s", $c, $(c + 1); printf "\n" }'
+    echo "$steps" | awk -v f="$from" '{ printf "  step %2d  +%4d s", NR - 1 + f, $1; for (c = 2; c <= NF; c += 2) printf "  %8.4f %% %s", $c, $(c + 1); printf "\n" }'
     local back=()
     for ((col = 0; col < ${#assets[@]}; col++)); do back+=("$(echo "$steps" | tail -1 | awk -v c=$((col * 2 + 3)) '{print $c}')" "${refs[col]}"); done
     echo "  back (make price-reset ASSET=${assets[0]}, every asset of the path): $(python3 -I scripts/price_path.py "$PATH_FILE" --back "${RAMP_STEPS:-1}" "${back[@]}") steps over ${RAMP_SECS:-0} s, in this order, if the sources are still ${refs[*]}"
@@ -906,6 +921,6 @@ case "${1:-}" in
   outage) outage "${2:-}" ;;
   hold)   hold "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
   status) status "${2:-}" ;;
-  path)   path "${2:-}" "${3:-}" "${4:-}" ;;
+  path)   path "${2:-}" "${3:-}" "${4:-}" "${5:-0}" ;;
   *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] [owned|market] | basis <asset> <bp> [steps] [step_secs] [owned|market] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset] | path <file> [owned|market] [dry]" ;;
 esac

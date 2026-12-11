@@ -471,8 +471,8 @@ price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRI
 basis: ## Move an asset's venue perp alone (basis widening): make basis ASSET=WHYPE BP=+80 [STEPS=1 STEP_SECS=20] [MODE=owned|market]
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh basis "$(ASSET)" "$(BP)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
 
-price-path: ## Walk an asset along a real fall's steps, only the planes its file names: make price-path FILE=config/paths/eth-crash-19.toml [DRY=1] [MODE=owned|market]
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh path "$(FILE)" "$(or $(MODE),market)" "$(DRY)"
+price-path: ## Walk an asset along a real fall's steps, only the planes its file names: make price-path FILE=config/paths/eth-crash-19.toml [DRY=1] [MODE=owned|market] [FROM=<step> ORIGIN="<start price per asset>"]
+	@KUBECTL="$(KUBECTL)" ORIGIN="$(ORIGIN)" ./scripts/price.sh path "$(FILE)" "$(or $(MODE),market)" "$(DRY)" "$(or $(FROM),0)"
 
 price-reset: ## Release scenarios to their sources, walked back over [release] of config/scenario.toml: make price-reset [ASSET=WHYPE] [INSTANT=1]
 	@KUBECTL="$(KUBECTL)" INSTANT="$(INSTANT)" ./scripts/price.sh reset "$(ASSET)"
