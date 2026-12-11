@@ -26,7 +26,9 @@
 #      step (half its spread bound);
 #   7. a path starts from where an earlier path left its asset held, from
 #      the held price, counts its walk back to the live source, and still
-#      refuses a hold that is not a path's.
+#      refuses a hold that is not a path's;
+#   8. every verb that moves or holds a price, and the venue order proof,
+#      refuse before they reach the cluster (the owner's order, 2026-12-11).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -261,4 +263,12 @@ echo "$out" | grep -qE "back \(.*\): $want_back steps .*still 1450" \
 out=$(chain_case "make price ASSET=WETH PCT=-10") || true
 echo "$out" | grep -q "^die: .*already held by a scenario" || fail "a hold that is not a path's was not refused: $(echo "$out" | tr '\n' ';' | cut -c1-200)"
 echo "  chain: a path continues from an earlier path's hold at the held price; a hold by hand is refused"
+# 8. Every price override refuses before it reaches the cluster.
+for verb in move basis outage hold path; do
+  out=$(KUBECTL=false ./scripts/price.sh "$verb" WETH 2>&1) && fail "price.sh $verb ran"
+  echo "$out" | grep -q "disabled by the owner's order" || fail "price.sh $verb did not refuse by the order: $out"
+done
+out=$(KUBECTL=false bash scripts/venue-order-proof.sh 2>&1) && fail "venue-order-proof ran"
+echo "$out" | grep -q "disabled by the owner's order" || fail "venue-order-proof did not refuse by the order: $(echo "$out" | head -2)"
+echo "  overrides: every price move, hold and the order proof refuse by the owner's order"
 echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset; a jump is one step per close; a path continues from an earlier path's hold"

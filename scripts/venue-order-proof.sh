@@ -28,6 +28,13 @@
 #   ./scripts/venue-order-proof.sh                 # boots its own local stack
 #   SIM_INFO=http://127.0.0.1:18790 SIM_CTRL=http://127.0.0.1:18791 \
 #     ./scripts/venue-order-proof.sh               # against a running sim
+
+# The owner's order (2026-12-11): prices and markets follow reality 1:1, and
+# nobody overrides them. This proof scripts books, owns a mark and stalls the
+# live plane, so it refuses before it reaches the cluster; reverting the commit
+# that added this brings it back.
+echo "venue-order-proof: price overrides are disabled by the owner's order (2026-12-11): the mirror's prices, books and feeds follow the real markets 1:1 and nobody overrides them (revert the commit that disabled them to bring them back)" >&2
+exit 1
 set -euo pipefail
 
 # The transport is chosen once the sim's doors are known: without a sim to

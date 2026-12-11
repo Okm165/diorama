@@ -961,6 +961,15 @@ status() { # status [asset]
   done
 }
 
+# The owner's order (2026-12-11): prices and markets follow reality 1:1, and
+# nobody overrides them. Every verb that moves or holds a price, a feed or a
+# pool refuses here, before it reaches the cluster; the reads (`status`) and
+# the release (`reset`, which only hands prices back) remain. The verbs stay in
+# the repository; reverting the commit that added this brings them back.
+case "${1:-}" in
+  move|basis|outage|hold|path) die "price overrides are disabled by the owner's order (2026-12-11): the mirror's prices, books and feeds follow the real markets 1:1 and nobody overrides them (revert the commit that disabled them to bring them back)" ;;
+esac
+
 case "${1:-}" in
   move)   shift; move "$@" ;;
   basis)  shift; basis "$@" ;;
