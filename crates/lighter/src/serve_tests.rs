@@ -78,6 +78,22 @@ fn the_book_streams_a_snapshot_then_the_changed_levels_chained_by_nonce() {
     assert_eq!(next["order_book"]["asks"], json!([{"price": "101.00", "size": "0.0000"}, {"price": "102.00", "size": "1.0000"}]));
 }
 
+/// Law: a served book states when it was read, not when it is served: its
+/// `last_updated_at` is the book's own time (µs), the envelope's
+/// `timestamp` the frame's.
+#[test]
+fn a_served_book_states_when_it_was_read() {
+    let server = server(&["ETH"]);
+    let mut subs = Vec::new();
+    server.request(r#"{"type":"subscribe","channel":"order_book/0"}"#, &mut subs);
+    let read = server.market.book("ETH", crate::now_ms()).unwrap().time;
+    let served_at = read + 5_000;
+    let frame = value(&server.pushes(&mut subs[0], served_at)[0]);
+    assert_eq!(frame["last_updated_at"].as_u64(), Some(read * 1_000), "the book's own time");
+    assert_eq!(frame["order_book"]["last_updated_at"].as_u64(), Some(read * 1_000));
+    assert_eq!(frame["timestamp"].as_u64(), Some(served_at), "the frame's");
+}
+
 /// Law: `market_stats/all` sends every market on subscribe, the venue's own
 /// entry with the plane's mark, index and rate over it, then only the
 /// markets that changed.

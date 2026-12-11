@@ -18,7 +18,10 @@
 //! - `order_book`: the whole served book on subscribe (`begin_nonce` 0),
 //!   then the levels that changed, a removed one at size zero, each update's
 //!   `begin_nonce` the previous one's `nonce` (the venue's continuity rule);
-//!   nothing when nothing changed.
+//!   nothing when nothing changed. `last_updated_at` is the book's own time
+//!   (when the sim read it from the venue, or a scenario's present), in
+//!   microseconds as the venue's; `timestamp` is the frame's, as the venue's
+//!   envelope.
 //! - `market_stats`: the venue's own entry for each market, its mark, index
 //!   and current funding rate the plane's (as `orderBookDetails` is served);
 //!   `all` sends every market on subscribe, then the markets that changed.
@@ -188,21 +191,22 @@ impl StreamServer {
         json!({ "type": "unsubscribed", "channel": sub.pushed() }).to_string()
     }
 
-    /// The served book's levels as text, best first: bids, asks.
-    fn levels(&self, id: u16, now_ms: u64) -> Option<[BTreeMap<String, String>; 2]> {
+    /// The served book's levels as text (bids, asks) and its own time.
+    fn levels(&self, id: u16, now_ms: u64) -> Option<([BTreeMap<String, String>; 2], u64)> {
         let detail = self.detail(id)?;
         let book = self.market.book(&detail.symbol, now_ms)?;
+        let time = book.time;
         let side = |levels: &[diorama_market::book::Level]| -> BTreeMap<String, String> {
             levels
                 .iter()
                 .map(|l| (price_text(l.px, detail.price_decimals), size_text(l.sz, detail.size_decimals)))
                 .collect()
         };
-        Some([side(&book.levels[0]), side(&book.levels[1])])
+        Some(([side(&book.levels[0]), side(&book.levels[1])], time))
     }
 
     fn book_frames(&self, id: u16, mem: &mut Option<([BTreeMap<String, String>; 2], u64)>, now_ms: u64) -> Vec<String> {
-        let Some(next) = self.levels(id, now_ms) else {
+        let Some((next, read_ms)) = self.levels(id, now_ms) else {
             return Vec::new();
         };
         let zero = self.detail(id).map_or_else(|| "0".to_string(), |d| size_text(Decimal::ZERO, d.size_decimals));
@@ -224,7 +228,7 @@ impl StreamServer {
             out.sort_by(|a, b| if best_high { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
             out.into_iter().map(|(_, v)| v).collect()
         };
-        let micros = now_ms.saturating_mul(1_000);
+        let micros = read_ms.saturating_mul(1_000);
         let frame = json!({
             "channel": Sub::Book(id).pushed(),
             "last_updated_at": micros,
