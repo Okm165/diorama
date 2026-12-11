@@ -123,6 +123,11 @@ pub struct Bridge {
     pub metrics: Arc<BridgeMetrics>,
 }
 
+/// How often, in blocks applied, a pass re-reads the chain's head for the lag
+/// gauge: about ten seconds of HyperEVM's one block a second, for one cheap
+/// read (`eth_blockNumber`).
+const HEAD_REREAD_BLOCKS: u64 = 10;
+
 /// The backlog, in blocks behind the chain's head at a pass's start, from
 /// which the bridge is behind: its credits, CoreWriter actions and precompile
 /// answers lag the chain by that many blocks (HyperEVM's small blocks come
@@ -223,12 +228,14 @@ impl Bridge {
         }
         self.note_backlog(head.saturating_sub(from), head);
         let mut mock_ready = false;
+        let mut latest = head;
         for n in (from + 1)..=head {
             let applied = self.scan_block(n).await?;
             self.cursor.set(n);
             if applied {
                 self.settle_block(n, &mut mock_ready).await?;
             }
+            latest = self.note_lag(n, latest).await;
         }
         // The L1 read precompiles follow the sim (trades move them too, not
         // only the chain's blocks).
@@ -262,6 +269,22 @@ impl Bridge {
         self.sim.save_if_dirty()?;
         self.publish_answers(n, mock_ready).await;
         Ok(())
+    }
+
+    /// The lag gauge after block `n`: the latest head the pass knows less `n`.
+    /// The head is re-read every [`HEAD_REREAD_BLOCKS`] blocks of a pass, so
+    /// the gauge moves while a slow pass runs instead of holding its start's
+    /// backlog (2026-12-11 06:05-06:11Z: it read 239 for six minutes while
+    /// the bridge fell to 363 behind). A failed read keeps the head it had.
+    /// IO: one head read every that many blocks.
+    async fn note_lag(&self, n: u64, latest: u64) -> u64 {
+        let latest = if n.is_multiple_of(HEAD_REREAD_BLOCKS) {
+            self.target_rpc.block_number().await.map_or(latest, |head| latest.max(head))
+        } else {
+            latest
+        };
+        self.metrics.set_lag_blocks(latest.saturating_sub(n));
+        latest
     }
 
     /// The pass's starting backlog: the lag gauge, and the episode's warn

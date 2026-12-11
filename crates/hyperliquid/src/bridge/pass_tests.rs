@@ -222,3 +222,17 @@ async fn only_a_block_that_applied_something_is_saved_before_the_next_is_read() 
     let log = calls.lock().unwrap().clone();
     assert!(!log.iter().any(|c| c == "save"), "empty blocks 3-{HEAD} saved: {log:#?}");
 }
+
+/// Law: the lag gauge moves with every block of a pass, the chain's head
+/// re-read every `HEAD_REREAD_BLOCKS` blocks, and does not hold the pass
+/// start's backlog (2026-12-11 06:05-06:11Z: it read 239 for six minutes
+/// while the bridge fell to 363 behind). A pass from block 1 to the head 25,
+/// the chain at 30 by the first re-read, ends reading 5 behind, not 24.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lag_gauge_moves_with_every_block_of_a_pass() {
+    let calls: Calls = Arc::default();
+    let url = serve(calls.clone(), heads(&[25, 30])).await;
+    let metrics = Arc::new(BridgeMetrics::default());
+    bridge_over(&url, Arc::new(crate::sim::memory()), 1, metrics.clone()).pass().await.unwrap();
+    assert_eq!(metrics.lag_blocks(), 5, "the gauge after block 25 with the head re-read at 30");
+}
