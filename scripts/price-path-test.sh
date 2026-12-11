@@ -16,7 +16,10 @@
 #      no asset's step over half its bound, never through `apply_price`;
 #   4. a resume (FROM=<step> ORIGIN=...) starts at that step, priced from the
 #      path's own start, never from a live reference, and takes a venue the
-#      cut path still holds.
+#      cut path still holds;
+#   5. a path's pool hold outlives a path slower than planned: it lasts far
+#      past three times the path and its walk back, and ends only by the
+#      reset's release, which a reset that fails on its own still sends.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -159,4 +162,38 @@ got=$(grep -E '^  step +[0-9]+  \+' "$resumelog" | sed -E 's/^  step +[0-9]+ +\+
 [ "$(grep -E '^  step +[0-9]+  \+' "$resumelog" | head -1 | awk '{print $2}')" = 57 ] || fail "the resume does not start at step 57: $(grep -m1 'step' "$resumelog")"
 [ "$got" = "$want" ] || fail "the resume's prices are not the path's from its start: $(echo "$got" | head -2 | tr '\n' ';') vs $(echo "$want" | head -2 | tr '\n' ';')"
 echo "  resume: steps 57-$(( $(python3 -I scripts/price_path.py "$joint" | wc -l) - 1 )) priced from the start ${origin[*]}"
-echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start"
+# 5. A path's pool hold outlives a path slower than planned.
+holdlog="$tmp/holds"
+(
+  CONF=config/scenario.toml; PATH_PLAN=""; RAMP_SECS=1800; SCENARIOS=""
+  die() { echo "die: $*" >> "$holdlog"; exit 1; }
+  eval "$(sed -n '/^conf_in() {/,/^}/p; /^conf() {/p; /^assets() {/p; /^row_of_market() {/,/^}/p; /^py() {/p; /^resolve() {/,/^}/p; /^feeds() {/,/^}/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^path_asset() {/p; /^PATH_HOLD_SECS=/p; /^path() {/,/^}/p' scripts/price.sh)"
+  now() { echo T; }; sleep() { :; }
+  check_mode() { :; }; need_scenarios() { :; }; scenarios() { :; }; check_move() { :; }; market_caveat() { :; }
+  held_row() { :; }; reference() { echo 1000; }; path_step_all() { :; }; pools_settled() { :; }; status_asset() { :; }
+  keeper_control() { echo "keeper $1 $2" >> "$holdlog"; }
+  path "$joint" market "" > /dev/null
+) || fail "the path did not run: $(cat "$holdlog" 2>/dev/null)"
+planned=$(( $(python3 -I scripts/price_path.py "$joint" | tail -1 | awk '{print $1}') + 1800 ))
+seconds=$(grep '^keeper arbitrage/hold ' "$holdlog" | sed 's/^keeper arbitrage\/hold //' | jq -s 'map(.seconds) | min')
+[ -n "$seconds" ] && [ "$seconds" != null ] || fail "the path held no pool: $(cat "$holdlog")"
+[ "$seconds" -ge $((3 * planned)) ] && [ "$seconds" -ge 86400 ] \
+  || fail "a pool hold of $seconds s ends inside a path three times slower than its $planned s (path and walk back)"
+(
+  CONF=config/scenario.toml; PATH_PLAN=""; PATH_FILE="$joint"; SCENARIOS=""
+  die() { echo "die: $*" >> "$holdlog"; exit 1; }
+  eval "$(sed -n '/^conf_in() {/,/^}/p; /^conf() {/p; /^assets() {/p; /^row_of_market() {/,/^}/p; /^py() {/p; /^resolve() {/,/^}/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^release_path_pools() {/,/^}/p; /^reset_handback() {/,/^}/p; /^reset() {/,/^}/p' scripts/price.sh)"
+  now() { echo T; }
+  path_of_hold() { :; }; release() { echo "release $1" >> "$holdlog"; }; status_asset() { :; }
+  keeper_control() { echo "keeper $1 $2" >> "$holdlog"; echo '{"released": true}'; }
+  ramp() { die "a walk-back step failed"; }
+  reset WETH > /dev/null 2>&1
+) && fail "the failing reset exited 0"
+for pool in $(echo "$plan" | jq -r '.hold_pools[]'); do
+  grep -q "^keeper arbitrage/release .*$pool" "$holdlog" || fail "a reset that failed on its own left $pool held: $(tr '\n' ';' < "$holdlog")"
+done
+for a in $(echo "$plan" | jq -r '.assets[].name'); do
+  grep -q "^release $a\$" "$holdlog" || fail "a reset that failed on its own left $a held: $(tr '\n' ';' < "$holdlog")"
+done
+echo "  holds: a path's pool hold lasts $seconds s against $planned s planned, and a failed reset releases it"
+echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset"

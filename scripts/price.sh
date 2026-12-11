@@ -179,6 +179,10 @@ venues_price() { # venues_price <scope> <body>
 # Hand a market back to the live source on every venue that holds it.
 hand_back() { # hand_back <coin>
   venues_price asset "$(jq -cn --arg c "$1" '{coin: $c}')" >/dev/null
+  # The scenario read is stale now: the next status reads the venues again
+  # (2026-12-11 02:51Z: a reset's closing status still showed "SCENARIO held"
+  # a minute after both venues had released).
+  SCENARIOS=""
 }
 # The pool keeper's control API: the one sender of a pool move.
 # Its deadline is a pass's: at most `max_swaps_per_pass` swaps a pool, and on
@@ -534,6 +538,15 @@ for i in range(1, steps + 1):
 
 PATH_FILE="${PATH_FILE:-}"
 PATH_PLAN=""
+# How long a path's pool holds last: a day, far past any path, the bottom it
+# holds and its walk back. The keeper requires an expiry; the end of a hold is
+# the reset's explicit release (on its exit 0, its interruption or its own
+# error), never this timer. Rejected: a duration from the plan (the path's
+# seconds, the ramp's and an hour): the 2026-12-11 01:37Z walk back ran 75 min
+# against 30 planned, and WBTC/WETH's hold expired mid-walk at 02:44:13Z.
+# Wrong if a path is left held more than a day: the hold then ends by the
+# timer, and the keeper's journal says so.
+PATH_HOLD_SECS=86400
 path_plan() { # the path file's steps and planes, as JSON (read once)
   [ -n "$PATH_PLAN" ] || PATH_PLAN=$(python3 -I scripts/price_path.py "$PATH_FILE" --json) || die "the path file $PATH_FILE: $PATH_PLAN"
   printf '%s\n' "$PATH_PLAN"
@@ -630,11 +643,14 @@ path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
   fi
   [ "$mode" = owned ] || market_caveat "${assets[0]}"
   for pool in $(path_plan | jq -r '.hold_pools[]'); do
-    keeper_control arbitrage/hold "$(jq -cn --arg p "$pool" --argjson s $((total + ${RAMP_SECS:-0} + 3600)) \
+    keeper_control arbitrage/hold "$(jq -cn --arg p "$pool" --argjson s "$PATH_HOLD_SECS" \
       --arg r "make price-path FILE=$PATH_FILE" '{pool: $p, seconds: $s, reason: $r}')" >/dev/null
     printf '  %s  pool   %s  held still (the arbitrageur leaves it; the reset releases it)\n' "$(now)" "$pool"
   done
-  trap 'trap - INT TERM HUP; echo "  $(now)  the path was interrupted after step $i of $n: every plane it moved is held at ${last:-the start}; make price-reset ASSET=${assets[0]} walks them all back" >&2; exit 130' INT TERM HUP
+  # Whatever ends the path (its last step, an interrupt, its own error), its
+  # holds stand: they are the scenario's, and only the reset releases them.
+  trap 'trap - INT TERM HUP EXIT; echo "  $(now)  the path was interrupted after step $i of $n: every plane it moved is held at ${last:-the start}; make price-reset ASSET=${assets[0]} walks them all back" >&2; exit 130' INT TERM HUP
+  trap 'rc=$?; trap - INT TERM HUP EXIT; [ "$rc" = 0 ] || echo "  $(now)  the path failed after step $i of $n: every plane it moved is held at ${last:-the start}; make price-reset ASSET=${assets[0]} walks them all back" >&2' EXIT
   t0=$SECONDS
   while read -r offset rest; do
     left=$((offset - (SECONDS - t0)))
@@ -647,7 +663,7 @@ path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
     path_step_all "$mode" "make price-path FILE=$PATH_FILE step $i/$((n - 1))" "${pairs[@]}"
     last=$rest; i=$((i + 1))
   done <<< "$steps"
-  trap - INT TERM HUP
+  trap - INT TERM HUP EXIT
   pools_settled
   scenarios
   for asset in "${assets[@]}"; do status_asset "$asset"; done
@@ -815,12 +831,23 @@ release_path_pools() {
   done
 }
 
+# Everything a reset releases, at once: every asset it walks back (a path's
+# every asset), then the pools the path held.
+reset_handback() { # reset_handback <asset|''>
+  local held
+  for held in $( [ -n "$PATH_FILE" ] && path_assets || echo "${1:-$(assets)}"); do (release "$held") || true; done
+  (release_path_pools) || true
+}
+
 reset() { # reset [asset]
   local asset="$1" chain held
-  # A reset that is cut short (its caller's timeout, a closed terminal) hands
-  # every plane back at once before it ends: a hold outlives no reset.
-  trap 'trap - TERM INT HUP; echo "  $(now)  the reset was interrupted: handing back at once" >&2
-    for held in ${asset:-$(assets)}; do (release "$held") || true; done; exit 1' TERM INT HUP
+  # A reset that is cut short (its caller's timeout, a closed terminal) or
+  # fails on its own hands every plane back at once and releases the path's
+  # pools before it ends: a hold outlives no reset, and no hold is left to a
+  # timer.
+  trap 'trap - TERM INT HUP EXIT; echo "  $(now)  the reset was interrupted: handing back at once" >&2
+    reset_handback "$asset"; exit 1' TERM INT HUP
+  trap 'rc=$?; trap - TERM INT HUP EXIT; [ "$rc" = 0 ] || { echo "  $(now)  the reset failed: handing back at once" >&2; reset_handback "$asset"; }' EXIT
   echo "== $(now)  release ${asset:-every scenario}"
   path_of_hold "$asset"
   if [ -n "$asset" ] && [ -n "$PATH_FILE" ]; then
