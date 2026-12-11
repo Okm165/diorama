@@ -171,7 +171,7 @@ mod tests {
     use crate::market::Market;
     use crate::mode::MarginMode;
     use crate::plane::Quote;
-    use crate::rules::{FundingRule, FundingSource};
+    use crate::rules::FundingRule;
     use rust_decimal::Decimal;
 
     /// A long 1 ETH at 100, 10x cross, its funding stamp at the hour mark.
@@ -197,12 +197,12 @@ mod tests {
         account
     }
 
-    /// Both venues' funding rules pay at the documented hourly cadence, and
-    /// the lane reads the rule's interval: a premium-derived rule and a
-    /// published one pay once at the hour and nothing inside it, while a
-    /// half-hour rule crosses two boundaries where the hourly one crosses one.
+    /// Both venues' funding rule pays at the documented hourly cadence, and
+    /// the lane reads the rule's interval: the hourly rule pays once at the
+    /// hour and nothing inside it, while a half-hour interval crosses two
+    /// boundaries where the hourly one crosses one.
     #[test]
-    fn both_funding_rules_pay_at_their_interval() {
+    fn the_funding_rule_pays_at_its_interval() {
         let feed = Fixture::new(vec![fractions_market("ETH", ["0.05", "0.02", "0.012", "0.008"])]);
         feed.plane().put_quote(
             "ETH",
@@ -213,26 +213,19 @@ mod tests {
             },
             NOW,
         );
-        let rules = [
-            FundingRule::hourly(FundingSource::Published),
-            FundingRule::hourly(FundingSource::Premium {
-                samples_per_interval: 60,
-            }),
-        ];
-        for rule in rules {
-            let mut account = hourly_account();
-            // Inside the hour, nothing moves.
-            assert_eq!(
-                accrue_funding(&mut account, &feed, 2 * HOUR_MS - 1, rule.interval_ms()).unwrap(),
-                0
-            );
-            // The boundary pays the whole hour: −1 × 100 × 0.001 = −0.1.
-            assert_eq!(
-                accrue_funding(&mut account, &feed, 2 * HOUR_MS, rule.interval_ms()).unwrap(),
-                1
-            );
-            assert_eq!(account.perp_balance(""), dec("-0.1"));
-        }
+        let rule = FundingRule::hourly();
+        let mut account = hourly_account();
+        // Inside the hour, nothing moves.
+        assert_eq!(
+            accrue_funding(&mut account, &feed, 2 * HOUR_MS - 1, rule.interval_ms()).unwrap(),
+            0
+        );
+        // The boundary pays the whole hour: −1 × 100 × 0.001 = −0.1.
+        assert_eq!(
+            accrue_funding(&mut account, &feed, 2 * HOUR_MS, rule.interval_ms()).unwrap(),
+            1
+        );
+        assert_eq!(account.perp_balance(""), dec("-0.1"));
         // The interval is data: a half-hour rule crosses two boundaries.
         let mut account = hourly_account();
         assert_eq!(

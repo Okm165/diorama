@@ -1,41 +1,34 @@
-//! The venue's live source: Lighter's public REST market data
-//! (<https://docs.lighter.xyz/api>). Each pass reads
-//! `GET /api/v1/orderBookDetails` (every perp market's mark and index price
-//! and its parameters) and, for each followed market,
-//! `GET /api/v1/orderBookOrders?market_id=&limit=` (its best resting orders,
-//! aggregated into price levels). While the plane is stalled (the staleness
-//! drill) the pass writes nothing.
+//! The venue's REST source: Lighter's public REST market data
+//! (<https://docs.lighter.xyz/api>), for what the websocket does not carry and
+//! for what it left stale. The live values come from the stream
+//! ([`crate::stream`]); each pass of this loop reads
+//! `GET /api/v1/orderBookDetails` (every perp's parameters: the listing the
+//! engine trades from), then reconciles:
 //!
-//! Funding (<https://docs.lighter.xyz/trading/funding>): once a minute the
-//! premium is sampled from the served book's impact prices and the served
-//! index — so a scenario's held price and moved book are what funding sees —
-//! and the published rate is the hour's running average through the
-//! market's rule ([`diorama_market::premium`]). The docs sample "at a random
-//! time" within each minute and average the hour's 60 samples; this source
-//! samples at the minute's **first** pass instead: over an hour that is the
-//! same 60 samples, each minute weighted equally. The first-pass
-//! approximation stays because the source polls coarsely (its interval is
-//! seconds) and the venue's own sampling is uniform within the minute, so a
-//! sub-minute time-weighted average would be a finer grid than the venue
-//! publishes and would depend on the poll's phase. They do not give the
-//! impact notional: it is the deployment's (`impact_notional_usd`). Before
-//! the first sample the rate is that of a zero premium, the interest
-//! component the docs call the default.
+//! - a market whose stream quote is older than one pass (the stream down or
+//!   not yet up) is quoted from the details' mark and index, keeping the rate
+//!   the stream last published (the details carry none; a market the stream
+//!   never quoted is left unquoted, never given a rate);
+//! - a wanted book (a kept market, or one someone needs) the stream has not
+//!   delivered within one pass is read once,
+//!   `GET /api/v1/orderBookOrders?market_id=&limit=` (its best resting orders,
+//!   aggregated into price levels).
+//!
+//! Every request spends from the upstream IP's one meter, as the follower
+//! ([`LIMITS`]). While the plane is stalled (the staleness drill) a pass
+//! writes nothing.
 use crate::error::{Error, Result};
-use crate::listing::{Listed, Listing};
+use crate::listing::{Listing, MarketDetail};
 use crate::market::LighterMarket;
-use diorama_market::book::{Book, BookSeed, Level};
+use diorama_market::book::{Book, BookAge, Level};
 use diorama_market::market::Market;
+use diorama_market::meter::{Class, Meter};
 use diorama_market::plane::Quote;
-use diorama_market::premium::{impact_price, premium, PremiumWindow};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
-
-/// One minute: the premium's sampling grid.
-const MINUTE_MS: u64 = 60_000;
 
 /// Lighter's per-IP limits for a Standard (unauthenticated) client, as the
 /// venue publishes them (<https://docs.lighter.xyz/developers/reference/rate-limits>,
@@ -53,52 +46,13 @@ pub const LIMITS: diorama_market::meter::UpstreamLimits = diorama_market::meter:
     ws_messages_per_minute: 200,
 };
 
-/// How the source is read.
-#[derive(Debug, Clone)]
-pub struct FollowPolicy {
-    pub poll: Duration,
-    /// The orders asked per side (`limit`, at most 250).
-    pub depth: u32,
-    /// The notional the impact prices are taken at.
-    pub impact_notional: Decimal,
-    /// How an empty book side is seeded around the mark: every followed
-    /// market, from its own mark.
-    pub seed: BookSeed,
-    pub timeout: Duration,
-    /// The time between two requests to the source ([`pace`]).
-    pub pace: Duration,
-}
-
-/// The time between two requests at `per_minute` requests a minute.
-#[must_use]
-pub fn pace(per_minute: u32) -> Duration {
-    Duration::from_millis(60_000 / u64::from(per_minute.max(1)))
-}
-
-/// How long one cycle takes (the market details, then `markets` books, one
-/// request each at `pace`): the oldest a book or a mark gets.
-#[must_use]
-pub fn cycle(markets: usize, pace: Duration) -> Duration {
-    pace.saturating_mul(u32::try_from(markets + 1).unwrap_or(u32::MAX))
-}
-
-/// One market's funding state: the hour's premium samples, the minute last
-/// sampled.
-#[derive(Debug, Default)]
-struct Funding {
-    window: PremiumWindow,
-    minute: Option<u64>,
-}
-
-/// The live source (see the module docs).
-pub struct Follow {
-    market: Arc<LighterMarket>,
-    /// The upstream IP's meter, spent as the follower.
-    meter: Arc<diorama_market::meter::Meter>,
+/// The venue's REST reads, each metered as the follower.
+pub struct RestSource {
     http: reqwest::Client,
     base: String,
-    policy: FollowPolicy,
-    funding: Mutex<BTreeMap<String, Funding>>,
+    meter: Arc<Meter>,
+    /// The orders asked per side of a book read (`limit`, at most 250).
+    depth: u32,
 }
 
 /// One resting order of `orderBookOrders` (`SimpleOrder`; the fields read).
@@ -115,140 +69,126 @@ struct OrderBookOrders {
     bids: Vec<SimpleOrder>,
 }
 
-impl Follow {
-    pub fn new(market: Arc<LighterMarket>, meter: Arc<diorama_market::meter::Meter>, base: &str, policy: FollowPolicy) -> Result<Self> {
-        let http = reqwest::Client::builder().timeout(policy.timeout).build()?;
+impl RestSource {
+    /// A source at `base`, spending from `meter`, reading books `depth`
+    /// orders a side.
+    pub fn new(base: &str, timeout: Duration, meter: Arc<Meter>, depth: u32) -> Result<Self> {
         Ok(Self {
-            market,
-            meter,
-            http,
+            http: reqwest::Client::builder().timeout(timeout).build()?,
             base: base.trim_end_matches('/').to_string(),
-            policy,
-            funding: Mutex::new(BTreeMap::new()),
+            meter,
+            depth,
         })
     }
 
-    /// One pass after another, for ever, at least a poll interval and one
-    /// pace apart (the pass paces its own requests); a failed pass is logged
-    /// and the next one retries.
+    /// Every perp the venue lists. IO: one metered request.
+    pub async fn listing(&self) -> Result<Listing> {
+        let details: serde_json::Value = self.get("/api/v1/orderBookDetails", &[]).await?;
+        Listing::parse(&details)
+    }
+
+    /// `detail`'s book as its best resting orders, stamped with the time it
+    /// was read. IO: one metered request.
+    pub async fn book(&self, detail: &MarketDetail) -> Result<Book> {
+        let query = [("market_id", detail.market_id.to_string()), ("limit", self.depth.to_string())];
+        let orders: OrderBookOrders = self.get("/api/v1/orderBookOrders", &query).await?;
+        let mut book = book_of(&detail.symbol, &orders);
+        book.time = crate::now_ms();
+        Ok(book)
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
+        if !self.meter.try_rest(1, Class::Follow, crate::now_ms()) {
+            return Err(Error::Metered { what: "lighter follow read" });
+        }
+        let response = self.http.get(format!("{}{path}", self.base)).query(query).send().await?.error_for_status()?;
+        let body = response.bytes().await?;
+        serde_json::from_slice(&body).map_err(|source| Error::Decode { what: "lighter source", source })
+    }
+}
+
+/// The REST loop (see the module docs).
+pub struct Follow {
+    market: Arc<LighterMarket>,
+    source: Arc<RestSource>,
+    /// The pass cadence, and the age past which the stream's datum is
+    /// reconciled.
+    poll: Duration,
+}
+
+impl Follow {
+    pub fn new(market: Arc<LighterMarket>, source: Arc<RestSource>, poll: Duration) -> Self {
+        Self { market, source, poll }
+    }
+
+    /// One pass after another, for ever, a poll interval apart; a failed pass
+    /// is logged and the next one retries. IO: the venue's REST API.
     pub async fn run(self) {
         loop {
             if let Err(e) = self.pass().await {
                 tracing::warn!(error = %e, "lighter follow: pass failed; will retry");
             }
-            tokio::time::sleep(self.policy.poll.max(self.policy.pace)).await;
+            tokio::time::sleep(self.poll).await;
         }
     }
 
-    /// One pass (see the module docs), its requests paced to the source's
-    /// budget (`FollowPolicy::pace`): the market details, then each followed
-    /// market's book, each book stamped with the time it was read.
+    /// One pass (see the module docs). IO: the listing, then each stale
+    /// wanted book.
     pub async fn pass(&self) -> Result<()> {
-        let details: serde_json::Value = self.get("/api/v1/orderBookDetails", &[]).await?;
-        let listing = Listing::parse(&details)?;
-        let mut books = Vec::new();
-        for symbol in self.market.followed() {
-            let Some(listed) = listing.by_symbol(symbol) else {
-                tracing::warn!(market = %symbol, "lighter follow: a followed market is not listed");
+        let listing = self.source.listing().await?;
+        self.land(listing, crate::now_ms());
+        for symbol in self.stale_books(crate::now_ms()) {
+            let Some(listed) = self.market.listing().and_then(|l| l.by_symbol(&symbol).cloned()) else {
                 continue;
             };
-            tokio::time::sleep(self.policy.pace).await;
-            let query = [
-                ("market_id", listed.detail.market_id.to_string()),
-                ("limit", self.policy.depth.to_string()),
-            ];
-            let orders: OrderBookOrders = self.get("/api/v1/orderBookOrders", &query).await?;
-            let mut book = book_of(symbol, &orders);
-            book.time = crate::now_ms();
-            books.push(book);
+            let book = self.source.book(&listed.detail).await?;
+            if !self.market.plane().stalled(crate::now_ms()) {
+                self.market.plane().put_book(book, crate::now_ms());
+            }
         }
-        self.land(listing, books, crate::now_ms())
+        Ok(())
     }
 
-    /// Write one pass's documents into the market at `now` (each book at the
-    /// time it was read, `Book::time`; 0 reads as `now`).
-    pub fn land(&self, listing: Listing, books: Vec<Book>, now: u64) -> Result<()> {
-        if self.market.plane().stalled(now) {
-            tracing::debug!("lighter follow: the plane is stalled (the staleness drill); live writes dropped");
-            return Ok(());
-        }
-        for mut book in books {
-            if book.time == 0 {
-                book.time = now;
-            }
-            let read_at = book.time;
-            // Every followed market is served two-sided: a source that sends
-            // only one side (the live sim's ETH asks) is seeded on the other
-            // around the market's own mark, through the same `Book` the
-            // engine trades against.
-            if let Some(listed) = listing.by_symbol(&book.coin) {
-                book = book.seed_empty_sides(listed.detail.mark_price, &self.policy.seed);
-            }
-            self.market.plane().put_book(book, read_at);
-        }
-        for symbol in self.market.followed() {
-            if let Some(listed) = listing.by_symbol(symbol) {
-                self.quote(listed, now)?;
+    /// The poll interval in milliseconds: the age past which a datum is
+    /// reconciled.
+    fn window_ms(&self) -> u64 {
+        u64::try_from(self.poll.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Land a listing at `now`: the registry of every perp, and a quote for
+    /// each market whose stream quote is older than one pass and whose rate
+    /// the stream has published. Pure but for the market's plane.
+    pub fn land(&self, listing: Listing, now: u64) {
+        let plane = self.market.plane();
+        if !plane.stalled(now) {
+            for listed in &listing.markets {
+                let symbol = &listed.detail.symbol;
+                let fresh = plane.stale_ms(symbol, now).is_some_and(|age| age <= self.window_ms());
+                let Some(funding) = plane.live_funding(symbol) else {
+                    continue;
+                };
+                if !fresh {
+                    let quote = Quote {
+                        mark: listed.detail.mark_price,
+                        oracle: listed.detail.index_price,
+                        funding,
+                    };
+                    plane.put_quote(symbol, quote, now);
+                }
             }
         }
         self.market.put_listing(listing);
-        Ok(())
     }
 
-    /// One market's quote: its mark and index, and the funding rate.
-    fn quote(&self, listed: &Listed, now: u64) -> Result<()> {
-        let detail = &listed.detail;
-        let symbol = &detail.symbol;
-        let mut funding = self.funding.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = funding.entry(symbol.clone()).or_default();
-        let minute = now / MINUTE_MS;
-        if state.minute != Some(minute) {
-            let index = self.market.oracle(symbol).unwrap_or(detail.index_price);
-            if let Some(sample) = self.sample(symbol, index, now)? {
-                state.window.sample(now, sample)?;
-                state.minute = Some(minute);
-            }
-        }
-        let average = state.window.average()?.unwrap_or(Decimal::ZERO);
-        let rate = detail.premium_rule().rate(average)?;
-        let quote = Quote {
-            mark: detail.mark_price,
-            oracle: detail.index_price,
-            funding: rate,
-        };
-        self.market.plane().put_quote(symbol, quote, now);
-        Ok(())
-    }
-
-    /// One premium sample from the served book's impact prices and `index`
-    /// (`None`: a side too thin for the impact notional, or no book).
-    fn sample(&self, symbol: &str, index: Decimal, now: u64) -> Result<Option<Decimal>> {
-        let Some(book) = self.market.book(symbol, now) else {
-            return Ok(None);
-        };
-        let notional = self.policy.impact_notional;
-        let (Some(bid), Some(ask)) = (
-            impact_price(&book.levels[0], notional)?,
-            impact_price(&book.levels[1], notional)?,
-        ) else {
-            return Ok(None);
-        };
-        Ok(premium(bid, ask, index)?)
-    }
-
-    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
-        if !self.meter.try_rest(1, diorama_market::meter::Class::Follow, crate::now_ms()) {
-            return Err(Error::Metered { what: "lighter follow read" });
-        }
-        let response = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .query(query)
-            .send()
-            .await?
-            .error_for_status()?;
-        let body = response.bytes().await?;
-        serde_json::from_slice(&body).map_err(|source| Error::Decode { what: "lighter source", source })
+    /// The wanted books the stream has not delivered within one pass (a
+    /// scripted book owns its market and is never read).
+    fn stale_books(&self, now: u64) -> Vec<String> {
+        let window = self.window_ms();
+        self.market
+            .wanted_markets(now)
+            .into_iter()
+            .filter(|symbol| !matches!(self.market.plane().book_age(symbol, now, window), BookAge::Fresh | BookAge::Scripted))
+            .collect()
     }
 }
 
@@ -290,48 +230,9 @@ mod tests {
 
     fn follow() -> Follow {
         let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
-        let policy = FollowPolicy {
-            poll: Duration::from_secs(1),
-            depth: 50,
-            impact_notional: dec("1000"),
-            seed: BookSeed {
-                best_bps: 5,
-                step_bps: 5,
-                levels: 10,
-                size_usd: dec("100000"),
-            },
-            timeout: Duration::from_secs(1),
-            pace: Duration::ZERO,
-        };
-        let meter = Arc::new(diorama_market::meter::Meter::new(LIMITS, 50));
-        Follow::new(market, meter, "http://127.0.0.1:1", policy).unwrap()
-    }
-
-    /// Law: the follow keeps to Lighter's unauthenticated budget (60 requests
-    /// a rolling minute per IP): at the unit's 50 a minute a request every
-    /// 1.2 s, and at 7 markets a cycle of 8 requests, 9.6 s, under the 30 s a
-    /// book may age before orders against it are refused.
-    #[test]
-    fn the_follow_is_paced_to_the_sources_budget() {
-        let pace = pace(50);
-        assert_eq!(pace, Duration::from_millis(1_200));
-        let cycle = cycle(7, pace);
-        assert_eq!(cycle, Duration::from_millis(9_600));
-        assert!(cycle.as_millis() < u128::from(diorama_market::plane::PricePlane::MAX_STALE_MS));
-        assert_eq!(60_000 / pace.as_millis(), 50, "requests a minute");
-    }
-
-    /// Law: a book lands at the time it was read, not at the end of the
-    /// cycle: a book read 9 s before the pass lands is 9 s old.
-    #[test]
-    fn a_book_lands_at_the_time_it_was_read() {
-        let follow = follow();
-        let now = crate::now_ms();
-        let read = now - 9_000;
-        let level = |px: &str| Level { px: dec(px), sz: dec("1"), n: 1 };
-        let book = Book { coin: "ETH".into(), time: read, levels: [vec![level("99")], vec![level("101")]], spread: None };
-        follow.land(crate::listing::tests::listing(), vec![book], now).unwrap();
-        assert_eq!(follow.market.book("ETH", now).map(|b| b.time), Some(read));
+        let meter = Arc::new(Meter::new(LIMITS, 50));
+        let source = Arc::new(RestSource::new("http://127.0.0.1:1", Duration::from_secs(1), meter, 250).unwrap());
+        Follow::new(market, source, Duration::from_secs(8))
     }
 
     /// The live `orderBookOrders` shape aggregates into levels, best first.
@@ -346,29 +247,46 @@ mod tests {
         assert_eq!(book.levels[0][0].px, dec("99.5"), "the best bid first");
     }
 
-    /// A landed pass quotes the followed market at the source's mark and
-    /// index, and its funding from the minute's premium sample: a book whose
-    /// bid sits 0.1 % over the index pays the docs' 0.00625 % an hour.
+    /// Law: the REST listing never gives a market a rate the venue did not
+    /// publish: a market the stream never quoted is left unquoted; once the
+    /// stream has quoted it, a quote older than one pass is backfilled from
+    /// the details' mark and index with the stream's rate kept, and a fresh
+    /// one is not overwritten. Every listed perp joins the registry either
+    /// way.
     #[test]
-    fn a_landed_pass_quotes_the_mark_and_funding_from_the_premium() {
+    fn a_stale_quote_is_backfilled_with_the_venues_own_rate_and_a_missing_rate_is_never_made() {
         let follow = follow();
         let listing = crate::listing::tests::listing();
-        let index = dec("1397.57");
-        let bid = index * dec("1.001");
-        let level = |px: Decimal| Level { px, sz: dec("100"), n: 1 };
-        let book = Book {
-            coin: "ETH".into(),
-            time: 0,
-            levels: [vec![level(bid)], vec![level(bid + dec("1"))]],
-            spread: None,
-        };
+        let plane = follow.market.plane();
         let now = crate::now_ms();
-        follow.land(listing.clone(), vec![book.clone()], now).unwrap();
-        assert_eq!(follow.market.mark("ETH"), Some(dec("1396.93")));
-        assert_eq!(follow.market.oracle("ETH"), Some(index));
-        // The first pass sampled before the quote existed: the index it
-        // read was the source's own, so the premium is the docs' example.
-        assert_eq!(follow.market.funding("ETH", now), Some(dec("0.0000625")));
+        follow.land(listing.clone(), now);
+        assert_eq!(follow.market.mark("ETH"), None, "no rate published: no quote");
         assert!(follow.market.registry_of("").unwrap().instrument("ETH").is_some());
+
+        let streamed = Quote { mark: dec("1400"), oracle: dec("1401"), funding: dec("0.000011") };
+        plane.put_quote("ETH", streamed, now);
+        follow.land(listing.clone(), now + 1_000);
+        assert_eq!(follow.market.mark("ETH"), Some(dec("1400")), "a fresh stream quote stands");
+
+        let later = now + 9_000;
+        follow.land(listing, later);
+        assert_eq!(follow.market.mark("ETH"), Some(dec("1396.93")), "the details' mark");
+        assert_eq!(follow.market.oracle("ETH"), Some(dec("1397.57")), "the details' index");
+        assert_eq!(follow.market.funding("ETH", later), Some(dec("0.000011")), "the stream's rate kept");
+    }
+
+    /// Law: only a wanted book the stream left older than one pass is read
+    /// over REST; a fresh one costs no request.
+    #[test]
+    fn only_a_book_the_stream_left_stale_is_resynced() {
+        let follow = follow();
+        follow.market.put_listing(crate::listing::tests::listing());
+        let now = crate::now_ms();
+        assert_eq!(follow.stale_books(now), ["ETH"], "a kept book never delivered");
+        let level = |px: &str| Level { px: dec(px), sz: dec("1"), n: 1 };
+        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level("99")], vec![level("101")]], spread: None };
+        follow.market.plane().put_book(book, now);
+        assert!(follow.stale_books(now + 1_000).is_empty(), "streamed within the pass");
+        assert_eq!(follow.stale_books(now + 9_000), ["ETH"], "the stream went quiet past a pass");
     }
 }

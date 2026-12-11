@@ -11,7 +11,6 @@
 //! hundredths (`100` = 1).
 use crate::error::{Error, Result};
 use diorama_market::instrument::{Fractions, Instrument, Isolation, Minimums, Registry};
-use diorama_market::premium::PremiumRule;
 use diorama_market::rules::Rates;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -41,8 +40,6 @@ pub struct MarketDetail {
     pub index_price: Decimal,
     #[serde(flatten)]
     pub margin: MarginFractions,
-    #[serde(flatten)]
-    pub funding: FundingParams,
 }
 
 /// A market's margin fractions, in 1/10 000.
@@ -52,15 +49,6 @@ pub struct MarginFractions {
     pub min_initial_margin_fraction: u16,
     pub maintenance_margin_fraction: u16,
     pub closeout_margin_fraction: u16,
-}
-
-/// A market's funding parameters (percent; the multiplier in hundredths).
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
-pub struct FundingParams {
-    pub funding_premium_multiplier: u32,
-    pub funding_clamp_small: Decimal,
-    pub funding_clamp_big: Decimal,
-    pub base_interest_rate: Decimal,
 }
 
 /// One listed perp market: its typed fields and its document as served.
@@ -115,34 +103,19 @@ impl Listing {
         self.markets.iter().find(|m| m.detail.market_id == market_id)
     }
 
-    /// The registry of the `followed` markets (the ones whose books the
-    /// venue keeps): the only markets the engine prices and trades.
+    /// The registry of every listed perp: the venue mirrors every market
+    /// Lighter lists, as Hyperliquid's mirrors every coin of every dex (a
+    /// market whose status is not `active` reads as delisted).
     #[must_use]
-    pub fn registry(&self, followed: &[String]) -> Registry {
+    pub fn registry(&self) -> Registry {
         Registry {
-            instruments: self
-                .markets
-                .iter()
-                .filter(|m| followed.contains(&m.detail.symbol))
-                .filter_map(|m| instrument(&m.detail))
-                .collect(),
+            instruments: self.markets.iter().filter_map(|m| instrument(&m.detail)).collect(),
             collateral_token: USDC,
         }
     }
 }
 
 impl MarketDetail {
-    /// The market's funding rule as fractions.
-    #[must_use]
-    pub fn premium_rule(&self) -> PremiumRule {
-        PremiumRule {
-            interest: percent(self.funding.base_interest_rate),
-            small_clamp: percent(self.funding.funding_clamp_small),
-            big_clamp: percent(self.funding.funding_clamp_big),
-            multiplier: Decimal::from(self.funding.funding_premium_multiplier) / Decimal::ONE_HUNDRED,
-        }
-    }
-
     /// The scale of the market's integer prices (`10^price_decimals`).
     #[must_use]
     pub fn price_scale(&self) -> Decimal {
@@ -278,18 +251,17 @@ pub(crate) mod tests {
             .replace(r#""liquidation_fee":"1.0000""#, r#""liquidation_fee":"0.0000""#);
         let body = format!(r#"{{"code":200,"order_book_details":[{mkr}],"spot_order_book_details":[]}}"#);
         let listing = Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap();
-        let registry = listing.registry(&["MKR".to_string()]);
+        let registry = listing.registry();
         assert_eq!(registry.instrument("MKR").unwrap().liquidation_fee, Some(Decimal::ZERO));
     }
 
     /// The live document reads as the engine's instrument: 2 % least initial
     /// (50x), 5 % default (20x), 1.2 % maintenance, 0.8 % close-out, two
-    /// price and four size decimals, zero fees; and as the docs' crypto
-    /// funding rule.
+    /// price and four size decimals, zero fees.
     #[test]
-    fn the_live_document_reads_as_an_instrument_and_a_funding_rule() {
+    fn the_live_document_reads_as_an_instrument() {
         let listing = listing();
-        let registry = listing.registry(&["ETH".to_string()]);
+        let registry = listing.registry();
         let eth = registry.instrument("ETH").unwrap();
         let fractions = eth.fractions.unwrap();
         assert_eq!(
@@ -300,12 +272,20 @@ pub(crate) mod tests {
         assert_eq!(eth.fee_rates.unwrap().taker, Decimal::ZERO);
         assert_eq!(eth.liquidation_fee, Some(dec("0.01")), "the market's own 1 %");
         assert_eq!(registry.collateral_token, USDC);
-        let rule = listing.by_id(0).unwrap().detail.premium_rule();
-        assert_eq!(
-            (rule.interest, rule.small_clamp, rule.big_clamp, rule.multiplier),
-            (dec("0.0001"), dec("0.0005"), dec("0.04"), Decimal::ONE)
-        );
-        assert!(listing.registry(&[]).instruments.is_empty(), "only followed markets trade");
+    }
+
+    /// Law: the venue mirrors every perp Lighter lists, not only the unit's
+    /// kept books: a market no unit names is an instrument the engine
+    /// trades, and one whose status is not `active` reads as delisted.
+    #[test]
+    fn every_listed_perp_is_tradable() {
+        let pengu = ETH.replace(r#""symbol":"ETH","market_id":0"#, r#""symbol":"PENGU","market_id":101"#);
+        let gone = ETH.replace(r#""symbol":"ETH","market_id":0"#, r#""symbol":"GONE","market_id":102"#).replace(r#""status":"active""#, r#""status":"inactive""#);
+        let body = format!(r#"{{"code":200,"order_book_details":[{ETH},{pengu},{gone}],"spot_order_book_details":[]}}"#);
+        let registry = Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap().registry();
+        assert_eq!(registry.instruments.len(), 3);
+        assert!(!registry.instrument("PENGU").unwrap().delisted, "listed, named by no unit, tradable");
+        assert!(registry.instrument("GONE").unwrap().delisted);
     }
 
     /// Every integer price on a market's grid is a valid price: BTC at one
@@ -320,7 +300,7 @@ pub(crate) mod tests {
             .replace(r#""size_decimals":4,"price_decimals":2"#, r#""size_decimals":5,"price_decimals":1"#);
         let body = format!(r#"{{"code":200,"order_book_details":[{btc}],"spot_order_book_details":[]}}"#);
         let listing = Listing::parse(&serde_json::from_str(&body).unwrap()).unwrap();
-        let registry = listing.registry(&["BTC".to_string()]);
+        let registry = listing.registry();
         let detail = &listing.by_id(1).unwrap().detail;
         let order = |px: Decimal| diorama_market::engine::order::Order {
             coin: "BTC".into(),

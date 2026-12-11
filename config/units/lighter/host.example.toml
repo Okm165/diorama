@@ -6,3 +6,7 @@
 # Lighter's public REST market data (no key).
 [endpoints.lighter_rest]
 http = ["https://mainnet.zklighter.elliot.ai"]
+
+# Lighter's websocket: every perp's market stats and the needed order books.
+[endpoints.lighter_stream]
+ws = ["wss://mainnet.zklighter.elliot.ai/stream"]

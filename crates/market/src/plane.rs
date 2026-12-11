@@ -610,6 +610,13 @@ impl PricePlane {
         self.live().quotes.get(coin).map(|q| q.funding)
     }
 
+    /// The coin's **live** funding rate (the venue's published one), whatever
+    /// a scenario owns: what a REST backfill of the coin's mark and index keeps
+    /// when the venue's REST quote carries no rate.
+    pub fn live_funding(&self, coin: &str) -> Option<Decimal> {
+        self.live().quotes.get(coin).map(|q| q.funding)
+    }
+
     /// The live funding rate in force at `boundary_ms` (`None` with no
     /// sample from before it: a boot, a gap).
     pub fn funding_at(&self, coin: &str, boundary_ms: u64) -> Option<Decimal> {

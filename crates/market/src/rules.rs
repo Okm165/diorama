@@ -107,41 +107,29 @@ impl Admission {
     };
 }
 
-/// How a venue funds positions: the interval a whole payment is made on, and
-/// where the rate is read from. The engine's [`crate::engine::funding`] lane
-/// is one: it charges one whole payment per interval boundary crossed, priced
-/// from the plane's rate. Only the adapter's source differs — Hyperliquid's
-/// publishes the rate, Lighter's derives it from the book's premium (its
-/// source samples the minute, averages the hour and writes the rate into the
-/// plane).
+/// How a venue funds positions: the interval a whole payment is made on. The
+/// engine's [`crate::engine::funding`] lane is one: it charges one whole
+/// payment per interval boundary crossed, priced from the plane's rate, which
+/// each venue's follower writes from the rate the venue publishes
+/// (Hyperliquid's `activeAssetCtx` funding, Lighter's `market_stats`
+/// `current_funding_rate`). Lighter's rate was once derived here from the
+/// book's premium; it is now the venue's own, so the mirror charges what the
+/// venue charges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FundingRule {
     /// The interval between payments (ms).
     pub interval_ms: u64,
-    /// Where the rate at a boundary comes from.
-    pub source: FundingSource,
-}
-
-/// Where a venue's funding rate comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FundingSource {
-    /// The venue publishes the rate (Hyperliquid's hourly rate).
-    Published,
-    /// The rate is derived from the book's premium over the index, averaged
-    /// over the interval (Lighter's: `samples_per_interval` samples).
-    Premium { samples_per_interval: u32 },
 }
 
 impl FundingRule {
     /// One hour in milliseconds: the documented cadence of both venues.
     pub const HOUR_MS: u64 = 3_600_000;
 
-    /// An hourly rule with the named rate source.
+    /// The hourly rule.
     #[must_use]
-    pub fn hourly(source: FundingSource) -> Self {
+    pub fn hourly() -> Self {
         Self {
             interval_ms: Self::HOUR_MS,
-            source,
         }
     }
 

@@ -11,7 +11,7 @@
 //! connection the meter does not admit is neither: nothing is opened, and the
 //! follower tries again after the floor.
 use crate::error::StreamError;
-use crate::stream::{Event, Handled, Protocol, Socket};
+use crate::stream::{Event, Handled, Keepalive, Protocol, Socket};
 use diorama_anvil::{now_ms, Backoff, EndpointPool, Progress};
 use diorama_market::meter::Meter;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -248,10 +248,14 @@ impl<P: Protocol> Follower<P> {
         }
     }
 
-    /// Send the venue's ping, if the meter admits it.
+    /// Send the venue's keepalive, if the meter admits it.
     async fn keepalive(&self, socket: &Socket<P>, sink: &mut Sink) -> Option<Outcome> {
         match socket.ping(&self.protocol, &self.meter, now_ms()) {
-            Ok(Some(ping)) => send(sink, vec![ping]).await,
+            Ok(Some(Keepalive::Message(ping))) => send(sink, vec![ping]).await,
+            Ok(Some(Keepalive::Frame)) => match sink.send(Message::Ping(Vec::new().into())).await {
+                Ok(()) => None,
+                Err(error) => Some(Outcome::Failed(StreamError::Send(error))),
+            },
             Ok(None) => None,
             Err(error) => Some(Outcome::Failed(error)),
         }
@@ -309,6 +313,10 @@ impl<P: Protocol> Follower<P> {
                 None
             }
             Handled::Failed(error) => Some(Outcome::Failed(StreamError::Refused(error))),
+            Handled::Closing => {
+                tracing::info!(endpoint = %diorama_anvil::endpoint_label(at.url), "the venue is closing the websocket; reconnecting");
+                Some(Outcome::Served)
+            }
             Handled::Quiet => None,
         }
     }

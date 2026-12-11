@@ -97,8 +97,8 @@ fn market_filter(params: &BTreeMap<String, String>) -> Result<Option<u16>> {
     }
 }
 
-/// The source's perp documents, each followed market's prices the plane's
-/// (a scenario's held price included).
+/// The source's perp documents, each quoted market's prices the plane's (a
+/// scenario's held price included).
 async fn order_book_details(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<serde_json::Value>> {
     let listing = venue.market.listing().ok_or(diorama_market::Error::Warming)?;
     let only = market_filter(&params)?;
@@ -108,14 +108,11 @@ async fn order_book_details(State(venue): State<Arc<Venue>>, Query(params): Para
             continue;
         }
         let mut document = listed.document.clone();
-        let symbol = &listed.detail.symbol;
-        if venue.market.followed().contains(symbol) {
-            let prices = venue.market.required_prices(symbol);
-            if let (Some(prices), Some(fields)) = (prices, document.as_object_mut()) {
-                let places = u32::from(listed.detail.price_decimals);
-                fields.insert("mark_price".into(), text(prices.mark, places));
-                fields.insert("index_price".into(), text(prices.oracle, places));
-            }
+        let prices = venue.market.required_prices(&listed.detail.symbol);
+        if let (Some(prices), Some(fields)) = (prices, document.as_object_mut()) {
+            let places = u32::from(listed.detail.price_decimals);
+            fields.insert("mark_price".into(), text(prices.mark, places));
+            fields.insert("index_price".into(), text(prices.oracle, places));
         }
         details.push(document);
     }
@@ -133,14 +130,17 @@ fn text(value: Decimal, places: u32) -> serde_json::Value {
     serde_json::Value::String(format!("{:.*}", places as usize, value.round_dp(places)))
 }
 
-/// The served book (a scenario's included), one resting order per level.
+/// The served book (a scenario's included), one resting order per level: a
+/// read keeps the market's book wanted, and a book its stream has not
+/// delivered is read once from the venue first.
 async fn order_book_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<OrderBookOrders>> {
     let id: u16 = parsed(&params, "market_id")?;
     let limit: usize = parsed(&params, "limit")?;
     let detail = market_by_id(&venue, id)?;
     let book = venue
         .market
-        .book(&detail.symbol, crate::now_ms())
+        .ensure_book(&detail.symbol)
+        .await
         .ok_or_else(|| Error::rejected(crate::error::INACTIVE_ORDER_BOOK))?;
     let side = |levels: &[diorama_market::book::Level], offset: i64| -> Vec<SimpleOrder> {
         levels
@@ -502,12 +502,25 @@ async fn api_keys(State(venue): State<Arc<Venue>>, Query(params): Params) -> Res
 async fn send_tx(State(venue): State<Arc<Venue>>, Form(form): Form<BTreeMap<String, String>>) -> Result<Json<RespSendTx>> {
     let tx_type: u8 = parsed(&form, "tx_type")?;
     let tx_info = param(&form, "tx_info")?;
+    // An order trades against its market's book: the book is wanted from now
+    // on, and read from the venue first when its stream has not delivered it.
+    if let Some(symbol) = order_market(&venue, tx_info) {
+        let _ = venue.market.ensure_book(&symbol).await;
+    }
     let sent = venue.send_tx(tx_type, tx_info)?;
     Ok(Json(RespSendTx {
         code: 200,
         tx_hash: sent.tx_hash,
         predicted_execution_time_ms: i64::try_from(sent.executed_at).unwrap_or(i64::MAX),
     }))
+}
+
+/// The market a transaction's `MarketIndex` names, when it names a listed
+/// one (an order, a cancel, a modify). Pure.
+fn order_market(venue: &Venue, tx_info: &str) -> Option<String> {
+    let info: serde_json::Value = serde_json::from_str(tx_info).ok()?;
+    let id = u16::try_from(info.get("MarketIndex")?.as_u64()?).ok()?;
+    Some(venue.market.listing()?.by_id(id)?.detail.symbol.clone())
 }
 
 /// Lighter mainnet's network id, as its status document names it.

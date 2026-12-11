@@ -1,15 +1,23 @@
 //! The Lighter venue's market as the engine reads it: one price plane (the
 //! followed marks, index prices and books, with the scenario's owned values
-//! on top), the registry of the followed perp markets, and USDC as the one
+//! on top), the registry of every perp Lighter lists, and USDC as the one
 //! collateral. A scenario's hold moves a market's mark, index and book
 //! together, as Hyperliquid's does; an asset is the market Lighter lists
 //! under the asset's symbol.
 //!
+//! Which books are streamed is by demand (`diorama_follow::interest`, as on
+//! Hyperliquid): the unit's `markets` always, and any other listed market
+//! while an order, a held position or resting order, or a read needs it. A
+//! book needed before its stream delivers is read once over REST
+//! ([`LighterMarket::ensure_book`]).
+//!
 //! The owned values and the scenario journal persist in the venue's own file
 //! (the live values never do: a stale file would masquerade as fresh data).
 use crate::error::Result;
+use crate::follow::RestSource;
 use crate::listing::{Listing, USDC, USDC_DECIMALS};
-use diorama_market::book::{Book, Consumption};
+use diorama_follow::interest::Interest;
+use diorama_market::book::{Book, BookAge, Consumption};
 use diorama_devnet::venue_store::PlaneFile;
 use diorama_market::hold::Hold;
 use diorama_market::instrument::Registry;
@@ -17,7 +25,7 @@ use diorama_market::market::{Market, SpotPair, SpotToken};
 use diorama_market::plane::{PriceOverride, PricePlane};
 use rust_decimal::Decimal;
 use std::path::PathBuf;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 const ARTIFACT: &str = "lighter market overrides";
 
@@ -25,49 +33,130 @@ const ARTIFACT: &str = "lighter market overrides";
 pub struct LighterMarket {
     plane: PricePlane,
     listing: RwLock<Option<(Listing, Registry)>>,
-    followed: Vec<String>,
+    /// The books always kept streamed: the unit's `markets`.
+    kept: Vec<String>,
+    /// The markets someone needs now (an order, a position, a read).
+    interest: Arc<Interest>,
+    /// The venue's REST source, for a book needed before its stream
+    /// delivers (attached by the service; a harness runs without one).
+    rest: OnceLock<Arc<RestSource>>,
     /// Where the owned values and the journal persist.
     file: PlaneFile,
 }
 
 impl LighterMarket {
-    /// The market resuming the owned values persisted at `path`.
-    pub fn load(path: PathBuf, followed: Vec<String>) -> Result<Self> {
+    /// The market resuming the owned values persisted at `path`, keeping the
+    /// `kept` books always streamed.
+    pub fn load(path: PathBuf, kept: Vec<String>) -> Result<Self> {
         let file = PlaneFile::new(Some(path), ARTIFACT);
         Ok(Self {
             plane: file.load()?,
             file,
-            ..Self::memory(followed)
+            ..Self::memory(kept)
         })
     }
 
     /// A market that persists nothing.
     #[must_use]
-    pub fn memory(followed: Vec<String>) -> Self {
+    pub fn memory(kept: Vec<String>) -> Self {
         Self {
             plane: PricePlane::default(),
             listing: RwLock::new(None),
-            followed,
+            kept,
+            interest: Arc::default(),
+            rest: OnceLock::new(),
             file: PlaneFile::new(None, ARTIFACT),
         }
     }
 
-    /// The markets whose books the venue keeps.
+    /// The books always kept streamed (the unit's `markets`).
     #[must_use]
-    pub fn followed(&self) -> &[String] {
-        &self.followed
+    pub fn kept(&self) -> &[String] {
+        &self.kept
     }
 
-    /// The market Lighter lists for `asset`: its own symbol, when followed.
+    /// The market Lighter lists for `asset`: its own symbol, when listed.
     #[must_use]
     pub fn instrument_of(&self, asset: &str) -> Option<String> {
-        self.followed.iter().find(|s| *s == asset).cloned()
+        self.listing()?.by_symbol(asset).map(|listed| listed.detail.symbol.clone())
     }
 
     /// A new listing from the source.
     pub fn put_listing(&self, listing: Listing) {
-        let registry = listing.registry(&self.followed);
+        let registry = listing.registry();
         *self.listing.write().unwrap_or_else(PoisonError::into_inner) = Some((listing, registry));
+    }
+
+    /// Whether Lighter lists `symbol` (as of the last listing read).
+    fn is_listed(&self, symbol: &str) -> bool {
+        self.listing
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(listing, _)| listing.by_symbol(symbol).is_some())
+    }
+
+    /// Ask for `symbol`'s book to be kept live from `now_ms` for the grace
+    /// window (an order on it, a position or resting order in it, a read).
+    /// `false` for a market Lighter does not list (never subscribed).
+    pub fn want_book(&self, symbol: &str, now_ms: u64) -> bool {
+        if !self.is_listed(symbol) {
+            return false;
+        }
+        self.interest.touch(symbol, now_ms);
+        true
+    }
+
+    /// [`Self::want_book`] for every market of a held position or resting
+    /// order (the tick calls this, so a held market never idles out).
+    pub fn want_books<'a>(&self, symbols: impl IntoIterator<Item = &'a str>, now_ms: u64) {
+        for symbol in symbols {
+            self.want_book(symbol, now_ms);
+        }
+    }
+
+    /// The markets whose books are wanted at `now_ms`: the kept ones first,
+    /// then the ones someone needs, most important first. A market whose
+    /// grace ran out (and is not kept) has its cached book evicted: a re-wanted
+    /// market starts from a fresh stream.
+    pub fn wanted_markets(&self, now_ms: u64) -> Vec<String> {
+        let (wanted, expired) = self.interest.sweep(now_ms);
+        for symbol in expired.iter().filter(|s| !self.kept.contains(s)) {
+            self.plane.evict_book(symbol);
+        }
+        let mut out = self.kept.clone();
+        out.extend(wanted.into_iter().filter(|s| !self.kept.contains(s)));
+        out
+    }
+
+    /// The REST source a book needed before its stream delivers is read from.
+    pub fn attach_rest(&self, rest: Arc<RestSource>) {
+        let _ = self.rest.set(rest);
+    }
+
+    /// `symbol`'s book, wanted from now on and, when its stream has not
+    /// delivered it fresh, read once over REST first (the upstream meter
+    /// permitting; a refused or failed read serves what the plane holds).
+    /// IO: one metered REST read at most.
+    pub async fn ensure_book(&self, symbol: &str) -> Option<Book> {
+        let now = crate::now_ms();
+        self.want_book(symbol, now);
+        if matches!(self.plane.book_age(symbol, now, PricePlane::MAX_STALE_MS), BookAge::Fresh | BookAge::Scripted) {
+            return self.plane.book(symbol, now);
+        }
+        let (Some(rest), Some(listing)) = (self.rest.get(), self.listing()) else {
+            return self.plane.book(symbol, now);
+        };
+        if let Some(listed) = listing.by_symbol(symbol) {
+            match rest.book(&listed.detail).await {
+                Ok(book) if !self.plane.stalled(crate::now_ms()) => {
+                    self.plane.put_book(book, crate::now_ms());
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!(market = %symbol, error = %e, "lighter: an on-demand book read failed; serving the plane's"),
+            }
+        }
+        self.plane.book(symbol, crate::now_ms())
     }
 
     /// The listing (`None` until the source has answered).
@@ -171,7 +260,7 @@ impl Market for LighterMarket {
     }
 
     fn all_coins(&self) -> Vec<String> {
-        self.followed.clone()
+        self.listing().map(|listing| listing.markets.iter().map(|m| m.detail.symbol.clone()).collect()).unwrap_or_default()
     }
 
     fn spot_pair(&self, _coin: &str) -> Option<SpotPair> {
@@ -223,8 +312,8 @@ mod tests {
     }
 
     /// A hold moves the mark, the index and the book by one ratio, and the
-    /// hand-back gives all three back; an unfollowed asset is not this
-    /// venue's to hold.
+    /// hand-back gives all three back; an asset Lighter does not list is not
+    /// this venue's to hold.
     #[test]
     fn a_hold_moves_the_whole_market_and_the_hand_back_releases_it() {
         let market = quoted();
@@ -239,5 +328,25 @@ mod tests {
         assert!(!market.plane().market_is_owned("ETH", crate::now_ms()));
         assert_eq!(market.instrument_of("BTC"), None);
         assert_eq!(market.plane().journal().len(), 2, "the hold and its release are journaled");
+    }
+
+    /// Law: a book read (or an order) keeps a market no unit keeps wanted
+    /// for the grace window, and after it the market's book is evicted, so a
+    /// re-wanted market starts from a fresh stream; a kept market stays
+    /// wanted for ever.
+    #[tokio::test]
+    async fn a_read_keeps_its_market_wanted_for_the_grace_only() {
+        let market = LighterMarket::memory(vec!["BTC".to_string()]);
+        market.put_listing(crate::listing::tests::listing());
+        let now = crate::now_ms();
+        assert_eq!(market.wanted_markets(now), ["BTC"], "kept, before anyone asks");
+        let _ = market.ensure_book("ETH").await;
+        assert_eq!(market.wanted_markets(now), ["BTC", "ETH"]);
+        let level = |px: i64| Level { px: Decimal::from(px), sz: Decimal::ONE, n: 1 };
+        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level(99)], vec![level(101)]], spread: None };
+        market.plane().put_book(book, now);
+        let after = crate::now_ms() + diorama_follow::interest::GRACE_MS + 1;
+        assert_eq!(market.wanted_markets(after), ["BTC"], "the grace ran out");
+        assert!(market.plane().book("ETH", now).is_none(), "its book evicted");
     }
 }

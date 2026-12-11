@@ -384,7 +384,7 @@ impl Venue {
     /// A `CreateOrder`: the order goes to the engine, and its outcome is the
     /// order's record.
     fn create_order(&self, tx: &CreateOrder, account: u64) -> Result<Executed> {
-        let detail = self.followed_market(tx.market_index)?;
+        let detail = self.listed_market(tx.market_index)?;
         let order = engine_order(tx, &detail)?;
         let priced = if tx.kind == LIMIT { Priced::Limit } else { Priced::Worst };
         self.sim.admit(&*self.market, &order, priced).map_err(admission_refusal)?;
@@ -424,13 +424,12 @@ impl Venue {
         Ok(())
     }
 
-    /// The followed market with id `market_index`, or Lighter's refusal.
-    fn followed_market(&self, market_index: i64) -> Result<MarketDetail> {
+    /// The listed market with id `market_index`, or Lighter's refusal.
+    fn listed_market(&self, market_index: i64) -> Result<MarketDetail> {
         let listing = self.market.listing().ok_or(diorama_market::Error::Warming)?;
         u16::try_from(market_index)
             .ok()
             .and_then(|id| listing.by_id(id))
-            .filter(|m| self.market.followed().contains(&m.detail.symbol))
             .map(|m| m.detail.clone())
             .ok_or_else(|| Error::rejected(INACTIVE_ORDER_BOOK))
     }
@@ -461,7 +460,7 @@ impl Venue {
             return Err(Error::rejected_with(INVALID_TX_INFO, "a scheduled cancel-all is not simulated"));
         }
         let only = match tx.attributes.as_ref().and_then(|a| a.get(CANCEL_ALL_MARKET)) {
-            Some(id) => Some(self.followed_market(*id)?.symbol),
+            Some(id) => Some(self.listed_market(*id)?.symbol),
             None => None,
         };
         let who = AccountId::Index(account);

@@ -1,5 +1,5 @@
 //! Lighter's public market-data reads the sim has no tape of its own for,
-//! relayed from the real venue for the followed markets, at Lighter's paths,
+//! relayed from the real venue for the listed markets, at Lighter's paths,
 //! with Lighter's parameters and bodies unchanged:
 //!
 //! - `GET /api/v1/candles?market_id=&resolution=&start_timestamp=&end_timestamp=&count_back=`
@@ -54,7 +54,7 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// A relay to the venue at `base` for `market`'s followed markets,
+    /// A relay to the venue at `base` for `market`'s listed markets,
     /// spending the relays' share of `meter`.
     pub fn new(market: Arc<LighterMarket>, base: &str, meter: Arc<Meter>, timeout: Duration) -> crate::Result<Self> {
         Ok(Self {
@@ -66,14 +66,12 @@ impl Relay {
         })
     }
 
-    /// Whether `market_id` names a followed market of the current listing.
-    fn followed(&self, market_id: Option<&String>) -> bool {
+    /// Whether `market_id` names a market of the current listing.
+    fn listed(&self, market_id: Option<&String>) -> bool {
         let (Some(id), Some(listing)) = (market_id.and_then(|id| id.parse::<u16>().ok()), self.market.listing()) else {
             return false;
         };
-        listing
-            .by_id(id)
-            .is_some_and(|listed| self.market.followed().contains(&listed.detail.symbol))
+        listing.by_id(id).is_some()
     }
 
     /// The answer for `path?query`, cached under `key` for `period_ms`: from
@@ -155,9 +153,9 @@ fn key(path: &str, params: &BTreeMap<String, String>, period_ms: u64) -> String 
     key
 }
 
-/// `GET /api/v1/candles`, relayed for a followed market.
+/// `GET /api/v1/candles`, relayed for a listed market.
 async fn candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
-    if !relay.followed(params.get("market_id")) {
+    if !relay.listed(params.get("market_id")) {
         return Error::rejected_with(INVALID_PARAM, "market_id").into_response();
     }
     let Some(period) = params.get("resolution").and_then(|r| period_ms(r)) else {
@@ -167,10 +165,10 @@ async fn candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<
     relay.answer("/api/v1/candles", &query.unwrap_or_default(), key, period).await
 }
 
-/// `GET /api/v1/recentTrades`, relayed for a followed market, cached for one
+/// `GET /api/v1/recentTrades`, relayed for a listed market, cached for one
 /// relay's spacing (60 s / the share).
 async fn recent_trades(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
-    if !relay.followed(params.get("market_id")) {
+    if !relay.listed(params.get("market_id")) {
         return Error::rejected_with(INVALID_PARAM, "market_id").into_response();
     }
     let period = 60_000 / relay.meter.relay_share().max(1);

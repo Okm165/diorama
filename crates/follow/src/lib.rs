@@ -27,4 +27,4 @@ pub mod stream;
 
 pub use error::StreamError;
 pub use session::Follower;
-pub use stream::{plan, Event, Frame, Handled, Op, Protocol, Socket};
+pub use stream::{plan, Event, Frame, Handled, Keepalive, Op, Protocol, Socket};

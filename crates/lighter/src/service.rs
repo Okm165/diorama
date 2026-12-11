@@ -1,18 +1,19 @@
 //! The Lighter venue's start in its venue process, from its unit's `[venue]`
-//! (`protocol = "lighter"`): the live source, the engine's self-advance tick,
-//! the gateway on its chain and the served API. The returned venue is what
+//! (`protocol = "lighter"`): the live source (the venue's stream through the
+//! shared follower, and its REST listing and reconciliation, both on one
+//! upstream meter), the engine's self-advance tick, the gateway on its chain
+//! and the served API. The returned venue is what
 //! the process's control API serves (`VenueControl`); Lighter has no control
 //! routes of its own.
 use crate::delay::DelaySource;
 use crate::error::Result;
-use crate::follow::{Follow, FollowPolicy};
+use crate::follow::{Follow, RestSource};
 use crate::gateway::Gateway;
 use crate::market::LighterMarket;
 use crate::venue::{Settings, Signatures, Venue};
 use diorama_config::adapters::LighterParams;
 use diorama_config::{Unit, VenueSection};
 use diorama_market::control::VenueControl;
-use rust_decimal::Decimal;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,25 +51,22 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     if let Some(seeded) = venue.seed_llp(params.llp_collateral_usd)? {
         tracing::info!(llp = params.llp_account_index, %seeded, "lighter: the LLP seeded with its collateral");
     }
-    let policy = follow_policy(&params, row);
-    let cycle = crate::follow::cycle(row.source.markets.len(), policy.pace);
-    if cycle.as_millis() >= u128::from(diorama_market::plane::PricePlane::MAX_STALE_MS) * 2 / 3 {
-        tracing::warn!(
-            markets = row.source.markets.len(), cycle_ms = cycle.as_millis(), budget_per_minute = params.source_requests_per_minute,
-            "lighter follow: a cycle leaves a book close to the age at which orders against it are refused; follow fewer markets or raise the budget"
-        );
-    }
-    tracing::info!(markets = row.source.markets.len(), cycle_ms = cycle.as_millis(), budget_per_minute = params.source_requests_per_minute, "lighter follow: paced to the source's request budget");
-    // One meter for the upstream IP: the follow loop, the delay read and the
-    // relays all spend from it (`diorama_market::meter`).
+    // One meter for the upstream IP: the stream, the REST listing and
+    // reconciliation, the delay read and the relays all spend from it
+    // (`diorama_market::meter`).
     let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, row.source.reserve_per_minute));
-    tokio::spawn(Follow::new(market.clone(), meter.clone(), row.source.rest.primary(), policy)?.run());
+    let timeout = Duration::from_secs(row.source.timeout_secs);
+    let source = Arc::new(RestSource::new(row.source.rest.primary(), timeout, meter.clone(), params.book_depth)?);
+    market.attach_rest(source.clone());
+    tokio::spawn(Follow::new(market.clone(), source, Duration::from_millis(row.source.poll_interval_ms)).run());
+    let depth = usize::try_from(params.book_depth).unwrap_or(usize::MAX);
+    tokio::spawn(crate::stream::client(market.clone(), ws_pool(cfg, row)?, meter.clone(), depth).run());
     tracing::info!(
         seconds = venue.withdrawal_delay_ms() / 1000,
         source = %venue.withdrawal_delay_source(),
         "lighter: withdrawal delay in force at boot; the venue's own is read every minute"
     );
-    let delay = DelaySource::new(row.source.rest.primary(), Duration::from_secs(row.source.timeout_secs), meter.clone())?;
+    let delay = DelaySource::new(row.source.rest.primary(), timeout, meter.clone())?;
     tokio::spawn(crate::delay::follow(venue.clone(), delay));
     spawn_tick(venue.clone(), Duration::from_millis(row.tick_interval_ms));
     // The gateway's log reads split under its chain's range (the endpoint
@@ -78,9 +76,10 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     tokio::spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
     let api = spawn_api(row, venue.clone(), market, meter)?;
     tracing::info!(
-        markets = %row.source.markets.join(" "),
+        kept = %row.source.markets.join(" "),
         api = %format!("{}:{}", row.api.addr, row.api.port),
         source = %row.source.rest,
+        stream = %row.source.ws.as_slice().join(" "),
         gateway = %diorama_anvil::endpoint_label(&gateway.rpc),
         "lighter venue running"
     );
@@ -115,30 +114,29 @@ fn settings(params: &LighterParams, row: &VenueSection) -> Settings {
     }
 }
 
-/// How the live source follows the upstream: its cadence, depth, the funding
-/// premium's impact notional, the seeded side of a one-sided book.
-fn follow_policy(params: &LighterParams, row: &VenueSection) -> FollowPolicy {
-    FollowPolicy {
-        poll: Duration::from_millis(row.source.poll_interval_ms),
-        depth: params.book_depth,
-        impact_notional: Decimal::from(params.impact_notional_usd),
-        seed: diorama_market::book::BookSeed {
-            best_bps: params.book_seed.best_bps,
-            step_bps: params.book_seed.step_bps,
-            levels: params.book_seed.levels,
-            size_usd: Decimal::from(params.book_seed.size_usd),
-        },
-        timeout: Duration::from_secs(row.source.timeout_secs),
-        pace: crate::follow::pace(params.source_requests_per_minute),
+/// The websocket pool the stream follows through: the row's `ws`, which the
+/// venue must name (its live values come from the stream).
+fn ws_pool(cfg: &Unit, row: &VenueSection) -> Result<diorama_anvil::EndpointPool> {
+    if row.source.ws.is_empty() {
+        return Err(crate::Error::Config {
+            reason: "the lighter row's source.ws (its follow subscribes to the venue's /stream)".into(),
+        });
     }
+    Ok(diorama_anvil::EndpointPool::from_specs(cfg.endpoint_specs(row.source.ws.as_slice()), diorama_anvil::Scheme::Ws, cfg.endpoint_policy())?)
 }
 
-/// The engine's self-advance: funding, liquidations, persist.
+/// The engine's self-advance: funding, liquidations, persist; and a market
+/// an account holds or rests an order on keeps its book wanted, however long
+/// it sits idle.
 fn spawn_tick(venue: Arc<Venue>, tick: Duration) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(tick);
         loop {
             ticker.tick().await;
+            match venue.sim.held_coins() {
+                Ok(coins) => venue.market.want_books(coins.iter().map(String::as_str), crate::now_ms()),
+                Err(e) => tracing::warn!(error = %e, "lighter: held markets unavailable; their books not kept wanted"),
+            }
             if let Err(e) = venue.tick() {
                 tracing::warn!(error = %e, "lighter tick failed; will retry");
             }

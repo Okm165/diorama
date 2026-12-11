@@ -23,7 +23,7 @@ use crate::feed::relay::Stream;
 use crate::feed::MarketFeed;
 use crate::wire::{AssetCtx, L2Book};
 use diorama_anvil::EndpointPool;
-use diorama_follow::{Event, Follower, Frame, Op, Protocol};
+use diorama_follow::{Event, Follower, Frame, Keepalive, Op, Protocol};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,8 +149,8 @@ impl Protocol for MarketStream {
         Ok(vec![encode("subscribe", Subscription::AllMids)?])
     }
 
-    fn ping(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&Ping { method: "ping" })
+    fn ping(&self) -> Result<Keepalive, serde_json::Error> {
+        serde_json::to_string(&Ping { method: "ping" }).map(Keepalive::Message)
     }
 
     fn desired(&self, now_ms: u64) -> BTreeSet<Stream> {

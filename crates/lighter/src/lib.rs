@@ -11,9 +11,11 @@
 //!   (<https://docs.lighter.xyz/api/orders/orderbookdetails>);
 //! - [`market`]: the venue's market — a price plane under the core's
 //!   [`diorama_market::market::Market`];
-//! - [`follow`]: the live source: Lighter's public REST market data (marks,
-//!   index prices, order books) and the hourly funding rate derived from it
-//!   (<https://docs.lighter.xyz/trading/funding>);
+//! - [`stream`]: the live source: Lighter's websocket (`/stream`) through the
+//!   shared follower (`diorama_follow`): every perp's mark, index and
+//!   published funding rate, and the order books someone needs;
+//! - [`follow`]: Lighter's REST market data: the listing of every perp, and
+//!   the reconciliation of a quote or a book the stream left stale;
 //! - [`state`], [`tx`], [`venue`]: the accounts Lighter keys by index, their
 //!   nonces, the transactions `sendTx` executes and the orders they placed;
 //! - [`trades`]: the public trade record (`GET /api/v1/trades`), a
@@ -49,6 +51,7 @@ pub mod rules;
 pub mod service;
 pub mod signature;
 pub mod state;
+pub mod stream;
 pub mod trades;
 pub mod tx;
 pub mod venue;

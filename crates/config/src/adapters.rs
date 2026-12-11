@@ -44,12 +44,10 @@ pub struct HyperliquidParams {
 pub struct LighterParams {
     /// The chain id transactions are signed for (Lighter mainnet: 304).
     pub chain_id: u32,
-    /// Resting orders asked per book side (`orderBookOrders` `limit`, at
-    /// most 250).
+    /// The levels a side the served book keeps: the top of the venue's
+    /// `order_book` stream, and the `limit` of an `orderBookOrders` resync
+    /// (at most 250), so a streamed and a resynced book are the same depth.
     pub book_depth: u32,
-    /// The notional the funding premium's impact prices are taken at, in
-    /// USD (Lighter's docs do not give theirs: a deployment value).
-    pub impact_notional_usd: u64,
     /// The `ZkLighter` proxy on the gateway chain.
     pub zklighter: Address,
     /// How long a secure withdrawal waits before it is claimable on L1 while
@@ -64,27 +62,4 @@ pub struct LighterParams {
     /// in USDC: it takes positions over only while it keeps its initial
     /// margin, so an empty LLP would refuse every takeover.
     pub llp_collateral_usd: u64,
-    /// How an empty book side is seeded around each followed market's mark.
-    pub book_seed: BookSeed,
-    /// How many requests a minute the live source is read with: Lighter allows
-    /// an unauthenticated reader 60 a rolling minute per IP (docs: Rate
-    /// Limits, "Standard accounts"), which the venue's other reads share.
-    pub source_requests_per_minute: u32,
-}
-
-/// The two-sided book a venue serves when its source sends one side (or none).
-/// The best level sits `best_bps` from the mark, each next one `step_bps`
-/// further, `levels` a side, each `size_usd / px`. Every followed market uses
-/// its own mark, so one rule covers them all.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BookSeed {
-    /// The best seeded level's distance from the mark, in basis points.
-    pub best_bps: u32,
-    /// The distance between consecutive seeded levels, in basis points.
-    pub step_bps: u32,
-    /// The seeded levels per side.
-    pub levels: u32,
-    /// Each seeded level's notional, in USD.
-    pub size_usd: u64,
 }

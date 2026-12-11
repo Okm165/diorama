@@ -14,6 +14,8 @@ diorama-anvil = { path = "../anvil" }
 diorama-config = { path = "../config" }
 # The atomic JSON store the venue persists its state through.
 diorama-devnet = { path = "../devnet" }
+# The tape follower both venue sims share: the stream session, the demand.
+diorama-follow = { path = "../follow" }
 # `k256`: the owner's L1 signature on a key registration is recovered.
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-rpc-types-eth = { workspace = true }
@@ -38,6 +40,9 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 serde_urlencoded = "0.7"
 # The listing's law reads the tracked venue unit as the loader does.
 toml = { workspace = true }
+# The stream's end-to-end law runs a fake `/stream`.
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [lints]
 workspace = true

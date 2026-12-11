@@ -41,11 +41,11 @@ pub trait Protocol: Send + Sync + 'static {
     /// A frame that does not encode.
     fn opening(&self) -> Result<Vec<String>, serde_json::Error>;
 
-    /// The venue's keepalive frame.
+    /// The venue's keepalive.
     ///
     /// # Errors
     /// A frame that does not encode.
-    fn ping(&self) -> Result<String, serde_json::Error>;
+    fn ping(&self) -> Result<Keepalive, serde_json::Error>;
 
     /// The streams the sim wants carried at `now_ms`.
     fn desired(&self, now_ms: u64) -> BTreeSet<Self::Stream>;
@@ -74,6 +74,17 @@ pub trait Protocol: Send + Sync + 'static {
     fn observe(&self, event: Event<'_, Self::Stream>);
 }
 
+/// How a venue's socket is kept alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keepalive {
+    /// An application message (Hyperliquid's `{"method":"ping"}`): a client
+    /// message the venue counts against the IP's minute.
+    Message(String),
+    /// A websocket ping frame (Lighter's docs: a ping frame keeps the socket
+    /// alive and is not counted against the message limit).
+    Frame,
+}
+
 /// One change of a socket's live set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op<S> {
@@ -96,6 +107,9 @@ pub enum Frame<S> {
     Refused(Vec<S>),
     /// The venue refused the session itself: the endpoint is rotated.
     Failed(String),
+    /// The venue is closing the socket on purpose (a server going down for a
+    /// deploy): the session was served, and the follower reconnects at once.
+    Closing,
     /// A pong, an acknowledgement, an unknown channel: alive, not data.
     Control,
 }
@@ -126,6 +140,8 @@ pub enum Handled<S> {
     Refused(Vec<S>),
     /// The venue refused the session.
     Failed(String),
+    /// The venue is closing the socket on purpose.
+    Closing,
     /// Alive, but not data.
     Quiet,
 }
@@ -188,14 +204,15 @@ impl<P: Protocol> Socket<P> {
         Ok(Some(frames))
     }
 
-    /// The keepalive frame, if the meter admits one more message; `None`
-    /// skips this ping (the next one is a cadence away).
+    /// The keepalive, if the meter admits it (a ping frame is not a counted
+    /// message); `None` skips this ping (the next one is a cadence away).
     ///
     /// # Errors
     /// A frame that does not encode.
-    pub fn ping(&self, protocol: &P, meter: &Meter, now_ms: u64) -> Result<Option<String>, StreamError> {
+    pub fn ping(&self, protocol: &P, meter: &Meter, now_ms: u64) -> Result<Option<Keepalive>, StreamError> {
         let ping = protocol.ping().map_err(StreamError::Encode)?;
-        Ok((meter.take_messages(1, now_ms) == 1).then_some(ping))
+        let admitted = matches!(ping, Keepalive::Frame) || meter.take_messages(1, now_ms) == 1;
+        Ok(admitted.then_some(ping))
     }
 
     /// The frames that bring the live set to the wanted one, as far as the
@@ -276,6 +293,7 @@ impl<P: Protocol> Socket<P> {
                 Handled::Refused(streams)
             }
             Frame::Failed(error) => Handled::Failed(error),
+            Frame::Closing => Handled::Closing,
             Frame::Control => Handled::Quiet,
         }
     }

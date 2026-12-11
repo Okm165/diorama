@@ -31,7 +31,6 @@ silent.
 | `Hold`, `Posture`, `Scope`, `JournalEntry` | `market::hold` | a held price's provenance |
 | `VenueControl` | `market::control` | a venue as its own control API drives it: price holds on its book, probes, metrics, a deal, a reset |
 | `Reference` | `market::reference` | a market's reference price read off a venue's plane (what the pool keeper holds pools and prints to) |
-| `PremiumRule`, `PremiumWindow`, `impact_price` | `market::premium` | a funding rate from the book's premium over the index (Lighter's) |
 | `Meter`, `UpstreamLimits`, `Class` | `market::meter` | one upstream IP's budget from the venue's published limits (REST weight a minute; websocket connections, new connections a minute, subscriptions, client messages a minute); the follower may spend the whole REST minute, a relay only what the follower's reserve leaves |
 | `Protocol`, `Socket`, `Op`, `Frame`, `Event`, `Follower` | `follow::{stream, session}` | a venue's websocket wire (implemented once per venue), the venue-independent socket and the session over it |
 | `Interest`, `Lease`, `Refusals` | `follow::interest` | what a sim wants streamed, by demand: a market leased by a downstream subscription or touched by an order, a position or a read, for a grace after its last user; a refused stream's cooldown |
@@ -73,12 +72,11 @@ and the adapter answers its `BelowMinimum` and `FatFinger` refusals in the
 venue's codes; Hyperliquid names `Admission::NONE`.
 
 `FundingRule` is how funding is paid: the `interval_ms` between whole
-payments and the `source` of the rate. `source: Published` is HL's (the
-venue publishes the hourly rate; the engine reads it from the plane);
-`source: Premium { samples_per_interval }` is Lighter's (its source samples
-the minute, averages the hour and writes the rate into the plane). The
-engine's one [`crate::engine::funding`] lane charges a whole payment per
-interval boundary crossed either way. `Rules.pre_liquidation` names
+payments. Both venues publish their hourly rate (Hyperliquid's
+`activeAssetCtx` funding, Lighter's `market_stats` `current_funding_rate`),
+each follower writes it into the plane, and the engine's one
+[`crate::engine::funding`] lane charges a whole payment per interval
+boundary crossed from it. `Rules.pre_liquidation` names
 Lighter's `21111`: an account between its initial and maintenance
 requirements may only trade so that no position grows and its account-value
 to-maintenance ratio does not fall.
@@ -112,7 +110,7 @@ rung whose action closes something ends the walk. The actions:
 | ladder | below maintenance: `BookClose { Market, 20 % above $100k with a 30 s cooldown, Together, Notional(0) }`, escalate; below zero: `Adl { PreviousMark, ProfitTimesLeverage }`, defer; below ⅔ maintenance: `Backstop { HLP, TakesAll }`, defer; retry after 30 s | below close-out: `Backstop { LLP, InitialMargin }`, escalate, then `Adl { ZeroPrice, ProfitTimesLeverage }`, defer; below maintenance: `CancelAll`, escalate, then `BookClose { ZeroPrice, whole, OneByOne, Improvement { 1 %, LLP } }`, defer; retry after 30 s |
 | fees | perp 4.5/1.5 bp, spot 7/4 bp, HIP-3 deployer scale, builder cap 10 bp | each market's own rates (`taker_fee`/`maker_fee`: 0 on all 254 perps, 2026-12-05); no spot, no deployer scale, no builder fee |
 | orders | in the lane: $10 minimum, 80 % oracle band, $30M / $5M / $2M / $500k by max leverage (25×, 20×, 10×, below), 10× for a limit | none in the lane; at the API: the market's `min_base_amount` and `min_quote_amount` for an order that may rest (`21706`), the 5 % fat-finger band for a limit order (`21733`) |
-| funding | the venue's published rate | derived: `market::premium` from the followed book and index |
+| funding | the venue's published rate (`activeAssetCtx`) | the venue's published rate (`market_stats` `current_funding_rate`, percent an hour) |
 
 ## The seam
 
@@ -127,7 +125,7 @@ Around them it keeps its own live source, served API and chain boundary:
 |---|---|---|
 | `Market` | `feed::MarketFeed` | `market::LighterMarket` |
 | `VenueControl` | `api::ApiState` | `venue::Venue` (deal and reset refused: its accounts hold only its gateway's deposits) |
-| live source | `feed/{rest, ws, relay, l2, dex}`: its wire (`ws::MarketStream`) on the shared follower, with a REST backfill, both spending the upstream meter | `follow.rs`: REST polls of `orderBookDetails` and `orderBookOrders`, spending the upstream meter |
+| live source | `feed/{rest, ws, relay, l2, dex}`: its wire (`ws::MarketStream`) on the shared follower, with a REST backfill, both spending the upstream meter | `stream.rs`: its wire (`stream::MarketStream`: `market_stats/all`, `order_book/{id}` by demand) on the shared follower; `follow.rs`: the REST listing and the reconciliation of a stale quote or book; both spending the upstream meter |
 | served API | `/info`, `/exchange`, `/ws` | Lighter's REST paths (below) |
 | chain boundary | `bridge/`: HyperEVM (V) system addresses, CoreWriter, precompiles | `gateway.rs`: `ZkLighter` on the Ethereum fork (T) |
 
@@ -168,15 +166,14 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 
 ### What is simulated
 
-- **Markets**: the followed perps (`markets` in the section), each margined
-  by its own fractions (`orderBookDetails`, in 1/10 000: ETH 500 / 200 / 120
-  / 80 = 5 % default, 2 % least initial, 1.2 % maintenance, 0.8 %
-  close-out), traded at its size and price decimals, at its own fee rates.
-  The marks and index prices are the source's; the books are its best
-  resting orders aggregated into levels. A side the source did not send is
-  seeded around the market's own mark from the deployment's `book_seed`
-  (`best_bps`, `step_bps`, `levels`, `size_usd`) through the same `Book` the
-  engine trades against, so every followed market is served two-sided.
+- **Markets**: every perp Lighter lists (`orderBookDetails`), each margined
+  by its own fractions (in 1/10 000: ETH 500 / 200 / 120 / 80 = 5 % default,
+  2 % least initial, 1.2 % maintenance, 0.8 % close-out), traded at its size
+  and price decimals, at its own fee rates. The marks and index prices are
+  the venue's `market_stats`; the books are its `order_book` stream (the top
+  `book_depth` levels a side), streamed for the unit's `markets` always and
+  for any other market while an order, a position or a read needs it; a book
+  the stream has not delivered is read once from `orderBookOrders`.
 - **Margin figures**, Lighter's own and checked against a live account:
   `total_asset_value = collateral + Σ unrealized pnl`, initial and
   maintenance requirements `Σ position_value × fraction` at the mark (the
@@ -188,12 +185,9 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   the improvement; below close-out the LLP takes positions over in
   ascending unrealized pnl while it keeps its initial margin, and what it
   refuses is deleveraged at the zero price against the opposite side.
-- **Funding**: once a minute the premium
-  `(max(0, impact_bid − index) − max(0, index − impact_ask)) / index`; at the
-  hour the average, scaled by the market's multiplier, pulled to the
-  interest rate by the small clamp, bounded by the big clamp, divided by 8;
-  paid as `−position × index × rate` at the boundary. The docs' example
-  (0.1 % → 0.00625 %) is a test.
+- **Funding**: the venue's own rate, `market_stats` `current_funding_rate`
+  (its estimate of the payment at the hour, in percent an hour), paid as
+  `−position × index × rate` at the boundary.
 - **Transactions** through `sendTx`: `CreateOrder` (14) as limit or market
   (`Type` 0/1), IOC, GTT or post-only (`TimeInForce` 0/1/2), reduce-only,
   with a `ClientOrderIndex`; `CancelAllOrders` (16) immediate, for every
@@ -247,7 +241,7 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 - **Accounts** keyed by index with their L1 owner, created by a deposit.
 - **Deposits and secure withdrawals** on the Ethereum fork, against
   Lighter's real `ZkLighter` proxy (below).
-- **Scenarios**: crash, rally and price holds move Lighter's followed
+- **Scenarios**: crash, rally and price holds move Lighter's listed
   market with Hyperliquid's (the authority); the stall drill stops the
   Lighter source when its plane is stalled.
 
@@ -283,8 +277,6 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 | how the LLP's initial margin is measured for its guard | its account value against its margin used, after the takeover |
 | the ADL ranking ("by leverage and unrealized PnL") and whose zero price binds | Hyperliquid's ranking `(mark/entry)·(notional/account value)` at the current mark (`AdlRank::ProfitTimesLeverage`; `LeverageThenPnl` is the other reading of Lighter's words, one rules row away); both sides close at the underwater position's zero price; the counterparty's own zero price is not checked |
 | the liquidation fee beyond "up to 1 %" | `min(market's liquidation_fee × notional, improvement over the zero price)`: each market's own field (253 of 254 perps list 1 %, MKR lists 0 % and pays 0) |
-| the impact notional of the funding premium | the deployment's `impact_notional_usd` |
-| when in the minute the premium is sampled ("at a random time") | the minute's first pass; before the first sample, a zero premium's rate (the interest over 8) |
 | the transaction hash | the signed hash, as lighter-go computes it: 40 bytes (the Poseidon2 hash of the transaction's fields, its attributes aggregated) as 80 lowercase hex digits without `0x` |
 | the units of `queued_at`, `executed_at`, `committed_at`, `verified_at` | milliseconds; `verified_at` is 0 until the batch interval has passed; `transaction_time` is microseconds (documented) |
 | the units of an order's `created_at`, `updated_at` | seconds, as its `timestamp` (documented) |
@@ -305,7 +297,7 @@ market's decimals.
 
 | Endpoint | Answers |
 |---|---|
-| `GET /api/v1/orderBookDetails?market_id=` | `{code, order_book_details: [source document], spot_order_book_details: []}`: the source's own perp documents, a followed market's `mark_price`/`index_price` the plane's (a held price included) |
+| `GET /api/v1/orderBookDetails?market_id=` | `{code, order_book_details: [source document], spot_order_book_details: []}`: the source's own perp documents, a quoted market's `mark_price`/`index_price` the plane's (a held price included) |
 | `GET /api/v1/orderBookOrders?market_id=&limit=` | `{code, total_asks, asks, total_bids, bids}`, each `SimpleOrder {order_index, order_id, owner_account_index, initial_base_amount, remaining_base_amount, price, order_expiry, transaction_time}`, one per level of the served book |
 | `GET /api/v1/account?by=index\|l1_address&value=` | `DetailedAccounts {code, total, accounts: [DetailedAccount]}`: `code, account_type (0), account_trading_mode (0), index, l1_address (checksummed), cancel_all_time, total_order_count, total_isolated_order_count, pending_order_count, status (1), account_index, name, description, can_invite, referral_points_percentage, created_at, transaction_time, available_balance, collateral, total_asset_value, cross_asset_value, cross_initial_margin_requirement, cross_maintenance_margin_requirement, positions, assets, shares, pending_unlocks, approved_integrators, can_rfq, can_rfq_market_ids, metadata {color}, agent_enabled, bo_positions`. `positions: [{market_id, symbol, initial_margin_fraction (percent), open_order_count, pending_order_count, position_tied_order_count, sign (±1), position (unsigned), avg_entry_price, position_value, unrealized_pnl, realized_pnl, liquidation_price, total_funding_paid_out, margin_mode (0 cross), allocated_margin, margin_set_flag}]`; `assets`: the classic account's USDC row, all zero, `margin_mode: "disabled"` (as live classic accounts serve) |
 | `GET /api/v1/accountsByL1Address?l1_address=` | `SubAccounts {code, l1_address, sub_accounts: [Account]}`, `Account` the identity fields above with `available_balance` and `collateral` |
@@ -371,11 +363,11 @@ On the mirror's fork of Ethereum (T), against the `ZkLighter` proxy
 A venue unit with `protocol = "lighter"` (`config/units/lighter/unit.toml`,
 its own pod): the shape every venue unit's `[venue]` has — `gateway` (the
 chain its cash moves through, a `[chains]` row: `ethereum`),
-`gateway_poll_interval_ms`, `verify_signatures`, the `source` (`rest`, `ws` empty: it
-polls, `poll_interval_ms`, `timeout_secs`, `markets`, `spot_markets`) — and its
-`adapter` table: `chain_id`, `book_depth`, `impact_notional_usd`, `zklighter`,
-`withdrawal_delay_secs`, `llp_account_index`, `llp_collateral_usd`, and the
-`book_seed` table (`best_bps`, `step_bps`, `levels`, `size_usd`). The
+`gateway_poll_interval_ms`, `verify_signatures`, the `source` (`rest`, `ws`: the
+venue's `/stream`, `poll_interval_ms`, `timeout_secs`, `reserve_per_minute`,
+`markets`: the books always kept streamed, `spot_markets`) — and its
+`adapter` table: `chain_id`, `book_depth`, `zklighter`,
+`withdrawal_delay_secs`, `llp_account_index`, `llp_collateral_usd`. The
 venue's files live in its own `state_dir` (its claim, `lighter-state`): `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the credited deposit logs),
 `lighter-sim.json` (the engine, with the gateway's cursor saved in the

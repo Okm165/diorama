@@ -1,5 +1,5 @@
 //! Lighter as its process's control API drives it
-//! (`diorama_market::control::VenueControl`): a scenario's hold on a followed
+//! (`diorama_market::control::VenueControl`): a scenario's hold on a listed
 //! market (mark, index and book together), the probes over the engine and the
 //! listing, and the account routes Lighter has no such thing for.
 //!
@@ -70,11 +70,11 @@ impl VenueControl for Venue {
 mod tests {
     use super::*;
 
-    /// A hold on a followed market moves it and the hand-back releases it;
-    /// a market Lighter does not follow is not listed; the account routes
+    /// A hold on a listed market moves it and the hand-back releases it; a
+    /// market Lighter does not list is no instrument here; the account routes
     /// are refused, never a silent success.
     #[test]
-    fn a_followed_market_is_held_and_the_account_routes_are_refused() {
+    fn a_listed_market_is_held_and_the_account_routes_are_refused() {
         let venue = crate::venue::tests::venue();
         assert_eq!(venue.instrument_of("ETH").as_deref(), Some("ETH"));
         assert_eq!(venue.instrument_of("HYPE"), None);

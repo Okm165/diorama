@@ -9,6 +9,8 @@ pub(crate) struct Toy {
     pub(crate) want: Mutex<BTreeSet<u32>>,
     pub(crate) refused: Mutex<Vec<u32>>,
     pub(crate) downs: Mutex<u32>,
+    /// Keep alive with websocket ping frames (Lighter's way), not messages.
+    pub(crate) frame_ping: bool,
 }
 
 impl Protocol for Toy {
@@ -21,8 +23,8 @@ impl Protocol for Toy {
         Ok(vec!["open".to_string()])
     }
 
-    fn ping(&self) -> Result<String, serde_json::Error> {
-        Ok("ping".to_string())
+    fn ping(&self) -> Result<Keepalive, serde_json::Error> {
+        Ok(if self.frame_ping { Keepalive::Frame } else { Keepalive::Message("ping".to_string()) })
     }
 
     fn desired(&self, _now_ms: u64) -> BTreeSet<u32> {
@@ -48,6 +50,7 @@ impl Protocol for Toy {
             "gap" => Frame::Resync(n),
             "refuse" => Frame::Refused(vec![n]),
             "fail" => Frame::Failed(n.to_string()),
+            "closing" => Frame::Closing,
             _ => Frame::Control,
         }
     }
@@ -168,4 +171,16 @@ fn the_plan_diffs_desired_against_live_and_a_reconnect_resubscribes_all() {
     let reconnected = plan(&desired, &BTreeSet::new());
     assert_eq!(reconnected.len(), 2);
     assert!(reconnected.iter().all(|op| matches!(op, Op::Subscribe(_))));
+}
+
+/// Law: a keepalive that is a websocket ping frame is not a counted message
+/// (Lighter's docs): it goes out with the minute's messages spent, where a
+/// message keepalive waits.
+#[test]
+fn a_ping_frame_is_not_a_counted_message() {
+    let meter = Meter::new(limits(10, 0), 0);
+    let socket = Socket::<Toy>::default();
+    assert_eq!(socket.ping(&Toy::default(), &meter, 0).unwrap(), None, "a message waits");
+    let framed = Toy { frame_ping: true, ..Toy::default() };
+    assert_eq!(socket.ping(&framed, &meter, 0).unwrap(), Some(Keepalive::Frame));
 }

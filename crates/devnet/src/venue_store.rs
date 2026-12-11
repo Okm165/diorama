@@ -209,7 +209,7 @@ mod tests {
     /// The plainest rules: the store does not read them.
     fn rules() -> Rules {
         use diorama_market::rules::{
-            Admission, DeployerScale, FeeSchedule, FundingRule, FundingSource, Ladder, MarginSchedule, OrderRules,
+            Admission, DeployerScale, FeeSchedule, FundingRule, Ladder, MarginSchedule, OrderRules,
             Rates, TransferRule,
         };
         let zero = Rates {
@@ -235,7 +235,7 @@ mod tests {
                 max_value: None,
             },
             pre_liquidation: false,
-            funding: FundingRule::hourly(FundingSource::Published),
+            funding: FundingRule::hourly(),
             admission: Admission::NONE,
             nonces: diorama_market::signer::NonceRule::Sequential,
             cash: diorama_market::rules::Cash::Exact,

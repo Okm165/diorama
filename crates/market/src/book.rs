@@ -53,70 +53,6 @@ pub enum BookAge {
     Stale(u64),
 }
 
-/// How a missing book side is seeded around the mark: the best level's
-/// distance from the mark and the step between levels (basis points), the
-/// number of levels, and each level's notional in USD. A deployment's values
-/// (a config section), never per market: every market seeds from its own
-/// mark, so one rule serves them all.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BookSeed {
-    pub best_bps: u32,
-    pub step_bps: u32,
-    pub levels: u32,
-    pub size_usd: Decimal,
-}
-
-impl Book {
-    /// The book with every **empty** side filled around `mark` from `seed`:
-    /// bids below the mark (best first, descending), asks above it (ascending),
-    /// `seed.levels` a side, each at `seed.size_usd / px`. A side the source
-    /// already carries is left untouched — the live depth is the venue's, the
-    /// seed only stands in for a side it did not send (the live sim's
-    /// one-sided ETH book). The result is the same [`Book`] the plane stores
-    /// and the order lane trades against, so the served and executable books
-    /// agree.
-    #[must_use]
-    pub fn seed_empty_sides(mut self, mark: Decimal, seed: &BookSeed) -> Book {
-        if mark <= Decimal::ZERO || seed.levels == 0 || seed.size_usd <= Decimal::ZERO {
-            return self;
-        }
-        if self.levels[0].is_empty() {
-            self.levels[0] = seeded_side(mark, seed, false);
-        }
-        if self.levels[1].is_empty() {
-            self.levels[1] = seeded_side(mark, seed, true);
-        }
-        self
-    }
-}
-
-/// One seeded side: `levels` around `mark`, `best_bps` away from it and
-/// `step_bps` apart, sized `size_usd / px`. Bids descend, asks ascend, so the
-/// best level is first on both.
-fn seeded_side(mark: Decimal, seed: &BookSeed, ask: bool) -> Vec<Level> {
-    let ten_thousand = Decimal::from(10_000);
-    let mut levels = Vec::with_capacity(seed.levels as usize);
-    for i in 0..seed.levels {
-        let bps = seed.best_bps.saturating_add(seed.step_bps.saturating_mul(i));
-        let distance = Decimal::from(bps) / ten_thousand;
-        let px = if ask {
-            mark * (Decimal::ONE + distance)
-        } else {
-            mark * (Decimal::ONE - distance)
-        };
-        if px <= Decimal::ZERO {
-            continue;
-        }
-        levels.push(Level {
-            px,
-            sz: seed.size_usd / px,
-            n: 1,
-        });
-    }
-    levels
-}
-
-
 /// The served book: the base book minus the consumed sizes — level-scoped, so
 /// a level the engine never touched serves the live size verbatim. A fully
 /// consumed level leaves the book (a served book never carries a zero size);
@@ -181,44 +117,5 @@ mod tests {
         let served = apply_consumptions(book, &taken);
         assert_eq!(served.levels[0], vec![level(98, 5)]);
         assert_eq!(served.levels[1], vec![level(101, 3)]);
-    }
-
-    /// An empty side is seeded around the mark, best first, and a side the
-    /// source sent is left untouched; both empty seeds both.
-    #[test]
-    fn an_empty_side_is_seeded_around_the_mark() {
-        let seed = BookSeed {
-            best_bps: 10,
-            step_bps: 10,
-            levels: 3,
-            size_usd: Decimal::from(1_000),
-        };
-        let one_sided = Book {
-            coin: "ETH".into(),
-            time: 1,
-            levels: [Vec::new(), vec![level(101, 5)]],
-            spread: None,
-        };
-        let seeded = one_sided.clone().seed_empty_sides(Decimal::from(100), &seed);
-        assert_eq!(seeded.levels[0].len(), 3);
-        assert_eq!(seeded.levels[1], vec![level(101, 5)], "the source's ask stays");
-        assert!(
-            seeded.levels[0].windows(2).all(|w| w[0].px > w[1].px),
-            "bids descend"
-        );
-        assert_eq!(seeded.levels[0][0].px, "99.9".parse::<Decimal>().unwrap());
-        let empty = Book {
-            levels: [Vec::new(), Vec::new()],
-            ..one_sided
-        };
-        let seeded = empty.seed_empty_sides(Decimal::from(100), &seed);
-        assert_eq!(seeded.levels[0].len(), 3);
-        assert_eq!(seeded.levels[1].len(), 3);
-        assert!(seeded.levels[0][0].px < Decimal::from(100));
-        assert!(seeded.levels[1][0].px > Decimal::from(100));
-        assert!(
-            seeded.levels[1].windows(2).all(|w| w[0].px < w[1].px),
-            "asks ascend"
-        );
     }
 }

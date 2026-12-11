@@ -4,7 +4,7 @@
 //! names none.
 use diorama_market::rules::{
     Action, Adl, Admission, AdlPrice, AdlRank, Backstop, BookClose, CloseFee, ClosePrice, DeployerScale, FeeSchedule,
-    FundingRule, FundingSource, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial,
+    FundingRule, Idle, Ladder, Level, MarginSchedule, MaxValue, OrderRules, Partial,
     Rates, Rules, Rung, Sequence, Share, TransferRule, VaultGuard,
 };
 use alloy_primitives::Address;
@@ -43,7 +43,7 @@ pub(crate) fn rules() -> Rules {
         pre_liquidation: false,
         // The venue publishes the hourly rate (docs: "funding is paid every
         // hour"); the engine reads it from the plane.
-        funding: FundingRule::hourly(FundingSource::Published),
+        funding: FundingRule::hourly(),
         // Every order check is the lane's, as the venue matches.
         admission: Admission::NONE,
         // The 100 highest nonces per signer, two days back, one day ahead
@@ -155,7 +155,6 @@ mod tests {
     fn hyperliquid_names_published_funding_and_the_previous_mark_adl() {
         let rules = rules();
         assert_eq!(rules.funding.interval_ms, 3_600_000);
-        assert_eq!(rules.funding.source, FundingSource::Published);
         assert!(!rules.pre_liquidation);
         assert_eq!(
             rules.ladder.rungs[1].action,
