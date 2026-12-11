@@ -1483,11 +1483,15 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
         )
             .into_response());
     }
-    // A pass-through is an outbound venue read: it spends the heavy weight
-    // (most info types weigh 20) as a relay, from what the follower's reserve
-    // leaves of the IP's minute.
+    // A pass-through is an outbound venue read: it spends its type's weight
+    // as a relay, from the relays' share of the IP's minute, and once the
+    // answer is in, what the venue charges by the items it carried.
     let now = crate::now_ms();
-    let weight = crate::feed::limits::weight::HEAVY;
+    let kind = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["type"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let weight = crate::feed::limits::weight::base(&kind);
     let read = diorama_follow::relay::Read {
         key: String::from_utf8_lossy(body).into_owned(),
         weight,
@@ -1506,7 +1510,13 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
         }
     };
     let refused = || (StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "rate limited").into_response();
-    Ok(state.relay.answer(&state.feed.meter, read, now, fetch).await.response(now, diorama_anvil::JSON_CONTENT_TYPE, refused))
+    let answer = state.relay.answer(&state.feed.meter, read, now, fetch).await;
+    if let diorama_follow::relay::Answer::Fresh(fresh) = &answer {
+        let items = serde_json::from_slice::<Vec<serde_json::Value>>(&fresh.body).map_or(0, |items| items.len());
+        let extra = crate::feed::limits::weight::extra(&kind, items);
+        state.feed.meter.record(extra, diorama_market::meter::Class::Relay, now);
+    }
+    Ok(answer.response(now, diorama_anvil::JSON_CONTENT_TYPE, refused))
 }
 
 /// `activeAssetData`: the coin's mark, the user's leverage, and the sizes the

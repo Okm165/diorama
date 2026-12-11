@@ -98,3 +98,29 @@ async fn a_repeated_pass_through_is_one_read_of_the_venue() {
     assert!(second.headers().contains_key("age"));
     assert_eq!(reads.load(Ordering::Relaxed), 1, "one read of the venue");
 }
+
+/// Law: a relayed history read is charged as the venue charges it: its
+/// type's weight up front and one more per 60 candles a `candleSnapshot`
+/// returned (120 candles: 20 + 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_read_is_charged_by_what_it_returns() {
+    let candles: Vec<serde_json::Value> = (0..120).map(|t| serde_json::json!({"t": t})).collect();
+    let upstream = axum::Router::new().route("/info", axum::routing::post(move || {
+        let candles = candles.clone();
+        async move { axum::Json(candles) }
+    }));
+    let venue = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let venue_url = format!("http://{}", venue.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(venue, upstream).await });
+    let api = crate::feed::rest::RestClient::new(&[venue_url]).unwrap();
+    let feed = Arc::new(crate::feed::MarketFeed::memory(Vec::new()));
+    let state = Arc::new(ApiState::new(feed.clone(), Arc::new(crate::sim::memory()), api, None, Duration::from_secs(1)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/info", listener.local_addr().unwrap());
+    let router = info_router(state);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let read = serde_json::json!({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1m", "startTime": 0, "endTime": 7_200_000}});
+    let status = reqwest::Client::new().post(&url).json(&read).send().await.unwrap().status();
+    assert_eq!(status.as_u16(), 200);
+    assert_eq!(feed.meter.rest_used(crate::now_ms()), 22, "20 up front, 2 for 120 candles");
+}

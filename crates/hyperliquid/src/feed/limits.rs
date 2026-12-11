@@ -17,13 +17,38 @@ pub(crate) const LIMITS: UpstreamLimits = UpstreamLimits {
     ws_messages_per_minute: 2_000,
 };
 
-/// The per-endpoint REST weights: `l2Book`, `allMids`, `clearinghouseState`,
-/// `orderStatus`, `spotClearinghouseState` and `exchangeStatus` weigh 2; every
-/// other documented `info` request 20.
+/// The per-endpoint REST weights, as the venue states them: `l2Book`,
+/// `allMids`, `clearinghouseState`, `orderStatus`, `spotClearinghouseState`
+/// and `exchangeStatus` weigh 2; `userRole` 60; every other documented `info`
+/// request 20, and a history read more by what it returns: `candleSnapshot`
+/// one per 60 candles, `recentTrades`, `fundingHistory` and the other listed
+/// histories one per 20 items.
 pub(crate) mod weight {
     /// `metaAndAssetCtxs`, `meta`, and every other info type.
     pub const HEAVY: u64 = 20;
     /// `l2Book`, `allMids`, `clearinghouseState`, `spotClearinghouseState`,
     /// `orderStatus`, `exchangeStatus`.
     pub const LIGHT: u64 = 2;
+
+    /// An `info` request's base weight, by its `type`. Pure.
+    #[must_use]
+    pub fn base(kind: &str) -> u64 {
+        match kind {
+            "l2Book" | "allMids" | "clearinghouseState" | "orderStatus" | "spotClearinghouseState" | "exchangeStatus" => LIGHT,
+            "userRole" => 60,
+            _ => HEAVY,
+        }
+    }
+
+    /// The weight an answer of `items` adds to a request of `kind`. Pure.
+    #[must_use]
+    pub fn extra(kind: &str, items: usize) -> u64 {
+        let per = match kind {
+            "candleSnapshot" => 60,
+            "recentTrades" | "historicalOrders" | "userFills" | "userFillsByTime" | "fundingHistory" | "userFunding" | "nonUserFundingUpdates" | "twapHistory"
+            | "userTwapSliceFills" | "userTwapSliceFillsByTime" | "delegatorHistory" | "delegatorRewards" | "validatorStats" => 20,
+            _ => return 0,
+        };
+        u64::try_from(items / per).unwrap_or(u64::MAX)
+    }
 }

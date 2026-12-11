@@ -136,6 +136,19 @@ impl Meter {
         true
     }
 
+    /// Record `weight` the venue charged beyond what was admitted (weight by
+    /// the items an answer carried, known only once it arrived): counted for
+    /// `class` and the IP, never refused.
+    pub fn record(&self, weight: u64, class: Class, now_ms: u64) {
+        if weight == 0 {
+            return;
+        }
+        self.rest.lock().unwrap_or_else(PoisonError::into_inner).0.push_back((now_ms, weight));
+        if class == Class::Relay {
+            self.relayed.lock().unwrap_or_else(PoisonError::into_inner).0.push_back((now_ms, weight));
+        }
+    }
+
     /// The REST weight spent in the minute before `now_ms` (the gauge).
     pub fn rest_used(&self, now_ms: u64) -> u64 {
         self.rest.lock().unwrap_or_else(PoisonError::into_inner).used(now_ms)

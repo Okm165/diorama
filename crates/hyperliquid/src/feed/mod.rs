@@ -918,7 +918,10 @@ impl MarketFeed {
             }
             let req = InfoRequest::FundingHistory { _coin: coin.clone(), _start_time: from, _end_time: None };
             match rest.info::<Vec<PaidFunding>>(&req).await {
-                Ok(rows) => Some(rows.into_iter().map(PaidFunding::at_boundary).collect()),
+                Ok(rows) => {
+                    self.meter.record(limits::weight::extra("fundingHistory", rows.len()), Class::Follow, crate::now_ms());
+                    Some(rows.into_iter().map(PaidFunding::at_boundary).collect())
+                }
                 Err(e) => {
                     tracing::warn!(coin = %coin, error = %e, "hyperliquid: the venue's funding history did not answer");
                     None
