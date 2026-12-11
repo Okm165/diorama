@@ -425,3 +425,88 @@ pub struct SimpleOrder {
 pub struct RespWithdrawalDelay {
     pub seconds: i64,
 }
+
+/// `DepositHistory` (`GET /api/v1/deposit/history`): the account's deposits,
+/// newest first; `cursor` the next page's, empty after the last.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DepositHistory {
+    pub code: i32,
+    pub deposits: Vec<DepositHistoryItem>,
+    pub cursor: String,
+}
+
+/// `DepositHistoryItem`: `timestamp` in Unix seconds (the docs' example,
+/// 1640995200), `amount` the asset's decimal text.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DepositHistoryItem {
+    pub id: String,
+    pub amount: String,
+    pub timestamp: i64,
+    pub status: String,
+    pub l1_tx_hash: String,
+    pub asset_id: i16,
+}
+
+/// `WithdrawHistory` (`GET /api/v1/withdraw/history`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WithdrawHistory {
+    pub code: i32,
+    pub withdraws: Vec<WithdrawHistoryItem>,
+    pub cursor: String,
+}
+
+/// `WithdrawHistoryItem`: a secure withdrawal is `pending` until it is
+/// claimable on L1, then `claimable` (docs: `completed` is a fast
+/// withdrawal's); `l2_tx_hash` the transaction that requested it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WithdrawHistoryItem {
+    pub id: String,
+    pub amount: String,
+    pub timestamp: i64,
+    pub status: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub l1_tx_hash: String,
+    pub l2_tx_hash: String,
+    pub l1_claim_tx_hash: String,
+    pub l1_claim_amount: String,
+    pub asset_id: i16,
+}
+
+/// `ApiToken`: one read-only token (`ro:{account}:{single|all}:{expiry}:{hex}`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ApiToken {
+    pub token_id: i64,
+    pub api_token: String,
+    pub name: String,
+    pub account_index: i64,
+    /// Unix seconds.
+    pub expiry: i64,
+    pub sub_account_access: bool,
+    pub revoked: bool,
+    pub scopes: String,
+}
+
+/// `RespGetApiTokens` (`GET /api/v1/tokens`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RespGetApiTokens {
+    pub code: i32,
+    pub api_tokens: Vec<ApiToken>,
+}
+
+/// `RespPostApiToken` (`POST /api/v1/tokens/create`): the result code with the
+/// token created.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RespPostApiToken {
+    pub code: i32,
+    #[serde(flatten)]
+    pub token: ApiToken,
+}
+
+/// `RespRevokeApiToken` (`POST /api/v1/tokens/revoke`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RespRevokeApiToken {
+    pub code: i32,
+    pub token_id: i64,
+    pub revoked: bool,
+}

@@ -240,7 +240,16 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
   is the order's own `canceled-…` status, not a refused transaction.
 - **Accounts** keyed by index with their L1 owner, created by a deposit.
 - **Deposits and secure withdrawals** on the Ethereum fork, against
-  Lighter's real `ZkLighter` proxy (below).
+  Lighter's real `ZkLighter` proxy (below), and their **history**
+  (`deposit/history`, `withdraw/history`), built from the account plane:
+  each credit and each secure withdrawal writes its row into the engine's
+  transfer ledger (`market::engine::transfers`, Hyperliquid's
+  `userNonFundingLedgerUpdates` ledger), with its move; moves made before
+  the history existed are backfilled once (a withdrawal from its
+  transaction, a deposit from its L1 log).
+- **Read-only tokens** (`ro:{account}:{single|all}:{expiry}:{hex}`): created,
+  listed and revoked by an API key's token, kept in the venue's state, read
+  (`read.*`) but never sign.
 - **Scenarios**: crash, rally and price holds move Lighter's listed
   market with Hyperliquid's (the authority); the stall drill stops the
   Lighter source when its plane is stalled.
@@ -280,6 +289,9 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 | the transaction hash | the signed hash, as lighter-go computes it: 40 bytes (the Poseidon2 hash of the transaction's fields, its attributes aggregated) as 80 lowercase hex digits without `0x` |
 | the units of `queued_at`, `executed_at`, `committed_at`, `verified_at` | milliseconds; `verified_at` is 0 until the batch interval has passed; `transaction_time` is microseconds (documented) |
 | the units of an order's `created_at`, `updated_at` | seconds, as its `timestamp` (documented) |
+| the deposit and withdrawal history's `timestamp`, order, page and `id` | Unix seconds (the docs' example is 1640995200); newest first, 100 items a page; `cursor` opaque (base64 of the last item's `{index, timestamp}`), empty after the last page; `id` the row's number in the venue's transfer ledger, as decimal text; `amount` trimmed decimal text (the example `"0.1"`) |
+| a deposit's history status, and a secure withdrawal's L1 hashes | a credited deposit is `completed` (the sim credits at its first pass after the block); a secure withdrawal's `l1_tx_hash` is empty (no L1 batch transaction pays it here), as are `l1_claim_tx_hash` and `l1_claim_amount` (claims are not indexed: the docs allow it for withdrawals "executed before claim indexing started") |
+| what `l1_address` must be on `deposit/history` | the account's own owner; another is `20001` |
 | the status of an IOC that filled in part | `canceled-not-enough-liquidity`, with its filled amounts |
 | `realized_pnl`, `total_funding_paid_out` of a position | the market's realized pnl over the account's fills; the funding since the position opened, positive when paid |
 | `liquidation_price` of a position that has none | `"0"` |
@@ -308,6 +320,9 @@ market's decimals.
 | `GET /api/v1/nextNonce?account_index=&api_key_index=` | `{code, nonce}` |
 | `POST /api/v1/sendTx` (form `tx_type`, `tx_info`) | `{code, tx_hash, predicted_execution_time_ms}` |
 | `GET /api/v1/withdrawalDelay` | `{seconds}`: the batch interval |
+| `GET /api/v1/deposit/history?account_index=&l1_address=&cursor=&filter=` | `DepositHistory {code, deposits: [{id, amount, timestamp, status, l1_tx_hash, asset_id}], cursor}` (auth) |
+| `GET /api/v1/withdraw/history?account_index=&cursor=&filter=` | `WithdrawHistory {code, withdraws: [{id, amount, timestamp, status (pending, then claimable), type (secure), l1_tx_hash, l2_tx_hash, l1_claim_tx_hash, l1_claim_amount, asset_id}], cursor}` (auth) |
+| `GET /api/v1/tokens?account_index=`; `POST /api/v1/tokens/create`; `POST /api/v1/tokens/revoke` | `RespGetApiTokens {code, api_tokens: [ApiToken]}`; `RespPostApiToken {code, …ApiToken}`; `RespRevokeApiToken {code, token_id, revoked}`; `ApiToken {token_id, api_token, name, account_index, expiry, sub_account_access, revoked, scopes}` |
 | `GET /` | `{status, network_id, timestamp}`: Lighter mainnet's status document (network 1, the clock in unix seconds) |
 
 `Order` is `{order_index, client_order_index, order_id, client_order_id,

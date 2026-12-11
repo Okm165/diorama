@@ -3,7 +3,6 @@
 //! 7), API wallets (action 9), builder-fee approvals (action 12), and the
 //! venue's nonce rule. The engine (`super::Sim`) knows none of these; this
 //! module implements them over its primitives.
-use crate::sim::TransferBook as _;
 use super::account;
 use super::fees;
 use super::seed::{self, AccountSeed};
@@ -492,7 +491,7 @@ impl HyperliquidSim for Sim {
         });
         self.with_state(|state| {
             state.activated.insert(address);
-            state.record_ledger(&[address], clock, &delta);
+            state.record_transfer(&[address], clock, &delta);
             Ok(())
         })?;
         self.touch();

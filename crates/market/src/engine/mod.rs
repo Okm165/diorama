@@ -35,6 +35,7 @@ pub mod order;
 pub mod preliq;
 mod takeover;
 pub mod tick;
+pub mod transfers;
 pub mod validate;
 pub mod waterfall;
 
@@ -126,8 +127,10 @@ pub struct SimState {
     /// an existing address owes nothing.
     #[serde(default)]
     pub activation_owed: std::collections::BTreeSet<AccountId>,
-    /// The transfer ledger per account (`userNonFundingLedgerUpdates` rows
-    /// the sim writes): history only, bounded, never read by the account math.
+    /// The transfer ledger per account (`transfers`: each venue's own rows of
+    /// moves in and out, Hyperliquid's `userNonFundingLedgerUpdates` and
+    /// Lighter's deposit and withdrawal history): history only, bounded,
+    /// never read by the account math.
     #[serde(default)]
     pub transfer_ledger:
         std::collections::BTreeMap<AccountId, std::collections::VecDeque<LedgerUpdate>>,

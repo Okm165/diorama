@@ -42,6 +42,15 @@
 //! Lighter documents a direct Ethereum deposit as credited "in a few minutes"
 //! (no fixed number of blocks or seconds); the gateway credits at its next
 //! pass after the deposit's block, every `gateway_poll_interval_ms`.
+//!
+//! **The history's backfill.** Each credit writes the account's deposit
+//! history row (`crate::history`). A deposit credited before the history
+//! existed has none: the gateway's first pass after a start reads the
+//! already-scanned range's `Deposit` logs again (from the pin to the cursor)
+//! and gives each credited one its row, at its block's time, oldest first;
+//! one that has its row is skipped, so a restart adds nothing. A deposit made
+//! on an earlier chain instance (before a re-fork) has no log here and gets
+//! no row.
 use crate::error::{Error, Result};
 use crate::listing::USDC;
 use crate::state::Withdrawal;
@@ -50,6 +59,7 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_rpc_types_eth::{Filter, Log};
 use alloy_sol_types::{sol, SolEvent};
 use diorama_anvil::Rpc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -114,6 +124,14 @@ pub struct Gateway {
     zklighter: Address,
     venue: Arc<Venue>,
     poll: Duration,
+    /// Whether this process has backfilled the deposit history.
+    backfilled: AtomicBool,
+}
+
+/// A deposit log's id (`{tx}:{log index}`): what a credit is remembered by,
+/// once per log. Pure.
+fn log_id(log: &Log) -> String {
+    format!("{:?}:{}", log.transaction_hash.unwrap_or_default(), log.log_index.unwrap_or_default())
 }
 
 impl Gateway {
@@ -123,6 +141,7 @@ impl Gateway {
             zklighter,
             venue,
             poll,
+            backfilled: AtomicBool::new(false),
         }
     }
 
@@ -136,8 +155,13 @@ impl Gateway {
         }
     }
 
-    /// One pass: the new deposits, then the withdrawals due.
+    /// One pass: the history's backfill (the first pass of a process), the
+    /// new deposits, then the withdrawals due. IO: the fork.
     pub async fn pass(&self) -> Result<()> {
+        if !self.backfilled.load(Ordering::Relaxed) {
+            self.backfill().await?;
+            self.backfilled.store(true, Ordering::Relaxed);
+        }
         self.deposits().await?;
         for withdrawal in self.venue.due_withdrawals(crate::now_ms()) {
             self.pay(&withdrawal).await?;
@@ -170,6 +194,58 @@ impl Gateway {
         Ok(())
     }
 
+    /// The deposit history's rows of deposits credited before it existed (see
+    /// the module docs). IO: the fork's logs and, for a log without its
+    /// block's time, the block.
+    async fn backfill(&self) -> Result<()> {
+        let (head, pin) = (self.rpc.block_number().await?, self.rpc.fork_block().await?);
+        let (Some(pin), to) = (pin, self.venue.cursor.get().min(head)) else {
+            return Ok(());
+        };
+        if to <= pin {
+            return Ok(());
+        }
+        let filter = Filter::new().address(self.zklighter).event_signature(Deposit::SIGNATURE_HASH);
+        let logs = self.rpc.logs_range(&filter, pin + 1, to).await?;
+        if logs.is_empty() {
+            return Ok(());
+        }
+        let tick = self.tick_size(USDC).await?;
+        let mut found: Vec<(u64, String, u64, u128)> = Vec::new();
+        for log in &logs {
+            let Ok(event) = Deposit::decode_log_data(log.data()) else {
+                continue;
+            };
+            if u32::from(event.assetIndex) != USDC || event.routeType != ROUTE_PERPS {
+                continue;
+            }
+            let time = self.log_time(log).await?;
+            found.push((time, log_id(log), event.toAccountIndex.to(), event.baseAmount.saturating_mul(tick)));
+        }
+        found.sort();
+        let mut given = 0;
+        for (time, id, account, amount) in &found {
+            if self.venue.backfill_deposit(id, *account, *amount, *time)? {
+                given += 1;
+            }
+        }
+        if given > 0 {
+            tracing::info!(deposits = given, "lighter gateway: deposits credited before the history existed given their rows");
+            self.venue.sim.save()?;
+        }
+        Ok(())
+    }
+
+    /// When `log`'s block was made (ms): the log's own stamp, else its
+    /// block's.
+    async fn log_time(&self, log: &Log) -> Result<u64> {
+        let seconds = match log.block_timestamp {
+            Some(seconds) => seconds,
+            None => self.rpc.block_by_number(log.block_number.unwrap_or_default(), diorama_anvil::Txs::Hashes).await?.header.timestamp,
+        };
+        Ok(seconds.saturating_mul(1000))
+    }
+
     /// Credit one deposit log: a line when it is seen, one when it is
     /// credited (or why it is not).
     fn credit(&self, log: &Log, tick: u128) -> Result<()> {
@@ -189,7 +265,7 @@ impl Gateway {
             tracing::warn!(%tx, block, account = index, asset, route, "lighter gateway: deposit of an asset or route not simulated; not credited");
             return Ok(());
         }
-        let id = format!("{tx:?}:{log_index}");
+        let id = log_id(log);
         let amount = event.baseAmount.saturating_mul(tick);
         if let Some(usdc) = self.venue.deposit(&id, (index, event.toAddress), amount)? {
             tracing::info!(%tx, block, account = index, to = %event.toAddress, %usdc, "lighter gateway: deposit credited");

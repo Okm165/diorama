@@ -3,9 +3,12 @@
 //! (<https://docs.lighter.xyz/api>). A missing or malformed parameter is
 //! Lighter's `20001 invalid param`; every refusal is its `ResultCode` with
 //! HTTP 400. The private reads (`accountActiveOrders`, `accountOrders`,
-//! `accountOrderFills`) require the `authorization` header's auth token, as
-//! Lighter does, when the deployment verifies signatures
-//! (`crate::signature::Token`; `20013 invalid auth` otherwise).
+//! `accountOrderFills`, the deposit and withdrawal history, the token list)
+//! require the `authorization` header's auth token, as Lighter does, when the
+//! deployment verifies signatures: an API key's (`crate::signature::Token`)
+//! or a read-only `ro:` token the venue issued (`crate::tokens`); `20013
+//! invalid auth` otherwise. Creating and revoking a read-only token take an
+//! API key's token.
 //!
 //! - `GET  /api/v1/orderBookDetails?market_id=&filter=`
 //! - `GET  /api/v1/orderBookOrders?market_id=&limit=`
@@ -22,6 +25,11 @@
 //! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
 //! - `POST /api/v1/sendTx` (form: `tx_type`, `tx_info`, `price_protection`)
 //! - `GET  /api/v1/withdrawalDelay`
+//! - `GET  /api/v1/deposit/history?account_index=&l1_address=&cursor=&filter=` (`crate::history`)
+//! - `GET  /api/v1/withdraw/history?account_index=&cursor=&filter=`
+//! - `GET  /api/v1/tokens?account_index=`; `POST /api/v1/tokens/create` (form:
+//!   `name`, `account_index`, `expiry`, `sub_account_access`, `scopes`);
+//!   `POST /api/v1/tokens/revoke` (form: `token_id`, `account_index`)
 //! - `GET  /` (the status document: `status`, `network_id`, `timestamp`)
 use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_AUTH, INVALID_PARAM, TX_NOT_FOUND};
 use crate::signature::{ApiKey, Token};
@@ -30,8 +38,8 @@ use crate::render::{self, Live};
 use crate::state::{AccountRow, OrderRecord};
 use crate::venue::Venue;
 use crate::wire::{
-    Account, ApiKeyRow, ApiKeys, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, PositionFundings,
-    RespSendTx, RespWithdrawalDelay, SimpleOrder, SubAccounts,
+    Account, ApiKeyRow, ApiKeys, DepositHistory, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, PositionFundings,
+    RespGetApiTokens, RespPostApiToken, RespRevokeApiToken, RespSendTx, RespWithdrawalDelay, SimpleOrder, SubAccounts, WithdrawHistory,
 };
 use alloy_primitives::Address;
 use axum::extract::{Form, Query, State};
@@ -71,6 +79,11 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/sendTx", post(send_tx))
         .route("/api/v1/withdrawalDelay", get(withdrawal_delay))
+        .route("/api/v1/deposit/history", get(deposit_history))
+        .route("/api/v1/withdraw/history", get(withdraw_history))
+        .route("/api/v1/tokens", get(tokens))
+        .route("/api/v1/tokens/create", post(tokens_create))
+        .route("/api/v1/tokens/revoke", post(tokens_revoke))
         .with_state(venue)
 }
 
@@ -245,31 +258,76 @@ async fn accounts_by_l1_address(State(venue): State<Arc<Venue>>, Query(params): 
     }))
 }
 
-/// The account's index, which must exist.
 /// The account a private read is for. When the deployment verifies
-/// signatures, the `authorization` header's token must parse, name a key the
-/// account registered, be unexpired and be that key's signature (Lighter's
-/// `20013 invalid auth` otherwise), and the read is the token's account's: an
-/// `account_index` naming another is refused (`accountOrders`' defaults to
-/// the token's). Unverified, it is the `account_index`'s.
+/// signatures, the `authorization` header's token must be an API key's (it
+/// must parse, name a key the account registered, be unexpired and be that
+/// key's signature) or a read-only token the venue issued that reads the
+/// account (Lighter's `20013 invalid auth` otherwise); an `account_index`
+/// naming an account the token does not read is refused (`accountOrders`'
+/// defaults to the token's). Unverified, it is the `account_index`'s.
 fn private_account(venue: &Venue, headers: &HeaderMap, params: &BTreeMap<String, String>) -> Result<u64> {
     if !venue.settings.signatures.verify {
         return account_index(venue, params);
     }
-    let header = headers
+    let header = authorization(headers)?;
+    if header.starts_with("ro:") {
+        return read_token_account(venue, header, params);
+    }
+    let account = api_key_account(venue, header)?;
+    if params.get("account_index").is_some_and(|named| named.parse::<u64>().ok() != Some(account)) {
+        return Err(Error::rejected_with(INVALID_AUTH, "token is for another account"));
+    }
+    venue.account_row(account)?;
+    Ok(account)
+}
+
+/// The `authorization` header, or Lighter's refusal.
+fn authorization(headers: &HeaderMap) -> Result<&str> {
+    headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| Error::rejected_with(INVALID_AUTH, "missing authorization"))?;
+        .ok_or_else(|| Error::rejected_with(INVALID_AUTH, "missing authorization"))
+}
+
+/// The account an API key's auth token `header` speaks for: it parses, names
+/// a key the account registered, is unexpired and is that key's signature.
+fn api_key_account(venue: &Venue, header: &str) -> Result<u64> {
     let token = Token::parse(header)?;
     let key = venue
         .read_state(|s| s.api_key(token.account, token.api_key))
         .and_then(|bytes| ApiKey::from_bytes(&bytes));
     token.verify(key, crate::now_ms())?;
-    if params.get("account_index").is_some_and(|named| named.parse::<u64>().ok() != Some(token.account)) {
-        return Err(Error::rejected_with(INVALID_AUTH, "token is for another account"));
-    }
-    venue.account_row(token.account)?;
     Ok(token.account)
+}
+
+/// The account a read-only token reads: the `account_index` named (its own
+/// by default), which the token must reach.
+fn read_token_account(venue: &Venue, header: &str, params: &BTreeMap<String, String>) -> Result<u64> {
+    let token = venue
+        .read_state(|s| s.read_tokens.iter().find(|t| t.api_token == header).cloned())
+        .ok_or_else(|| Error::rejected_with(INVALID_AUTH, "invalid read-only token"))?;
+    let account = match params.get("account_index") {
+        Some(_) => parsed(params, "account_index")?,
+        None => token.account_index,
+    };
+    if !token.reads(account, crate::now_ms() / 1000, |a, b| venue.same_owner(a, b)) {
+        return Err(Error::rejected_with(INVALID_AUTH, "the read-only token does not read this account"));
+    }
+    venue.account_row(account)?;
+    Ok(account)
+}
+
+/// The account a token write (create, revoke) is for: with verification, an
+/// API key's token of that account (a read-only token signs nothing).
+fn signing_account(venue: &Venue, headers: &HeaderMap, account: u64) -> Result<()> {
+    if venue.settings.signatures.verify {
+        let header = authorization(headers)?;
+        if header.starts_with("ro:") || api_key_account(venue, header)? != account {
+            return Err(Error::rejected_with(INVALID_AUTH, "an API key's token of the account is required"));
+        }
+    }
+    venue.account_row(account)?;
+    Ok(())
 }
 
 fn account_index(venue: &Venue, params: &BTreeMap<String, String>) -> Result<u64> {
@@ -521,6 +579,99 @@ fn order_market(venue: &Venue, tx_info: &str) -> Option<String> {
     let info: serde_json::Value = serde_json::from_str(tx_info).ok()?;
     let id = u16::try_from(info.get("MarketIndex")?.as_u64()?).ok()?;
     Some(venue.market.listing()?.by_id(id)?.detail.symbol.clone())
+}
+
+/// A history read's filter and cursor, or Lighter's refusal.
+fn history_params(params: &BTreeMap<String, String>) -> Result<(crate::history::Filter, Option<crate::history::Cursor>)> {
+    let filter = crate::history::Filter::parse(params.get("filter").map(String::as_str)).ok_or_else(|| Error::rejected_with(INVALID_PARAM, "filter"))?;
+    let after = params
+        .get("cursor")
+        .filter(|c| !c.is_empty())
+        .map(|c| crate::history::Cursor::decode(c).ok_or_else(|| Error::rejected_with(INVALID_PARAM, "cursor")))
+        .transpose()?;
+    Ok((filter, after))
+}
+
+/// `GET /api/v1/deposit/history`: the account's deposits (`crate::history`),
+/// for the L1 address that owns it.
+async fn deposit_history(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<DepositHistory>> {
+    let account = private_account(&venue, &headers, &params)?;
+    let l1: Address = parsed(&params, "l1_address")?;
+    if venue.account_row(account)?.l1_address != l1 {
+        return Err(Error::rejected_with(INVALID_PARAM, "l1_address"));
+    }
+    let (filter, after) = history_params(&params)?;
+    let (deposits, cursor) = crate::history::deposits(&venue.transfer_rows(account)?, filter, after);
+    Ok(Json(DepositHistory { code: 200, deposits, cursor }))
+}
+
+/// `GET /api/v1/withdraw/history`: the account's withdrawals.
+async fn withdraw_history(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<WithdrawHistory>> {
+    let account = private_account(&venue, &headers, &params)?;
+    let (filter, after) = history_params(&params)?;
+    let (withdraws, cursor) = crate::history::withdraws(&venue.transfer_rows(account)?, filter, after, |l2| venue.paid(l2));
+    Ok(Json(WithdrawHistory { code: 200, withdraws, cursor }))
+}
+
+/// `GET /api/v1/tokens`: the read-only tokens issued for the account.
+async fn tokens(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<RespGetApiTokens>> {
+    let account = private_account(&venue, &headers, &params)?;
+    let api_tokens = venue.read_state(|s| s.read_tokens.iter().filter(|t| t.account_index == account).map(crate::tokens::ReadToken::wire).collect());
+    Ok(Json(RespGetApiTokens { code: 200, api_tokens }))
+}
+
+/// A form's boolean (`true`/`false`, any case, or `1`/`0`), or Lighter's
+/// refusal.
+fn flag(form: &BTreeMap<String, String>, name: &str) -> Result<bool> {
+    match param(form, name)?.to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(Error::rejected_with(INVALID_PARAM, name)),
+    }
+}
+
+/// `POST /api/v1/tokens/create`: a read-only token for the account, `read.*`
+/// only, living 5 minutes to 10 years (docs).
+async fn tokens_create(State(venue): State<Arc<Venue>>, headers: HeaderMap, Form(form): Form<BTreeMap<String, String>>) -> Result<Json<RespPostApiToken>> {
+    let account: u64 = parsed(&form, "account_index")?;
+    signing_account(&venue, &headers, account)?;
+    let name = param(&form, "name")?.to_string();
+    let expiry: u64 = parsed(&form, "expiry")?;
+    let sub_account_access = flag(&form, "sub_account_access")?;
+    if form.get("scopes").is_some_and(|scopes| scopes != crate::tokens::SCOPES) {
+        return Err(Error::rejected_with(INVALID_PARAM, "scopes"));
+    }
+    if !crate::tokens::life_allowed(expiry, crate::now_ms() / 1000) {
+        return Err(Error::rejected_with(INVALID_PARAM, "expiry"));
+    }
+    let token = venue.with_state(|s| {
+        s.last_token_id = s.last_token_id.saturating_add(1);
+        let token = crate::tokens::ReadToken::issue(s.last_token_id, (&name, account), (expiry, sub_account_access), crate::tokens::random());
+        s.read_tokens.push(token.clone());
+        Ok(token)
+    })?;
+    Ok(Json(RespPostApiToken { code: 200, token: token.wire() }))
+}
+
+/// `POST /api/v1/tokens/revoke`: the account's token `token_id` reads no more.
+async fn tokens_revoke(State(venue): State<Arc<Venue>>, headers: HeaderMap, Form(form): Form<BTreeMap<String, String>>) -> Result<Json<RespRevokeApiToken>> {
+    let account: u64 = parsed(&form, "account_index")?;
+    signing_account(&venue, &headers, account)?;
+    let token_id: u64 = parsed(&form, "token_id")?;
+    venue.with_state(|s| {
+        let token = s
+            .read_tokens
+            .iter_mut()
+            .find(|t| t.token_id == token_id && t.account_index == account)
+            .ok_or_else(|| Error::rejected_with(INVALID_PARAM, "token_id"))?;
+        token.revoked = true;
+        Ok(())
+    })?;
+    Ok(Json(RespRevokeApiToken {
+        code: 200,
+        token_id: i64::try_from(token_id).unwrap_or(i64::MAX),
+        revoked: true,
+    }))
 }
 
 /// Lighter mainnet's network id, as its status document names it.

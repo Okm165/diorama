@@ -60,6 +60,13 @@ pub struct LighterState {
     /// cannot be read; `None` until the first read.
     #[serde(default)]
     pub withdrawal_delay: Option<DelayRead>,
+    /// The read-only tokens the venue issued (`crate::tokens`), revoked ones
+    /// included: a token is valid because the venue keeps it.
+    #[serde(default)]
+    pub read_tokens: Vec<crate::tokens::ReadToken>,
+    /// The last read-only token id handed out.
+    #[serde(default)]
+    pub last_token_id: u64,
 }
 
 /// One read of the real venue's `withdrawalDelay`.

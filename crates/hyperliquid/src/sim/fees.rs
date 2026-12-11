@@ -35,7 +35,6 @@ use super::account::Account;
 use super::{SimState, TokenRef};
 use crate::feed::MarketFeed;
 use rust_decimal::Decimal;
-use std::collections::VecDeque;
 
 /// The activation fee: one unit of the quote token.
 pub(crate) const ACTIVATION_FEE: Decimal = Decimal::ONE;
@@ -52,9 +51,6 @@ const CORE_TO_EVM_GAS: i128 = 200_000;
 /// HyperEVM's base gas price in wei: the 0.1 gwei floor every real
 /// `nativeTokenFee: "0.00002"` row implies (200k gas x 0.1 gwei = 0.00002 HYPE).
 const BASE_GAS_PRICE_WEI: i128 = 100_000_000;
-
-/// The most ledger rows kept per account (the oldest drop first).
-const LEDGER_BOUND: usize = 10_000;
 
 /// The native gas token's name on Core.
 pub(crate) const GAS_TOKEN: &str = "HYPE";
@@ -102,7 +98,8 @@ fn holds_anything(account: &Account) -> bool {
 }
 
 /// The transfer bookkeeping on the engine's state: which addresses exist,
-/// which owe their activation, and the `userNonFundingLedgerUpdates` rows.
+/// which owe their activation (the `userNonFundingLedgerUpdates` rows go to
+/// the engine's transfer ledger, `diorama_market::engine::transfers`).
 pub(crate) trait TransferBook {
     /// Whether the address exists on the venue: it was activated (received or
     /// held something) or the sim holds a funded account for it.
@@ -120,14 +117,6 @@ pub(crate) trait TransferBook {
         &mut self,
         arg1: (AccountId, AccountId),
         new_recipient: bool,
-    );
-
-    /// Append `delta` to the ledger of every party (once each), stamped `time`.
-    fn record_ledger(
-        &mut self,
-        parties: &[AccountId],
-        time: u64,
-        delta: &serde_json::Value,
     );
 }
 
@@ -160,32 +149,6 @@ impl TransferBook for SimState {
         }
         self.activated.insert(to);
         self.activated.insert(from);
-    }
-
-    fn record_ledger(
-        &mut self,
-        parties: &[AccountId],
-        time: u64,
-        delta: &serde_json::Value,
-    ) {
-        self.next_ledger_id = self.next_ledger_id.saturating_add(1);
-        let row = LedgerUpdate {
-            time,
-            hash: format!("0x{:064x}", self.next_ledger_id),
-            delta: delta.clone(),
-        };
-        let mut seen: Vec<AccountId> = Vec::new();
-        for party in parties {
-            if seen.contains(party) {
-                continue;
-            }
-            seen.push(*party);
-            let list = self.transfer_ledger.entry(*party).or_default();
-            list.push_back(row.clone());
-            while list.len() > LEDGER_BOUND {
-                list.pop_front();
-            }
-        }
     }
 }
 
@@ -254,18 +217,7 @@ pub(crate) fn rows_of(
     user: impl Into<AccountId>,
     (start_ms, end_ms): (u64, Option<u64>),
 ) -> Option<Vec<LedgerUpdate>> {
-        let user: AccountId = user.into();
-    if !state.accounts.contains_key(&user) && !state.transfer_ledger.contains_key(&user) {
-        return None;
-    }
-    let empty = VecDeque::new();
-    let list = state.transfer_ledger.get(&user).unwrap_or(&empty);
-    Some(
-        list.iter()
-            .filter(|r| r.time >= start_ms && end_ms.is_none_or(|end| r.time <= end))
-            .cloned()
-            .collect(),
-    )
+        state.transfer_rows(user.into(), (start_ms, end_ms))
 }
 
 /// What `preTransferCheck` reads: the destination's standing and whether the

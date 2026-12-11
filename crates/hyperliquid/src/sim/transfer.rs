@@ -315,7 +315,7 @@ fn apply_send(
         paid: &paid,
         nonce: clock,
     };
-    state.record_ledger(&[send.from, send.to], clock, &row.delta());
+    state.record_transfer(&[send.from, send.to], clock, &row.delta());
     Ok(())
 }
 
@@ -678,7 +678,7 @@ impl Transfers for Sim {
                 paid: &Paid::default(),
                 nonce: clock,
             };
-            state.record_ledger(&[address], clock, &row.delta());
+            state.record_transfer(&[address], clock, &row.delta());
             Ok(())
         })?;
         self.touch();
@@ -716,14 +716,14 @@ fn book_core_to_evm(
         paid: &costs.paid,
         nonce: clock,
     };
-    state.record_ledger(&[t.from], clock, &row.delta());
+    state.record_transfer(&[t.from], clock, &row.delta());
     if costs.activation_aside {
         let aside = serde_json::json!({
             "type": "accountActivationGas",
             "amount": fees::real_text(ACTIVATION_FEE),
             "token": QUOTE_TOKEN.coin,
         });
-        state.record_ledger(&[t.from], clock, &aside);
+        state.record_transfer(&[t.from], clock, &aside);
     }
     Ok(())
 }

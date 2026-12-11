@@ -527,6 +527,7 @@ impl Venue {
             });
             Ok(())
         })?;
+        self.record_transfer(signer.account, out.executed_at, &crate::history::withdraw_row(&out.tx_hash, amount))?;
         Ok(out)
     }
 }

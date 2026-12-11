@@ -20,6 +20,9 @@
 //!   nonces, the transactions `sendTx` executes and the orders they placed;
 //! - [`trades`]: the public trade record (`GET /api/v1/trades`), a
 //!   liquidation's included;
+//! - [`history`]: an account's deposit and withdrawal history, from the
+//!   engine's transfer ledger the account plane writes;
+//! - [`tokens`]: the read-only auth tokens the venue issues and accepts;
 //! - [`wire`], [`render`], [`api`]: Lighter's REST shapes as its API
 //!   reference gives them (<https://docs.lighter.xyz/api>), served;
 //! - [`control`]: the venue as its process's control API drives it (the
@@ -42,6 +45,7 @@ pub mod ecgfp5;
 pub mod error;
 pub mod follow;
 pub mod gateway;
+pub mod history;
 pub mod listing;
 pub mod market;
 pub mod poseidon;
@@ -52,6 +56,7 @@ pub mod service;
 pub mod signature;
 pub mod state;
 pub mod stream;
+pub mod tokens;
 pub mod trades;
 pub mod tx;
 pub mod venue;

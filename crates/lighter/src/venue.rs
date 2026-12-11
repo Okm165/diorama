@@ -103,7 +103,9 @@ impl Venue {
             engine.cursor.set(block);
             engine.sim.mark_dirty()?;
         }
-        Ok(Self::with_engine(market, engine, (state, Some(path)), settings))
+        let venue = Self::with_engine(market, engine, (state, Some(path)), settings);
+        venue.backfill_withdrawals()?;
+        Ok(venue)
     }
 
     /// A venue that persists nothing.
@@ -182,10 +184,21 @@ impl Venue {
     }
 
     /// The deposit `id` (its log) reached account `index`, owned by
-    /// `l1_address`: the account exists from now on, and `amount` (USDC's
-    /// exchange units, 10⁻⁶) is its collateral. `None`: the log was already
+    /// `l1_address`: the account exists from now on, `amount` (USDC's
+    /// exchange units, 10⁻⁶) is its collateral, and the account's deposit
+    /// history holds it (`crate::history`). `None`: the log was already
     /// credited.
-    pub fn deposit(&self, id: &str, (index, l1_address): (u64, Address), amount: u128) -> Result<Option<Decimal>> {
+    pub fn deposit(&self, id: &str, owner: (u64, Address), amount: u128) -> Result<Option<Decimal>> {
+        let credited = self.credit(id, owner, amount)?;
+        if let Some(usdc) = credited {
+            self.record_transfer(owner.0, crate::now_ms(), &crate::history::deposit_row(id, usdc))?;
+        }
+        Ok(credited)
+    }
+
+    /// Credit the deposit `id` once (see [`Self::deposit`]), with no history
+    /// row: the LLP's seed is the deployment's, no deposit of a user's.
+    fn credit(&self, id: &str, (index, l1_address): (u64, Address), amount: u128) -> Result<Option<Decimal>> {
         let usdc = usdc(amount)?;
         let now = crate::now_ms();
         let fresh = self.with_state(|s| {
@@ -238,7 +251,76 @@ impl Venue {
         if self.read_state(|s| s.accounts.contains_key(&llp)) {
             return Ok(None);
         }
-        self.deposit("seed:llp", (llp, Address::ZERO), amount)
+        self.credit("seed:llp", (llp, Address::ZERO), amount)
+    }
+
+    /// Append `delta` to `account`'s transfer ledger at `time_ms`, in the
+    /// engine's state (persisted with the move it records).
+    pub fn record_transfer(&self, account: u64, time_ms: u64, delta: &serde_json::Value) -> Result<()> {
+        self.sim.with_state(|state| {
+            state.record_transfer(&[AccountId::Index(account)], time_ms, delta);
+            Ok(())
+        })?;
+        self.sim.mark_dirty()?;
+        Ok(())
+    }
+
+    /// `account`'s transfer rows, oldest first (none for an unknown one).
+    pub fn transfer_rows(&self, account: u64) -> Result<Vec<diorama_market::engine::LedgerUpdate>> {
+        Ok(self.sim.lock_state()?.transfer_rows(AccountId::Index(account), (0, None)).unwrap_or_default())
+    }
+
+    /// Whether the withdrawal `l2_tx_hash` requested is paid into its owner's
+    /// pending balance on L1 (claimable).
+    #[must_use]
+    pub fn paid(&self, l2_tx_hash: &str) -> bool {
+        self.read_state(|s| s.withdrawals.iter().any(|w| w.tx_hash == l2_tx_hash && w.credited))
+    }
+
+    /// Whether accounts `a` and `b` share their L1 owner (a master and its
+    /// sub-accounts).
+    #[must_use]
+    pub fn same_owner(&self, a: u64, b: u64) -> bool {
+        self.read_state(|s| match (s.accounts.get(&a), s.accounts.get(&b)) {
+            (Some(x), Some(y)) => x.l1_address == y.l1_address,
+            _ => false,
+        })
+    }
+
+    /// Give every secure withdrawal the state holds and the history does not
+    /// (one executed before the history existed) its row, at the time its
+    /// transaction executed. Idempotent: a withdrawal with a row is skipped.
+    fn backfill_withdrawals(&self) -> Result<()> {
+        let mut missing: Vec<(u64, u64, String, Decimal)> = Vec::new();
+        for w in self.read_state(|s| s.withdrawals.clone()) {
+            if crate::history::has_withdrawal(&self.transfer_rows(w.account_index)?, &w.tx_hash) {
+                continue;
+            }
+            let at = self.read_state(|s| s.txs.get(&w.tx_hash).map(|tx| tx.at_ms)).unwrap_or(w.claimable_at_ms);
+            missing.push((at, w.account_index, w.tx_hash.clone(), usdc(u128::from(w.amount))?));
+        }
+        missing.sort();
+        for (at, account, l2, amount) in &missing {
+            self.record_transfer(*account, *at, &crate::history::withdraw_row(l2, *amount))?;
+        }
+        if !missing.is_empty() {
+            tracing::info!(withdrawals = missing.len(), "lighter: secure withdrawals executed before the history existed given their rows");
+            self.sim.save()?;
+        }
+        Ok(())
+    }
+
+    /// Give the credited deposit of log `id` its history row at `time_ms`
+    /// when it has none (one credited before the history existed; the
+    /// gateway reads it back from its L1 log). `false`: not credited here, or
+    /// already in the history.
+    pub fn backfill_deposit(&self, id: &str, account: u64, amount: u128, time_ms: u64) -> Result<bool> {
+        let credited = self.read_state(|s| s.deposits.iter().any(|seen| seen == id));
+        if !credited || crate::history::has_deposit(&self.transfer_rows(account)?, id) {
+            return Ok(false);
+        }
+        self.record_transfer(account, time_ms, &crate::history::deposit_row(id, usdc(amount)?))?;
+        Ok(true)
     }
 
     /// The engine's self-advance: funding, liquidations, triggers.

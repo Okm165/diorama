@@ -774,3 +774,152 @@ async fn printed_funding_changes_sum_to_the_printed_collateral_change() {
     let paid: Decimal = changes.iter().sum();
     assert_eq!(paid, after - before, "{} hours: Σ change {paid} against collateral {before} → {after}", changes.len());
 }
+
+/// A venue persisting in `dir` (keyless, ETH quoted at 100).
+fn persisted(dir: &std::path::Path) -> Arc<Venue> {
+    let market = Arc::new(crate::market::LighterMarket::memory(vec!["ETH".to_string()]));
+    market.put_listing(crate::listing::tests::listing());
+    crate::venue::tests::quote(&market, "100");
+    let settings = crate::venue::tests::settings(crate::venue::Signatures::unverified());
+    Arc::new(Venue::load(dir, market, settings).unwrap())
+}
+
+/// A fresh directory for one test's files.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("diorama-lighter-{name}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// An L1 transaction hash made of one byte.
+fn l1(byte: u8) -> String {
+    format!("0x{}", format!("{byte:02x}").repeat(32))
+}
+
+/// The account's deposit and withdrawal history, as a client reads them.
+async fn histories(venue: &Arc<Venue>) -> (Value, Value) {
+    let deposits = get(venue, &format!("/api/v1/deposit/history?account_index={ACCOUNT}&l1_address={}", owner())).await.1;
+    let withdraws = get(venue, &format!("/api/v1/withdraw/history?account_index={ACCOUNT}")).await.1;
+    (deposits, withdraws)
+}
+
+/// Law: each deposit and withdrawal the sim executed appears once in its
+/// history, in order (newest first), and the same after a restart: a log
+/// credited twice is one deposit, a secure withdrawal is `pending` under the
+/// transaction that requested it.
+#[tokio::test]
+async fn each_deposit_and_withdrawal_appears_once_in_its_history_in_order_across_a_restart() {
+    let dir = scratch("history");
+    let venue = persisted(&dir);
+    venue.deposit(&format!("{}:0", l1(1)), (ACCOUNT, owner()), 1_000_000_000).unwrap();
+    venue.send_tx(54, &register(0, &public()).to_string()).unwrap();
+    venue.deposit(&format!("{}:3", l1(2)), (ACCOUNT, owner()), 500_000_000).unwrap();
+    assert_eq!(venue.deposit(&format!("{}:3", l1(2)), (ACCOUNT, owner()), 500_000_000).unwrap(), None, "a log credits once");
+    let (status, sent) = send(&venue, 13, &withdraw(1, 100_000_000)).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    venue.deposit(&format!("{}:0", l1(3)), (ACCOUNT, owner()), 5_000_000).unwrap();
+    let (deposits, withdraws) = histories(&venue).await;
+    let field = |v: &Value, list: &str, name: &str| v[list].as_array().unwrap().iter().map(|i| i[name].clone()).collect::<Vec<_>>();
+    assert_eq!(field(&deposits, "deposits", "amount"), [json!("5"), json!("500"), json!("1000")], "newest first: {deposits}");
+    assert_eq!(field(&deposits, "deposits", "l1_tx_hash"), [json!(l1(3)), json!(l1(2)), json!(l1(1))]);
+    assert_eq!(field(&deposits, "deposits", "status"), vec![json!("completed"); 3]);
+    assert_eq!(deposits["cursor"], "", "one page");
+    assert_eq!(field(&withdraws, "withdraws", "l2_tx_hash"), [sent["tx_hash"].clone()]);
+    assert_eq!(
+        (withdraws["withdraws"][0]["amount"].clone(), withdraws["withdraws"][0]["status"].clone(), withdraws["withdraws"][0]["type"].clone()),
+        (json!("100"), json!("pending"), json!("secure"))
+    );
+    venue.sim.save().unwrap();
+    drop(venue);
+    let resumed = persisted(&dir);
+    assert_eq!(histories(&resumed).await, (deposits, withdraws), "the same history after a restart");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Law: moves made before the history existed get their rows once: a
+/// withdrawal at the venue's start, from its transaction; a deposit when the
+/// gateway reads its log back (never one this venue did not credit); a
+/// second start adds nothing.
+#[tokio::test]
+async fn a_history_from_before_its_rows_is_backfilled_once() {
+    let dir = scratch("backfill");
+    let venue = persisted(&dir);
+    let id = format!("{}:0", l1(1));
+    venue.deposit(&id, (ACCOUNT, owner()), 1_000_000_000).unwrap();
+    venue.send_tx(54, &register(0, &public()).to_string()).unwrap();
+    let (_, sent) = send(&venue, 13, &withdraw(1, 100_000_000)).await;
+    venue.sim.with_state(|s| { s.transfer_ledger.clear(); Ok(()) }).unwrap();
+    venue.sim.save().unwrap();
+    drop(venue);
+    let resumed = persisted(&dir);
+    let (deposits, withdraws) = histories(&resumed).await;
+    assert_eq!(withdraws["withdraws"].as_array().unwrap().len(), 1, "{withdraws}");
+    assert_eq!(withdraws["withdraws"][0]["l2_tx_hash"], sent["tx_hash"]);
+    assert!(deposits["deposits"].as_array().unwrap().is_empty(), "a deposit waits for its log");
+    assert!(resumed.backfill_deposit(&id, ACCOUNT, 1_000_000_000, 7_000).unwrap());
+    assert!(!resumed.backfill_deposit(&id, ACCOUNT, 1_000_000_000, 7_000).unwrap(), "once");
+    assert!(!resumed.backfill_deposit(&format!("{}:9", l1(9)), ACCOUNT, 1, 1).unwrap(), "never credited here");
+    let (deposits, _) = histories(&resumed).await;
+    assert_eq!((deposits["deposits"][0]["amount"].clone(), deposits["deposits"][0]["timestamp"].clone()), (json!("1000"), json!(7)));
+    resumed.sim.save().unwrap();
+    drop(resumed);
+    let again = persisted(&dir);
+    assert_eq!(histories(&again).await.1["withdraws"].as_array().unwrap().len(), 1, "a second start adds nothing");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A form post with `auth` in the `authorization` header.
+async fn post_form(venue: &Arc<Venue>, uri: &str, auth: &str, form: &[(&str, String)]) -> (StatusCode, Value) {
+    let body = serde_urlencoded::to_string(form).unwrap();
+    let request = Request::post(uri)
+        .header("authorization", auth)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    call(venue, request).await
+}
+
+/// A read with `auth` in the `authorization` header.
+async fn read_with(venue: &Arc<Venue>, auth: &str, uri: &str) -> (StatusCode, Value) {
+    call(venue, Request::get(uri).header("authorization", auth).body(Body::empty()).unwrap()).await
+}
+
+/// Law: an API key's token creates a read-only token (`ro:{account}:single:…`,
+/// `read.*`, a life of 5 minutes to 10 years); it reads the account's
+/// histories and private reads, signs nothing (it cannot create a token),
+/// and reads nothing once revoked; a token of the right shape the venue did
+/// not issue reads nothing.
+#[tokio::test]
+async fn a_read_only_token_reads_its_account_and_signs_nothing() {
+    let venue = verified();
+    send(&venue, 54, &signed("change_ecdsa_pub_key")).await;
+    let key = crate::signature::tests::vectors()["auth_token"].as_str().unwrap().to_string();
+    let owner = crate::signature::tests::vectors()["owner"].as_str().unwrap().to_string();
+    let now = crate::now_ms() / 1000;
+    let form = |expiry: u64| vec![("name", "dash".to_string()), ("account_index", "700".to_string()), ("expiry", expiry.to_string()), ("sub_account_access", "false".to_string())];
+    let (_, refused) = post_form(&venue, "/api/v1/tokens/create", &key, &form(now + 60)).await;
+    assert_eq!(refused["code"], json!(20001), "a minute is too short a life: {refused}");
+    let (status, made) = post_form(&venue, "/api/v1/tokens/create", &key, &form(now + 3_600)).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let ro = made["api_token"].as_str().unwrap().to_string();
+    assert!(ro.starts_with(&format!("ro:700:single:{}:", now + 3_600)), "{ro}");
+    assert_eq!(made["scopes"], "read.*");
+    for uri in [
+        "/api/v1/withdraw/history?account_index=700".to_string(),
+        format!("/api/v1/deposit/history?account_index=700&l1_address={owner}"),
+        "/api/v1/accountOrders?account_index=700&client_order_indexes=42".to_string(),
+    ] {
+        let (status, served) = read_with(&venue, &ro, &uri).await;
+        assert_eq!((status, served["code"].clone()), (StatusCode::OK, json!(200)), "{uri}: {served}");
+    }
+    let (_, refused) = post_form(&venue, "/api/v1/tokens/create", &ro, &form(now + 3_600)).await;
+    assert_eq!(refused["code"], json!(20013), "a read-only token signs nothing: {refused}");
+    let (_, listed) = read_with(&venue, &key, "/api/v1/tokens?account_index=700").await;
+    assert_eq!(listed["api_tokens"].as_array().unwrap().len(), 1, "{listed}");
+    let forged = format!("ro:700:single:{}:{}", now + 3_600, "0".repeat(32));
+    assert_eq!(read_with(&venue, &forged, "/api/v1/withdraw/history?account_index=700").await.1["code"], json!(20013));
+    let (_, revoked) = post_form(&venue, "/api/v1/tokens/revoke", &key, &[("token_id", "1".to_string()), ("account_index", "700".to_string())]).await;
+    assert_eq!(revoked, json!({"code": 200, "token_id": 1, "revoked": true}));
+    assert_eq!(read_with(&venue, &ro, "/api/v1/withdraw/history?account_index=700").await.1["code"], json!(20013), "revoked");
+}
