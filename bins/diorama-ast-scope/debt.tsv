@@ -7,7 +7,6 @@ crates/cctp/src/metrics.rs	CctpMetrics.render_counters	lines	61	60	cctp
 crates/hyperliquid/src/api/control.rs	order	lines	61	60	venue
 crates/hyperliquid/src/api/exchange.rs	user_action	lines	88	60	venue
 crates/hyperliquid/src/api/info.rs	info	lines	80	60	venue
-crates/hyperliquid/src/api/mod.rs	ApiState.readiness	lines	85	60	venue
 crates/hyperliquid/src/api/ws.rs	admit	lines	125	60	venue
 crates/hyperliquid/src/api/ws.rs	push_frame	lines	67	60	venue
 crates/hyperliquid/src/api/ws.rs	pushes	lines	105	60	venue

@@ -148,24 +148,11 @@ impl ApiState {
             return Err("spot token registry not loaded".into());
         }
         let now = crate::now_ms();
-        // **Readiness is the plane's, a market's freshness is the market's.**
-        // One replica serves every market, so an unready pod takes all of
-        // them out of the Service (and NodePort 31090) at once. Gating it on
-        // each of the 45 configured markets being fresh made one quiet market
-        // a whole-venue outage: measured 2026-11-25, 23 readiness 503s in the
-        // first 50 min of the epoch with every minute sample of every context
-        // under 1.2 s, no REST fault and no socket reconnect. A quiet HIP-3
-        // market's context arrives on change over the socket and every 8 s
-        // pass over REST, and a pass the rate budget skips (passthrough reads
-        // share it) skips the dex's context call; a cached book the `l2`
-        // channel has nothing to push for ages the same way. Those are one
-        // market's faults, and that market's own lane refuses them (the order
-        // lane refuses a stale book, `sim::validate`). The pod is not serving
-        // when the plane is: no context landed for a configured market yet
-        // (warming), the plane delivered nothing within the window (the
-        // upstream or the stall drill), or the socket is down while a
-        // configured book is not live.
+        // The plane's rule both sims judge readiness by
+        // (`diorama_market::plane::PricePlane::serving`), over the configured
+        // perps; the spot pairs below are Hyperliquid's own.
         let plane_healthy = !self.feed.stalled() && self.feed.follow.is_live();
+        diorama_market::market::Market::plane(&*self.feed).serving(&self.feed.markets, self.feed.follow.is_live(), now, max_stale_ms)?;
         let book_unservable = |coin: &str| {
             !plane_healthy
                 && !matches!(
@@ -173,23 +160,7 @@ impl ApiState {
                     crate::feed::BookAge::Scripted | crate::feed::BookAge::Fresh
                 )
         };
-        let socket_down =
-            |coin: &str| format!("{coin}: book not ready (the market socket is down)");
-        let mut freshest: Option<u64> = None;
-        for coin in &self.feed.markets {
-            let Some(stale) = self.feed.stale_ms(coin, now) else {
-                return Err(format!("{coin}: no live context"));
-            };
-            freshest = Some(freshest.map_or(stale, |f| f.min(stale)));
-            if book_unservable(coin) {
-                return Err(socket_down(coin));
-            }
-        }
-        if let Some(stale) = freshest.filter(|stale| *stale > max_stale_ms) {
-            return Err(format!(
-                "market plane stale: the freshest configured context is {stale} ms old"
-            ));
-        }
+        let socket_down = |coin: &str| format!("{coin}: book not ready (the market socket is down)");
         // A mirrored spot pair has a book and an `allMids` entry, but no
         // `activeAssetCtx` (there is no spot funding), so its warm-up is its
         // mark. Its book is the perps' rule: a quiet pair's cached book ages

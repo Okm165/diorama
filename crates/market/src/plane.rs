@@ -765,6 +765,39 @@ impl PricePlane {
     }
 
     /// Milliseconds since the coin's last live quote (`None` = never seen).
+    /// Whether the plane serves `markets` at `now_ms` (a venue sim's
+    /// readiness; both sims judge it so). **Readiness is the plane's, a
+    /// market's freshness is the market's:** one replica serves every market,
+    /// so an unready pod takes them all out at once, and one quiet market (its
+    /// context arrives on change; its order lane refuses its stale book) is
+    /// that market's fault, not the pod's (measured 2026-11-25 on the
+    /// Hyperliquid sim: 23 readiness 503s in 50 minutes with every context
+    /// under 1.2 s). The plane does not serve when a market has no live quote
+    /// yet (warming), when its freshest quote is older than `max_stale_ms`
+    /// (the upstream or the stall drill), or when the plane is unhealthy (it is
+    /// stalled or the follower's websocket is down: `follower_live`) while a
+    /// market's book is not live. Pure.
+    ///
+    /// # Errors
+    /// The reason, naming the market.
+    pub fn serving(&self, markets: &[String], follower_live: bool, now_ms: u64, max_stale_ms: u64) -> Result<(), String> {
+        let healthy = !self.stalled(now_ms) && follower_live;
+        let mut freshest: Option<u64> = None;
+        for coin in markets {
+            let Some(stale) = self.stale_ms(coin, now_ms) else {
+                return Err(format!("{coin}: no live context"));
+            };
+            freshest = Some(freshest.map_or(stale, |f| f.min(stale)));
+            if !healthy && !matches!(self.book_age(coin, now_ms, max_stale_ms), BookAge::Scripted | BookAge::Fresh) {
+                return Err(format!("{coin}: book not ready (the market socket is down)"));
+            }
+        }
+        match freshest.filter(|stale| *stale > max_stale_ms) {
+            Some(stale) => Err(format!("market plane stale: the freshest configured context is {stale} ms old")),
+            None => Ok(()),
+        }
+    }
+
     /// The heartbeat's line of `coins`: each one's mark and the age of its
     /// live quote (`ETH=1459.4@120ms`), `scripted` for a mark only a scenario
     /// holds, `-` for none. Every venue sim's heartbeat reads its plane this
@@ -898,5 +931,23 @@ mod tests {
         plane.hold_price("BTC", PriceOverride { mark: Decimal::from(7), oracle: Decimal::from(7) }, crate::hold::Hold::owned("test", 1), 1_000);
         let coins = ["ETH".to_string(), "BTC".to_string(), "SOL".to_string()];
         assert_eq!(plane.marks_line(coins.iter(), 1_250), "ETH=100@250ms BTC=7@scripted SOL=-");
+    }
+
+    /// Law: the plane serves its markets while each is quoted live and the
+    /// freshest quote is within the window; a market never quoted, a plane
+    /// gone stale, or a book not live while the follower is down is not
+    /// serving, each named; a quiet book with the follower live is.
+    #[test]
+    fn the_plane_serves_while_quoted_and_fresh_and_names_why_not() {
+        let plane = PricePlane::default();
+        let eth = vec!["ETH".to_string()];
+        assert_eq!(plane.serving(&eth, true, 1_000, 30_000), Err("ETH: no live context".into()));
+        plane.put_quote("ETH", quote(100), 1_000);
+        assert_eq!(plane.serving(&eth, true, 2_000, 30_000), Ok(()), "a quiet book, the follower live");
+        assert_eq!(plane.serving(&eth, false, 2_000, 30_000), Err("ETH: book not ready (the market socket is down)".into()));
+        let book = Book { coin: "ETH".into(), time: 1_000, levels: [vec![Level { px: Decimal::from(99), sz: Decimal::ONE, n: 1 }], vec![]], spread: None };
+        plane.put_book(book, 1_000);
+        assert_eq!(plane.serving(&eth, false, 2_000, 30_000), Ok(()), "a live book while the follower is down");
+        assert!(plane.serving(&eth, true, 40_000, 30_000).unwrap_err().starts_with("market plane stale"));
     }
 }

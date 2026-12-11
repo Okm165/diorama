@@ -45,11 +45,20 @@ impl VenueControl for Venue {
         Ok(())
     }
 
-    /// Serving once the listing has landed: before it, no market has a
-    /// registry to price an order against.
+    /// Serving once the listing has landed (before it, no market has a
+    /// registry to price an order against) and the plane serves the kept
+    /// markets by the rule both sims judge readiness by
+    /// (`PricePlane::serving`: each quoted live, the freshest within the
+    /// stale window, every book live while the follower is down).
     fn ready(&self) -> Result<()> {
         VenueControl::live(self)?;
-        self.market.listing().map(drop).ok_or(Error::Warming)
+        self.market.listing().map(drop).ok_or(Error::Warming)?;
+        let live = self.market.follow_metrics().is_live();
+        self.plane()
+            .serving(self.market.kept(), live, crate::now_ms(), PricePlane::MAX_STALE_MS)
+            .map_err(|reason| Error::Venue {
+                reason: format!("market plane warming up: {reason}"),
+            })
     }
 
     /// The follower's series (`diorama_follow::metrics`: its websocket's
@@ -102,5 +111,20 @@ mod tests {
         for line in ["venue_follow_ws_up{venue=\"lighter\"} 0", "venue_follow_rest_limit{venue=\"lighter\"} 60"] {
             assert!(text.contains(line), "{line} in\n{text}");
         }
+    }
+
+    /// Law: the venue is ready by the plane's rule both sims share: its kept
+    /// market quoted and its book live, it serves (the follower down or
+    /// not); a kept market never quoted keeps it warming, named.
+    #[test]
+    fn the_venue_is_ready_by_the_planes_rule() {
+        let venue = crate::venue::tests::venue();
+        assert!(venue.ready().is_ok(), "{:?}", venue.ready());
+        let market = std::sync::Arc::new(crate::market::LighterMarket::memory(vec!["ETH".to_string(), "BTC".to_string()]));
+        market.put_listing(crate::listing::tests::listing());
+        crate::venue::tests::quote(&market, "100");
+        let unquoted = Venue::memory(market, crate::venue::tests::settings(crate::venue::Signatures::unverified())).unwrap();
+        let refused = unquoted.ready().unwrap_err().to_string();
+        assert!(refused.contains("BTC: no live context"), "{refused}");
     }
 }
