@@ -229,9 +229,15 @@ state_dir = "/state"
 # One watcher pass per second on each chain: new MessageSent logs + due
 # attestations.
 poll_interval_ms = 1000
-# The JSON-RPC request budget and the boot wait for each chain.
+# The JSON-RPC request budget and the boot wait for each chain. The wait must
+# outlast a dependency's real outage: after the 2026-12-05 host crash the
+# chain-1 mirror froze for ~6.5 h and a 300 s wait exited the bridge every 5
+# minutes (15 restarts, the stack's only high restart count). The bridge holds
+# an in-flight transfer across a restart-poor path, so waiting (warn every
+# 30 s) is strictly better than being restarted with backoff; 8 h outlives the
+# measured outage, and a longer one is still a deliberate exit, not a loop.
 rpc_timeout_secs = 30
-boot_timeout_secs = 300
+boot_timeout_secs = 28800
 # The emulated PENDING window: the attestation is served this many
 # seconds after the burn (0 = immediately).
 finality_delay_secs = 0
