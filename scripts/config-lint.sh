@@ -208,25 +208,52 @@ while read -r ref; do
         *) bad "third-party image not pinned by digest: $ref" ;;
     esac
 done <<< "$(grep -rhoE 'image: [^ ]+' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sort -u)"
-for u in "${units[@]}"; do
-    if git ls-files --error-unmatch "config/units/$u/host.toml" >/dev/null 2>&1; then
-        bad "config/units/$u/host.toml is tracked; it is deployment data - keyed endpoints and wallet keys never enter git"
+# 5b. Deployment data never enters the tree, by two laws that need no
+#     repository state. Everywhere: every host-data path is matched by an
+#     ignore rule. On CI's fresh checkout — which IS the tracked tree, so
+#     presence means tracked — no host-data file is present, and no file names
+#     a consumer. A working tree whose ignored host files are legitimate
+#     cannot judge the second law, so CI judges it (ci.yml).
+ignore_laws() {
+    grep -qE '^config/units/\*/host\.toml$' .gitignore \
+        || bad ".gitignore does not ignore config/units/*/host.toml (keyed endpoints and wallet keys)"
+    grep -qF 'config/faucet.local.toml' .gitignore \
+        || bad ".gitignore does not ignore config/faucet.local.toml (the host's kube-proxy base)"
+    grep -qE '^k8s/overlays/\*/harness\.env$' .gitignore \
+        || bad ".gitignore does not ignore k8s/overlays/*/harness.env (deployment data)"
+}
+ignore_laws
+tracked_tree_laws() {
+    local u f
+    for u in "${units[@]}"; do
+        [ -f "config/units/$u/host.toml" ] \
+            && bad "config/units/$u/host.toml is in the tree; it is deployment data - keyed endpoints and wallet keys never enter it"
+    done
+    [ -f config/faucet.local.toml ] \
+        && bad "config/faucet.local.toml is in the tree; it carries the host's kube-proxy base, not the repo's"
+    for f in k8s/overlays/*/harness.env; do
+        [ -f "$f" ] \
+            && bad "$f is in the tree; it is deployment data (only its .example template belongs in it)"
+    done
+    local named
+    named=$(grep -rIn -i -e 'd[a]loc' \
+        crates bins k8s config scripts .github Makefile Dockerfile 2>/dev/null || true)
+    if [ -n "$named" ]; then
+        printf '%s\n' "$named" >&2
+        bad "the tree names a consumer (the lines above): say what the real chain, venue or bridge does instead"
     fi
-done
+}
+if [ "${CI:-}" = "true" ]; then
+    tracked_tree_laws
+else
+    echo "  tracked-tree laws (host data, consumer names): CI's fresh checkout judges them"
+fi
 [ -f config/faucet.toml ] || bad "config/faucet.toml missing (the topology owner)"
 for f in config/faucet.local.example.toml; do
     [ -f "$f" ] || bad "$f missing (the tracked template is the copy source)"
-    live="${f/.example./.}"
-    if git ls-files --error-unmatch "$live" >/dev/null 2>&1; then
-        bad "$live is tracked; it carries the host's kube-proxy base, not the repo's"
-    fi
 done
 for f in k8s/overlays/*/harness.example.env; do
     [ -f "$f" ] || continue
-    live="${f/.example./.}"
-    if git ls-files --error-unmatch "$live" >/dev/null 2>&1; then
-        bad "$live is tracked; it is deployment data (only its .example template belongs in git)"
-    fi
     grep -qF "harness.example.env" Makefile || bad "no harness bootstrap rule covers $(basename "$f")"
 done
 
@@ -325,15 +352,8 @@ for member in crates/* bins/*; do
 done
 
 # 9. No consumer named anywhere in the tracked tree. The name is
-#    a pattern, so this file does not name it either; a tree that is not a git
-#    checkout has no tracked set to read and is not judged.
-if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  named=$(git -C "$ROOT" grep -n -I -i -e 'd[a]loc' -- . || true)
-  if [ -n "$named" ]; then
-    printf '%s\n' "$named" >&2
-    bad "the tracked tree names a consumer (the lines above): say what the real chain, venue or bridge does instead"
-  fi
-fi
+#    a pattern, so this file does not name it either; the check runs in
+#    `tracked_tree_laws` above, where a fresh CI checkout is the tracked tree.
 
 # 10. No concrete chain or venue named in code outside its adapter.
 python3 -I scripts/code-names.py "$ROOT" || fail=1
