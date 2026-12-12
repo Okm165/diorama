@@ -58,7 +58,9 @@ export PATH
 # days without ever reaching the cluster.) The manifest edit is committed like
 # any other change; it does not move the tag, which follows the sources only.
 BUILD_INPUTS := Cargo.toml Cargo.lock Dockerfile crates bins config/defaults.toml
-IMAGE_TAG    := $(shell git log -1 --format=%h -- $(BUILD_INPUTS) 2>/dev/null)
+# The image tag: stated by whoever builds, never asked of git — a command surface reads no repository state
+# (the owner's rule). Build from a tree clean at the commit the tag names: the tag's honesty is the caller's.
+TAG          ?=
 
 # The images a manifest of the selected instance pins (`localhost/…` are this
 # repo's builds, one binary per image, `--build-arg BIN=<binary>`).
@@ -236,16 +238,13 @@ deps: ## Pull the selected instance's pinned third-party images into k3s (no bui
 # deploy image must be reproducible from the tree, never "probably the tree";
 # the dependency layer costs ~30 s uncached.
 #
-# The tag is the sources' commit (IMAGE_TAG), so uncommitted sources have no
-# name to be built under and are refused, and an image already in the cluster
+# The tag is `TAG`, stated by whoever builds (a tree clean at the commit it
+# names), so an unnamed build is refused, and an image already in the cluster
 # store under this tag is this build (REBUILD=1 builds it again anyway).
-build: ## Build + import the instance's images, tagged with their sources' commit and written into the manifests
-	@[ -n "$(IMAGE_TAG)" ] || { echo "no commit touches the image sources ($(BUILD_INPUTS))" >&2; exit 1; }
-	@[ -z "$$(git status --porcelain -- $(BUILD_INPUTS))" ] || { \
-	  echo "the image sources have uncommitted changes; commit them first (the image tag names a commit):" >&2; \
-	  git status --short -- $(BUILD_INPUTS) >&2; exit 1; }
+build: ## Build + import the instance's images, tagged with `TAG`, written into the manifests
+	@[ -n "$(TAG)" ] || { echo "no TAG: name the commit the image is built from (make build TAG=<commit>)" >&2; exit 1; }
 	@for ref in $(LOCAL_IMAGES); do \
-	  name=$${ref%:*}; bin=$${name##*/}; want="$$name:$(IMAGE_TAG)"; \
+	  name=$${ref%:*}; bin=$${name##*/}; want="$$name:$(TAG)"; \
 	  if [ ! -f "bins/$$bin/src/main.rs" ]; then \
 	    printf "  %-62s manifest only (bins/%s has no source yet)\n" "$$ref" "$$bin"; continue; \
 	  fi; \
@@ -261,7 +260,7 @@ build: ## Build + import the instance's images, tagged with their sources' commi
 	  grep -rlF "image: $$name:" k8s/base k8s/kinds --include="*.yaml" | xargs -r sed -i "s#image: $$name:[^ ]*#image: $$want#"; \
 	done
 	@rm -f "$(IMG_TAR)"
-	@echo "local images at $(IMAGE_TAG): $(foreach ref,$(LOCAL_IMAGES),$(firstword $(subst :, ,$(ref))))"
+	@echo "local images at $(TAG): $(foreach ref,$(LOCAL_IMAGES),$(firstword $(subst :, ,$(ref))))"
 	@$(MAKE) --no-print-directory deps INSTANCE=$(INSTANCE)
 	@$(MAKE) --no-print-directory check-pins INSTANCE=$(INSTANCE)
 

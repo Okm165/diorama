@@ -106,7 +106,7 @@ dec() { printf '%d' "$1"; }
 
 # ---- 0. inputs ---------------------------------------------------------------
 
-for tool in "$KUBECTL" jq curl git awk sed; do
+for tool in "$KUBECTL" jq curl awk sed; do
   command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 for f in "$T_SPEC" "$V_SPEC" "$C_SPEC"; do
@@ -163,12 +163,10 @@ done
 echo "chain 1    pin $T_PIN  hash $T_PIN_HASH  (source head $T_HEAD, finalized $T_FINAL, pin is $((T_HEAD - T_PIN)) behind head)"
 echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
 
-# The images are built from a commit: their tag is that commit (Makefile,
-# IMAGE_TAG), so uncommitted sources have no name to be built under.
+# The images are built from a commit: their tag is that commit (`make build
+# TAG=<commit>`), stated by whoever runs the epoch from a tree clean at it. The
+# script reads no repository state.
 BUILD_INPUTS="Cargo.toml Cargo.lock Dockerfile crates bins config/defaults.toml"
-# shellcheck disable=SC2086
-[ -z "$(git status --porcelain -- $BUILD_INPUTS)" ] \
-  || die "the image sources have uncommitted changes; commit them first (the image tag names a commit)"
 
 # ---- 1. stop ------------------------------------------------------------------
 
