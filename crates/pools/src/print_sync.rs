@@ -327,7 +327,7 @@ async fn installed_print(
 
 #[cfg(test)]
 mod tests {
-    use super::{heartbeat_due, next_print, pass_period};
+    use super::{heartbeat_due, next_print};
 
     /// The heartbeat restates a quiet print once its round is old enough, and
     /// only while the venue still hears its own source: a stalled market plane
