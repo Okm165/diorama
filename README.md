@@ -28,13 +28,20 @@ plus its host files; **moving this stack**, data and all, is the runbook under
 
 ## Boot a stack (from a fresh clone)
 
+The daily commands are `just` (each takes the instance); the Makefile is the
+engine and names every target. `TAG` names the commit an image is built from —
+build from a tree clean at it; no command reads git.
+
 ```sh
-make up INSTANCE=diorama-venue    # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
-make up INSTANCE=diorama-mainnet  # the Ethereum mirror (reth, lighthouse, anvil-t, engine)
-make up INSTANCE=diorama-cctp     # the bridge (its relay key goes in config/units/cctp/host.toml first)
+just up diorama-venue <tag>     # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
+just up diorama-mainnet <tag>   # the Ethereum mirror (reth, lighthouse, anvil-t, engine)
+just up diorama-cctp <tag>      # the bridge (its relay key goes in config/units/cctp/host.toml first)
+just apply diorama-venue        # what the manifests hold, applied (compiles nothing)
+just diff diorama-venue         # what `just apply` would change
+just check-pins diorama-venue   # every image pinned by tag+digest and present
 ```
 
-`make up` requires exactly one deployment input per unit — its host file
+`just up` requires exactly one deployment input per unit — its host file
 (it names the remedy if it is missing: copy the tracked `host.example.toml`,
 state this host's values) — then images (`build`: the repo's binaries are built fresh, the
 pinned third-party set imported) → secrets (the reth↔lighthouse JWT) → chain
@@ -51,9 +58,9 @@ downloads its snapshot — the one step measured in hours, resumable) →
 Then watch it come up:
 
 ```sh
-make status INSTANCE=diorama-venue   # pods, PVCs, engine status
-make logs INSTANCE=diorama-venue     # follow every pod's log
-make smoke INSTANCE=diorama-venue    # the venue's end-to-end smoke test
+just status diorama-venue   # pods, PVCs, engine status
+just logs diorama-venue     # the instance's logs judged (warnings, errors, restarts, pace)
+just smoke diorama-venue    # the venue's end-to-end smoke test
 ```
 
 ## Reach the stack from the host
@@ -66,12 +73,12 @@ uses loopback port-forwards, and the harness's env is derived, never
 hand-written:
 
 ```sh
-make port-forward INSTANCE=diorama-venue &   # the forwards chosen in harness.env
-make endpoints INSTANCE=diorama-venue        # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUE_<NAME>_CONTROL_URL (in-cluster DNS)
-make endpoints INSTANCE=diorama-mainnet      # CHAIN_1_*
+just forward diorama-venue &   # the forwards chosen in harness.env
+just endpoints diorama-venue   # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUE_<NAME>_CONTROL_URL (in-cluster DNS)
+just endpoints diorama-mainnet # CHAIN_1_*
 ```
 
-`make endpoints` renders `diorama-config export-env --section client` for each
+`just endpoints` renders `diorama-config export-env --section client` for each
 of the overlay's units: a chain's `CHAIN_<id>_*` keys from its `[chains]` row,
 each venue's API by its row's name, the bridge's Iris base. The loopback ports live in `harness.env`
 (see "Deployment data"); a port collision on another machine is a harness
@@ -154,7 +161,7 @@ curl -s -X POST localhost:18100/exchange -d '{
 | file | what it carries |
 | --- | --- |
 | `config/units/<unit>/host.toml` | this host's facts for one unit, mounted at `/etc/mirror` beside `unit.toml`: its endpoint groups (keyed ones included), the epoch pin, the relay key — and nothing a unit or the defaults already set |
-| `k8s/overlays/<instance>/harness.env` | the host harness surface: the loopback port-forwards (no pod reads it; `make port-forward` bootstraps it from the template) |
+| `k8s/overlays/<instance>/harness.env` | the host harness surface: the loopback port-forwards (no pod reads it; `just forward` bootstraps it from the template) |
 
 A host file carries no `${VAR}` references — env indirection would make it
 specific to one cluster's wiring — and it is gitignored, which is what makes
@@ -179,7 +186,8 @@ carries the same keys (`diorama-config shape`): the two chains differ in
 values, never in keys or sections. Validate without a cluster:
 
 ```sh
-make config-check
+make config-check      # the merged shape, without a cluster
+just config-lint       # the structural gates over the tracked tree
 ```
 
 `scripts/config-lint.sh` also gates the model: no `${VAR}` reference in any
@@ -198,7 +206,7 @@ names a concrete chain or venue outside the adapter that speaks its wire
 git clone <this repo> && cd Diorama
 for u in config/units/*/; do cp "$u/host.example.toml" "$u/host.toml"; done
 # state this host's values in each host.toml, then:
-make up INSTANCE=diorama-venue
+just up diorama-venue <tag>
 ```
 
 The values a porting operator replaces are all in the host files (each
