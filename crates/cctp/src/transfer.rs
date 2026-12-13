@@ -147,6 +147,16 @@ pub(crate) struct MessageHeader {
 }
 
 /// The `BurnMessageV2` body as typed fields.
+///
+/// `amount`, `max_fee` and `fee_executed` are all amounts of the burn token
+/// in its base units (USDC: micro), never rates (Circle, CCTP technical
+/// guide, "BurnMessageV2" fields:
+/// <https://developers.circle.com/cctp/references/technical-guide>). The
+/// destination credits `amount − fee_executed`, and `fee_executed ≤
+/// max_fee`. The mirror's attester writes `fee_executed = max_fee` (the
+/// approximation stated in `MirrorCctpV2.sol`, checked by its Foundry layout
+/// test), so a mirror delivery is the cap case; a production message below
+/// its cap decodes here as any other. This is not fee parity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BurnMessageBody {
     pub version: u32,
@@ -975,6 +985,21 @@ mod tests {
         );
         assert_eq!(measured_fees(0, 0), None);
         assert_eq!(measured_fees(19, 19), None);
+    }
+
+    /// An offline message executed below its cap (not a mirror delivery,
+    /// whose fee is its cap): a gross burn of 1,000,000,000 micro with
+    /// 200,000 executed under a 500,000 cap decodes to those amounts, and the
+    /// destination's credit is 999,800,000, the fee taken once as an amount.
+    #[test]
+    fn a_fee_executed_below_its_cap_is_an_amount_taken_once() {
+        let mut message = Message::decode(&sample_raw_message()).unwrap();
+        message.body.amount = U256::from(1_000_000_000u64);
+        message.body.max_fee = U256::from(500_000u64);
+        message.body.fee_executed = U256::from(200_000u64);
+        let decoded = Message::decode(&message.encode()).unwrap();
+        assert!(decoded.body.fee_executed < decoded.body.max_fee, "below the cap");
+        assert_eq!(decoded.body.amount - decoded.body.fee_executed, U256::from(999_800_000u64));
     }
 }
 
