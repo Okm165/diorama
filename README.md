@@ -149,7 +149,9 @@ curl -s -X POST localhost:18100/exchange -d '{
   `null`, so `xyz` is `1` → `110000` is `xyz` universe index 0). `meta?dex=xyz`
   returns that dex's universe. Every dex the upstream `perpDexs` names is
   served: the configured ones (`[venue.source] markets`) refresh their meta,
-  contexts and cap list every poll, any other is loaded once per process.
+  contexts, cap list and `allMids` every poll, any other is loaded once per
+  process. A builder dex's `allMids` is the venue's own answer for that dex
+  (`xyz:COIN` keys); the default dex's carries none.
   Modeled per dex: one clearinghouse per (user, dex) in the dex's own
   collateral token, with its own funding stamp and its own liquidation;
   `sendAsset` between the spot wallet and a dex (the token must be the dex's

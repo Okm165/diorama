@@ -1993,10 +1993,15 @@ mod tests {
             [
                 ("BTC".to_string(), "100".parse().unwrap()),
                 ("@107".to_string(), "1".parse().unwrap()),
-                ("xyz:NVDA".to_string(), "50".parse().unwrap()),
             ]
             .into_iter()
             .collect(),
+            3,
+        );
+        // The venue's own answer for the dex, as the poller lands it.
+        feed.put_dex_mids(
+            "xyz",
+            [("xyz:NVDA".to_string(), "50.5".parse().unwrap())].into(),
             3,
         );
         let state = state_with(feed);
@@ -2007,8 +2012,7 @@ mod tests {
         assert!(default.get("xyz:NVDA").is_none());
 
         let xyz = response_json(all_mids(&Some("xyz".into()), &state)).await;
-        assert_eq!(xyz.as_object().unwrap().len(), 1);
-        assert!(xyz.get("xyz:NVDA").is_some());
+        assert_eq!(xyz, serde_json::json!({"xyz:NVDA": "50.5"}));
 
         let all = response_json(all_mids(&Some(ALL_DEXS.into()), &state)).await;
         assert!(all.get("BTC").is_some());

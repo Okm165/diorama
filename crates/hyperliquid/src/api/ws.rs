@@ -2280,18 +2280,16 @@ mod tests {
         feed.put_oi_caps(Vec::new());
         feed.put_oi_caps_of("xyz", Vec::new());
         feed.put_oi_caps_of("flx", Vec::new());
-        feed.put_mids(
-            [
-                ("BTC", "100"),
-                ("@107", "5"),
-                ("xyz:TSLA", "200"),
-                ("flx:TSLA", "300"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.parse().unwrap()))
-            .collect(),
-            now,
-        );
+        let mids = |pairs: &[(&str, &str)]| -> BTreeMap<String, Decimal> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.parse().unwrap()))
+                .collect()
+        };
+        // The default dex's push, and each builder dex's own answer.
+        feed.put_mids(mids(&[("BTC", "100"), ("@107", "5")]), now);
+        feed.put_dex_mids("xyz", mids(&[("xyz:TSLA", "200")]), now);
+        feed.put_dex_mids("flx", mids(&[("flx:TSLA", "300")]), now);
         let state = api_state(feed.clone());
         let user = Address::repeat_byte(0xaa);
         let deal = |dex: Option<&str>| {

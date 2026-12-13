@@ -210,18 +210,16 @@ fn world_on(venue: &str) -> (Arc<ApiState>, Address) {
     }
     feed.put_book(book("ETH"), now);
     feed.put_book(book("xyz:TSLA"), now);
-    feed.put_mids(
-        [
-            ("ETH", "101"),
-            ("@107", "5"),
-            ("xyz:TSLA", "101"),
-            ("flx:TSLA", "101"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.parse().unwrap()))
-        .collect(),
-        now,
-    );
+    let mids = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, Decimal> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.parse().unwrap()))
+            .collect()
+    };
+    // The default dex's push, and each builder dex's own answer.
+    feed.put_mids(mids(&[("ETH", "101"), ("@107", "5")]), now);
+    feed.put_dex_mids("xyz", mids(&[("xyz:TSLA", "101")]), now);
+    feed.put_dex_mids("flx", mids(&[("flx:TSLA", "101")]), now);
     let api = crate::feed::rest::RestClient::new(&[venue.to_string()]).unwrap();
     let state = Arc::new(
         ApiState::new(

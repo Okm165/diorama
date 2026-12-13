@@ -282,6 +282,7 @@ impl Poller {
         self.spot_meta().await;
         self.books().await;
         self.mids().await;
+        self.dex_mids().await;
         self.oi_caps().await;
         self.dex_oi_caps().await;
         self.feed.publish_metrics(crate::now_ms());
@@ -489,6 +490,33 @@ impl Poller {
         {
             Ok(mids) => self.feed.put_mids(mids.0, crate::now_ms()),
             Err(e) => self.rest_fault("allMids", &e),
+        }
+    }
+
+    /// The builder dexes' `allMids`: the venue answers it per dex (`xyz:COIN`
+    /// keys; the default answer carries none) and pushes nothing for a named
+    /// dex on the socket (an acked, silent subscription), so this read is the
+    /// only source of a builder dex's mids. It walks the dex list and cadence
+    /// of `dex_metas`: a configured dex every pass, any other advertised dex
+    /// once per process, so a dex's mids are as old as its contexts. Weight 2
+    /// a dex (the default `allMids`'s).
+    async fn dex_mids(&self) {
+        for (dex, configured) in self.feed.dex_poll_targets() {
+            if !configured && self.feed.dex_mids_known(&dex) {
+                continue;
+            }
+            if !self.gated(crate::feed::limits::weight::LIGHT) {
+                return;
+            }
+            let req = InfoRequest::AllMids {
+                dex: Some(dex.clone()),
+            };
+            match self.api.info::<Option<crate::wire::AllMids>>(&req).await {
+                Ok(Some(mids)) => self.feed.put_dex_mids(&dex, mids.0, crate::now_ms()),
+                // The venue's 200 `null`: it no longer lists the dex.
+                Ok(None) => tracing::debug!(dex = %dex, "allMids(dex) answered null"),
+                Err(e) => self.rest_fault("allMids(dex)", &e),
+            }
         }
     }
 

@@ -859,7 +859,8 @@ pub(crate) struct SpecialStatus {
     pub status: String,
 }
 
-/// `allMids`: a plain `{coin: px}` map (HIP-3 keys are `"#<id>"`).
+/// `allMids`: a plain `{coin: px}` map (the default dex's perps, spot `@N`
+/// and outcome `#N` keys; a builder dex's are `dex:COIN`).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub(crate) struct AllMids(pub BTreeMap<String, Decimal>);
 

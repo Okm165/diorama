@@ -475,6 +475,11 @@ impl MarketFeed {
         self.plane.mids_age_ms(now_ms)
     }
 
+    /// Whether a builder dex's `allMids` has landed at least once.
+    pub(crate) fn dex_mids_known(&self, dex: &str) -> bool {
+        self.plane.scoped_mids_age_ms(dex, 0).is_some()
+    }
+
     /// Attach the configured spot pairs (the service's config; fixtures stay
     /// perp-only).
     pub fn with_spot_markets(mut self, spot_markets: Vec<String>) -> Self {
@@ -759,6 +764,18 @@ impl MarketFeed {
             return;
         }
         self.plane.put_mids(mids, now_ms);
+        self.notify();
+    }
+
+    /// A builder dex's `allMids` answer (the venue's `{"type":"allMids",
+    /// "dex":…}`), landed in the plane's scope of that dex: the default dex's
+    /// push never erases it, and its next answer replaces it whole.
+    pub(crate) fn put_dex_mids(&self, dex: &str, mids: BTreeMap<String, Decimal>, now_ms: u64) {
+        if self.stalled() {
+            tracing::debug!(dex = %dex, "live dex mids dropped: the feed is stalled (the staleness drill)");
+            return;
+        }
+        self.plane.put_scoped_mids(dex, mids, now_ms);
         self.notify();
     }
 
@@ -1418,9 +1435,14 @@ impl MarketFeed {
     /// `allMids` for one dex (`""` = the default dex): the coins of that dex
     /// (by their name prefix), with an owned price winning for them.
     ///
-    /// The cache holds the default `allMids` in one map (the socket's push
-    /// and the default REST read); a builder dex's keys are selected by their
-    /// `dex:` prefix until the poller fetches them per dex.
+    /// A builder dex's mids are the venue's own answer to `allMids` with that
+    /// `dex` (`xyz:COIN` keys, the book mid, a delisted coin's mark: measured
+    /// 2026-12-13, 155 `xyz` keys), relayed by the poller into the plane's
+    /// scope of that dex ([`Self::put_dex_mids`]) on the cadence of the dex's
+    /// meta; the default dex's are its socket push and REST read. Nothing is
+    /// derived from another field: a dex whose answer has not landed yet has
+    /// no mids. The `dex:` prefix selects each dex's keys from the plane's
+    /// union, so the default dex never carries a `dex:` key.
     pub(crate) fn all_mids_of(&self, dex: &str) -> AllMids {
         let overrides = self.plane.overrides();
         let mut mids: BTreeMap<String, Decimal> = self
@@ -2424,6 +2446,33 @@ mod tests {
             !feed.all_mids().0.contains_key("xyz:TSLA"),
             "an owned builder price is not a default-dex mid"
         );
+    }
+
+    /// Law: a builder dex's `allMids` is its own answer, relayed whole: its
+    /// keys and values are the ones the poller landed for that dex, the
+    /// default dex's push neither erases them nor carries a `dex:` key, and
+    /// the dex's next answer replaces its last.
+    #[test]
+    fn a_builder_dexs_mids_are_its_own_answer() {
+        let feed = MarketFeed::memory(vec![]);
+        let mids = |pairs: &[(&str, &str)]| -> BTreeMap<String, Decimal> {
+            pairs
+                .iter()
+                .map(|(coin, mid)| (coin.to_string(), mid.parse().unwrap()))
+                .collect()
+        };
+        let xyz = mids(&[("xyz:AAPL", "340.07"), ("xyz:URANIUM", "85.0")]);
+        feed.put_dex_mids("xyz", xyz.clone(), 1);
+        feed.put_dex_mids("flx", mids(&[("flx:TSLA", "300")]), 1);
+        feed.put_mids(mids(&[("BTC", "100"), ("@107", "5")]), 2);
+        assert_eq!(feed.all_mids_of("xyz").0, xyz);
+        assert_eq!(feed.all_mids_of("flx").0.len(), 1);
+        let default = feed.all_mids().0;
+        assert_eq!(default.keys().collect::<Vec<_>>(), ["@107", "BTC"]);
+        assert!(feed.dex_mids_known("xyz") && !feed.dex_mids_known("km"));
+        feed.put_dex_mids("xyz", mids(&[("xyz:AAPL", "341")]), 3);
+        assert_eq!(feed.all_mids_of("xyz").0, mids(&[("xyz:AAPL", "341")]));
+        assert_eq!(feed.all_mids().0, default, "the default dex is untouched");
     }
 
     /// Law: a `fundingHistory` row lands on its hour (its `time` is a few
