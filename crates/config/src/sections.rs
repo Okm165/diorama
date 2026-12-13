@@ -252,13 +252,27 @@ pub struct VenueSource {
     pub rest: Endpoints,
     /// The websocket stream(s) the follow subscribes to; empty when it polls.
     pub ws: WsEndpoints,
-    /// The REST poll's cadence.
+    /// The REST pass's cadence, and with it the age past which a datum the
+    /// stream has not renewed is read again over REST. An **environment
+    /// budget**, not a fact of the venue's protocol: no venue fixes it, and
+    /// each pass spends the follower's share of the venue's request limit,
+    /// so it is this deployment's trade of freshness of a quiet market
+    /// against that share. Milliseconds, greater than zero (the unit check).
     pub poll_interval_ms: u64,
-    /// The REST reads' timeout.
+    /// How long one REST read of the venue may take before it is abandoned.
+    /// An **environment budget**: this deployment's patience with its own
+    /// network path to the venue, no rule of the venue's. Seconds, greater
+    /// than zero (the unit check).
     pub timeout_secs: u64,
     /// The follower's reserved share of the upstream IP's REST minute
-    /// (`diorama_market::meter`): what relays and pass-through reads may never
-    /// take. The venue's limit itself is a fact of its adapter.
+    /// (`diorama_market::meter`): what relays and pass-through reads are
+    /// never admitted into. An **environment budget** and an operating
+    /// ceiling of this deployment's, inside a **protocol fact** it may not
+    /// pass: the venue's own per-IP limit, which is its adapter's constant
+    /// and the venue's entitlement, never this key. A reserve past that
+    /// limit is refused when the venue starts, by name. Units of the venue's
+    /// REST weight a rolling minute (a request each on a venue that does not
+    /// weigh them).
     pub reserve_per_minute: u64,
     /// The perp markets followed (their books cached, their contexts
     /// tracked; the account plane prices positions from these).
