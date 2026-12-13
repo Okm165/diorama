@@ -45,6 +45,21 @@ pub struct UpstreamLimits {
     pub ws_messages_per_minute: u32,
 }
 
+impl UpstreamLimits {
+    /// Check a unit's follower `reserve` against this venue's REST minute. A
+    /// reserve past the limit promises the follower more than the venue
+    /// grants and leaves the relays nothing; it is a unit's mistake, refused
+    /// when the venue boots rather than held silently at the limit. A reserve
+    /// equal to the limit is legal: no relays. Errors: the reserve and the
+    /// limit, worded for the boot error. Pure.
+    pub fn check_reserve(&self, reserve: u64) -> Result<(), String> {
+        if reserve > self.rest_per_minute {
+            return Err(format!("[venue.source] reserve_per_minute = {reserve} exceeds the venue's REST limit of {} a minute", self.rest_per_minute));
+        }
+        Ok(())
+    }
+}
+
 /// Who spends: the follower (the whole budget) or a relay (what the
 /// follower's reserve leaves).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +108,8 @@ pub struct Meter {
 
 impl Meter {
     /// A meter at `limits`, the follower keeping `reserve` of the REST minute
-    /// (capped at the limit).
+    /// (held at the limit; a unit's reserve is checked against it at boot,
+    /// [`UpstreamLimits::check_reserve`]).
     #[must_use]
     pub fn new(limits: UpstreamLimits, reserve: u64) -> Self {
         Self {
@@ -275,5 +291,57 @@ mod tests {
         assert_eq!(meter.take_messages(4, 0), 4);
         assert_eq!(meter.take_messages(4, 0), 1, "only the minute's rest");
         assert_eq!(meter.take_messages(4, 60_000), 4, "the minute slid");
+    }
+
+    /// Law: a spend stays in the rolling minute through 59,999 ms after it
+    /// and is gone at 60,000 ms on the caller's clock, for the IP's total
+    /// and the relays' own share alike.
+    #[test]
+    fn a_spend_expires_exactly_one_minute_after_it() {
+        let meter = Meter::new(LIMITS, 50);
+        assert!(meter.try_rest(10, Class::Relay, 0));
+        assert_eq!(meter.rest_used(59_999), 10, "still within the minute");
+        assert!(!meter.try_rest(1, Class::Relay, 59_999), "the relays' share is still spent");
+        assert_eq!(meter.rest_used(60_000), 0, "a minute after it, gone");
+        assert!(meter.try_rest(10, Class::Relay, 60_000), "the share is whole again");
+    }
+
+    /// Law: on a total of ten with a follower reserve of six, relays that
+    /// spent four are refused their next unit while the follower still has
+    /// its six.
+    #[test]
+    fn relays_at_their_share_leave_the_followers_reserve_whole() {
+        let limits = UpstreamLimits { rest_per_minute: 10, ..LIMITS };
+        let meter = Meter::new(limits, 6);
+        assert_eq!(meter.relay_share(), 4);
+        assert_eq!((0..4).filter(|_| meter.try_rest(1, Class::Relay, 0)).count(), 4);
+        assert!(!meter.try_rest(1, Class::Relay, 0), "the relays' fifth unit is refused");
+        assert_eq!((0..10).filter(|_| meter.try_rest(1, Class::Follow, 0)).count(), 6, "the follower's six remain");
+        assert_eq!(meter.rest_used(0), 10);
+    }
+
+    /// Law: a charge the venue makes after an answer (its items) is
+    /// recorded, never refused, against the relays' share and the IP's
+    /// minute; it may carry them past their bound (the cost was unknown when
+    /// the read was admitted), and the next admission waits for the minute.
+    #[test]
+    fn an_answers_surcharge_is_recorded_after_the_fact_and_delays_the_next_read() {
+        let meter = Meter::new(LIMITS, 50);
+        assert!(meter.try_rest(1, Class::Relay, 0));
+        meter.record(12, Class::Relay, 1);
+        assert_eq!(meter.rest_used(1), 13, "past the relays' share of 10: recorded, not refused");
+        assert!(!meter.try_rest(1, Class::Relay, 2), "no relay read until the surcharge leaves the minute");
+        assert!(meter.try_rest(1, Class::Relay, 60_001), "a minute after the surcharge");
+        meter.record(0, Class::Relay, 60_001);
+        assert_eq!(meter.rest_used(60_001), 1, "a zero surcharge records nothing");
+    }
+
+    /// The reserve's two boundaries: equal to the venue's limit is legal (the
+    /// relays get nothing), one past it is a unit's mistake.
+    #[test]
+    fn a_reserve_is_checked_against_the_venues_limit() {
+        assert_eq!(LIMITS.check_reserve(60), Ok(()));
+        assert!(LIMITS.check_reserve(61).unwrap_err().contains("exceeds the venue's REST limit of 60"));
+        assert_eq!(Meter::new(LIMITS, 60).relay_share(), 0);
     }
 }

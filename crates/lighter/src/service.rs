@@ -60,6 +60,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     // One meter for the upstream IP: the stream, the REST listing and
     // reconciliation, the delay read and the relays all spend from it
     // (`diorama_market::meter`).
+    crate::follow::LIMITS.check_reserve(row.source.reserve_per_minute).map_err(|reason| crate::Error::Config { reason })?;
     let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, row.source.reserve_per_minute));
     let timeout = Duration::from_secs(row.source.timeout_secs);
     let source = Arc::new(RestSource::new(row.source.rest.primary(), timeout, meter.clone(), params.book_depth)?);
@@ -82,6 +83,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
     tasks.spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
+    let relay_share = meter.relay_share();
     spawn_api(&mut tasks, row, venue.clone(), (market, meter))?;
     tracing::info!(
         kept = %row.source.markets.join(" "),
@@ -89,6 +91,11 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         source = %row.source.rest,
         stream = %row.source.ws.as_slice().join(" "),
         gateway = %diorama_anvil::endpoint_label(&gateway.rpc),
+        poll_interval_ms = row.source.poll_interval_ms,
+        timeout_secs = row.source.timeout_secs,
+        reserve_per_minute = row.source.reserve_per_minute,
+        relay_share_per_minute = relay_share,
+        book_depth = params.book_depth,
         "lighter venue running"
     );
     Ok(Running { control: venue.clone(), venue, tasks })

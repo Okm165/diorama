@@ -284,6 +284,16 @@ mod tests {
         Follow::new(market, source, Duration::from_secs(8))
     }
 
+    /// The tracked unit's follower reserve fits Lighter's minute, as the boot
+    /// checks it, and leaves the relays the rest.
+    #[test]
+    fn the_units_reserve_fits_lighters_minute() {
+        let unit: toml::Value = toml::from_str(include_str!("../../../config/units/lighter/unit.toml")).unwrap();
+        let reserve = unit["venue"]["source"]["reserve_per_minute"].as_integer().map(u64::try_from).unwrap().unwrap();
+        assert_eq!(LIMITS.check_reserve(reserve), Ok(()));
+        assert_eq!(Meter::new(LIMITS, reserve).relay_share(), LIMITS.rest_per_minute - reserve);
+    }
+
     /// Law: Lighter's paid funding reads as a signed fraction an hour at its
     /// boundary: percent divided by 100, negative when shorts pay (the live
     /// `fundings` shape, 2026-12-11).

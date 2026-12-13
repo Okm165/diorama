@@ -63,6 +63,7 @@ fn open(cfg: &Unit, row: &VenueSection) -> Result<Opened> {
         .map_err(|reason| crate::Error::MarketFault { reason })?;
     let gateway = cfg.chain_row(&row.gateway)?.clone();
     let source = &row.source;
+    crate::feed::limits::LIMITS.check_reserve(source.reserve_per_minute).map_err(|reason| crate::Error::MarketFault { reason })?;
     let feed = Arc::new(
         crate::feed::MarketFeed::load(row.state_dir.join("feed.json"), source.markets.clone())?
             .with_spot_markets(source.spot_markets.clone())
@@ -128,6 +129,10 @@ impl Opened {
             api = %addr,
             markets = self.row.source.markets.len(),
             source = %self.row.source.rest,
+            poll_interval_ms = self.row.source.poll_interval_ms,
+            timeout_secs = self.row.source.timeout_secs,
+            reserve_per_minute = self.row.source.reserve_per_minute,
+            relay_share_per_minute = self.feed.meter.relay_share(),
             "hyperliquid venue running"
         );
         Ok(Running {
