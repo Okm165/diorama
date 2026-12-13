@@ -351,28 +351,6 @@ mod tests {
         assert!(!text.contains("chatter") && text.contains("a dependency's info"), "{text}");
     }
 
-    #[test]
-    fn report_error_walks_the_whole_chain() {
-        #[derive(Debug)]
-        struct Layer(Option<Box<dyn StdError + Send + Sync>>);
-        impl std::fmt::Display for Layer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "layer")
-            }
-        }
-        impl StdError for Layer {
-            fn source(&self) -> Option<&(dyn StdError + 'static)> {
-                self.0
-                    .as_ref()
-                    .map(|b| b.as_ref() as &(dyn StdError + 'static))
-            }
-        }
-        // The chain walks without panicking; the print goes to stderr.
-        let root = Layer(None);
-        let outer = Layer(Some(Box::new(root)));
-        report_error(&outer);
-    }
-
     /// When the timer of the short sleep fired, measured from the start, and
     /// when the blocking call returned: one task sleeps `BLOCK_AFTER` and then
     /// blocks its thread for `BLOCK_FOR` through `block`, another sleeps

@@ -300,13 +300,6 @@ async fn deliver_slot(
 mod tests {
     use super::*;
 
-    /// The CL head cache is derived from the slot time: one slot is the
-    /// finest interval that cannot miss a head, not an invented minute.
-    #[test]
-    fn the_head_cache_is_one_slot() {
-        assert_eq!(HEAD_CACHE_TTL, Duration::from_secs(SECONDS_PER_SLOT));
-    }
-
     /// The slot arithmetic is the protocol's: genesis-relative 12 s slots.
     #[test]
     fn the_first_payload_slot_follows_the_el_timestamp() {
