@@ -1092,46 +1092,6 @@ fn a_partial_take_and_its_remainder_are_one_order_one_oid() {
     assert_eq!(terminal.order.orig_sz, "1".parse().unwrap());
 }
 
-/// Every refusal is by name: resting orders, reduce-only that would not
-/// reduce, and an opening the account cannot margin.
-#[test]
-fn refusals_are_named() {
-    let feed = feed_with_book(
-        book("ETH", &[("100", "5")], &[("101", "5")]),
-        meta_with("ETH", 10),
-    );
-    let (sim, a) = funded_sim(&feed, "1000");
-    // Gtc below the market: nothing crosses, so the order rests (the
-    // venue's own behavior; the remainder shows in openOrders).
-    let mut gtc = ioc(Side::Buy, "0.2");
-    gtc.tif = Tif::Gtc;
-    gtc.limit_px = Some("99".parse().unwrap());
-    let placed = sim.place(&feed, a, &gtc).unwrap();
-    assert!(placed.resting.is_some(), "a Gtc order rests: {placed:?}");
-    // Post-only above the market: the venue's own refusal, with the bbo.
-    let mut alo = ioc(Side::Buy, "0.2");
-    alo.tif = Tif::Alo;
-    alo.limit_px = Some("102".parse().unwrap());
-    let err = sim.place(&feed, a, &alo).unwrap_err();
-    assert!(
-        format!("{err}").contains("Post only order would have immediately matched"),
-        "{err}"
-    );
-    // A reduce-only order with nothing to reduce.
-    let err = sim.order(&feed, a, &reduce(Side::Sell, "1")).unwrap_err();
-    assert!(
-        format!("{err}").contains("Reduce only order would increase position"),
-        "{err}"
-    );
-    // An unfunded opening: the numbers ride in the refusal.
-    let b = Address::repeat_byte(0xbb);
-    let err = sim.order(&feed, b, &ioc(Side::Buy, "5")).unwrap_err();
-    assert!(
-        format!("{err}").contains("Insufficient margin to place order."),
-        "{err}"
-    );
-}
-
 /// The venue's order margin: a resting order reserves its own initial
 /// margin at its price, and a placement the account cannot carry is
 /// refused with the venue's own string.
@@ -2794,93 +2754,62 @@ fn gtc_buy(sz: &str, px: &str) -> Order {
     Order { limit_px: Some(px.parse().unwrap()), tif: Tif::Gtc, ..ioc(Side::Buy, sz) }
 }
 
-/// Law: an IOC that cannot match (a buy at 100.5 under the ask of 101) is
-/// `iocCancelRejected`, "Rejected due to IOC not able to match", and the
-/// client still reads the venue's refusal text (k8s-8, 2026-12-10: a
-/// CoreWriter IOC refused so answered `unknownOid` by its cloid).
-#[test]
-fn an_ioc_that_cannot_match_is_ioc_cancel_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    let below_ask = Order { limit_px: Some("100.5".parse().unwrap()), ..ioc(Side::Buy, "0.5") };
-    let (err, label) = refused_as(&feed, &sim, a, below_ask);
-    assert_eq!(label, "iocCancelRejected");
-    assert!(err.contains("Order could not immediately match against any resting orders."), "{err}");
+/// `order` placed on [`eth_world`] with `usdc` dealt.
+fn on_eth(usdc: &str, order: Order) -> (MarketFeed, Sim, Address, Order) {
+    let (feed, sim, a) = eth_world(usdc);
+    (feed, sim, a, order)
 }
 
-/// Law: a price off the tick grid (three decimals where ETH's allow two)
-/// is `tickRejected`, "Rejected due to invalid tick price".
+/// Law: every refusal at placement is recorded under its cloid and named by
+/// the venue's own label and text, one row each: an IOC that cannot match (a
+/// buy at 100.5 under the ask of 101) is `iocCancelRejected`, and the client
+/// still reads the venue's refusal text (k8s-8, 2026-12-10: a CoreWriter IOC
+/// refused so answered `unknownOid` by its cloid); a price off the tick grid
+/// (three decimals where ETH's allow two) is `tickRejected`; an order worth
+/// less than the venue's $10 `minTradeNtlRejected`; one its account cannot
+/// margin `perpMarginRejected`; a reduce-only order that would grow the
+/// position `reduceOnlyRejected`; a post-only order that would take
+/// `badAloPxRejected`; a trigger with no valid trigger price
+/// `badTriggerPxRejected`; a limit far from the oracle (1,000 against 101)
+/// `oracleRejected`; a spot sell of PURR the account has none of
+/// `insufficientSpotBalanceRejected`; and a refusal with no label of its own
+/// (a size finer than ETH's four decimals) `rejected`, "Rejected at time of
+/// placement".
 #[test]
-fn a_price_off_the_tick_grid_is_tick_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.5", "100.125")).1, "tickRejected");
-}
-
-/// Law: an order worth less than the venue's $10 is `minTradeNtlRejected`.
-#[test]
-fn an_order_below_ten_dollars_is_min_trade_ntl_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.05", "100")).1, "minTradeNtlRejected");
-}
-
-/// Law: an order its account cannot margin is `perpMarginRejected`.
-#[test]
-fn an_order_the_account_cannot_margin_is_perp_margin_rejected() {
-    let (feed, sim, a) = eth_world("100");
-    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("50", "100")).1, "perpMarginRejected");
-}
-
-/// Law: a reduce-only order that would grow the position is
-/// `reduceOnlyRejected`.
-#[test]
-fn a_reduce_only_order_that_would_grow_the_position_is_reduce_only_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    sim.order(&feed, a, &ioc(Side::Buy, "0.1")).unwrap();
-    assert_eq!(refused_as(&feed, &sim, a, reduce(Side::Buy, "0.5")).1, "reduceOnlyRejected");
-}
-
-/// Law: a post-only order that would take is `badAloPxRejected`.
-#[test]
-fn a_post_only_order_that_would_take_is_bad_alo_px_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    let crossing = Order { tif: Tif::Alo, ..gtc_buy("0.5", "102") };
-    assert_eq!(refused_as(&feed, &sim, a, crossing).1, "badAloPxRejected");
-}
-
-/// Law: a trigger order with no valid trigger price is
-/// `badTriggerPxRejected`.
-#[test]
-fn a_trigger_without_a_valid_price_is_bad_trigger_px_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    let trigger = Trigger { is_market: true, trigger_px: Decimal::ZERO, tpsl: Tpsl::Sl };
-    let stop = Order { trigger: Some(trigger), ..gtc_buy("0.5", "100") };
-    assert_eq!(refused_as(&feed, &sim, a, stop).1, "badTriggerPxRejected");
-}
-
-/// Law: a limit far from the oracle (1,000 against 101) is
-/// `oracleRejected`.
-#[test]
-fn a_price_far_from_the_oracle_is_oracle_rejected() {
-    let (feed, sim, a) = eth_world("100000");
-    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.5", "1000")).1, "oracleRejected");
-}
-
-/// Law: a spot order its free balance cannot hold (a sell of PURR the
-/// account has none of) is `insufficientSpotBalanceRejected`.
-#[test]
-fn a_spot_order_without_the_balance_is_insufficient_spot_balance_rejected() {
-    let feed = spot_feed();
-    let sim = crate::sim::memory();
-    let a = Address::repeat_byte(0xab);
-    let sell = Order { tif: Tif::Gtc, ..spot_order(Side::Sell, "200", Some("0.08")) };
-    assert_eq!(refused_as(&feed, &sim, a, sell).1, "insufficientSpotBalanceRejected");
-}
-
-/// Law: a refusal with no label of its own (a size finer than ETH's four
-/// decimals) is `rejected`, "Rejected at time of placement".
-#[test]
-fn any_other_refusal_at_placement_is_rejected() {
-    let (feed, sim, a) = eth_world("1000");
-    assert_eq!(refused_as(&feed, &sim, a, gtc_buy("0.123456", "100")).1, "rejected");
+fn every_refusal_at_placement_is_named_as_the_venue_names_it() {
+    type Case = fn() -> (MarketFeed, Sim, Address, Order);
+    let rows: [(&str, &str, Case); 10] = [
+        ("iocCancelRejected", "Order could not immediately match against any resting orders.", || {
+            on_eth("1000", Order { limit_px: Some("100.5".parse().unwrap()), ..ioc(Side::Buy, "0.5") })
+        }),
+        ("tickRejected", "", || on_eth("1000", gtc_buy("0.5", "100.125"))),
+        ("minTradeNtlRejected", "", || on_eth("1000", gtc_buy("0.05", "100"))),
+        ("perpMarginRejected", "Insufficient margin to place order.", || on_eth("100", gtc_buy("50", "100"))),
+        ("reduceOnlyRejected", "Reduce only order would increase position", || {
+            let (feed, sim, a) = eth_world("1000");
+            sim.order(&feed, a, &ioc(Side::Buy, "0.1")).unwrap();
+            (feed, sim, a, reduce(Side::Buy, "0.5"))
+        }),
+        ("badAloPxRejected", "Post only order would have immediately matched", || {
+            on_eth("1000", Order { tif: Tif::Alo, ..gtc_buy("0.5", "102") })
+        }),
+        ("badTriggerPxRejected", "", || {
+            let trigger = Trigger { is_market: true, trigger_px: Decimal::ZERO, tpsl: Tpsl::Sl };
+            on_eth("1000", Order { trigger: Some(trigger), ..gtc_buy("0.5", "100") })
+        }),
+        ("oracleRejected", "", || on_eth("100000", gtc_buy("0.5", "1000"))),
+        ("insufficientSpotBalanceRejected", "", || {
+            let sell = Order { tif: Tif::Gtc, ..spot_order(Side::Sell, "200", Some("0.08")) };
+            (spot_feed(), crate::sim::memory(), Address::repeat_byte(0xab), sell)
+        }),
+        ("rejected", "", || on_eth("1000", gtc_buy("0.123456", "100"))),
+    ];
+    for (label, text, case) in rows {
+        let (feed, sim, a, order) = case();
+        let (err, named) = refused_as(&feed, &sim, a, order);
+        assert_eq!(named, label, "{err}");
+        assert!(err.contains(text), "{label}: {err}");
+    }
 }
 
 /// Law: the refused order is the venue's to read: `orderStatus` by its
