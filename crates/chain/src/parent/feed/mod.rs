@@ -101,9 +101,9 @@ struct FeedRuntime {
     /// The proxy is the source's on T ([`proxy`]): checked once per process
     /// and after every install.
     proxy_restored: AtomicBool,
-    /// The source block the target's events are echoed through ([`events`];
-    /// `None`: first contact).
-    echoed_through: Mutex<Option<u64>>,
+    /// Whether the target gets the bridge's window echo ([`events`]); false
+    /// at first contact (a start, an install, a hand-back).
+    following: AtomicBool,
     /// The source round last read, with the block (number and hash) it was
     /// read at: a pass at the same block reuses it (a round at a block never
     /// changes; the hash keeps a reorged block a new read).
@@ -131,18 +131,12 @@ impl FeedRuntime {
         *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = hold;
     }
 
-    fn echoed_through(&self) -> Option<u64> {
-        *self
-            .echoed_through
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn following(&self) -> bool {
+        self.following.load(Ordering::Relaxed)
     }
 
-    fn set_echoed_through(&self, block: Option<u64>) {
-        *self
-            .echoed_through
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = block;
+    fn set_following(&self, following: bool) {
+        self.following.store(following, Ordering::Relaxed);
     }
 
     fn set_last_error(&self, error: Option<String>) {
@@ -169,6 +163,20 @@ pub(crate) struct FeedBridge {
     pub metrics: Arc<FeedBridgeMetrics>,
     /// T's recorded test runs: the only door to an override or a pause.
     pub runs: RunBook,
+    /// The source block the following feeds' events are echoed through
+    /// (`None` before the first echo).
+    echoed_through: Mutex<Option<u64>>,
+}
+
+/// What one feed's pass did, for the pass's echo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Passed {
+    /// The pass failed: the feed stays at first contact.
+    Failed,
+    /// Nothing published (in step, held, or nothing applied yet).
+    Quiet,
+    /// The source's aggregator round `.0` was published.
+    Published(u128),
 }
 
 impl FeedBridge {
@@ -196,7 +204,7 @@ impl FeedBridge {
                 last_error: Mutex::new(None),
                 decimals,
                 proxy_restored: AtomicBool::new(false),
-                echoed_through: Mutex::new(None),
+                following: AtomicBool::new(false),
                 source_read: Mutex::new(None),
             });
         }
@@ -207,6 +215,7 @@ impl FeedBridge {
             scripted_heartbeat_secs: ctx.engine.scripted_feed_heartbeat_secs,
             metrics: ctx.feed_bridge_metrics.clone(),
             runs: RunBook::open(Some(ctx.engine.state_dir.join("runs.jsonl")))?,
+            echoed_through: Mutex::new(None),
         })
     }
 
@@ -221,14 +230,24 @@ impl FeedBridge {
     pub async fn run(self: Arc<Self>, ctx: Arc<Ctx>) {
         loop {
             self.end_due_runs();
+            let mut passed = Vec::with_capacity(self.feeds.len());
             for feed in &self.feeds {
-                if let Err(e) = self.pass_one(&ctx, feed).await {
-                    self.metrics.inc_pass_errors();
-                    feed.set_last_error(Some(e.to_string()));
-                    tracing::warn!(feed = %feed.section.name, error = %e, "feed bridge pass failed; will retry");
-                } else {
-                    feed.set_last_error(None);
+                match self.pass_one(&ctx, feed).await {
+                    Ok(published) => {
+                        feed.set_last_error(None);
+                        passed.push(published.map_or(Passed::Quiet, Passed::Published));
+                    }
+                    Err(e) => {
+                        self.metrics.inc_pass_errors();
+                        feed.set_last_error(Some(e.to_string()));
+                        tracing::warn!(feed = %feed.section.name, error = %e, "feed bridge pass failed; will retry");
+                        passed.push(Passed::Failed);
+                    }
                 }
+            }
+            if let Err(e) = self.echo(&ctx, &passed).await {
+                self.metrics.inc_pass_errors();
+                tracing::warn!(error = %e, "feed bridge echo failed; the window is read again next pass");
             }
             tokio::select! {
                 biased;
@@ -241,20 +260,22 @@ impl FeedBridge {
     /// One feed, one pass: a held feed is the scenario's (restated when it is
     /// scripted and due, left alone when it is paused); otherwise make sure
     /// the target is the bridge's own runtime, read both sides, apply the
-    /// policy's decision, make sure the proxy is the source's, and echo the
-    /// source aggregator's logs. The proxy comes after the publish: on the
-    /// pass that installs the runtime, the proxy reads the target only once
-    /// it serves the source's round.
-    async fn pass_one(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<()> {
+    /// policy's decision, and make sure the proxy is the source's. Returns
+    /// the aggregator round it published, if any (the pass's echo emits its
+    /// events). The proxy comes after the publish: on the pass that installs
+    /// the runtime, the proxy reads the target only once it serves the
+    /// source's round.
+    async fn pass_one(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<Option<u128>> {
         match feed.hold() {
             Hold::Source => {}
             Hold::Paused => {
-                feed.set_echoed_through(None);
-                return Ok(());
+                feed.set_following(false);
+                return Ok(None);
             }
             Hold::Scripted(answer) => {
-                feed.set_echoed_through(None);
-                return self.restate_if_due(ctx, feed, answer).await;
+                feed.set_following(false);
+                self.restate_if_due(ctx, feed, answer).await?;
+                return Ok(None);
             }
         }
         // The source is read at the block T mirrors, not at the source's own
@@ -262,7 +283,7 @@ impl FeedBridge {
         // T's future. Before the first applied block there is nothing to
         // mirror.
         let Some(at) = ctx.plane.state.source_last_block()? else {
-            return Ok(());
+            return Ok(None);
         };
         self.ensure_installed(ctx, feed).await?;
         let (source, source_id) = source_round(ctx, feed, at).await?;
@@ -275,7 +296,7 @@ impl FeedBridge {
             // next pass make first contact — one line, not a fault per pass.
             self.install_target(ctx, feed, "its words did not decode as a round")
                 .await?;
-            return Ok(());
+            return Ok(None);
         };
         let published = match step(feed.written(), target, source) {
             Step::Held => {
@@ -289,14 +310,46 @@ impl FeedBridge {
             }
             Step::Pause { found } => {
                 self.pause_on(ctx, feed, found);
-                return Ok(());
+                return Ok(None);
             }
         };
         self.ensure_proxy(ctx, feed, at).await?;
-        let through =
-            events::echo_since(ctx, feed.section.target, feed.echoed_through(), at, published)
-                .await?;
-        feed.set_echoed_through(Some(through));
+        Ok(published)
+    }
+
+    /// The pass's echo ([`events::echo_pass`]): the following feeds get the
+    /// window's events in one read; a feed at first contact gets the round it
+    /// published this pass (if any) and follows from here. A held feed is
+    /// neither; a feed whose pass failed stays at first contact.
+    async fn echo(&self, ctx: &Ctx, passed: &[Passed]) -> Result<()> {
+        let Some(at) = ctx.plane.state.source_last_block()? else {
+            return Ok(());
+        };
+        let following: Vec<_> = self
+            .feeds
+            .iter()
+            .filter(|feed| feed.hold() == Hold::Source && feed.following())
+            .map(|feed| feed.section.target)
+            .collect();
+        let fresh: Vec<(&FeedRuntime, Passed)> = self
+            .feeds
+            .iter()
+            .zip(passed.iter().copied())
+            .filter(|(feed, passed)| feed.hold() == Hold::Source && !feed.following() && *passed != Passed::Failed)
+            .collect();
+        let first: Vec<_> = fresh
+            .iter()
+            .filter_map(|(feed, passed)| match passed {
+                Passed::Published(round) => Some((feed.section.target, *round)),
+                Passed::Quiet | Passed::Failed => None,
+            })
+            .collect();
+        let through = *self.echoed_through.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = events::echo_pass(ctx, &following, &first, (through, at)).await?;
+        *self.echoed_through.lock().unwrap_or_else(PoisonError::into_inner) = Some(done);
+        for (feed, _) in fresh {
+            feed.set_following(true);
+        }
         Ok(())
     }
 
@@ -458,7 +511,7 @@ impl FeedBridge {
         )
         .await?;
         feed.set_written(None);
-        feed.set_echoed_through(None);
+        feed.set_following(false);
         feed.proxy_restored.store(false, Ordering::Relaxed);
         tracing::info!(
             feed = %feed.section.name,
@@ -515,6 +568,7 @@ impl FeedBridge {
     pub fn resume(&self, name: &str) -> Result<()> {
         let feed = self.find(name)?;
         feed.set_written(None);
+        feed.set_following(false);
         feed.set_hold(Hold::Source);
         tracing::info!(feed = %feed.section.name, "feed resumed: the bridge follows the source again");
         Ok(())

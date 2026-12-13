@@ -4,11 +4,16 @@
 //! `NewRound`, `AnswerUpdated`, and the SVR aggregator's two more, measured
 //! 2026-12-13; DALOC's `hears` names the aggregator behind a proxy), which the
 //! bridge's storage writes never emit. While the bridge follows the source,
-//! every log the source aggregator emitted in the blocks T mirrored since
-//! the last pass is emitted at the target through the echo front
-//! (`diorama_devnet::echo`), byte for byte, in source order. A held feed
-//! (paused, scripted) emits nothing: those rounds are not T's; the hand-back
-//! starts again at first contact.
+//! every update event the source aggregators emitted in the blocks T
+//! mirrored since the last pass is emitted at its aggregator on T through
+//! the echo front (`diorama_devnet::echo`), byte for byte, in source order:
+//! one `eth_getLogs` a pass for every following feed together (every target
+//! address, the event set [`EVENTS`], the window the applier advanced over;
+//! measured 2026-12-13: one read a feed a block was 50 a minute at T's head).
+//! A held feed (paused, scripted) emits nothing: those rounds are not T's;
+//! the hand-back starts again at first contact, where only the round the
+//! feed publishes is emitted (one lookback read for every feed at first
+//! contact in the pass).
 //!
 //! A scripted round (a test run's, `diorama_devnet::runs`) emits the same
 //! events as a production update: the source aggregator's latest update
@@ -20,7 +25,7 @@
 use crate::parent::ctx::Ctx;
 use crate::parent::error::Result;
 use crate::parent::feed::chainlink::AnswerUpdated;
-use alloy_primitives::{Address, LogData, B256, I256, U256};
+use alloy_primitives::{b256, Address, LogData, B256, I256, U256};
 use alloy_rpc_types_eth::{Filter, Log};
 use alloy_sol_types::SolEvent;
 use diorama_devnet::echo::{emit, Echo, SENDER};
@@ -32,37 +37,35 @@ alloy_sol_types::sol! {
     event NewRound(uint256 indexed roundId, address indexed startedBy, uint256 startedAt);
 }
 
+/// Every event the bridged aggregators emit, read 2026-12-13 from our reth
+/// node over 20,000 blocks for all ten targets: `NewTransmission`,
+/// `NewRound` and `AnswerUpdated` at every one, and two more (one indexed
+/// word, no data) at the two SVR aggregators (`0x7c7f…20e3f8`,
+/// `0xdc71…580502`).
+pub(crate) const EVENTS: [B256; 5] = [
+    NewTransmission::SIGNATURE_HASH,
+    NewRound::SIGNATURE_HASH,
+    AnswerUpdated::SIGNATURE_HASH,
+    b256!("8d530b9ddc4b318d28fdd4c3a21fcfecece54c1a72a824f262985b99afef009b"),
+    b256!("da2435684a37fba6f7841e49b59e6ad975e462bbebd28ec9da4ed9746a6992be"),
+];
+
+/// The one filter of a pass's read: every target, the event set. Pure.
+fn window_filter(targets: &[Address]) -> Filter {
+    Filter::new().address(targets.to_vec()).event_signature(EVENTS.to_vec())
+}
+
+/// The blocks a pass echoes for the following feeds: past the last block
+/// echoed, up to the applied block `at` (`None`: nothing new, or nothing
+/// echoed yet). Pure.
+fn window(through: Option<u64>, at: u64) -> Option<(u64, u64)> {
+    through.filter(|done| at > *done).map(|done| (done + 1, at))
+}
+
 /// How far back first contact (a start, an install, a hand-back) looks for
 /// the round it publishes: a day of 12-second blocks, the longest heartbeat
 /// of the bridged feeds (the stables', 86,400 s).
 const FIRST_CONTACT_LOOKBACK_BLOCKS: u64 = 7_200;
-
-/// What one pass echoes: the source blocks `from..=to`, and whether only the
-/// published round's own transaction is wanted (first contact: the blocks
-/// before were not T's). `None`: nothing to echo. Pure.
-#[derive(Debug, PartialEq, Eq)]
-struct Span {
-    from: u64,
-    to: u64,
-    only_round: bool,
-}
-
-fn span(echoed_through: Option<u64>, at: u64, published: bool) -> Option<Span> {
-    match echoed_through {
-        Some(done) if done >= at => None,
-        Some(done) => Some(Span {
-            from: done + 1,
-            to: at,
-            only_round: false,
-        }),
-        None if published => Some(Span {
-            from: at.saturating_sub(FIRST_CONTACT_LOOKBACK_BLOCKS),
-            to: at,
-            only_round: true,
-        }),
-        None => None,
-    }
-}
 
 /// The logs of the transaction whose `AnswerUpdated` names aggregator round
 /// `round_id`, in source order (empty: no such transaction in `logs`). Pure.
@@ -82,35 +85,42 @@ fn round_transaction(logs: &[Log], round_id: u128) -> Vec<&Log> {
     })
 }
 
-/// Echo at `target` what the source aggregator emitted since
-/// `echoed_through` up to the applied block `at`; `published` is the
-/// aggregator round id this pass published, if any. Returns the block the
-/// feed is echoed through now. IO: one `eth_getLogs` on the source (split by
-/// the multiplexer at the node's range), one transaction per log on T.
-pub(crate) async fn echo_since(
+/// One pass's echo for the bridge, at the applied block `at`, the bridge
+/// echoed `through` (its last pass's block): the `following` targets get
+/// every event of the window past `through` (one read, every target), in
+/// source order across them; each `first` target, at first contact, only
+/// the transaction of the aggregator round it published (one lookback read
+/// for all of them). Returns the block the bridge is echoed through now.
+/// IO: at most two `eth_getLogs` on the source (split by the multiplexer at
+/// the node's range), one transaction per log on T.
+pub(crate) async fn echo_pass(
     ctx: &Ctx,
-    target: Address,
-    echoed_through: Option<u64>,
-    at: u64,
-    published: Option<u128>,
+    following: &[Address],
+    first: &[(Address, u128)],
+    (through, at): (Option<u64>, u64),
 ) -> Result<u64> {
-    let Some(span) = span(echoed_through, at, published.is_some()) else {
-        return Ok(echoed_through.map_or(at, |done| done.max(at)));
-    };
-    let logs = ctx
-        .source_rpc
-        .logs_range(&Filter::new().address(target), span.from, span.to)
-        .await?;
-    let chosen: Vec<&Log> = match published.filter(|_| span.only_round) {
-        Some(round_id) => round_transaction(&logs, round_id),
-        None => logs.iter().collect(),
-    };
-    let echoes: Vec<Echo> = chosen.iter().map(|log| Echo::from(log.data())).collect();
-    emit(&ctx.target_rpc, target, SENDER, &echoes).await?;
-    if !echoes.is_empty() {
-        tracing::debug!(%target, echoed = echoes.len(), from = span.from, to = span.to, "feed bridge echoed the source aggregator's logs");
+    let mut each: Vec<(Address, Echo)> = Vec::new();
+    if let Some((from, to)) = window(through, at).filter(|_| !following.is_empty()) {
+        let logs = ctx.source_rpc.logs_range(&window_filter(following), from, to).await?;
+        each.extend(logs.iter().filter(|log| following.contains(&log.address())).map(|log| (log.address(), Echo::from(log.data()))));
     }
-    Ok(span.to)
+    if !first.is_empty() {
+        let targets: Vec<Address> = first.iter().map(|(target, _)| *target).collect();
+        let logs = ctx
+            .source_rpc
+            .logs_range(&window_filter(&targets), at.saturating_sub(FIRST_CONTACT_LOOKBACK_BLOCKS), at)
+            .await?;
+        for (target, round_id) in first {
+            let mine: Vec<Log> = logs.iter().filter(|log| log.address() == *target).cloned().collect();
+            each.extend(round_transaction(&mine, *round_id).into_iter().map(|log| (*target, Echo::from(log.data()))));
+        }
+    }
+    let refs: Vec<(Address, &Echo)> = each.iter().map(|(target, echo)| (*target, echo)).collect();
+    diorama_devnet::echo::emit_each(&ctx.target_rpc, SENDER, &refs).await?;
+    if !each.is_empty() {
+        tracing::debug!(echoed = each.len(), at, "feed bridge echoed the source aggregators' events");
+    }
+    Ok(through.map_or(at, |done| done.max(at)))
 }
 
 /// The events of a scripted round, shaped on `template` (the source
@@ -205,27 +215,26 @@ mod tests {
     use super::*;
 
     /// Following, every block since the last pass is echoed once; a pass at
-    /// a block already echoed (or behind it) echoes nothing.
+    /// a block already echoed (or behind it), or before anything was
+    /// echoed, reads nothing.
     #[test]
     fn each_mirrored_block_is_echoed_once() {
-        assert_eq!(
-            span(Some(100), 103, false),
-            Some(Span { from: 101, to: 103, only_round: false })
-        );
-        assert_eq!(span(Some(103), 103, true), None);
-        assert_eq!(span(Some(110), 103, false), None);
+        assert_eq!(window(Some(100), 103), Some((101, 103)));
+        assert_eq!(window(Some(103), 103), None);
+        assert_eq!(window(Some(110), 103), None);
+        assert_eq!(window(None, 103), None);
     }
 
-    /// First contact echoes only the round it publishes (looked up a day
-    /// back); one that adopts the target's round echoes nothing and starts
-    /// following from there.
+    /// The pass's one read names every target and the five events the
+    /// aggregators emit: one filter, not one a feed.
     #[test]
-    fn first_contact_echoes_only_its_published_round() {
-        assert_eq!(
-            span(None, 10_000, true),
-            Some(Span { from: 2_800, to: 10_000, only_round: true })
-        );
-        assert_eq!(span(None, 10_000, false), None);
+    fn one_filter_reads_every_target_and_the_event_set() {
+        let targets: Vec<Address> = (1..=10u8).map(Address::repeat_byte).collect();
+        let filter = window_filter(&targets);
+        let json = serde_json::to_value(&filter).unwrap();
+        assert_eq!(json["address"].as_array().unwrap().len(), 10);
+        assert_eq!(json["topics"][0].as_array().unwrap().len(), 5);
+        assert!(EVENTS.contains(&AnswerUpdated::SIGNATURE_HASH));
     }
 
     /// The recorded ETH/USD update (2026-12-13): its `AnswerUpdated` names

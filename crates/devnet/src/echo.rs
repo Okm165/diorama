@@ -127,12 +127,7 @@ async fn prepare_sender(rpc: &diorama_anvil::Rpc, sender: Address) -> diorama_an
 }
 
 /// Emit `logs` at `contract`, in order, each one transaction from `sender`
-/// through the front (the node assigns the pending nonces in order, so it
-/// mines them in order). One log per transaction: a consumer filtering by
-/// address and topic (DALOC's `hears`) reads the source's logs; the
-/// transaction grouping and log indexes are the mirror's own. Not waited
-/// for: the node's next block carries them. Returns the transaction hashes.
-/// IO: the mirror node.
+/// through the front ([`emit_each`] with one contract).
 ///
 /// # Errors
 /// A log of more than four topics, or a node that refuses the send.
@@ -142,19 +137,39 @@ pub async fn emit(
     sender: Address,
     logs: &[Echo],
 ) -> diorama_anvil::Result<Vec<B256>> {
+    let each: Vec<(Address, &Echo)> = logs.iter().map(|log| (contract, log)).collect();
+    emit_each(rpc, sender, &each).await
+}
+
+/// Emit each `(contract, log)` at its contract, in the order given (the
+/// source's, across contracts), each one transaction from `sender` through
+/// the contract's front (the node assigns the pending nonces in order, so it
+/// mines them in order). One log per transaction: a consumer filtering by
+/// address and topic (DALOC's `hears`) reads the source's logs; the
+/// transaction grouping and log indexes are the mirror's own. The sender is
+/// prepared once. Not waited for: the node's next block carries them.
+/// Returns the transaction hashes. IO: the mirror node.
+///
+/// # Errors
+/// A log of more than four topics, or a node that refuses the send.
+pub async fn emit_each(
+    rpc: &diorama_anvil::Rpc,
+    sender: Address,
+    logs: &[(Address, &Echo)],
+) -> diorama_anvil::Result<Vec<B256>> {
     let mut hashes = Vec::with_capacity(logs.len());
     if logs.is_empty() {
         return Ok(hashes);
     }
     prepare_sender(rpc, sender).await?;
-    for log in logs {
+    for (contract, log) in logs {
         let data = log.calldata().ok_or_else(|| diorama_anvil::Error::Corrupt {
             what: "an echoed log",
             detail: format!("{} topics; a log carries at most four", log.topics.len()),
         })?;
         let tx = alloy_rpc_types_eth::TransactionRequest::default()
             .from(sender)
-            .to(contract)
+            .to(*contract)
             .input(data.into());
         hashes.push(rpc.send_transaction(tx).await?);
     }
