@@ -104,7 +104,15 @@ struct FeedRuntime {
     /// The source block the target's events are echoed through ([`events`];
     /// `None`: first contact).
     echoed_through: Mutex<Option<u64>>,
+    /// The source round last read, with the block (number and hash) it was
+    /// read at: a pass at the same block reuses it (a round at a block never
+    /// changes; the hash keeps a reorged block a new read).
+    source_read: Mutex<Option<(SourceBlock, (Round, u128))>>,
 }
+
+/// A source block as the bridge reads at it: its number and, once the
+/// applier recorded it, its hash.
+type SourceBlock = (u64, Option<alloy_primitives::B256>);
 
 impl FeedRuntime {
     fn written(&self) -> Option<Round> {
@@ -189,6 +197,7 @@ impl FeedBridge {
                 decimals,
                 proxy_restored: AtomicBool::new(false),
                 echoed_through: Mutex::new(None),
+                source_read: Mutex::new(None),
             });
         }
         Ok(Self {
@@ -256,8 +265,7 @@ impl FeedBridge {
             return Ok(());
         };
         self.ensure_installed(ctx, feed).await?;
-        let (source, source_id) =
-            read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
+        let (source, source_id) = source_round(ctx, feed, at).await?;
         let source_id = aggregator_round_id(source_id);
         let Some((target, served_round_id)) =
             read_target_round(&ctx.target_rpc, feed.section.target).await?
@@ -579,6 +587,21 @@ impl FeedBridge {
                 feed: name.to_string(),
             })
     }
+}
+
+/// The feed's source round at the applied block `at`: read once per block
+/// (the bridge passes on every applied block and on its timer; measured
+/// 2026-12-13 on a local T at the head: the ten feeds' timer passes re-read
+/// the same block's rounds about 120 times a minute).
+async fn source_round(ctx: &Ctx, feed: &FeedRuntime, at: u64) -> Result<(Round, u128)> {
+    let block = (at, ctx.plane.state.source_last_hash()?);
+    let cached = *feed.source_read.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, round)) = cached.filter(|(seen, _)| *seen == block) {
+        return Ok(round);
+    }
+    let round = read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
+    *feed.source_read.lock().unwrap_or_else(PoisonError::into_inner) = Some((block, round));
+    Ok(round)
 }
 
 /// A scripted round's production events at the feed's target, shaped on
