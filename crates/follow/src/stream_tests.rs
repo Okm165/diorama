@@ -203,3 +203,26 @@ fn a_full_ip_drops_the_undelivered_and_pauses_subscribing() {
     assert!(socket.sync(&toy, &meter, 1_000 + 9_999).unwrap().is_empty(), "paused");
     assert_eq!(socket.sync(&toy, &meter, 1_000 + 10_000).unwrap(), ["sub 2", "sub 3"], "after the pause");
 }
+
+/// Law: only data is an observation. A pong is the socket alive, never
+/// market data; a subscribed stream that has not delivered (a quiet symbol)
+/// is not current; after its unsubscribe, a late frame of the old
+/// subscription neither makes it current nor brings it back, and its slot is
+/// released on the meter.
+#[test]
+fn a_pong_a_quiet_stream_and_a_late_frame_are_no_observation() {
+    let toy = toy([1, 2]);
+    let meter = Meter::new(limits(10, 100), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 1", "sub 2"]);
+    assert_eq!(socket.handle(&toy, &meter, "pong", 0), Handled::Quiet);
+    assert!(!socket.has_delivered() && socket.current().is_empty(), "a pong is not market data");
+    assert_eq!(socket.handle(&toy, &meter, "of 1", 0), Handled::Data { first: true });
+    assert_eq!(socket.current(), [&1], "2 is subscribed but quiet: not current");
+    toy.want.lock().unwrap().remove(&1);
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["unsub 1"]);
+    assert_eq!(meter.open().1, 1, "the unsubscribed slot is released");
+    socket.handle(&toy, &meter, "of 1", 0);
+    assert!(socket.current().is_empty() && !socket.live().contains(&1), "a late frame of the old subscription is no observation");
+    assert!(socket.sync(&toy, &meter, 0).unwrap().is_empty(), "nor a reason to subscribe again");
+}

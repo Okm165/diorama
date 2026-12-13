@@ -230,3 +230,44 @@ fn the_tape_and_the_stats_are_kept_as_the_venue_sent_them() {
     socket.handle(&lane, &meter, stats, now);
     assert_eq!(lane.market.stats(0).unwrap()["open_interest"], "7");
 }
+
+/// Law: the chronology of a book push is its nonce chain. An update sent
+/// twice (the same `begin_nonce` → `nonce`) is a discontinuity the second
+/// time: it is not applied again, and the book is resubscribed. A book of a
+/// market the listing does not name (an unknown id) lands in no market's
+/// book; id zero is a market like any other.
+#[test]
+fn an_exact_duplicate_update_is_a_gap_and_an_unknown_id_lands_nowhere() {
+    assert_eq!(market_id("order_book:0"), Some(0), "id zero is an id");
+    let lane = lane();
+    let meter = meter();
+    let mut socket = Socket::<MarketStream>::default();
+    let now = crate::now_ms();
+    socket.sync(&lane, &meter, now).unwrap();
+    socket.handle(&lane, &meter, &snapshot(10), now);
+    let grow = update(10, 11, "", r#"{"price":"99.00","size":"5.0"}"#);
+    socket.handle(&lane, &meter, &grow, now);
+    socket.handle(&lane, &meter, &grow, now);
+    assert_eq!(lane.market.book("ETH", now).unwrap().levels[0][0].sz, dec("5"), "applied once");
+    assert!(socket.pending_resync().contains(&Channel::Book(0)), "the repeat broke the chain");
+    let unknown = snapshot(1).replace("order_book:0", "order_book:4242");
+    let mut ladders = Ladders::default();
+    assert_eq!(lane.fold(&unknown, &BTreeSet::new(), &mut ladders, now), Frame::Of(Channel::Book(4242)));
+    assert!(lane.market.book("NOPE", now).is_none());
+    assert_eq!(lane.market.book("ETH", now).unwrap().levels[0][0].sz, dec("5"), "ETH's book untouched");
+}
+
+/// Law: a `market_stats` entry missing a field the quote needs is skipped
+/// whole: its other fields do not renew the market's quote.
+#[test]
+fn a_partial_stats_entry_renews_nothing() {
+    let lane = lane();
+    let meter = meter();
+    let mut socket = Socket::<MarketStream>::default();
+    let now = crate::now_ms();
+    let full = r#"{"channel":"market_stats:all","market_stats":{"0":{"symbol":"ETH","market_id":0,"index_price":"1456.38","mark_price":"1455.85","current_funding_rate":"0.0011"}},"timestamp":1,"type":"update/market_stats"}"#;
+    socket.handle(&lane, &meter, full, now);
+    let partial = r#"{"channel":"market_stats:all","market_stats":{"0":{"symbol":"ETH","market_id":0,"mark_price":"1500"}},"timestamp":2,"type":"update/market_stats"}"#;
+    socket.handle(&lane, &meter, partial, now + 1);
+    assert_eq!((lane.market.mark("ETH"), lane.market.oracle("ETH")), (Some(dec("1455.85")), Some(dec("1456.38"))), "the partial entry moved nothing");
+}
