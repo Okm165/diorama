@@ -262,3 +262,70 @@ async fn candle_and_funding_history_pass_through_keyed_on_the_body_forwarded() {
     assert_eq!(seen, ["Miss from cloudfront", "Miss from cloudfront", "Miss from cloudfront", "Hit from cloudfront"]);
     assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
+
+/// The venue's answer to `candleSnapshot` for `[start, end]` at 1m: one
+/// candle a minute (close at or after the start, open at or before the end),
+/// each in the venue's shape and key order.
+fn venue_candles(start: u64, end: u64) -> String {
+    let first = start - start % 60_000;
+    let bars: Vec<String> = (first..=end)
+        .step_by(60_000)
+        .map(|t| format!(r#"{{"t":{t},"T":{},"s":"BTC","i":"1m","o":"1.0","c":"1.0","h":"1.0","l":"1.0","v":"0.0","n":0}}"#, t + 59_999))
+        .collect();
+    format!("[{}]", bars.join(","))
+}
+
+/// Law (QA F8: a burst of about 24 chart reads answered 429 for a minute):
+/// 24 chart windows of one coin and interval, each reaching the present
+/// from its own start, are one read of the venue; each is answered exactly
+/// as the venue answers that window alone; a later window of the series is
+/// answered from the mirror with its age, sending nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_chart_windows_is_one_read_of_the_venue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let upstream = axum::Router::new().route(
+        "/info",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let read: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let (start, end) = (read["req"]["startTime"].as_u64().unwrap(), read["req"]["endTime"].as_u64().unwrap());
+                ([(axum::http::header::CONTENT_TYPE, "application/json")], venue_candles(start, end))
+            }
+        }),
+    );
+    let venue = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let venue_url = format!("http://{}", venue.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(venue, upstream).await });
+    let api = crate::feed::rest::RestClient::new(&[venue_url]).unwrap();
+    // Relays get 100 of the minute: a candle read's spacing (its series'
+    // freshness) is 12 s, and the fill (a day of 1m candles, weight 45) fits.
+    let feed = Arc::new(crate::feed::MarketFeed::memory(Vec::new()).with_reserve(crate::feed::limits::LIMITS.rest_per_minute - 100));
+    let state = Arc::new(ApiState::new(feed.clone(), Arc::new(crate::sim::memory()), api, None, Duration::from_secs(1)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/info", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, info_router(state)).await });
+    let client = reqwest::Client::new();
+    let now = crate::now_ms();
+    let oldest = now - 24 * 60 * 60_000;
+    for i in 0..24u64 {
+        let start = oldest + i * 60 * 60_000 + 7_000;
+        let read = serde_json::json!({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1m", "startTime": start, "endTime": now}});
+        let resp = client.post(&url).json(&read).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "window {i}");
+        let body = resp.text().await.unwrap();
+        let mut expected: Vec<serde_json::Value> = serde_json::from_str(&venue_candles(oldest, now + 60_000)).unwrap();
+        expected.retain(|bar| bar["T"].as_u64().unwrap() >= start && bar["t"].as_u64().unwrap() <= now);
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&body).unwrap(), expected, "window {i}");
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "24 chart windows, one read of the venue");
+    let later = serde_json::json!({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1m", "startTime": now - 5 * 60_000, "endTime": now}});
+    let resp = client.post(&url).json(&later).send().await.unwrap();
+    assert_eq!(resp.headers()["x-cache"], "Hit from cloudfront");
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(feed.series.wanted(crate::now_ms()), [("BTC".to_string(), "1m".to_string())], "its stream is carried while read");
+}
+

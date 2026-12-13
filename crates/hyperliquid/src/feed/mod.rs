@@ -29,6 +29,7 @@ pub(crate) mod l2;
 pub(crate) mod metrics;
 pub(crate) mod relay;
 pub(crate) mod rest;
+pub(crate) mod series;
 pub(crate) mod ws;
 
 use crate::error::Result;
@@ -231,6 +232,9 @@ pub struct MarketFeed {
     /// The venue's candle streams the downstream sessions listen to
     /// ([`candles`]); the follower carries one stream a coin and interval.
     pub(crate) candles: candles::CandleHub,
+    /// The candle series `candleSnapshot` reads are answered from
+    /// ([`series`]); the follower carries their streams while they are read.
+    pub(crate) series: series::CandleSeries,
     /// The market-content change signal a websocket session waits on: every
     /// write bumps the version, so a downstream push rides the change instead
     /// of a clock.
@@ -256,6 +260,7 @@ impl MarketFeed {
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
             candles: candles::CandleHub::default(),
+            series: series::CandleSeries::default(),
             changes: tokio::sync::watch::channel(0).0,
         })
     }
@@ -275,6 +280,7 @@ impl MarketFeed {
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
             candles: candles::CandleHub::default(),
+            series: series::CandleSeries::default(),
             changes: tokio::sync::watch::channel(0).0,
         }
     }
@@ -412,7 +418,11 @@ impl MarketFeed {
     pub(crate) fn desired_streams(&self, now_ms: u64) -> std::collections::BTreeSet<relay::Stream> {
         let wanted = self.wanted_coins(now_ms);
         let permanent = self.permanent_ctx_coins();
-        self.relay.desired(&permanent, &wanted, &self.candles.wanted(), now_ms)
+        let mut candles = self.candles.wanted();
+        candles.extend(self.series.wanted(now_ms));
+        candles.sort();
+        candles.dedup();
+        self.relay.desired(&permanent, &wanted, &candles, now_ms)
     }
 
     /// The venue's candle `frame` for `(coin, interval)`: handed to the
@@ -420,6 +430,7 @@ impl MarketFeed {
     /// now.
     pub(crate) fn put_candle(&self, coin: &str, interval: &str, frame: &str) {
         self.candles.publish(coin, interval, frame);
+        self.series.stream(&(coin.to_string(), interval.to_string()), frame, crate::now_ms());
         self.notify();
     }
 

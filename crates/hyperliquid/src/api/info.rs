@@ -139,8 +139,8 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
         // consumer, from the venue the marks come from. The annotations and
         // categories describe the builder dexes' coins; the venue's
         // are lists (never a bare string).
-        InfoRequest::CandleSnapshot { .. }
-        | InfoRequest::PerpConciseAnnotations
+        InfoRequest::CandleSnapshot { req } => candle_snapshot(&state, &body, &req).await,
+        InfoRequest::PerpConciseAnnotations
         | InfoRequest::PerpCategories
         | InfoRequest::SpotMetaAndAssetCtxs
         | InfoRequest::FundingHistory { .. }
@@ -1515,10 +1515,21 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
         )
             .into_response());
     }
-    // A pass-through is an outbound venue read: it spends its type's weight
-    // as a relay, from the relays' share of the IP's minute, and once the
-    // answer is in, what the venue charges by the items it carried.
     let now = crate::now_ms();
+    let answer = relay_read(state, body, now).await;
+    Ok(answer.response(now, diorama_anvil::JSON_CONTENT_TYPE, rate_limited))
+}
+
+/// The venue's 429, as the relay answers a read the meter does not admit.
+fn rate_limited() -> Response {
+    (StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "rate limited").into_response()
+}
+
+/// One relayed read of `body` from the venue ([`pass_through`]'s read): it
+/// spends its type's weight as a relay, from the relays' share of the IP's
+/// minute, and once the answer is in, what the venue charges by the items it
+/// carried.
+async fn relay_read(state: &ApiState, body: &Bytes, now: u64) -> diorama_follow::relay::Answer {
     let request = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
     let kind = request["type"].as_str().unwrap_or_default();
     let admitted = weight::page_bound(kind, &request, now).map_or(0, |items| weight::extra(kind, items));
@@ -1540,7 +1551,6 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
             }
         }
     };
-    let refused = || (StatusCode::TOO_MANY_REQUESTS, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "rate limited").into_response();
     let answer = state.relay.answer(&state.feed.meter, read, now, fetch).await;
     if let diorama_follow::relay::Answer::Fresh(fresh) = &answer {
         let items = serde_json::from_slice::<Vec<serde_json::Value>>(&fresh.body).map_or(0, |items| items.len());
@@ -1550,7 +1560,54 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
             tracing::warn!(kind, items, unadmitted, past, "hyperliquid info: the venue charged a relayed answer's items past the relays' share or its limit");
         }
     }
-    Ok(answer.response(now, diorama_anvil::JSON_CONTENT_TYPE, refused))
+    answer
+}
+
+/// `candleSnapshot` (QA F8: a burst of about 24 chart windows, each its own
+/// relayed read, spent the relays' share and answered 429 for a minute).
+/// A window that reaches the present (a chart's) is the coin's and
+/// interval's series' ([`crate::feed::series`]): answered from it when it
+/// holds the window whole and the venue told it something within a relayed
+/// read's spacing (its stream keeps it current); otherwise one relayed read
+/// fills it from the window's start to now on the interval's grid (so
+/// concurrent and later windows share that read and its cache key), and the
+/// window is answered from it. Every answer is the venue's candles byte for
+/// byte, with the age of what the venue last told the series. History
+/// (closed candles, the same answer forever), a window wholly ahead and an
+/// interval the venue does not list keep the read keyed on their own body.
+async fn candle_snapshot(state: &ApiState, body: &Bytes, req: &crate::wire::CandleRequest) -> Result<Response> {
+    use diorama_follow::relay::{Answer, Cached};
+    let now = crate::now_ms();
+    let window = (req.start_time, req.end_time.unwrap_or(now));
+    let every = crate::feed::candles::interval_ms(&req.interval);
+    // Only a window reaching the present (a chart's) is a series'; history
+    // (closed candles, the same answer forever) and a window wholly ahead
+    // keep the read keyed on their own body.
+    let Some(every) = every.filter(|every| window.0 <= now && window.1.saturating_add(*every) >= now) else {
+        return pass_through(state, body).await;
+    };
+    let key = (req.coin.clone(), req.interval.clone());
+    let fresh = 60_000 * weight::base("candleSnapshot") / state.feed.meter.relay_share().max(1);
+    let served = |answer: Answer| Ok(answer.response(now, diorama_anvil::JSON_CONTENT_TYPE, rate_limited));
+    if let Some(held) = state.feed.series.window(&key, window, now, fresh) {
+        return served(Answer::Hit(Cached { status: 200, body: Bytes::from(held.body), read_ms: held.refreshed_ms }));
+    }
+    let (from, to) = (req.start_time - req.start_time % every, (now / every + 1) * every);
+    let fill = serde_json::json!({"type": "candleSnapshot", "req": {"coin": req.coin, "interval": req.interval, "startTime": from, "endTime": to}});
+    let answer = relay_read(state, &Bytes::from(fill.to_string()), now).await;
+    let sliced = |cached: &Cached| {
+        state.feed.series.fill(&key, (from, to), &cached.body, cached.read_ms).then(|| {
+            let body = state.feed.series.window(&key, window, now, u64::MAX).map(|held| held.body).unwrap_or_default();
+            Cached { status: 200, body: Bytes::from(body), read_ms: cached.read_ms }
+        })
+    };
+    let answer = match answer {
+        Answer::Fresh(cached) if cached.status == 200 => sliced(&cached).map_or(Answer::Fresh(cached), Answer::Fresh),
+        Answer::Hit(cached) if cached.status == 200 => sliced(&cached).map_or(Answer::Hit(cached), Answer::Hit),
+        Answer::Stale(cached) if cached.status == 200 => sliced(&cached).map_or(Answer::Stale(cached), Answer::Stale),
+        other => other,
+    };
+    served(answer)
 }
 
 /// `activeAssetData`: the coin's mark, the user's leverage, and the sizes the
