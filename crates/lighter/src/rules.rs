@@ -31,10 +31,16 @@ use diorama_market::rules::{
 };
 use rust_decimal::Decimal;
 
-/// The liquidation fee's cap: "the liquidation engine takes up to 1%
-/// liquidation fee and sends it to LLP". 253 of the 254 perps list
-/// `liquidation_fee: "1.0000"` (percent; 2026-12-05); MKR lists `"0.0000"`
-/// and is charged the venue's 1 % here: the cap is not read per market.
+/// The liquidation fee's cap for a market whose listing names none: "the
+/// liquidation engine takes up to 1% liquidation fee and sends it to LLP"
+/// (Liquidations & LLP, read 2026-12-13). It is read per market: each
+/// market's own `liquidation_fee` (`orderBookDetails`, read onto its
+/// instrument by `crate::listing`) replaces this cap when the engine prices a
+/// close (`diorama_market::engine::waterfall`, `market_close_fee`). 253 of
+/// the 254 perps list `"1.0000"` (percent; 2026-12-05) and MKR lists
+/// `"0.0000"`, so a close of MKR pays the LLP nothing
+/// (`listing::tests::the_liquidation_fee_is_read_per_market`, and the
+/// engine's `a_markets_liquidation_fee_caps_the_close_fee`).
 const LIQUIDATION_FEE_CAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
 /// The fat-finger band (Order Types & Matching, "Price Checks"): an ask at
@@ -43,10 +49,22 @@ const LIQUIDATION_FEE_CAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 /// best on that side. A new perps limit order outside it is refused `21733`.
 pub const FAT_FINGER: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
 
-/// The ADL (Liquidations & LLP): at the underwater position's zero price,
-/// the opposite side ranked "based on their leverage and unrealized PnL".
-/// Lighter publishes no formula; Hyperliquid's index, a pnl ratio times
-/// leverage, is the reading kept (`AdlRank::LeverageThenPnl` is the other).
+/// The ADL (Liquidations & LLP, read 2026-12-13): "The exchange identifies
+/// positions on the opposite side of the bankrupt positions and executes
+/// trades between these accounts if their zero prices align"; "When
+/// selecting positions for ADL on the opposite side, the system ranks users
+/// based on their leverage and unrealized PnL."
+///
+/// **The ranking is unverified.** The page names the two inputs and gives
+/// no formula, no order between them and no tie rule. What runs here is
+/// Hyperliquid's published index (a mark-over-entry ratio times leverage),
+/// borrowed as a reading of those two inputs: it is not Lighter's rule, and
+/// who is deleveraged first on the real venue may differ
+/// (`AdlRank::LeverageThenPnl` is another reading of the same sentence).
+/// The close's price, the zero price, is the page's own. Falsifier: Lighter
+/// publishing its ranking, or a captured ADL (the `deleverage` trades of one
+/// event with each counterparty's leverage and unrealized pnl before it)
+/// that this index orders otherwise.
 const ADL: Adl = Adl {
     price: AdlPrice::ZeroPrice,
     rank: AdlRank::ProfitTimesLeverage,

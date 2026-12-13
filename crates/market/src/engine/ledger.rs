@@ -81,6 +81,10 @@ pub struct UserFill {
     /// the backstop's takeover), absent on every other fill, as the venue's is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liquidation: Option<FillLiquidation>,
+    /// Present on the two fills of an auto-deleveraging close and on no
+    /// other ([`FillAdl`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adl: Option<FillAdl>,
     pub fee_token: String,
     /// Always `None` (no TWAP orders), served as `null`.
     pub twap_id: Option<u64>,
@@ -117,6 +121,37 @@ impl FillLiquidation {
             method,
         }
     }
+}
+
+/// An auto-deleveraging close, recorded on both of its fills (the underwater
+/// account's and the ranked counterparty's): the explicit event that the
+/// venue itself closed the position, apart from an order's fill and from a
+/// liquidation's. A profitable position closing is not this event; only the
+/// waterfall's ADL rung writes it.
+///
+/// It names what a holder of the closed position has to act on: the mark
+/// the close **executed** at, which is the fill's `px` and the rung's price
+/// (`crate::rules::AdlPrice`: on Hyperliquid the *previous* mark, never the
+/// current one), and the position the fill's own account is **left** with,
+/// the exposure it must reprice or hedge again.
+///
+/// Fixture-only on the wire. No fill of a real auto-deleveraging was ever
+/// captured, so how a venue marks one in its fill history (a `dir` of its
+/// own, an object like `liquidation`) is not known here: this object is the
+/// sim's own statement, served beside the venue's fields. Falsifier: a
+/// captured fill of a real ADL close, whose shape this then takes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FillAdl {
+    /// The account whose negative value forced the close, `0x` + lowercase
+    /// hex.
+    pub underwater_user: String,
+    /// The mark the close executed at (the fill's `px`).
+    #[serde(serialize_with = "decimal_nano::serialize")]
+    pub mark_px: Decimal,
+    /// The signed position the fill's account holds after the close.
+    #[serde(serialize_with = "decimal_nano::serialize")]
+    pub position_after: Decimal,
 }
 
 /// The venue's `dir` for the backstop liquidator's takeover fill: the
@@ -269,12 +304,23 @@ pub enum Liquidity {
     Maker,
 }
 
+/// Why the venue itself made a fill that no order of the account asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Forced {
+    /// A liquidation's fill: the liquidated account's own close, or the
+    /// backstop's takeover (the fill's [`FillLiquidation`]).
+    Liquidation(FillLiquidation),
+    /// An auto-deleveraging close, forced by this underwater account (the
+    /// fill's [`FillAdl`] is built from it when the fill is recorded).
+    Adl(AccountId),
+}
+
 /// One applied fill, ready to record: the facts the account math took, what
 /// it did to the position, and the order-side facts only the caller knows.
 #[derive(Debug, Clone)]
 pub struct FillRecord<'a> {
-    /// `Some` on a liquidation's fills (see [`FillLiquidation`]).
-    pub liquidation: Option<FillLiquidation>,
+    /// `Some` on a fill the venue itself forced (see [`Forced`]).
+    pub forced: Option<Forced>,
     pub facts: &'a FillFacts,
     pub effect: FillEffect,
     /// The order's id (0 for a fill that no order made: a delisting
@@ -313,6 +359,14 @@ pub fn record_fill(
     *next_tid = next_tid.saturating_add(1);
     let tid = *next_tid;
     let facts = fill.facts;
+    let (liquidation, adl) = match &fill.forced {
+        Some(Forced::Liquidation(tag)) => (Some(tag.clone()), None),
+        Some(Forced::Adl(underwater)) => {
+            let position_after = fill.effect.start_position + facts.size * facts.side.sign();
+            (None, Some(FillAdl { underwater_user: format!("{underwater:#x}"), mark_px: facts.px, position_after }))
+        }
+        None => (None, None),
+    };
     push_bounded(
         &mut account.fills,
         UserFill {
@@ -337,7 +391,8 @@ pub fn record_fill(
             cloid: fill
                 .cloid
                 .map(|c| format!("0x{}", alloy_primitives::hex::encode(c))),
-            liquidation: fill.liquidation.clone(),
+            liquidation,
+            adl,
             fee_token: fill.fee_token.to_string(),
             twap_id: None,
         },

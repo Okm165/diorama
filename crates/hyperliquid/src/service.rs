@@ -288,6 +288,24 @@ mod tests {
         }
     }
 
+    /// D21. Law: a follower reserve past Hyperliquid's minute is refused at
+    /// the venue's start, naming the reserve and the venue's limit, before
+    /// any state is opened: the tracked unit with one unit of weight more
+    /// than the minute holds does not boot, and its state directory is never
+    /// created.
+    #[test]
+    fn a_reserve_past_hyperliquids_minute_is_refused_at_start_before_any_state() {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperliquid/unit.toml");
+        let (cfg, _) = Unit::inspect(&unit).unwrap();
+        let mut row = cfg.venue.clone().unwrap();
+        row.state_dir = std::env::temp_dir().join(format!("diorama-hyperliquid-refused-{}", std::process::id()));
+        let limit = crate::feed::limits::LIMITS.rest_per_minute;
+        row.source.reserve_per_minute = limit + 1;
+        let refused = start(&cfg, &row).err().expect("a reserve past the limit does not boot").to_string();
+        assert!(refused.contains(&format!("reserve_per_minute = {} exceeds the venue's REST limit of {limit} a minute", limit + 1)), "{refused}");
+        assert!(!row.state_dir.exists(), "refused before any state was opened");
+    }
+
     /// Law: the stop ends every task the venue started before its one final
     /// save, so the save is the engine's last write (a bridge task writing
     /// the engine after every block, here once every 10 ms, is ended first).

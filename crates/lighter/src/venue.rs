@@ -385,6 +385,7 @@ pub(crate) mod tests {
             time: now,
             levels: [vec![level(px - tenth)], vec![level(px + tenth)]],
             spread: None,
+            clocks: None,
         };
         market.plane().put_book(book, now);
     }

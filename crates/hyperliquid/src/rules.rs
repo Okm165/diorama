@@ -85,16 +85,54 @@ fn orders() -> OrderRules {
 /// executable action backs off for one partial cooldown (30 s; without it the
 /// thin venue retried the same refused close at 1 Hz for 63 minutes).
 ///
-/// Sources: Hyperliquid Docs, Trading › Liquidations
-/// (<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations>)
-/// and Trading › Auto-deleveraging
-/// (<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging>).
-/// The pages carry no version; the rule is the text these rungs were built
-/// from and was not re-read against the live pages for the boundary laws
-/// (`sim::waterfall_tests`): the backstop's strict "below ⅔" with a failed
-/// book close first, and ADL only for an account below zero, are
-/// fixture-only readings until a captured liquidation shows them. Lighter's
-/// waterfall is its own (`diorama_lighter`), never this one.
+/// Sources, read 2026-12-13 (the pages carry no version). Hyperliquid Docs,
+/// Trading › Liquidations
+/// (<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations>):
+/// "When the account equity drops below maintenance margin, the positions
+/// are first attempted to be entirely closed by sending market orders to the
+/// book."; "If the account equity drops below 2/3 of the maintenance margin
+/// without successful liquidation through the book, a backstop liquidation
+/// happens through the liquidator vault."; "When a cross position is
+/// backstop liquidated, the trader's cross positions and cross margin are
+/// all transferred to the liquidator."; "When an isolated position is
+/// backstop liquidated, that isolated position and isolated margin are
+/// transferred to the liquidator. The user's cross margin and positions are
+/// untouched."; "For liquidatable positions larger than 100k USDC [...],
+/// only 20% of the position will be sent as a market liquidation order to
+/// the book. After a block where any position of a user is partially
+/// liquidated, there is a cooldown period of 30 seconds. During this
+/// cooldown period, all market liquidation orders for that user will be for
+/// the entire position."; "there is no clearance fee on liquidations". And
+/// Trading › Auto-deleveraging
+/// (<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging>):
+/// "If a user's account value or isolated position value becomes negative,
+/// the users on the opposite side of the position are ranked by unrealized
+/// pnl and leverage used."; the index "`(mark_price / entry_price) *
+/// (notional_position / account_value)`"; "Those traders' positions are
+/// closed at the previous mark price against the now underwater user".
+///
+/// Those sentences are the rungs below and their laws: the book first, the
+/// backstop strictly below ⅔ and only after the book did not act, the cross
+/// and isolated scopes, ADL only for a value below zero and at the previous
+/// mark (`sim::waterfall_tests`); the 20 % first order above 100k, the whole
+/// position inside the user's 30 s, on any of the user's legs
+/// (`sim::liquidation_tests`).
+///
+/// What the pages do not say, and so stays fixture-only until a captured
+/// liquidation shows it (falsifier: the liquidated account's `userFills`
+/// with their `liquidation` objects and times, read against these):
+/// - which rung acts on an account that is both below zero and below ⅔ (the
+///   pages state each condition, not their order): ADL is tried first here;
+/// - whether a 20 % order the book did not fill starts the cooldown (the
+///   page: "partially liquidated"): the attempt starts it here;
+/// - what "previous mark" is in the venue's blocks: here, the mark the sim's
+///   previous tick recorded;
+/// - how an ADL close reads in `userFills`
+///   (`diorama_market::engine::ledger::FillAdl`).
+///
+/// The venue ranks its whole opposite side; the sim ranks only its own
+/// accounts (`diorama_market::engine::waterfall`). Lighter's waterfall is its
+/// own (`diorama_lighter`), never this one.
 fn ladder() -> Ladder {
     Ladder {
         rungs: vec![

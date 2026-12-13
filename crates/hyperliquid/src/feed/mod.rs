@@ -17,6 +17,7 @@
 //! friends): a crash owns both mark and oracle, and `metaAndAssetCtxs` serves
 //! the same owned numbers the account plane computes with — the consumer must never
 //! read a different mark than the sim used for margin.
+pub(crate) mod candles;
 pub(crate) mod hold_move;
 pub(crate) mod limits;
 pub(crate) mod dex;
@@ -227,6 +228,9 @@ pub struct MarketFeed {
     /// socket carries (contexts permanent, books demand-driven). See
     /// [`relay`] for the two policies and the venue's own budgets.
     pub(crate) relay: std::sync::Arc<relay::Relay>,
+    /// The venue's candle streams the downstream sessions listen to
+    /// ([`candles`]); the follower carries one stream a coin and interval.
+    pub(crate) candles: candles::CandleHub,
     /// The market-content change signal a websocket session waits on: every
     /// write bumps the version, so a downstream push rides the change instead
     /// of a clock.
@@ -251,6 +255,7 @@ impl MarketFeed {
             file,
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
+            candles: candles::CandleHub::default(),
             changes: tokio::sync::watch::channel(0).0,
         })
     }
@@ -269,6 +274,7 @@ impl MarketFeed {
             file: PlaneFile::new(None, PLANE),
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
+            candles: candles::CandleHub::default(),
             changes: tokio::sync::watch::channel(0).0,
         }
     }
@@ -368,16 +374,6 @@ impl MarketFeed {
         self.plane.evict_book(coin);
     }
 
-    /// A relay stream is live for these coins' books: the venue pushes a book
-    /// on change only, so a quiet book is current as long as its stream is
-    /// healthy. The websocket lane calls this while the socket is delivering.
-    pub(crate) fn confirm_books<'a>(&self, coins: impl IntoIterator<Item = &'a str>, now_ms: u64) {
-        if self.stalled() {
-            return;
-        }
-        self.plane.confirm_books(coins, now_ms);
-    }
-
     /// The coins the poller backfills books for: every wanted coin (the ones
     /// the relay carries a stream for), most important first. A coin whose
     /// grace ran out is dropped here with its cached book.
@@ -416,7 +412,15 @@ impl MarketFeed {
     pub(crate) fn desired_streams(&self, now_ms: u64) -> std::collections::BTreeSet<relay::Stream> {
         let wanted = self.wanted_coins(now_ms);
         let permanent = self.permanent_ctx_coins();
-        self.relay.desired(&permanent, &wanted, now_ms)
+        self.relay.desired(&permanent, &wanted, &self.candles.wanted(), now_ms)
+    }
+
+    /// The venue's candle `frame` for `(coin, interval)`: handed to the
+    /// sessions listening to it, and the change signal raised so they push it
+    /// now.
+    pub(crate) fn put_candle(&self, coin: &str, interval: &str, frame: &str) {
+        self.candles.publish(coin, interval, frame);
+        self.notify();
     }
 
     pub fn book_age(&self, coin: &str, now_ms: u64, max_ms: u64) -> BookAge {
@@ -2428,5 +2432,32 @@ mod tests {
     fn a_paid_funding_row_lands_on_its_hour() {
         let row: PaidFunding = serde_json::from_str(r#"{"coin":"ETH","fundingRate":"-0.0000125","premium":"-0.0003951842","time":1796983200004}"#).unwrap();
         assert_eq!(row.at_boundary(), (1_796_983_200_000, Decimal::new(-125, 7)));
+    }
+    /// Law: a per-coin lookup tells a registry still warming from an unknown
+    /// coin and from an unknown dex prefix. Before any meta lands there is no
+    /// registry at all (warming: the caller waits). Once the default dex's
+    /// has landed, a coin it does not list resolves to that registry with no
+    /// instrument (unknown, never warming); a coin under a dex prefix that
+    /// has not landed (one the venue does not list, or one still warming)
+    /// resolves to the default dex's, which does not name it either; and a
+    /// landed builder dex answers for its own coins, listed or not. Only a
+    /// listed coin has a registry that names it.
+    #[test]
+    fn a_lookup_tells_a_warming_registry_from_an_unknown_coin_and_an_unknown_dex() {
+        let feed = MarketFeed::memory(Vec::new());
+        for coin in ["BTC", "NOPE", "xyz:TSLA", "zzz:NOPE"] {
+            assert!(Market::registry_for_lookup(&feed, coin).is_none(), "{coin}: warming, nothing has landed");
+        }
+        feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), 1);
+        let names = |coin: &str| Market::registry_for_lookup(&feed, coin).map(|registry| registry.instrument(coin).is_some());
+        assert_eq!(names("BTC"), Some(true));
+        assert_eq!(names("NOPE"), Some(false), "an unknown coin of a landed dex: unlisted, not warming");
+        assert_eq!(names("zzz:NOPE"), Some(false), "an unknown dex prefix: the default dex's registry, which does not name it");
+        assert_eq!(names("xyz:TSLA"), Some(false), "a builder dex not landed yet reads the same until it lands");
+        feed.put_dex_meta("xyz".to_string(), crate::sim::meta_of(&[("xyz:TSLA", 10)]), 1);
+        assert_eq!((names("xyz:TSLA"), names("xyz:NOPE")), (Some(true), Some(false)), "the landed dex answers for its own coins");
+        for (coin, listed) in [("BTC", true), ("xyz:TSLA", true), ("NOPE", false), ("xyz:NOPE", false), ("zzz:NOPE", false)] {
+            assert_eq!(Market::registry_for_coin(&feed, coin).is_some(), listed, "{coin}");
+        }
     }
 }

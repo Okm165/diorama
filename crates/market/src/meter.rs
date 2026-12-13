@@ -7,13 +7,36 @@
 //! relays of market data, the incidental reads.
 //!
 //! Two classes share it, each with its share. The relays ([`Class::Relay`])
-//! together spend at most `limit − reserve` a minute, so however many
-//! readers ask, the follower's reserve is never theirs; the follower
-//! ([`Class::Follow`]) may spend whatever the minute has left, its reserve
-//! and any of the relays' share they leave unused. Every spend also keeps
-//! the IP's whole minute within the venue's limit. A spend that does not fit
-//! is refused, never queued: the caller skips (the follower's next pass
-//! retries) or answers the venue's own 429.
+//! are admitted at most `limit − reserve` a minute together; the follower
+//! ([`Class::Follow`]) may be admitted whatever the minute has left, its
+//! reserve and any of the relays' share they leave unused. A spend that does
+//! not fit is refused, never queued: the caller skips (the follower's next
+//! pass retries) or answers the venue's own 429.
+//!
+//! **What is bounded, and what is not.** The bounds are on *admission*
+//! ([`Meter::try_rest`]): a spend is admitted only if the weight already in
+//! the IP's rolling minute plus its own stays within the venue's limit, and
+//! a relay's only if the relays' own minute plus it stays within their
+//! share. So what was admitted never passes the limit, and admitted relay
+//! weight never passes `limit − reserve`: however many readers ask, the
+//! relays' admissions leave the follower its reserve.
+//!
+//! A venue also charges some reads by what the answer carried, a cost known
+//! only once the answer is in ([`Meter::record`]). That weight is added to
+//! the IP's minute and to its class's unconditionally, since the venue has
+//! already charged it. It is therefore **not** bounded here: recorded after
+//! a relay's read it can carry the relays past their share and the IP past
+//! the venue's limit, and until it leaves the minute the follower is admitted
+//! less than its reserve by exactly the weight recorded past the share
+//! (law `a_relays_surcharge_past_its_share_is_taken_from_the_followers_reserve`).
+//! Every unit of weight recorded past a bound is counted
+//! ([`Meter::overrun`], served as `venue_follow_rest_overrun_total`); the
+//! next admission of that class waits until the minute slides. A caller that
+//! can bound an answer from its request closes the gap itself by admitting
+//! the read at its worst weight, leaving nothing to record (Hyperliquid's
+//! pass-through does, for a windowed history). Falsifier of the admission
+//! bound: `venue_follow_rest_used` above `venue_follow_rest_limit` with
+//! `venue_follow_rest_overrun_total` unchanged over that minute.
 //!
 //! The relays' share is counted on their own spend, not on the IP's total:
 //! counted on the total (as first built, 74ac0bd), a follower spending past
@@ -23,6 +46,7 @@
 //!
 //! Pure: no IO and no clock; time is handed in (`now_ms`).
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// A rolling minute, in milliseconds.
@@ -104,6 +128,8 @@ pub struct Meter {
     messages: Mutex<Window>,
     /// Open connections and held subscriptions.
     open: Mutex<(u32, u32)>,
+    /// REST weight recorded past a bound since the meter was built.
+    overrun: AtomicU64,
 }
 
 impl Meter {
@@ -120,6 +146,7 @@ impl Meter {
             connects: Mutex::default(),
             messages: Mutex::default(),
             open: Mutex::default(),
+            overrun: AtomicU64::new(0),
         }
     }
 
@@ -154,20 +181,33 @@ impl Meter {
 
     /// Record `weight` the venue charged beyond what was admitted (weight by
     /// the items an answer carried, known only once it arrived): counted for
-    /// `class` and the IP, never refused.
-    pub fn record(&self, weight: u64, class: Class, now_ms: u64) {
+    /// `class` and the IP, never refused. Returns the part of it that passed
+    /// a bound, also added to [`Self::overrun`]: past the venue's limit on
+    /// the IP's minute, or (a relay's) past the relays' share, whichever is
+    /// more.
+    pub fn record(&self, weight: u64, class: Class, now_ms: u64) -> u64 {
         if weight == 0 {
-            return;
+            return 0;
         }
-        self.rest.lock().unwrap_or_else(PoisonError::into_inner).0.push_back((now_ms, weight));
+        let mut rest = self.rest.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut past = past_cap(&mut rest, now_ms, weight, self.limits.rest_per_minute);
         if class == Class::Relay {
-            self.relayed.lock().unwrap_or_else(PoisonError::into_inner).0.push_back((now_ms, weight));
+            let mut relayed = self.relayed.lock().unwrap_or_else(PoisonError::into_inner);
+            past = past.max(past_cap(&mut relayed, now_ms, weight, self.relay_share()));
         }
+        self.overrun.fetch_add(past, Ordering::Relaxed);
+        past
     }
 
     /// The REST weight spent in the minute before `now_ms` (the gauge).
     pub fn rest_used(&self, now_ms: u64) -> u64 {
         self.rest.lock().unwrap_or_else(PoisonError::into_inner).used(now_ms)
+    }
+
+    /// The REST weight recorded past a bound since the meter was built (the
+    /// counter; see the module docs for what is not bounded).
+    pub fn overrun(&self) -> u64 {
+        self.overrun.load(Ordering::Relaxed)
     }
 
     /// Open one websocket connection at `now_ms`: within the open and the
@@ -232,6 +272,14 @@ impl Meter {
     }
 }
 
+/// Add `weight` at `now_ms` to `window` whatever its `cap`, and say how much
+/// of it lies past the cap.
+fn past_cap(window: &mut Window, now_ms: u64, weight: u64, cap: u64) -> u64 {
+    let after = window.used(now_ms).saturating_add(weight);
+    window.0.push_back((now_ms, weight));
+    after.saturating_sub(cap).min(weight)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,10 +292,10 @@ mod tests {
         ws_messages_per_minute: 5,
     };
 
-    /// Law: a burst of relays never takes the follower below its reserve:
+    /// Law: a burst of relays is never admitted into the follower's reserve:
     /// relays stop at `limit − reserve`, the follower still spends the rest,
-    /// and nothing passes the venue's limit; a minute later the window is
-    /// free again.
+    /// and nothing admitted passes the venue's limit; a minute later the
+    /// window is free again.
     #[test]
     fn relays_never_spend_the_followers_reserve() {
         let meter = Meter::new(LIMITS, 50);
@@ -293,7 +341,7 @@ mod tests {
         assert_eq!(meter.take_messages(4, 60_000), 4, "the minute slid");
     }
 
-    /// Law: a spend stays in the rolling minute through 59,999 ms after it
+    /// D21. Law: a spend stays in the rolling minute through 59,999 ms after it
     /// and is gone at 60,000 ms on the caller's clock, for the IP's total
     /// and the relays' own share alike.
     #[test]
@@ -306,7 +354,7 @@ mod tests {
         assert!(meter.try_rest(10, Class::Relay, 60_000), "the share is whole again");
     }
 
-    /// Law: on a total of ten with a follower reserve of six, relays that
+    /// D03. Law: on a total of ten with a follower reserve of six, relays that
     /// spent four are refused their next unit while the follower still has
     /// its six.
     #[test]
@@ -323,17 +371,46 @@ mod tests {
     /// Law: a charge the venue makes after an answer (its items) is
     /// recorded, never refused, against the relays' share and the IP's
     /// minute; it may carry them past their bound (the cost was unknown when
-    /// the read was admitted), and the next admission waits for the minute.
+    /// the read was admitted), the weight past the bound is counted, and the
+    /// next admission waits for the minute.
     #[test]
     fn an_answers_surcharge_is_recorded_after_the_fact_and_delays_the_next_read() {
         let meter = Meter::new(LIMITS, 50);
         assert!(meter.try_rest(1, Class::Relay, 0));
-        meter.record(12, Class::Relay, 1);
+        assert_eq!(meter.record(12, Class::Relay, 1), 3, "1 + 12 against the relays' share of 10");
         assert_eq!(meter.rest_used(1), 13, "past the relays' share of 10: recorded, not refused");
+        assert_eq!(meter.overrun(), 3);
         assert!(!meter.try_rest(1, Class::Relay, 2), "no relay read until the surcharge leaves the minute");
         assert!(meter.try_rest(1, Class::Relay, 60_001), "a minute after the surcharge");
-        meter.record(0, Class::Relay, 60_001);
+        assert_eq!(meter.record(0, Class::Relay, 60_001), 0);
         assert_eq!(meter.rest_used(60_001), 1, "a zero surcharge records nothing");
+        assert_eq!(meter.overrun(), 3, "a counter: it does not slide with the minute");
+    }
+
+    /// D03. Law (the follower's side of an unbounded surcharge): on a total
+    /// of ten with a follower reserve of six, relays admitted their four and
+    /// then charged three more by the venue leave the follower three of its
+    /// six until the surcharge leaves the minute; the three are counted as
+    /// overrun. The follower's own surcharge past the venue's limit is
+    /// counted too, and a surcharge inside every bound is not.
+    #[test]
+    fn a_relays_surcharge_past_its_share_is_taken_from_the_followers_reserve() {
+        let limits = UpstreamLimits { rest_per_minute: 10, ..LIMITS };
+        let meter = Meter::new(limits, 6);
+        assert_eq!((0..4).filter(|_| meter.try_rest(1, Class::Relay, 0)).count(), 4, "the relays' share, admitted");
+        assert_eq!(meter.record(3, Class::Relay, 1), 3, "all of it is past the share");
+        assert_eq!((0..10).filter(|_| meter.try_rest(1, Class::Follow, 2)).count(), 3, "three of the follower's six are left");
+        assert_eq!((meter.rest_used(2), meter.overrun()), (10, 3), "the venue's limit held; the overrun counted");
+        assert_eq!(meter.record(2, Class::Follow, 3), 2, "the follower's surcharge passes the IP's limit");
+        assert_eq!((meter.rest_used(3), meter.overrun()), (12, 5));
+        assert_eq!((0..10).filter(|_| meter.try_rest(1, Class::Follow, 60_000)).count(), 2, "the relays' four of 0 ms slid out; the eight after them have not");
+        assert_eq!((0..10).filter(|_| meter.try_rest(1, Class::Follow, 60_003)).count(), 8, "the surcharges slid out too");
+
+        let meter = Meter::new(limits, 6);
+        assert!(meter.try_rest(1, Class::Relay, 0));
+        assert_eq!(meter.record(3, Class::Relay, 0), 0, "1 + 3 is the relays' share exactly");
+        assert_eq!(meter.overrun(), 0);
+        assert_eq!((0..10).filter(|_| meter.try_rest(1, Class::Follow, 0)).count(), 6, "the reserve is whole");
     }
 
     /// The reserve's two boundaries: equal to the venue's limit is legal (the

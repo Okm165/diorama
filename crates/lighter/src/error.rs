@@ -22,6 +22,11 @@ impl Code {
 
 /// `AppErrInvalidParam`.
 pub const INVALID_PARAM: Code = Code::new(20_001, "invalid param ");
+/// A read whose window does not run forward: the venue's own refusal of a
+/// candle read with `start_timestamp` past `end_timestamp` (recorded
+/// 2026-12-13, `fixtures/candles_inverted_window_400.json`: HTTP 400, this
+/// code and this message, byte for byte).
+pub const INVALID_TIMESTAMPS: Code = Code::new(22_400, "invalid timestamps: end_timestamp must be greater than start_timestamp");
 /// `AppErrInactiveOrderBook`.
 pub const INACTIVE_ORDER_BOOK: Code = Code::new(20_008, "order book does not exist or is delisted");
 /// `AppErrInvalidAuth`: an auth token that does not parse, names no

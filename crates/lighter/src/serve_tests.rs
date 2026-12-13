@@ -21,7 +21,7 @@ fn server(kept: &[&str]) -> StreamServer {
 fn book(market: &LighterMarket, bids: &[(&str, &str)], asks: &[(&str, &str)]) {
     let side = |levels: &[(&str, &str)]| levels.iter().map(|(px, sz)| Level { px: dec(px), sz: dec(sz), n: 1 }).collect();
     let now = crate::now_ms();
-    market.plane().put_book(Book { coin: "ETH".into(), time: now, levels: [side(bids), side(asks)], spread: None }, now);
+    market.plane().put_book(Book { coin: "ETH".into(), time: now, levels: [side(bids), side(asks)], spread: None, clocks: None }, now);
 }
 
 fn value(text: &str) -> Value {
@@ -100,7 +100,7 @@ fn a_served_book_states_when_it_was_read() {
 #[test]
 fn market_stats_send_the_venues_entries_then_what_changed() {
     let server = server(&["ETH"]);
-    server.market.put_stats(0, json!({"symbol": "ETH", "market_id": 0, "mark_price": "99.00", "open_interest": "7"}));
+    server.market.put_stats(0, &json!({"symbol": "ETH", "market_id": 0, "mark_price": "99.00", "open_interest": "7"}), crate::now_ms());
     let mut subs = Vec::new();
     server.request(r#"{"type":"subscribe","channel":"market_stats/all"}"#, &mut subs);
     let now = crate::now_ms();
@@ -174,4 +174,35 @@ where
         Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => Some(value(&text)),
         _ => None,
     }
+}
+
+/// D21. Law: the served book states the venue's own clocks, not the sim's.
+/// A book the stream delivered with the venue's `last_updated_at` and
+/// `timestamp` is pushed with exactly those, on the snapshot and on each
+/// update, whenever the sim sends its frame; a book with no clocks of the
+/// venue's (a REST read, a scenario) is stamped with the sim's: the instant
+/// it was read, in microseconds, and the frame's own send time.
+#[test]
+fn the_served_book_states_the_venues_clocks_and_the_sims_only_when_it_has_none() {
+    use diorama_market::book::VenueClocks;
+    let server = server(&["ETH"]);
+    let put = |size: &str, clocks: Option<VenueClocks>, at: u64| {
+        let level = |px: &str, sz: &str| vec![Level { px: dec(px), sz: dec(sz), n: 1 }];
+        server.market.plane().put_book(Book { coin: "ETH".into(), time: at, levels: [level("99", size), level("101", "1")], spread: None, clocks }, at);
+    };
+    let now = crate::now_ms();
+    put("1", Some(VenueClocks { updated: 1_774_884_082_309_144, sent: 1_774_884_082_326 }), now);
+    let mut subs = Vec::new();
+    server.request(r#"{"type":"subscribe","channel":"order_book/0"}"#, &mut subs);
+    let clocks = |frame: &Value| (frame["last_updated_at"].as_u64(), frame["order_book"]["last_updated_at"].as_u64(), frame["timestamp"].as_u64());
+    let first = value(&server.pushes(&mut subs[0], now + 5_000)[0]);
+    assert_eq!(clocks(&first), (Some(1_774_884_082_309_144), Some(1_774_884_082_309_144), Some(1_774_884_082_326)), "the venue's, five seconds after the sim received them");
+
+    put("2", Some(VenueClocks { updated: 1_774_884_083_000_000, sent: 1_774_884_083_017 }), now + 6_000);
+    let next = value(&server.pushes(&mut subs[0], now + 6_000)[0]);
+    assert_eq!(clocks(&next), (Some(1_774_884_083_000_000), Some(1_774_884_083_000_000), Some(1_774_884_083_017)));
+
+    put("3", None, now + 7_000);
+    let read = value(&server.pushes(&mut subs[0], now + 7_500)[0]);
+    assert_eq!(clocks(&read), (Some((now + 7_000) * 1_000), Some((now + 7_000) * 1_000), Some(now + 7_500)), "no clock of the venue's: the sim's read instant and send time");
 }

@@ -16,13 +16,15 @@
 //!
 //! The relay itself (the meter's relays' share, one cache, the stale answer
 //! with its age, CloudFront's headers) is the one both sims share
-//! (`diorama_follow::relay`): at the unit's reserve of 50, Lighter's relays
-//! get 10 of the IP's 60 requests a minute. What is Lighter's here: which
-//! markets are relayed, which parameters a read must carry, the cache key
-//! ([`key`]: the URL the read is forwarded as), how long an answer stays fresh
-//! (one period of its resolution; a recent-trades answer one relay's spacing,
-//! 60 s / the share), and Lighter's 429.
-use crate::error::{Error, INVALID_PARAM};
+//! (`diorama_follow::relay`): Lighter's relays get what the unit's follower
+//! reserve (`[venue.source] reserve_per_minute`) leaves of the venue's
+//! minute (`crate::follow::LIMITS`). What is Lighter's here: which markets
+//! are relayed, which parameters a read must carry, which window the venue
+//! itself refuses ([`runs_forward`]), the cache key ([`key`]: the URL the
+//! read is forwarded as), how long an answer stays fresh (one period of its
+//! resolution; a recent-trades answer one relay's spacing, a minute over the
+//! share), and Lighter's 429.
+use crate::error::{Error, INVALID_PARAM, INVALID_TIMESTAMPS};
 use crate::market::LighterMarket;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -149,7 +151,18 @@ fn query(pairs: Vec<(String, String)>, integers: &[&str]) -> Result<BTreeMap<Str
 /// (1800000000, 1800000060, 1800000120) were one key, and the window
 /// [1800000060, 1800000120) was answered with [1800000000, 1800000060)'s
 /// candles. Order is normalized because a form query with unique names is
-/// read by name, not position. Pure.
+/// read by name, not position.
+///
+/// The unit of a window's bounds is the client's and stays the client's. The
+/// venue reads them in seconds or in milliseconds and answers the same rows
+/// either way (recorded 2026-12-13 for BTC at `1m`: `[1796947200,
+/// 1796947380]` and the same instants in milliseconds, `count_back=3`, two
+/// byte-identical answers, `fixtures/candles_btc_1m_seconds_window.json` and
+/// `..._millis_window.json`; each row's `t` is in milliseconds whichever
+/// was asked). The relay cannot tell which a client meant and does not
+/// need to: each form is forwarded as written and is its own key, so the
+/// two are two reads of the venue with equal answers, never one answer
+/// reused across a unit the relay guessed. Pure.
 fn key(base: &Url, path: &str, params: &BTreeMap<String, String>) -> Url {
     let mut url = base.clone();
     url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
@@ -168,13 +181,31 @@ fn checked(relay: &Relay, path: &str, pairs: Vec<(String, String)>, integers: &[
     Ok((key(&relay.base, path, &params), params))
 }
 
+/// Whether a checked candle read's window runs forward: its
+/// `end_timestamp` past its `start_timestamp`. The venue refuses one that
+/// does not with `22400` (`crate::error::INVALID_TIMESTAMPS`), so the relay
+/// refuses it the same way, before the meter and the venue: an inverted
+/// window as recorded, and an empty one (equal bounds) on the venue's own
+/// wording, "end_timestamp must be greater than start_timestamp", which was
+/// not itself recorded. Falsifier: the venue answering 200 to equal bounds.
+/// Pure.
+fn runs_forward(params: &BTreeMap<String, String>) -> bool {
+    let bound = |name: &str| params.get(name).and_then(|value| value.parse::<u64>().ok());
+    bound("end_timestamp") > bound("start_timestamp")
+}
+
 /// A candle history at `path` (trade or mark-price candles) at `now_ms`,
 /// relayed for a listed market and cached for one period of its resolution.
+/// Refused before anything is spent: a read the relay cannot state exactly
+/// ([`checked`]), and a window the venue itself refuses ([`runs_forward`]).
 async fn candle_history(relay: &Relay, path: &str, pairs: Vec<(String, String)>, now_ms: u64) -> Response {
     let (url, params) = match checked(relay, path, pairs, &WINDOW) {
         Ok(read) => read,
         Err(e) => return e.into_response(),
     };
+    if !runs_forward(&params) {
+        return Error::rejected(INVALID_TIMESTAMPS).into_response();
+    }
     let Some(period) = params.get("resolution").and_then(|r| period_ms(r)) else {
         return Error::rejected_with(INVALID_PARAM, "resolution").into_response();
     };

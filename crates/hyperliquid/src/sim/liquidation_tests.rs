@@ -751,6 +751,68 @@ fn a_large_position_is_liquidated_in_part_first() {
     );
 }
 
+/// The account's liquidation orders at two passes: a long of 1,500 ETH at
+/// 100 (150,000 USDC) is marked past its liquidation price at the first
+/// pass, and past its new one at a second pass `later_ms` after it. Returns
+/// the size of each pass's order.
+fn two_liquidation_orders(later_ms: u64) -> (Decimal, Decimal) {
+    let rig = Rig::new();
+    let a = Address::repeat_byte(0xf3);
+    rig.fund(a, "", "16000");
+    rig.open(a, "ETH", (true, "1500", 10));
+    let start = crate::now_ms();
+    rig.mark("ETH", around(rig.liq(a, "ETH").unwrap(), true).1);
+    assert_eq!(rig.sim.check_all(&rig.feed, start).unwrap().len(), 1);
+    let first = rig.fills(a).pop().unwrap().sz;
+    assert_eq!(rig.szi(a, "ETH"), dec("1500") - first, "the rest stays with the account");
+    let mark = around(rig.liq(a, "ETH").unwrap(), true).1;
+    assert!(rig.szi(a, "ETH") * mark > dec("100000"), "what is left is still larger than 100k");
+    rig.mark("ETH", mark);
+    assert_eq!(rig.sim.check_all(&rig.feed, start + later_ms).unwrap().len(), 1);
+    (first, rig.fills(a).pop().unwrap().sz)
+}
+
+/// D23. Law (Hyperliquid's partial liquidations, as its page states them): a
+/// liquidatable position of 150,000 USDC sends 20 % of itself to the book
+/// first; a later liquidation order inside the user's 30-second cooldown is
+/// for the whole position, though what is left is still larger than 100k;
+/// the cooldown has elapsed at exactly 30,000 ms, when the order is 20 % of
+/// what is left again.
+#[test]
+fn a_150k_position_sends_a_fifth_first_and_the_whole_inside_the_users_cooldown() {
+    assert_eq!(two_liquidation_orders(29_999), (dec("300"), dec("1200")), "one millisecond inside the cooldown: the entire position");
+    assert_eq!(two_liquidation_orders(30_000), (dec("300"), dec("240")), "at 30,000 ms the cooldown is over: 20 % again");
+    assert_eq!(two_liquidation_orders(1).1, dec("1200"));
+}
+
+/// D23. Law: the cooldown is the user's, not the position's or the dex's
+/// ("all market liquidation orders for that user will be for the entire
+/// position"). A partial liquidation on the default dex makes the same
+/// user's order on a builder dex, for a position larger than 100k, the
+/// entire position while the 30 seconds run; another user's is 20 %.
+#[test]
+fn a_partial_on_one_dex_makes_the_users_orders_on_another_whole() {
+    let rig = Rig::new();
+    let (a, b) = (Address::repeat_byte(0xf4), Address::repeat_byte(0xf5));
+    for who in [a, b] {
+        rig.fund(who, "xyz", "31000");
+        rig.open(who, "xyz:TSLA", (true, "1500", 5));
+    }
+    rig.fund(a, "", "16000");
+    rig.open(a, "ETH", (true, "1500", 10));
+    let start = crate::now_ms();
+    rig.mark("ETH", around(rig.liq(a, "ETH").unwrap(), true).1);
+    assert_eq!(rig.sim.check_all(&rig.feed, start).unwrap().len(), 1);
+    assert_eq!(rig.fills(a).pop().unwrap().sz, dec("300"), "a's partial on the default dex starts a's cooldown");
+    let liq = rig.liq(a, "xyz:TSLA").unwrap();
+    assert_eq!(rig.liq(b, "xyz:TSLA"), Some(liq), "the two builder-dex positions are the same");
+    rig.mark("xyz:TSLA", around(liq, true).1);
+    assert_eq!(rig.sim.check_all(&rig.feed, start + 1_000).unwrap().len(), 2);
+    let last = |who| rig.fills(who).pop().unwrap();
+    assert_eq!((last(a).coin.as_str(), last(a).sz), ("xyz:TSLA", dec("1500")), "inside a's cooldown: the entire position");
+    assert_eq!((last(b).coin.as_str(), last(b).sz), ("xyz:TSLA", dec("300")), "b had no partial: 20 %");
+}
+
 /// Far past the price (below two thirds of the maintenance requirement) with
 /// no book to take the close, the backstop takes the position over: the
 /// vault's fill is the liquidated position's own label and both sides carry

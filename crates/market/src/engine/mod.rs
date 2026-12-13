@@ -98,9 +98,11 @@ pub struct SimState {
     /// `scheduleCancel` deadlines per account (the dead-man's switch).
     #[serde(default)]
     pub scheduled_cancels: std::collections::BTreeMap<AccountId, u64>,
-    /// The 30 s cooldown after a partial liquidation (docs: during it, market
-    /// liquidation orders are for the entire position). Per (account, dex):
-    /// the waterfall runs one cross leg per dex.
+    /// The cooldown after a partial liquidation (docs: during it, market
+    /// liquidation orders for that user are for the entire position).
+    /// Written per (account, dex), the leg whose close was partial (the
+    /// waterfall runs one cross leg per dex); read per account, the latest
+    /// of its legs' (`waterfall::liquidate_via_book`).
     #[serde(default)]
     pub liq_cooldown_until: std::collections::BTreeMap<ScopeKey, u64>,
     /// The next instant the waterfall may retry an account's dex whose rescue

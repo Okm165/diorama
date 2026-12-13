@@ -16,9 +16,10 @@ use serde::{Deserialize, Serialize};
 /// own state, so a seed is a (possibly partial) `clearinghouseState` in the
 /// control patch shape. The sim reads the mechanical fields (`totalRawUsd`,
 /// the positions, the spot side, the mode) and derives the rest at serve time;
-/// the fixture-only fields (`crossMarginSummary`, `crossMaintenanceMarginUsed`,
-/// `withdrawable`, `tokenToAvailableAfterMaintenance`, `spotToken`, `dex`) are
-/// kept verbatim and served back by `/control/state` — the control surface is
+/// the fields the sim does not read (`crossMarginSummary`,
+/// `crossMaintenanceMarginUsed`, `withdrawable`,
+/// `tokenToAvailableAfterMaintenance`, `spotToken`, `dex`) are kept verbatim
+/// from the seed and served back by `/control/state` — the control surface is
 /// "what the scenario set" (the consumer's `resolved_equity` assertions read it; live
 /// marks must not move a fixture read), while `/info` is the simulator's live
 /// view.
@@ -881,7 +882,8 @@ mod tests {
 
     /// The hl_mock control patch shape — the consumer's `standard_cross` output: no
     /// `maxLeverage`, no `returnOnEquity`, `entryPx: "0.0"`, a cross short, and
-    /// the fixture-only fields the info surface never reads. It must parse (the
+    /// the fields kept verbatim from the seed, which the info surface never
+    /// reads. It must parse (the
     /// parser is a superset), apply (the raw base round-trips), and read back
     /// through `/control/state` *exactly as set* while the live view follows the
     /// mark — the two surfaces are deliberately different.

@@ -249,6 +249,57 @@ fn adl_closes_the_opposite_side_at_the_previous_mark() {
         1
     );
 }
+/// D23. Law: an auto-deleveraging is a distinct event on the fill, executed
+/// at the previous mark. A short of 2 entered at 100 faces a long of 1 that
+/// has gone below zero; the previous mark is 80 and the current one 60. The
+/// short is bought back for 1 at 80, the fill's own price, for a gain of 20,
+/// never the 40 the current mark would give; both fills carry the ADL event
+/// naming the underwater account, the mark it executed at and the position
+/// each side is left with (the short keeps 1, still to reprice at 60), and
+/// neither is a liquidation's fill or an order's.
+#[test]
+fn an_adl_fill_is_an_explicit_event_at_the_previous_mark_with_the_exposure_left() {
+    let feed = feed_with(&[("ETH", "100", "100")]);
+    feed.put_meta(meta_with("ETH", 10), crate::now_ms());
+    let sim = crate::sim::memory();
+    let (long, short) = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbb));
+    put_account(&sim, long, (Decimal::from(10), Decimal::from(100), Decimal::ONE, 10));
+    put_account(&sim, short, (Decimal::from(10), Decimal::from(100), Decimal::from(-2), 10));
+    feed.put_ctx("ETH".into(), crate::wire::test_ctx("80", "80"), crate::now_ms());
+    sim.record_marks(&feed).unwrap();
+    feed.put_ctx("ETH".into(), crate::wire::test_ctx("60", "60"), crate::now_ms());
+    assert_eq!(feed.mark("ETH"), Some(Decimal::from(60)), "the current mark");
+    assert_eq!(sim.check_all(&feed, crate::now_ms()).unwrap().len(), 1);
+
+    let fills = sim.user_fills(short).unwrap();
+    assert_eq!(fills.len(), 1, "one fill, for the 1 the underwater long held");
+    let fill = &fills[0];
+    assert_eq!((fill.px, fill.sz, fill.side.as_str()), (Decimal::from(80), Decimal::ONE, "B"), "bought back at the previous mark");
+    assert_eq!(fill.closed_pnl, Decimal::from(20), "(100 - 80) x 1, never the 40 of the current mark");
+    assert_eq!(fill.start_position, Decimal::from(-2));
+    let adl = fill.adl.as_ref().expect("the fill is an ADL event");
+    assert_eq!(adl.underwater_user, format!("{long:#x}"));
+    assert_eq!((adl.mark_px, adl.position_after), (Decimal::from(80), -Decimal::ONE), "the execution mark, and the short it still holds");
+    assert!(fill.liquidation.is_none() && fill.oid == 0, "not a liquidation's fill, and no order's");
+    let short_account = sim.account(short).unwrap().unwrap();
+    assert_eq!(short_account.perp_balance(""), Decimal::from(30), "10 and the 20 realized");
+    let left = short_account.positions.get("ETH").unwrap();
+    assert_eq!((left.szi, left.entry_px), (-Decimal::ONE, Decimal::from(100)), "the exposure left keeps its entry");
+    assert_eq!(left.unrealized_pnl(Decimal::from(60)).unwrap(), Decimal::from(40), "repriced at the current mark, unrealized");
+
+    let own = &sim.user_fills(long).unwrap()[0];
+    assert_eq!((own.px, own.side.as_str(), own.closed_pnl), (Decimal::from(80), "A", Decimal::from(-20)), "the underwater side closed at the same price");
+    assert_eq!(own.adl.as_ref().map(|adl| (adl.underwater_user.clone(), adl.position_after)), Some((format!("{long:#x}"), Decimal::ZERO)));
+    assert_eq!(sim.metrics.adl_closes_total.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // The sim's own object beside the venue's fields (fixture-only: no real
+    // ADL fill was captured).
+    let wire = serde_json::to_value(fill).unwrap();
+    assert_eq!(wire["adl"], serde_json::json!({"underwaterUser": format!("{long:#x}"), "markPx": "80.0", "positionAfter": "-1.0"}));
+    assert!(wire.get("liquidation").is_none());
+    assert_eq!((wire["px"].as_str(), wire["closedPnl"].as_str(), wire["dir"].as_str()), (Some("80.0"), Some("20.0"), Some("Close Short")));
+}
+
 /// The docs' sequence, first step: below the maintenance requirement the
 /// book is attempted — a negative value included ("the positions are
 /// first attempted to be entirely closed by sending market orders to the
@@ -636,9 +687,9 @@ fn two_thirds_case(balance: &str, bid: bool) -> (Sim, Address, bool) {
     (sim, a, taken)
 }
 
-/// Law (fixture-only reading of the venue's rule, cited at `rules::ladder`):
-/// a cross backstop needs both an unsuccessful book close and equity
-/// strictly below ⅔ of maintenance. With no book, equity 1.99 is taken over;
+/// D23. Law (the venue's rule as its page states it, quoted at
+/// `rules::ladder`, read 2026-12-13): a cross backstop needs both an
+/// unsuccessful book close and equity strictly below ⅔ of maintenance. With no book, equity 1.99 is taken over;
 /// equity exactly 2 (the boundary, exact in the engine's decimals) and 2.01
 /// are not: the trader keeps the position for the book's next attempt.
 /// With a bid to sell into, equity 1.99 is closed at the book and the vault
@@ -657,7 +708,7 @@ fn the_cross_backstop_needs_a_failed_book_close_and_equity_below_two_thirds() {
     assert_eq!(sim.metrics.backstop_liquidations_total.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// Law: a profitable position alone is no auto-deleveraging: a short in
+/// D23. Law: a profitable position alone is no auto-deleveraging: a short in
 /// profit beside a healthy counterparty is never closed, and no ADL is
 /// counted; ADL is an explicit event of an account below zero.
 #[test]

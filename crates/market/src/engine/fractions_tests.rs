@@ -572,7 +572,7 @@ fn venue_selling_into(bids: &[(&str, &str)], fee: &str) -> Venue {
     }]);
     market.quote("ETH", "100", "0.1");
     let level = |(px, sz): &(&str, &str)| crate::book::Level { px: dec(px), sz: dec(sz), n: 1 };
-    let book = crate::book::Book { coin: "ETH".into(), time: NOW, levels: [bids.iter().map(level).collect(), Vec::new()], spread: None };
+    let book = crate::book::Book { coin: "ETH".into(), time: NOW, levels: [bids.iter().map(level).collect(), Vec::new()], spread: None, clocks: None };
     market.plane().put_book(book, NOW);
     Venue {
         sim: Sim::new(super::SimState::default(), None, (1024, rules()), clock),
@@ -580,7 +580,7 @@ fn venue_selling_into(bids: &[(&str, &str)], fee: &str) -> Venue {
     }
 }
 
-/// Execution example: five lots offered into bids of two at 99 and one at
+/// D19. Execution example: five lots offered into bids of two at 99 and one at
 /// 98 fill three (2 × 99 + 1 × 98 = 296 gross) and leave two open, never
 /// marked as sold at 98. A synthetic taker fee of 1/1000 is charged on the
 /// executed notional only (0.296), leaving 295.704 in the divisible quote;
@@ -605,20 +605,27 @@ fn five_lots_into_two_at_99_and_one_at_98_fill_three_for_296() {
     assert_eq!(venue.balance(TRADER), dec("1000") - fee, "the fee alone left the balance; no spread charge");
 }
 
-/// Execution example: one executable lot at 100 and two sellers of one lot
-/// each. The first in time takes it (100 gross); the second finds nothing
-/// and is credited nothing: lots and cash are conserved on the path (one
-/// lot, 100), never split (0.5, 0.5).
+/// D24. Execution example: one executable lot at 100 and two sellers of one
+/// lot each, in both arrival orders. The first in time takes it (one lot,
+/// 100 gross); the second finds nothing and is credited nothing: on either
+/// path the lots are (1, 0) and the gross cash (100, 0) in arrival order,
+/// conserved, never split (0.5, 0.5). Reversing the arrival reverses who is
+/// filled and changes nothing else.
 #[test]
-fn one_lot_at_100_fills_the_first_of_two_sellers_and_credits_the_other_nothing() {
-    let venue = venue_selling_into(&[("100", "1")], "0");
-    venue.fund(TRADER, "1000");
-    venue.fund(OTHER, "1000");
-    let sell = order("ETH", false, "1", None, Tif::Ioc);
-    let first = venue.sim.order(&venue.market, TRADER, &sell).unwrap();
-    assert_eq!((first.total_sz, first.avg_px), (dec("1"), dec("100")));
-    assert!(venue.sim.order(&venue.market, OTHER, &sell).is_err(), "the lot is gone");
-    assert_eq!(venue.szi(OTHER, "ETH"), None, "never credited an unfilled lot");
-    assert!(venue.sim.user_fills(OTHER).unwrap_or_default().is_empty());
-    assert_eq!((venue.balance(TRADER), venue.balance(OTHER)), (dec("1000"), dec("1000")), "no cash moved but the fill's");
+fn one_lot_at_100_fills_the_first_of_two_sellers_in_either_arrival_order() {
+    for (first, second) in [(TRADER, OTHER), (OTHER, TRADER)] {
+        let venue = venue_selling_into(&[("100", "1")], "0");
+        venue.fund(first, "1000");
+        venue.fund(second, "1000");
+        let sell = order("ETH", false, "1", None, Tif::Ioc);
+        let filled = venue.sim.order(&venue.market, first, &sell).unwrap();
+        assert_eq!((filled.total_sz, filled.avg_px), (dec("1"), dec("100")));
+        assert!(venue.sim.order(&venue.market, second, &sell).is_err(), "the lot is gone");
+        let lots = |who| venue.szi(who, "ETH").map_or(Decimal::ZERO, |szi: Decimal| szi.abs());
+        let gross = |who| venue.sim.user_fills(who).unwrap_or_default().iter().map(|f| f.px * f.sz).sum::<Decimal>();
+        assert_eq!((lots(first), lots(second)), (dec("1"), dec("0")), "(1, 0) lots in arrival order");
+        assert_eq!((gross(first), gross(second)), (dec("100"), dec("0")), "(100, 0) gross: never an unfilled seller's");
+        assert_eq!(lots(first) + lots(second), dec("1"), "one lot was there to take");
+        assert_eq!((venue.balance(first), venue.balance(second)), (dec("1000"), dec("1000")), "no cash moved but the fill's");
+    }
 }

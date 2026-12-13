@@ -18,6 +18,24 @@ pub struct Book {
     /// The venue's quoted spread, when it publishes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread: Option<Decimal>,
+    /// The venue's own clocks for the book, when it states them with it
+    /// ([`VenueClocks`]); `time` above stays the holder's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clocks: Option<VenueClocks>,
+}
+
+/// The clocks a venue states with a book, kept as received and in the
+/// venue's own units (its adapter names them): they travel with the book's
+/// content wherever it is held or queued, so what is served can carry the
+/// venue's own word for how old that content is, apart from when the sim
+/// received it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VenueClocks {
+    /// When the venue last changed the book's content.
+    pub updated: u64,
+    /// When the venue sent the push that carried it.
+    pub sent: u64,
 }
 
 /// One price level: its price, the size resting there and how many orders.
@@ -99,6 +117,7 @@ mod tests {
             time: 1,
             levels: [vec![level(99, 5), level(98, 5)], vec![level(101, 5)]],
             spread: None,
+            clocks: None,
         };
         let taken = [
             Consumption {

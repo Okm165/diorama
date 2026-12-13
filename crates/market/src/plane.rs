@@ -2,10 +2,20 @@
 //! — the followed (live) values, and the scenario's owned values on top.
 //!
 //! - **Live**: each instrument's quote (mark, oracle, published funding
-//!   rate) and its funding-rate step history, each book with its served
-//!   instant and freshness stamp, and the mids. A venue's live source (its
-//!   `Follow`) writes these; while the plane is stalled (the staleness drill)
-//!   the source drops its writes ([`PricePlane::stalled`]).
+//!   rate) and its funding-rate step history, each book with the instant of
+//!   its last update, and the mids. A venue's live source (its `Follow`)
+//!   writes these; while the plane is stalled (the staleness drill) the
+//!   source drops its writes ([`PricePlane::stalled`]).
+//!
+//!   **A book's clock is its own.** A book is as fresh as its last update,
+//!   an observation of that book (a frame of its own stream, a read of it),
+//!   and nothing else renews it: not another coin's frame, not a quote, not
+//!   a heartbeat, not the source saying its socket is up. A venue that
+//!   pushes a book only when it changes (Lighter's `order_book`) leaves a
+//!   quiet book and a dead subscription looking the same on the socket, so
+//!   silence proves neither: the book ages, and it is the source's next read
+//!   of that book that makes it fresh again, or nothing does and it is
+//!   served as stale ([`PricePlane::book_age`]), never as current.
 //! - **Owned** ([`Overrides`], persisted by the adapter): held prices with
 //!   their provenance ([`crate::hold`]), funding overrides with deadlines,
 //!   scripted books, and the engine's own consumed levels; plus the
@@ -131,11 +141,9 @@ struct Live {
     /// captured as the value each write introduces. Bounded to three hours.
     rate_samples: BTreeMap<String, VecDeque<(u64, Decimal)>>,
     books: BTreeMap<String, Book>,
-    /// The served instant of the book (its last update).
+    /// The instant of the book's last update: its served `time` and the
+    /// stamp its freshness is judged from.
     book_at: BTreeMap<String, u64>,
-    /// The freshness stamp: the last update **or** the last confirmation by
-    /// the source (a quiet book on a live stream is current).
-    book_live_at: BTreeMap<String, u64>,
     mids: BTreeMap<String, Decimal>,
     mids_at: Option<u64>,
     /// The coins whose live mark is their mid (markets with no quote of
@@ -263,7 +271,6 @@ impl PricePlane {
                 self.land_book(book, now_ms);
             }
             LiveWrite::Mids(mids) => self.land_mids(mids, now_ms),
-            LiveWrite::Confirm(coins) => self.land_confirm(coins.iter().map(String::as_str), now_ms),
             LiveWrite::Evict(coin) => self.land_evict(&coin),
         }
     }
@@ -302,15 +309,31 @@ impl PricePlane {
 
     /// One instrument's quote at `now_ms` (its funding sample with it).
     pub fn put_quote(&self, coin: &str, quote: Quote, now_ms: u64) {
-        if let Some(LiveWrite::Quote(coin, quote)) = self.held_back(LiveWrite::Quote(coin.to_string(), quote), now_ms) {
-            self.land_quote(&coin, quote, now_ms);
+        self.put_quote_seen(coin, quote, (now_ms, now_ms));
+    }
+
+    /// One instrument's quote whose fields were not all observed together (a
+    /// venue's partial update: some carried now, the rest standing from
+    /// earlier). The values land as given; the funding sample is stamped
+    /// `rate_ms`, when the rate itself was last observed, and the quote's
+    /// clock is `oldest_ms`, its stalest field's: a quote is as fresh as the
+    /// field observed longest ago, so a field an update omitted is never
+    /// renewed by the ones it carried. Under the mirror moment the write
+    /// waits like any quote and is stamped at its release.
+    pub fn put_quote_seen(&self, coin: &str, quote: Quote, (rate_ms, oldest_ms): (u64, u64)) {
+        if let Some(LiveWrite::Quote(coin, quote)) = self.held_back(LiveWrite::Quote(coin.to_string(), quote), rate_ms.max(oldest_ms)) {
+            self.land_quote_seen(&coin, quote, (rate_ms, oldest_ms));
         }
     }
 
     fn land_quote(&self, coin: &str, quote: Quote, now_ms: u64) {
+        self.land_quote_seen(coin, quote, (now_ms, now_ms));
+    }
+
+    fn land_quote_seen(&self, coin: &str, quote: Quote, (rate_ms, oldest_ms): (u64, u64)) {
         let mut live = self.live_mut();
-        live.note_rate_sample(coin, now_ms, quote.funding);
-        live.quote_at.insert(coin.to_string(), now_ms);
+        live.note_rate_sample(coin, rate_ms, quote.funding);
+        live.quote_at.insert(coin.to_string(), oldest_ms);
         live.quotes.insert(coin.to_string(), quote);
     }
 
@@ -335,7 +358,6 @@ impl PricePlane {
         };
         let mut live = self.live_mut();
         live.book_at.insert(book.coin.clone(), now_ms);
-        live.book_live_at.insert(book.coin.clone(), now_ms);
         live.books.insert(book.coin.clone(), book);
         pruned
     }
@@ -358,24 +380,6 @@ impl PricePlane {
         self.live_mut().mid_priced = coins;
     }
 
-    /// A source's stream is live for these coins' books: a quiet book on a
-    /// live stream is current (a venue pushes a book on change only).
-    pub fn confirm_books<'a>(&self, coins: impl IntoIterator<Item = &'a str>, now_ms: u64) {
-        let coins: Vec<String> = coins.into_iter().map(str::to_string).collect();
-        if let Some(LiveWrite::Confirm(coins)) = self.held_back(LiveWrite::Confirm(coins), now_ms) {
-            self.land_confirm(coins.iter().map(String::as_str), now_ms);
-        }
-    }
-
-    fn land_confirm<'a>(&self, coins: impl IntoIterator<Item = &'a str>, now_ms: u64) {
-        let mut live = self.live_mut();
-        for coin in coins {
-            if live.books.contains_key(coin) {
-                live.book_live_at.insert(coin.to_string(), now_ms);
-            }
-        }
-    }
-
     /// Drop a coin's cached live book (nobody wants it any more). Under the
     /// mirror moment it waits in order with the writes before it, stamped
     /// with the last of them.
@@ -390,7 +394,6 @@ impl PricePlane {
         let mut live = self.live_mut();
         live.books.remove(coin);
         live.book_at.remove(coin);
-        live.book_live_at.remove(coin);
     }
 
     // ---- owned writes (the scenario) --------------------------------------
@@ -747,13 +750,13 @@ impl PricePlane {
     }
 
     /// The served book's age: scripted, warming (no live base yet), fresh
-    /// within `max_ms`, or stale with its age. The freshness stamp is the
-    /// book's own (its last update or confirmation), never the quote's.
+    /// within `max_ms`, or stale with its age. The age counts from the
+    /// book's own last update and from nothing else (see the module docs).
     pub fn book_age(&self, coin: &str, now_ms: u64, max_ms: u64) -> BookAge {
         if self.read_overrides().books.contains_key(coin) {
             return BookAge::Scripted;
         }
-        match self.live().book_live_at.get(coin).copied() {
+        match self.live().book_at.get(coin).copied() {
             None => BookAge::Warming,
             Some(at) => {
                 let age = now_ms.saturating_sub(at);
@@ -916,6 +919,7 @@ mod tests {
                 vec![],
             ],
             spread: None,
+            clocks: None,
         };
         plane.script_book(&book(99), false);
         plane
@@ -967,10 +971,35 @@ mod tests {
         plane.put_quote("ETH", quote(100), 1_000);
         assert_eq!(plane.serving(&eth, true, 2_000, 30_000), Ok(()), "a quiet book, the follower live");
         assert_eq!(plane.serving(&eth, false, 2_000, 30_000), Err("ETH: book not ready (the market socket is down)".into()));
-        let book = Book { coin: "ETH".into(), time: 1_000, levels: [vec![Level { px: Decimal::from(99), sz: Decimal::ONE, n: 1 }], vec![]], spread: None };
+        let book = Book { coin: "ETH".into(), time: 1_000, levels: [vec![Level { px: Decimal::from(99), sz: Decimal::ONE, n: 1 }], vec![]], spread: None, clocks: None };
         plane.put_book(book, 1_000);
         assert_eq!(plane.serving(&eth, false, 2_000, 30_000), Ok(()), "a live book while the follower is down");
         assert!(plane.serving(&eth, true, 40_000, 30_000).unwrap_err().starts_with("market plane stale"));
+    }
+
+    /// D06. Law: a book's clock is its own. While another coin's book and
+    /// quote keep landing and the mids move, a book that is not updated ages
+    /// from its last update, is stale one millisecond past the window, and is
+    /// served with the instant of that update; its own next update makes it
+    /// fresh again.
+    #[test]
+    fn a_books_clock_is_renewed_by_its_own_update_only() {
+        let plane = PricePlane::default();
+        let book = |coin: &str| Book { coin: coin.into(), time: 0, levels: [vec![Level { px: Decimal::from(99), sz: Decimal::ONE, n: 1 }], vec![]], spread: None, clocks: None };
+        plane.put_book(book("BTC"), 1_000);
+        plane.put_book(book("ETH"), 1_000);
+        let window = PricePlane::MAX_STALE_MS;
+        for at in (2_000..=1_000 + window + 1).step_by(1_000) {
+            plane.put_book(book("ETH"), at);
+            plane.put_quote("BTC", quote(100), at);
+            plane.put_mids(BTreeMap::from([("BTC".to_string(), Decimal::from(100))]), at);
+        }
+        assert_eq!(plane.book_age("BTC", 1_000 + window, window), BookAge::Fresh, "at the window, still fresh");
+        assert_eq!(plane.book_age("BTC", 1_001 + window, window), BookAge::Stale(window + 1), "its own clock, whatever flowed beside it");
+        assert_eq!(plane.book_age("ETH", 1_001 + window, window), BookAge::Fresh);
+        assert_eq!(plane.book("BTC", 1_001 + window).unwrap().time, 1_000, "served with its last update's instant, never now");
+        plane.put_book(book("BTC"), 1_001 + window);
+        assert_eq!(plane.book_age("BTC", 1_001 + window, window), BookAge::Fresh, "its own update renews it");
     }
 
     /// Law: at a boundary the venue's paid rate (read back) wins over the

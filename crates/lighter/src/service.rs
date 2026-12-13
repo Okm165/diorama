@@ -39,10 +39,12 @@ impl Running {
 }
 
 /// Build the venue from its unit and spawn its processes (see the module
-/// docs).
+/// docs). A follower reserve past the venue's minute is the unit's mistake
+/// and is refused here by name, before any state is opened or seeded.
 pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let params: LighterParams = row.adapter(&cfg.unit.name).map_err(|reason| crate::Error::Config { reason })?;
     let gateway = cfg.chain_row(&row.gateway).map_err(|e| crate::Error::Config { reason: e.to_string() })?;
+    crate::follow::LIMITS.check_reserve(row.source.reserve_per_minute).map_err(|reason| crate::Error::Config { reason })?;
     let market = Arc::new(LighterMarket::load(
         row.state_dir.join("lighter-feed.json"),
         row.source.markets.clone(),
@@ -60,7 +62,6 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     // One meter for the upstream IP: the stream, the REST listing and
     // reconciliation, the delay read and the relays all spend from it
     // (`diorama_market::meter`).
-    crate::follow::LIMITS.check_reserve(row.source.reserve_per_minute).map_err(|reason| crate::Error::Config { reason })?;
     let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, row.source.reserve_per_minute));
     let timeout = Duration::from_secs(row.source.timeout_secs);
     let source = Arc::new(RestSource::new(row.source.rest.primary(), timeout, meter.clone(), params.book_depth)?);
@@ -196,4 +197,26 @@ fn spawn_tick(tasks: &mut tokio::task::JoinSet<()>, venue: Arc<Venue>, tick: Dur
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D21. Law: a follower reserve past Lighter's minute is refused at the
+    /// venue's start, naming the reserve and the venue's limit, before any
+    /// state is opened: the tracked unit with one request more than the
+    /// minute holds does not boot, and its state directory is never created.
+    #[test]
+    fn a_reserve_past_lighters_minute_is_refused_at_start_before_any_state() {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/lighter/unit.toml");
+        let (cfg, _) = Unit::inspect(&unit).unwrap();
+        let mut row = cfg.venue.clone().unwrap();
+        row.state_dir = std::env::temp_dir().join(format!("diorama-lighter-refused-{}", std::process::id()));
+        let limit = crate::follow::LIMITS.rest_per_minute;
+        row.source.reserve_per_minute = limit + 1;
+        let refused = start(&cfg, &row).err().expect("a reserve past the limit does not boot").to_string();
+        assert!(refused.contains(&format!("reserve_per_minute = {} exceeds the venue's REST limit of {limit} a minute", limit + 1)), "{refused}");
+        assert!(!row.state_dir.exists(), "refused before any state was opened");
+    }
 }

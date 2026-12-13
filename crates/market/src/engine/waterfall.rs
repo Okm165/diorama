@@ -19,7 +19,7 @@ use crate::mode::MarginMode;
 use crate::id::AccountId;
 use crate::instrument::Registry;
 use super::account::{self, FillFacts, Liquidation};
-use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
+use super::ledger::{self, FillEffect, FillLiquidation, FillRecord, Forced, LiquidationMethod, Liquidity};
 use super::order::{CancelSpeed, LiquidationClose};
 use crate::rules::{Action, Adl, AdlPrice, AdlRank, Backstop, BookClose, ClosePrice, Idle, LegFigures, Partial, Sequence, VaultGuard};
 use super::{Account, Sim};
@@ -352,9 +352,12 @@ impl Sim {
     /// A book close: orders to the book for each of the leg's positions, at
     /// the market or at the position's zero price. With a partial rule, above
     /// its notional only its share goes per attempt, and after any partial
-    /// the cooldown makes every attempt the full size (Hyperliquid's docs:
-    /// 20 % above $100k, 30 s). Partial fills by liquidity are expected — the
-    /// remainder stays with the account.
+    /// the cooldown makes every attempt of the account the full size, on
+    /// whichever of its legs (Hyperliquid's docs: 20 % above $100k, 30 s,
+    /// "all market liquidation orders for that user"). The cooldown runs
+    /// from the pass's `now_ms` and has elapsed at exactly its length.
+    /// Partial fills by liquidity are expected — the remainder stays with
+    /// the account.
     fn liquidate_via_book(
         &self,
         pass: &Pass<'_>,
@@ -363,8 +366,12 @@ impl Sim {
         figures: LegFigures,
     ) -> Result<Vec<String>> {
         let key = super::ScopeKey::new(pass.address, pass.dex);
-        let cooldown =
-            self.with_state(|state| Ok(state.liq_cooldown_until.get(&key).copied().unwrap_or(0)))?;
+        // The cooldown is the account's: a partial on any of its legs makes
+        // every close of the account whole until the latest of them ends.
+        let cooldown = self.with_state(|state| {
+            let ends = state.liq_cooldown_until.iter().filter(|(leg, _)| leg.account == pass.address).map(|(_, until)| *until);
+            Ok(ends.max().unwrap_or(0))
+        })?;
         let cooldown = if pass.now_ms < cooldown {
             PartialCooldown::Active
         } else {
@@ -660,7 +667,7 @@ impl Sim {
 
     /// Close both sides of one ADL fill — the underwater account's own side
     /// and the ranked counterparty's against it, at the same price — counted
-    /// as one close.
+    /// as one close and recorded on both fills as the ADL event it is.
     fn adl_close_pair(
         &self,
         feed: &dyn Market,
@@ -668,7 +675,7 @@ impl Sim {
         fills: (&account::FillFacts, &account::FillFacts),
         meta: Option<&Registry>,
     ) -> Result<()> {
-        self.close_pair(feed, parties, fills, (meta, None))?;
+        self.close_pair(feed, parties, fills, (meta, Forced::Adl(parties.0)))?;
         self.metrics
             .adl_closes_total
             .fetch_add(1, Ordering::Relaxed);
@@ -677,13 +684,14 @@ impl Sim {
 
     /// Fill both sides of one pairwise close — the underwater account's own
     /// side and the other party's — at the same price, each settled and
-    /// recorded (`tag`: the liquidation the records carry).
+    /// recorded (`forced`: what the two records carry, the backstop's
+    /// liquidation or the ADL event).
     pub(super) fn close_pair(
         &self,
         feed: &dyn Market,
         parties: (AccountId, AccountId),
         fills: (&account::FillFacts, &account::FillFacts),
-        (meta, tag): (Option<&Registry>, Option<FillLiquidation>),
+        (meta, forced): (Option<&Registry>, Forced),
     ) -> Result<()> {
         let (address, other) = parties;
         let (own, theirs) = fills;
@@ -700,7 +708,7 @@ impl Sim {
             self.record_fill(
                 who,
                 &FillRecord {
-                    liquidation: tag.clone(),
+                    forced: Some(forced.clone()),
                     facts,
                     effect,
                     oid: 0,
@@ -950,7 +958,7 @@ fn vault_take_coin(
     let fee_token = feed.fee_token_of_coin(coin);
     let tag = FillLiquidation::new(address, facts.px, LiquidationMethod::Backstop);
     let vault_fill = FillRecord {
-        liquidation: Some(tag.clone()),
+        forced: Some(Forced::Liquidation(tag.clone())),
         facts: &facts,
         effect: vault_effect,
         oid: 0,
@@ -993,7 +1001,7 @@ fn record_loss(
         ..vault_fill.clone()
     };
     let my_fill = FillRecord {
-        liquidation: Some(tag),
+        forced: Some(Forced::Liquidation(tag)),
         facts: &closing,
         effect: FillEffect::of(lost.szi, closing.size * closing.side.sign(), pnl),
         oid: 0,

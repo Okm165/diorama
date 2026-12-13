@@ -9,7 +9,6 @@
 //! process's venue-neutral routes: `venue`). The error mapping keeps the
 //! taxonomy's meaning on the wire: control refusals are 4xx, a warming market
 //! plane is 503, a venue fault is 502.
-pub(crate) mod candles;
 pub(crate) mod control;
 pub(crate) mod cors;
 pub(crate) mod exchange;
@@ -51,9 +50,6 @@ pub struct ApiState {
     /// The venue websocket's push cadence (the account automaton's configured
     /// tick, not a second hardcoded second).
     pub push_interval: std::time::Duration,
-    /// The relayed candle streams (the venue serves candles; the sim has no
-    /// trade tape to build them from).
-    pub candles: Arc<candles::CandleHub>,
     /// The last `/readyz` verdict (`None` before the first probe), so a flip
     /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
     /// 503s and not one line saying which gate refused.
@@ -83,7 +79,6 @@ impl ApiState {
             bridge,
             ws_pool: None,
             push_interval,
-            candles: Arc::new(candles::CandleHub::default()),
             last_ready: std::sync::Mutex::new(None),
             verify_signatures: true,
             relay: diorama_follow::relay::Cache::default(),
@@ -102,11 +97,9 @@ impl ApiState {
     }
 
     /// Attach the market websocket lane's pool so `/metrics` can expose its
-    /// per-endpoint health. One pool per lane, not a second policy; the
-    /// candle relays use the same venue endpoints.
+    /// per-endpoint health. One pool per lane, not a second policy.
     #[must_use]
     pub fn with_ws_pool(mut self, pool: diorama_anvil::EndpointPool) -> Self {
-        self.candles.set_pool(pool.clone());
         self.ws_pool = Some(pool);
         self
     }
@@ -207,8 +200,7 @@ pub(crate) fn sim_gate(state: &ApiState) -> Result<(), SimPoisoned> {
 
 /// The info router (8090): the venue's `POST /info`, liveness, readiness.
 // The market channels ride this step's tick + dedup (the fork's relay is a
-// separate lane); the candle hub is attached and its `candle` channel
-// subscribes it.
+// separate lane); the `candle` channel listens to the feed's candle hub.
 pub fn info_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route(

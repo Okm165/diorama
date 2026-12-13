@@ -9,8 +9,18 @@
 //! subscription slot and a client message, an unsubscribe a message; the rest
 //! waits for the next sync. A stream whose sequence broke is unsubscribed and
 //! subscribed again for a fresh snapshot; a stream the venue refused leaves
-//! the live set and its slot is freed. Pure: the time is handed in; the only
-//! shared state touched is the meter and what the venue's [`Protocol`] folds.
+//! the live set and its slot is freed.
+//!
+//! A frame is a stream's data only while the socket carries that stream: one
+//! of a stream it never subscribed, or a late one after its unsubscribe, is
+//! alive-but-not-data, exactly as a pong is. And a stream's data says nothing
+//! of any other stream: the socket keeps no notion of a stream being current
+//! because its neighbours deliver. How fresh a stream's value is belongs to
+//! whoever holds the value, stamped by that stream's own frames (a venue
+//! sim's price plane, `diorama_market::plane`).
+//!
+//! Pure: the time is handed in; the only shared state touched is the meter
+//! and what the venue's [`Protocol`] folds.
 use crate::error::StreamError;
 use diorama_market::meter::Meter;
 use std::collections::BTreeSet;
@@ -30,8 +40,9 @@ pub trait Protocol: Send + Sync + 'static {
     type Socket: Default + Send;
     /// The venue's keepalive cadence: a ping is sent this often.
     const PING_EVERY: Duration;
-    /// The longest silence of a healthy socket of this venue: its own bound
-    /// on the server's sends, with a margin. Past it the socket is half-open.
+    /// The longest a healthy socket of this venue goes without data: its own
+    /// bound on the server's sends, with a margin. Past it the socket is
+    /// half-open, whatever pongs it still answers.
     const IDLE: Duration;
 
     /// The subscriptions every socket opens with, whatever is wanted (a
@@ -57,7 +68,8 @@ pub trait Protocol: Send + Sync + 'static {
     fn request(&self, op: &Op<Self::Stream>) -> Result<String, serde_json::Error>;
 
     /// Decode one text frame, fold its data into the sim, and say what it
-    /// was. `live` is what the socket carries (a refusal names one of it).
+    /// was. `live` is what the socket carries: a refusal names one of it,
+    /// and a frame of a stream outside it is folded nowhere.
     fn fold(
         &self,
         text: &str,
@@ -98,7 +110,8 @@ pub enum Frame<S> {
     /// Data that updated the sim, of no stream the socket tracks one by one
     /// (a venue-wide channel, a context).
     Data,
-    /// Data of this stream: it is delivering.
+    /// Data of this stream: it is delivering. Of a stream the socket does
+    /// not carry, it is no data ([`Handled::Quiet`]).
     Of(S),
     /// The stream's sequence broke (a diff with no snapshot, a gap): it is
     /// resubscribed for a fresh snapshot.
@@ -132,10 +145,6 @@ pub enum Event<'a, S> {
     Down,
     /// The live set after a sync.
     Synced(&'a BTreeSet<S>),
-    /// These streams have delivered and the socket is delivering: they are
-    /// current at the time given, though nothing new was pushed (a venue
-    /// pushes a book on change only).
-    Current(Vec<&'a S>, u64),
     /// The venue refused this stream at the time given.
     Refused(&'a S, u64),
 }
@@ -287,14 +296,16 @@ impl<P: Protocol> Socket<P> {
     }
 
     /// Fold one text frame and keep the socket's books: a delivering stream
-    /// is seen, a broken one waits for the next sync's resubscribe, a refused
-    /// one leaves the live set (its slot freed, the protocol told).
+    /// is seen, a frame of a stream the socket does not carry is no data, a
+    /// broken stream waits for the next sync's resubscribe, a refused one
+    /// leaves the live set (its slot freed, the protocol told).
     pub fn handle(&mut self, protocol: &P, meter: &Meter, text: &str, now_ms: u64) -> Handled<P::Stream> {
         match protocol.fold(text, &self.live, &mut self.venue, now_ms) {
             Frame::Of(stream) => {
-                if self.live.contains(&stream) {
-                    self.seen.insert(stream);
+                if !self.live.contains(&stream) {
+                    return Handled::Quiet;
                 }
+                self.seen.insert(stream);
                 self.data()
             }
             Frame::Data => self.data(),
@@ -332,12 +343,6 @@ impl<P: Protocol> Socket<P> {
         let first = !self.delivered;
         self.delivered = true;
         Handled::Data { first }
-    }
-
-    /// The live streams that delivered: current while the socket delivers.
-    #[must_use]
-    pub fn current(&self) -> Vec<&P::Stream> {
-        self.live.iter().filter(|stream| self.seen.contains(*stream)).collect()
     }
 
     /// The subscriptions the socket holds (released when it closes).

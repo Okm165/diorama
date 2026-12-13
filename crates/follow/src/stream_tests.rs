@@ -17,7 +17,8 @@ impl Protocol for Toy {
     type Stream = u32;
     type Socket = BTreeSet<u32>;
     const PING_EVERY: Duration = Duration::from_secs(30);
-    const IDLE: Duration = Duration::from_secs(75);
+    /// Short, so a session law can watch a socket go idle.
+    const IDLE: Duration = Duration::from_secs(1);
 
     fn opening(&self) -> Result<Vec<String>, serde_json::Error> {
         Ok(vec!["open".to_string()])
@@ -38,13 +39,15 @@ impl Protocol for Toy {
         })
     }
 
-    fn fold(&self, text: &str, _live: &BTreeSet<u32>, socket: &mut BTreeSet<u32>, _now_ms: u64) -> Frame<u32> {
+    fn fold(&self, text: &str, live: &BTreeSet<u32>, socket: &mut BTreeSet<u32>, _now_ms: u64) -> Frame<u32> {
         let (word, n) = text.split_once(' ').unwrap_or((text, "0"));
         let n: u32 = n.parse().unwrap_or(0);
         match word {
             "data" => Frame::Data,
             "of" => {
-                socket.insert(n);
+                if live.contains(&n) {
+                    socket.insert(n);
+                }
                 Frame::Of(n)
             }
             "gap" => Frame::Resync(n),
@@ -67,7 +70,7 @@ impl Protocol for Toy {
                 self.refused.lock().unwrap().push(*n);
             }
             Event::Down => *self.downs.lock().unwrap() += 1,
-            Event::Live | Event::Synced(_) | Event::Current(..) => {}
+            Event::Live | Event::Synced(_) => {}
         }
     }
 }
@@ -120,7 +123,7 @@ fn a_broken_stream_is_resubscribed_for_a_fresh_snapshot() {
     let mut socket = Socket::<Toy>::default();
     assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 1"]);
     assert_eq!(socket.handle(&toy, &meter, "of 1", 0), Handled::Data { first: true });
-    assert_eq!(socket.current(), [&1]);
+    assert!(socket.seen().contains(&1));
     assert_eq!(socket.handle(&toy, &meter, "gap 1", 0), Handled::Quiet);
     assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["unsub 1", "sub 1"]);
     assert!(socket.pending_resync().is_empty());
@@ -204,25 +207,29 @@ fn a_full_ip_drops_the_undelivered_and_pauses_subscribing() {
     assert_eq!(socket.sync(&toy, &meter, 1_000 + 10_000).unwrap(), ["sub 2", "sub 3"], "after the pause");
 }
 
-/// Law: only data is an observation. A pong is the socket alive, never
-/// market data; a subscribed stream that has not delivered (a quiet symbol)
-/// is not current; after its unsubscribe, a late frame of the old
-/// subscription neither makes it current nor brings it back, and its slot is
-/// released on the meter.
+/// D06. Law: only a carried stream's own data is an observation. A pong is
+/// the socket alive, never market data; a frame of a stream the socket never
+/// subscribed is no data either, and neither makes the socket one that has
+/// delivered; one stream's data says nothing of another (a subscribed stream
+/// that has not delivered, a quiet symbol, stays unseen while its neighbour
+/// delivers); after its unsubscribe, a late frame of the old subscription is
+/// no data, brings nothing back, and its slot is released on the meter.
 #[test]
-fn a_pong_a_quiet_stream_and_a_late_frame_are_no_observation() {
+fn a_pong_an_unknown_stream_a_quiet_stream_and_a_late_frame_are_no_observation() {
     let toy = toy([1, 2]);
     let meter = Meter::new(limits(10, 100), 0);
     let mut socket = Socket::<Toy>::default();
     assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["sub 1", "sub 2"]);
     assert_eq!(socket.handle(&toy, &meter, "pong", 0), Handled::Quiet);
-    assert!(!socket.has_delivered() && socket.current().is_empty(), "a pong is not market data");
+    assert_eq!(socket.handle(&toy, &meter, "of 9", 0), Handled::Quiet, "a stream the socket does not carry");
+    assert!(!socket.has_delivered() && socket.seen().is_empty() && socket.venue_mut().is_empty(), "neither is market data, and nothing was folded");
     assert_eq!(socket.handle(&toy, &meter, "of 1", 0), Handled::Data { first: true });
-    assert_eq!(socket.current(), [&1], "2 is subscribed but quiet: not current");
+    assert_eq!(socket.handle(&toy, &meter, "of 1", 1), Handled::Data { first: false });
+    assert_eq!(socket.seen().iter().copied().collect::<Vec<_>>(), [1], "2 is subscribed but quiet: 1's data is not 2's");
     toy.want.lock().unwrap().remove(&1);
     assert_eq!(socket.sync(&toy, &meter, 0).unwrap(), ["unsub 1"]);
     assert_eq!(meter.open().1, 1, "the unsubscribed slot is released");
-    socket.handle(&toy, &meter, "of 1", 0);
-    assert!(socket.current().is_empty() && !socket.live().contains(&1), "a late frame of the old subscription is no observation");
+    assert_eq!(socket.handle(&toy, &meter, "of 1", 0), Handled::Quiet, "a late frame of the old subscription is no data");
+    assert!(socket.seen().is_empty() && !socket.live().contains(&1) && socket.venue_mut().is_empty());
     assert!(socket.sync(&toy, &meter, 0).unwrap().is_empty(), "nor a reason to subscribe again");
 }

@@ -7,10 +7,26 @@ use tokio_tungstenite::tungstenite::Message as Client;
 /// market's version when it moved.
 struct Toy {
     version: watch::Sender<u64>,
+    /// Each frame is padded to this many bytes (a heavy channel).
+    padding: usize,
+    /// The subscriptions sessions hold.
+    held: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Live {
     last: Option<u64>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A toy venue at version 0, its frames unpadded.
+fn toy() -> Arc<Toy> {
+    Arc::new(Toy { version: watch::channel(0).0, padding: 0, held: Arc::default() })
 }
 
 impl Served for Toy {
@@ -28,6 +44,10 @@ impl Served for Toy {
         Duration::from_millis(20)
     }
 
+    fn send_within(&self) -> Duration {
+        Duration::from_millis(250)
+    }
+
     fn changes(&self) -> watch::Receiver<u64> {
         self.version.subscribe()
     }
@@ -37,7 +57,8 @@ impl Served for Toy {
     fn request(&self, text: &str, subs: &mut Vec<Live>) -> Option<String> {
         match text {
             "sub" => {
-                subs.push(Live { last: None });
+                self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                subs.push(Live { last: None, held: self.held.clone() });
                 Some("ok".into())
             }
             "bye" => {
@@ -54,7 +75,7 @@ impl Served for Toy {
             return Vec::new();
         }
         live.last = Some(version);
-        vec![format!("v{version}")]
+        vec![format!("v{version}{}", " ".repeat(self.padding))]
     }
 
     fn is_market(&self, _live: &Live) -> bool {
@@ -91,7 +112,7 @@ async fn serve_toy(toy: Arc<Toy>) -> String {
 /// client unsubscribed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_served_session_greets_answers_and_pushes_what_moved() {
-    let toy = Arc::new(Toy { version: watch::channel(0).0 });
+    let toy = toy();
     let url = serve_toy(toy.clone()).await;
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let wait = Duration::from_secs(2);
@@ -114,7 +135,7 @@ async fn the_served_session_greets_answers_and_pushes_what_moved() {
 /// produced bounded by the burst's coalescing, not by its length.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_listeners_are_independent_and_a_slow_one_gets_the_latest_not_a_backlog() {
-    let toy = Arc::new(Toy { version: watch::channel(0).0 });
+    let toy = toy();
     let url = serve_toy(toy.clone()).await;
     let wait = Duration::from_secs(2);
     let (mut first, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
@@ -138,4 +159,46 @@ async fn two_listeners_are_independent_and_a_slow_one_gets_the_latest_not_a_back
     }
     assert_eq!(frames.last().map(String::as_str), Some("v200"), "the latest state");
     assert!(frames.len() <= 3, "199 changes, {} frames: coalesced, not queued", frames.len());
+}
+
+/// Law: a consumer that never reads is bounded in time. A listener that
+/// subscribes to a heavy channel and then reads nothing lets the socket's
+/// buffers fill; the write that stalls on them is given the venue's bound
+/// and no longer, after which the session ends and releases what it held.
+/// Nothing was queued for it meanwhile, and a listener that reads is served
+/// through it all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_that_never_reads_is_dropped_within_the_venues_bound() {
+    use std::sync::atomic::Ordering;
+    let toy = Arc::new(Toy { version: watch::channel(0).0, padding: 1 << 20, held: Arc::default() });
+    let url = serve_toy(toy.clone()).await;
+    let wait = Duration::from_secs(2);
+    let (mut reader, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    let (mut silent, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    for socket in [&mut reader, &mut silent] {
+        assert_eq!(next(socket, wait).await.as_deref(), Some("hello"));
+        socket.send(Client::Text("sub".into())).await.unwrap();
+        assert_eq!(next(socket, wait).await.as_deref(), Some("ok"));
+    }
+    assert_eq!(toy.held.load(Ordering::SeqCst), 2, "both hold a subscription");
+    // The silent one reads nothing from here on; a megabyte a change fills
+    // its buffers, and the reader drains its own.
+    let mut dropped_after = None;
+    for version in 1..=400u64 {
+        toy.version.send_replace(version);
+        while next(&mut reader, Duration::from_millis(25)).await.is_some() {}
+        if toy.held.load(Ordering::SeqCst) == 1 {
+            dropped_after = Some(version);
+            break;
+        }
+    }
+    assert!(dropped_after.is_some(), "the session of the consumer that never reads ended and released its subscription");
+    toy.version.send_replace(1_000);
+    let mut latest = None;
+    while let Some(frame) = next(&mut reader, Duration::from_millis(500)).await {
+        latest = Some(frame.trim_end().to_owned());
+    }
+    assert_eq!(latest.as_deref(), Some("v1000"), "the listener that reads is still served");
+    assert_eq!(toy.held.load(Ordering::SeqCst), 1);
+    drop(silent);
 }

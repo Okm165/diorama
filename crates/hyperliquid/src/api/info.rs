@@ -15,6 +15,7 @@ use crate::sim::HyperliquidSim as _;
 use super::ApiState;
 use crate::error::{Error, Result};
 use crate::feed::dex::{dex_of_coin, ALL_DEXS};
+use crate::feed::limits::weight;
 use crate::feed::MarketFeed;
 use crate::sim::{account, Sim};
 use crate::wire::{
@@ -1137,15 +1138,26 @@ fn open_interest_caps(dex: &Option<String>, state: &ApiState) -> Result<Response
 /// request's parameters (docs: `nSigFigs ∈ {2,3,4,5}`, `mantissa ∈ {1,2,5}`
 /// only with `nSigFigs = 5`). A parameter outside the documented set is a
 /// named 400 — never silently ignored.
-/// The wire's `l2Book.time`: the served clock, never older than the book's
-/// last change. Measured on the live venue (2026-11-21): `l2Book.time`
-/// advances while the levels are identical (an 8 s gap, same level hash), so
-/// the stamp is the *response's* freshness, not the last change — a thin book
-/// whose levels have not moved for minutes must not read as a stalled feed at
-/// the wire (the report's `xyz:ANT`/`para:SMH` staleness). The mirror's true
-/// book age stays where it belongs: `/metrics` and the health gate.
-pub(crate) fn wire_book_time(book_time: u64, now_ms: u64) -> u64 {
-    book_time.max(Sim::served_time(now_ms))
+/// The wire's `l2Book.time` for `coin`'s book, on REST and on the stream
+/// alike. While the book is current by its own clock (observed inside the
+/// plane's staleness window by a frame of its own stream or a read of it, or
+/// a scenario's) the stamp is the response's clock, never older than the
+/// book's last change: on the venue `l2Book.time` advances while the levels
+/// stand (measured 2026-11-21: an 8 s gap, the same level hash; its page,
+/// read 2026-12-13: a "Snapshot feed, pushed on each block"), so a thin book
+/// whose levels have not moved for minutes does not read as a stalled feed.
+/// A book the mirror has **not** observed inside the window is not current,
+/// and is not stamped as if it were: it is served with the instant it was
+/// last observed, so a reader's own freshness gate sees its true age (the
+/// follower down, the venue's reads refused, a stream gone silent). Other
+/// coins' frames never make it current (`diorama_market::plane`).
+/// Falsifier: a served `time` later than the book's last observation while
+/// `book_age` reads stale.
+pub(crate) fn wire_book_time(feed: &MarketFeed, coin: &str, book_time: u64, now_ms: u64) -> u64 {
+    match feed.book_age(coin, now_ms, MarketFeed::MAX_STALE_MS) {
+        crate::feed::BookAge::Stale(_) => book_time,
+        _ => book_time.max(Sim::served_time(now_ms)),
+    }
 }
 
 async fn l2_book(
@@ -1182,7 +1194,7 @@ async fn l2_book(
     // The sim's resting makers are participants: their orders join the book
     // before the aggregation (see `with_resting`).
     let mut book = with_resting(book, &state.sim.resting_book(coin));
-    book.time = wire_book_time(book.time, crate::now_ms());
+    book.time = wire_book_time(&state.feed, coin, book.time, crate::now_ms());
     Ok(Json(aggregate_book(book, n_sig_figs, mantissa.unwrap_or(1))).into_response())
 }
 
@@ -1466,15 +1478,34 @@ async fn simulated(
 
 /// A market-wide read forwarded to the venue verbatim, through the relay both
 /// sims share (`diorama_follow::relay`): the same body inside one relay
-/// spacing (60 s × its weight / the relays' share: 2 s at the unit's reserve)
-/// is one read of the venue, served again with its age; past the relays'
-/// share it is served stale with its age, or answered the 429; a venue that
-/// does not answer is a 502 (or the stale answer). The cache key is the body
+/// spacing (60 s × its weight / the relays' share: 2 s at the unit's reserve
+/// for a read of the base weight) is one read of the venue, served again
+/// with its age; past the relays' share it is served stale with its age, or
+/// answered the 429; a venue that does not answer is a 502 (or the stale
+/// answer).
+///
+/// What a read costs. The venue charges a history by the items it returns,
+/// known only once the answer is in. Where the request bounds the answer (a
+/// `candleSnapshot` or `fundingHistory` window,
+/// `crate::feed::limits::weight::page_bound`) the read is admitted at its
+/// worst weight, so nothing is left to charge afterwards and the relays'
+/// share holds strictly; the meter then counts at most what the bound
+/// allowed, which is more than the venue charged when the window was
+/// sparse and only spaces the next relay read further. Where it does not
+/// (`recentTrades`: the venue chooses the size), the read is admitted at
+/// its base weight and the rest recorded after the answer: that part is
+/// not bounded (`diorama_market::meter`), and when it passes the relays'
+/// share or the venue's limit it is counted
+/// (`venue_follow_rest_overrun_total`) and logged here, as is an answer
+/// larger than its bound.
+///
+/// The cache key is the body
 /// forwarded, byte for byte (a body here already parsed as an `InfoRequest`,
 /// so it is UTF-8 and the key loses nothing): two `candleSnapshot` windows or
 /// a `fundingHistory` over the same span are distinct reads, and equal
 /// bodies in flight at once are one read of the venue, charged its items
-/// once (a joined reader's answer is a hit, never `Fresh`). A body that names an
+/// once (only the reader that led the read is `Fresh` with a 200; a joined
+/// reader's 200 is a hit). A body that names an
 /// address (but the neutral one) is never sent: it is refused here, by name
 /// (`super::fresh::names_an_address`); every route that reads an account
 /// answers it before this.
@@ -1492,11 +1523,10 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
     // as a relay, from the relays' share of the IP's minute, and once the
     // answer is in, what the venue charges by the items it carried.
     let now = crate::now_ms();
-    let kind = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["type"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let weight = crate::feed::limits::weight::base(&kind);
+    let request = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    let kind = request["type"].as_str().unwrap_or_default();
+    let admitted = weight::page_bound(kind, &request, now).map_or(0, |items| weight::extra(kind, items));
+    let weight = weight::base(kind) + admitted;
     let read = diorama_follow::relay::Read {
         key: String::from_utf8_lossy(body).into_owned(),
         weight,
@@ -1518,8 +1548,11 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
     let answer = state.relay.answer(&state.feed.meter, read, now, fetch).await;
     if let diorama_follow::relay::Answer::Fresh(fresh) = &answer {
         let items = serde_json::from_slice::<Vec<serde_json::Value>>(&fresh.body).map_or(0, |items| items.len());
-        let extra = crate::feed::limits::weight::extra(&kind, items);
-        state.feed.meter.record(extra, diorama_market::meter::Class::Relay, now);
+        let unadmitted = weight::extra(kind, items).saturating_sub(admitted);
+        let past = state.feed.meter.record(unadmitted, diorama_market::meter::Class::Relay, now);
+        if past > 0 {
+            tracing::warn!(kind, items, unadmitted, past, "hyperliquid info: the venue charged a relayed answer's items past the relays' share or its limit");
+        }
     }
     Ok(answer.response(now, diorama_anvil::JSON_CONTENT_TYPE, refused))
 }
@@ -1744,7 +1777,7 @@ mod tests {
         assert!(book_params_ok(Some(5), Some(3)).is_err());
     }
 
-    /// A valid empty book aggregates to an empty book with no spread; a
+    /// D19. A valid empty book aggregates to an empty book with no spread; a
     /// one-sided, truncated ladder aggregates to exactly the size it
     /// observed (never depth beyond its levels) and states no spread.
     #[test]

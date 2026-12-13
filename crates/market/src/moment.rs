@@ -21,7 +21,7 @@
 //! no moment yet nothing is released.
 //!
 //! - Held: the real venue's live values (quotes with their funding samples,
-//!   books and their confirmations, mids, evictions).
+//!   books, mids, evictions).
 //! - Not held: a scenario's owned values and everything the sim does itself
 //!   (fills, orders, accounts): those are the mirror's own.
 //! - A released write is stamped with the instant of its release, when it
@@ -55,8 +55,6 @@ pub enum LiveWrite {
     Book(Book),
     /// The mids.
     Mids(BTreeMap<String, Decimal>),
-    /// The source's stream is live for these coins' books.
-    Confirm(Vec<String>),
     /// A coin's cached book is dropped.
     Evict(String),
 }
@@ -65,16 +63,13 @@ impl LiveWrite {
     /// Whether `self` and `other` touch one coin's served values (so their
     /// order matters). Pure.
     fn touches(&self, other: &LiveWrite) -> bool {
-        use LiveWrite::{Book, Confirm, Evict, Mids, Quote};
+        use LiveWrite::{Book, Evict, Mids, Quote};
         match (self, other) {
             (Mids(_), Mids(_)) => true,
             (Quote(a, _), Quote(b, _)) => a == b,
             (Book(a), Book(b)) => a.coin == b.coin,
             (Book(a), Evict(c)) | (Evict(c), Book(a)) => &a.coin == c,
-            (Book(a), Confirm(cs)) | (Confirm(cs), Book(a)) => cs.contains(&a.coin),
             (Evict(a), Evict(b)) => a == b,
-            (Confirm(a), Confirm(b)) => a.iter().any(|c| b.contains(c)),
-            (Evict(c), Confirm(cs)) | (Confirm(cs), Evict(c)) => cs.contains(c),
             _ => false,
         }
     }

@@ -257,3 +257,105 @@ async fn mark_price_candles_are_relayed_as_the_trade_candles() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(*seen.lock().unwrap(), [format!("/api/v1/markPriceCandles?{FORWARDED}")], "one request, at the venue's path");
 }
+
+/// D14. Law (the venue's HTTP boundary): a cached answer is a hit while
+/// younger than its resolution's period and is served stale, with its true
+/// age, once it is older and the relays' share admits no read; the two differ
+/// only in `Age` against the period (60 s at `1m`: 59 is a hit, 61 is stale).
+/// With nothing cached the same refusal is Lighter's own 429, and a venue
+/// that does not answer is a 502; neither is ever a candle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_answer_carries_its_true_age_and_an_unreachable_venue_is_a_502() {
+    let (url, seen) = fake_lighter_by_window().await;
+    let relay = relay(&url);
+    let asked = window(1_800_000_000, 1_800_000_060);
+    let served = |response| async {
+        let (status, headers, body) = read(response).await;
+        let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_owned());
+        (status, header("x-cache"), header("age"), body)
+    };
+    let fresh = served(candle_history(&relay, "/api/v1/candles", asked.clone(), NOW_MS).await).await;
+    assert_eq!((fresh.0, fresh.1.as_deref(), fresh.2.as_deref()), (StatusCode::OK, Some("Miss from cloudfront"), None), "a miss has no age");
+    let hit = served(candle_history(&relay, "/api/v1/candles", asked.clone(), NOW_MS + 59_999).await).await;
+    assert_eq!((hit.1.as_deref(), hit.2.as_deref(), &hit.3), (Some("Hit from cloudfront"), Some("59"), &fresh.3), "inside the period");
+
+    let later = NOW_MS + 61_500;
+    let share = relay.meter.relay_share();
+    assert_eq!((0..share).filter(|_| relay.meter.try_rest(1, diorama_market::meter::Class::Relay, later)).count() as u64, share, "the relays' share is spent");
+    let stale = served(candle_history(&relay, "/api/v1/candles", asked, later).await).await;
+    assert_eq!((stale.0, stale.1.as_deref(), stale.2.as_deref(), &stale.3), (StatusCode::OK, Some("Hit from cloudfront"), Some("61"), &fresh.3), "past the period: the same answer, its true age");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the venue was read once");
+    let refused = served(candle_history(&relay, "/api/v1/candles", window(1_800_000_060, 1_800_000_120), later).await).await;
+    assert_eq!((refused.0, refused.2.as_deref()), (StatusCode::TOO_MANY_REQUESTS, None), "nothing cached: Lighter's own refusal");
+    assert!(refused.3.contains("Too Many Requests"), "{}", refused.3);
+
+    let unreachable = self::relay("http://127.0.0.1:1");
+    let down = served(candle_history(&unreachable, "/api/v1/candles", window(1_800_000_000, 1_800_000_060), NOW_MS).await).await;
+    assert_eq!((down.0, down.1.as_deref(), down.3.as_str()), (StatusCode::BAD_GATEWAY, None, "the venue did not answer"));
+}
+
+/// Real Lighter's refusal of an inverted candle window, recorded 2026-12-13.
+const INVERTED: &str = include_str!("fixtures/candles_inverted_window_400.json");
+/// Real Lighter's answers for BTC (market 1), 1m candles, 2026-12-11
+/// 00:00-00:03Z, `count_back=3`, recorded 2026-12-13: the window stated in
+/// seconds, and the same window stated in milliseconds.
+const SECONDS_WINDOW: &str = include_str!("fixtures/candles_btc_1m_seconds_window.json");
+const MILLIS_WINDOW: &str = include_str!("fixtures/candles_btc_1m_millis_window.json");
+
+/// Law: a window that does not run forward is refused as the venue refuses
+/// it, HTTP 400 with the recorded body byte for byte, before anything is
+/// spent: the venue is not asked and the meter is not charged. Inverted and
+/// empty windows, in seconds and in milliseconds, on both candle paths; a
+/// window one unit long runs forward and is relayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inverted_or_empty_window_is_refused_as_the_venue_refuses_it_spending_nothing() {
+    let (url, seen) = fake_lighter_by_window().await;
+    let relay = relay(&url);
+    for (start, end) in [(1_800_000_060, 1_800_000_000), (1_800_000_000, 1_800_000_000), (1_800_000_060_000, 1_800_000_000_000), (1_800_000_000_000, 1_800_000_000_000)] {
+        for path in ["/api/v1/candles", "/api/v1/markPriceCandles"] {
+            let (status, headers, body) = read(candle_history(&relay, path, window(start, end), NOW_MS).await).await;
+            assert_eq!((status, body.as_str()), (StatusCode::BAD_REQUEST, INVERTED), "{path} [{start}, {end}]");
+            assert!(!headers.contains_key("x-cache"), "the relay's own refusal, not an answer of the venue's");
+        }
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the venue");
+    assert_eq!(relay.meter.rest_used(NOW_MS), 0, "nothing was spent");
+    let (status, _, _) = read(candle_history(&relay, "/api/v1/candles", window(1_800_000_000, 1_800_000_001), NOW_MS).await).await;
+    assert_eq!((status, seen.lock().unwrap().len()), (StatusCode::OK, 1), "one unit long: forward, relayed");
+}
+
+/// Law: the venue answers a window in seconds and the same window in
+/// milliseconds alike, and the relay converts neither. The two recorded
+/// answers are byte-identical, three 1m rows stamped in milliseconds at the
+/// window's own minutes; each form is forwarded with the bounds as written
+/// (two keys, two reads of the venue) and served unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seconds_window_and_a_milliseconds_window_are_forwarded_as_written_and_answered_alike() {
+    assert_eq!(SECONDS_WINDOW, MILLIS_WINDOW, "the venue's two answers are the same bytes");
+    let rows: serde_json::Value = serde_json::from_str(SECONDS_WINDOW).unwrap();
+    let stamps: Vec<u64> = rows["c"].as_array().unwrap().iter().map(|c| c["t"].as_u64().unwrap()).collect();
+    assert_eq!(stamps, [1_796_947_200_000, 1_796_947_260_000, 1_796_947_320_000], "milliseconds, whichever unit was asked");
+
+    let (url, seen) = fake_lighter_with(|query| if query.contains("start_timestamp=1796947200000") { MILLIS_WINDOW.to_string() } else { SECONDS_WINDOW.to_string() }).await;
+    let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
+    let mut listing = crate::listing::tests::listing();
+    let mut btc = listing.markets[0].clone();
+    btc.detail.symbol = "BTC".into();
+    btc.detail.market_id = 1;
+    listing.markets.push(btc);
+    market.put_listing(listing);
+    let relay = Arc::new(Relay::new(market, &url, Arc::new(Meter::new(crate::follow::LIMITS, 50)), Duration::from_secs(5)).unwrap());
+    let asked = |start: u64, end: u64| pairs(&format!("market_id=1&resolution=1m&start_timestamp={start}&end_timestamp={end}&count_back=3"));
+    let (_, seconds, in_seconds) = read(candle_history(&relay, "/api/v1/candles", asked(1_796_947_200, 1_796_947_380), NOW_MS).await).await;
+    let (_, millis, in_millis) = read(candle_history(&relay, "/api/v1/candles", asked(1_796_947_200_000, 1_796_947_380_000), NOW_MS).await).await;
+    assert_eq!((in_seconds.as_str(), in_millis.as_str()), (SECONDS_WINDOW, MILLIS_WINDOW), "each served unchanged");
+    assert_eq!((&seconds["x-cache"], &millis["x-cache"]), (&HeaderValue::from_static("Miss from cloudfront"), &HeaderValue::from_static("Miss from cloudfront")), "two keys: neither is the other's hit");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "/api/v1/candles?count_back=3&end_timestamp=1796947380&market_id=1&resolution=1m&start_timestamp=1796947200",
+            "/api/v1/candles?count_back=3&end_timestamp=1796947380000&market_id=1&resolution=1m&start_timestamp=1796947200000",
+        ],
+        "the bounds as the client wrote them, never converted"
+    );
+}

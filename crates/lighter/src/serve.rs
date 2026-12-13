@@ -18,10 +18,16 @@
 //! - `order_book`: the whole served book on subscribe (`begin_nonce` 0),
 //!   then the levels that changed, a removed one at size zero, each update's
 //!   `begin_nonce` the previous one's `nonce` (the venue's continuity rule);
-//!   nothing when nothing changed. `last_updated_at` is the book's own time
-//!   (when the sim read it from the venue, or a scenario's present), in
-//!   microseconds as the venue's; `timestamp` is the frame's, as the venue's
-//!   envelope.
+//!   nothing when nothing changed. `last_updated_at` and `timestamp` are the
+//!   venue's own for a book its stream delivered, as received
+//!   (`crate::stream`): when the venue last changed the book, in
+//!   microseconds, and when it sent the push that did, in milliseconds. So a
+//!   reader measures the venue's age of the book, the mirror's delay
+//!   included, never the instant the sim happened to send its frame. A book
+//!   with no clocks of the venue's (read over REST, whose answer states
+//!   none, or a scenario's) is stamped with the sim's: the instant it was
+//!   read (a scenario's present), and the frame's own send time. The sim's
+//!   own consumption of a level changes the served sizes and not the clocks.
 //! - `market_stats`: the venue's own entry for each market, its mark, index
 //!   and current funding rate the plane's (as `orderBookDetails` is served);
 //!   `all` sends every market on subscribe, then the markets that changed.
@@ -36,6 +42,7 @@ use crate::listing::MarketDetail;
 use crate::market::LighterMarket;
 use diorama_follow::interest::Lease;
 use diorama_follow::serve::Served;
+use diorama_market::book::VenueClocks;
 use diorama_market::market::Market;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
@@ -54,6 +61,11 @@ const COALESCE: Duration = Duration::from_millis(50);
 /// The push tick (every channel is a market channel; the tick only reads a
 /// quiet market again).
 const PUSH_EVERY: Duration = Duration::from_secs(1);
+
+/// How long one frame's write may take: the venue's own bound for a reader
+/// that does not keep up ("Writes to slow clients time out after 250 ms by
+/// default", its WebSocket page, read 2026-12-13). A protocol fact.
+const SEND_WITHIN: Duration = Duration::from_millis(250);
 
 /// One channel a client subscribes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,11 +203,13 @@ impl StreamServer {
         json!({ "type": "unsubscribed", "channel": sub.pushed() }).to_string()
     }
 
-    /// The served book's levels as text (bids, asks) and its own time.
-    fn levels(&self, id: u16, now_ms: u64) -> Option<([BTreeMap<String, String>; 2], u64)> {
+    /// The served book's levels as text (bids, asks) and its clocks: the
+    /// venue's when the book carries them, else the sim's (the book's own
+    /// time in microseconds, and `now_ms`).
+    fn levels(&self, id: u16, now_ms: u64) -> Option<([BTreeMap<String, String>; 2], VenueClocks)> {
         let detail = self.detail(id)?;
         let book = self.market.book(&detail.symbol, now_ms)?;
-        let time = book.time;
+        let time = book.clocks.unwrap_or(VenueClocks { updated: book.time.saturating_mul(1_000), sent: now_ms });
         let side = |levels: &[diorama_market::book::Level]| -> BTreeMap<String, String> {
             levels
                 .iter()
@@ -206,7 +220,7 @@ impl StreamServer {
     }
 
     fn book_frames(&self, id: u16, mem: &mut Option<([BTreeMap<String, String>; 2], u64)>, now_ms: u64) -> Vec<String> {
-        let Some((next, read_ms)) = self.levels(id, now_ms) else {
+        let Some((next, clocks)) = self.levels(id, now_ms) else {
             return Vec::new();
         };
         let zero = self.detail(id).map_or_else(|| "0".to_string(), |d| size_text(Decimal::ZERO, d.size_decimals));
@@ -228,16 +242,15 @@ impl StreamServer {
             out.sort_by(|a, b| if best_high { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
             out.into_iter().map(|(_, v)| v).collect()
         };
-        let micros = read_ms.saturating_mul(1_000);
         let frame = json!({
             "channel": Sub::Book(id).pushed(),
-            "last_updated_at": micros,
+            "last_updated_at": clocks.updated,
             "offset": nonce,
             "order_book": {
                 "code": 0, "asks": side(&changed[1], false), "bids": side(&changed[0], true),
-                "offset": nonce, "nonce": nonce, "last_updated_at": micros, "begin_nonce": begin,
+                "offset": nonce, "nonce": nonce, "last_updated_at": clocks.updated, "begin_nonce": begin,
             },
-            "timestamp": now_ms,
+            "timestamp": clocks.sent,
             "type": kind,
         });
         *mem = Some((next, nonce));
@@ -350,6 +363,10 @@ impl Served for StreamServer {
 
     fn coalesce(&self) -> Duration {
         COALESCE
+    }
+
+    fn send_within(&self) -> Duration {
+        SEND_WITHIN
     }
 
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {

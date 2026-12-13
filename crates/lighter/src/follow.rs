@@ -266,6 +266,7 @@ fn book_of(symbol: &str, orders: &OrderBookOrders) -> Book {
         time: 0,
         levels: [side(&orders.bids, true), side(&orders.asks, false)],
         spread: None,
+        clocks: None,
     }
 }
 
@@ -354,7 +355,7 @@ mod tests {
         let now = crate::now_ms();
         assert_eq!(follow.stale_books(now), ["ETH"], "a kept book never delivered");
         let level = |px: &str| Level { px: dec(px), sz: dec("1"), n: 1 };
-        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level("99")], vec![level("101")]], spread: None };
+        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level("99")], vec![level("101")]], spread: None, clocks: None };
         follow.market.plane().put_book(book, now);
         assert!(follow.stale_books(now + 1_000).is_empty(), "streamed within the pass");
         assert_eq!(follow.stale_books(now + 9_000), ["ETH"], "the stream went quiet past a pass");

@@ -779,6 +779,8 @@ pub(crate) struct Level {
 /// The venue's book read as the market core's (the price plane keeps
 /// [`diorama_market::book::Book`]; this shape is the wire's, its decimals the
 /// venue's text).
+/// The venue's `time` is not kept as a clock of its own: the plane stamps
+/// the book with the instant it arrived, and that is the `time` served.
 impl From<L2Book> for diorama_market::book::Book {
     fn from(book: L2Book) -> Self {
         let [bids, asks] = book.levels;
@@ -797,6 +799,7 @@ impl From<L2Book> for diorama_market::book::Book {
             time: book.time,
             levels: [side(bids), side(asks)],
             spread: book.spread,
+            clocks: None,
         }
     }
 }

@@ -9,9 +9,11 @@
 //! that holds the fill:
 //!
 //! - `type` is `liquidation` for a fill the engine made liquidating an account
-//!   (its market close, and the LLP's takeover), `deleverage` for a close no
-//!   order made on a live market (ADL), `market-settlement` for one on a market
-//!   no longer active (a delisting), and `trade` for an order's fill;
+//!   (its market close, and the LLP's takeover), `deleverage` for a fill the
+//!   engine recorded as an auto-deleveraging close (its explicit event,
+//!   `diorama_market::engine::ledger::FillAdl`), `market-settlement` for a
+//!   close no order made on a market no longer active (a delisting), and
+//!   `trade` for every other fill;
 //! - the account's own side carries its order's index and client index and,
 //!   for an order sent through `sendTx`, that transaction's hash; a fill no
 //!   transaction made carries a hash from its trade id (80 hex digits, the
@@ -284,12 +286,12 @@ fn own_sides(venue: &Venue, account: u64) -> impl Fn(&UserFill) -> Own {
 fn kind(fill: &UserFill, detail: &MarketDetail) -> &'static str {
     if fill.liquidation.is_some() {
         "liquidation"
-    } else if fill.oid != 0 {
-        "trade"
-    } else if detail.status == "active" {
+    } else if fill.adl.is_some() {
         "deleverage"
-    } else {
+    } else if fill.oid == 0 && detail.status != "active" {
         "market-settlement"
+    } else {
+        "trade"
     }
 }
 
@@ -393,4 +395,38 @@ fn figures(fill: &UserFill, sizes: u32) -> TradeFigures {
         figures.bid_account_pnl = pnl;
     }
     figures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diorama_market::engine::ledger::{FillAdl, FillLiquidation};
+
+    /// A fill of the engine's ledger made by order `oid` (0: no order).
+    fn fill(oid: u64) -> UserFill {
+        let fill = serde_json::json!({
+            "coin": "ETH", "px": "80", "sz": "1", "side": "B", "time": 1, "startPosition": "-2", "dir": "Close Short", "closedPnl": "20",
+            "hash": "0x0", "oid": oid, "crossed": true, "fee": "0", "tid": 1, "feeToken": "USDC", "twapId": null,
+        });
+        serde_json::from_value(fill).unwrap()
+    }
+
+    /// D23. Law: a row's `type` is what the engine recorded, never a guess
+    /// from what the fill lacks. A fill carrying the ADL event is a
+    /// `deleverage`, on a live market or not; one carrying a liquidation is a
+    /// `liquidation`; a close no order made on a market no longer active is a
+    /// `market-settlement`; every other fill, an order's or not, is a `trade`.
+    #[test]
+    fn a_rows_type_is_the_engines_record_of_the_fill() {
+        let active = crate::listing::tests::listing().markets[0].detail.clone();
+        let mut delisted = active.clone();
+        delisted.status = "inactive".into();
+        let adl = FillAdl { underwater_user: "7".into(), mark_px: Decimal::from(80), position_after: -Decimal::ONE };
+        let deleveraged = UserFill { adl: Some(adl), ..fill(0) };
+        assert_eq!((kind(&deleveraged, &active), kind(&deleveraged, &delisted)), ("deleverage", "deleverage"));
+        let liquidated = UserFill { liquidation: Some(FillLiquidation::new(AccountId::Index(7), Decimal::from(80), LiquidationMethod::Backstop)), ..fill(0) };
+        assert_eq!(kind(&liquidated, &active), "liquidation");
+        assert_eq!((kind(&fill(0), &delisted), kind(&fill(0), &active)), ("market-settlement", "trade"), "no ADL event: never a deleverage");
+        assert_eq!((kind(&fill(9), &active), kind(&fill(9), &delisted)), ("trade", "trade"));
+    }
 }

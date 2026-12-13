@@ -112,7 +112,7 @@ impl Sim {
             self.record_fill(
                 address,
                 &FillRecord {
-                    liquidation: None,
+                    forced: None,
                     facts: &facts,
                     effect,
                     oid: 0,
@@ -400,7 +400,7 @@ impl Sim {
         self.record_fill(
             r.account,
             &FillRecord {
-                liquidation: None,
+                forced: None,
                 facts: &facts,
                 effect,
                 oid: r.oid,
@@ -466,7 +466,7 @@ impl Sim {
         self.record_fill(
             r.account,
             &FillRecord {
-                liquidation: None,
+                forced: None,
                 facts: &facts,
                 effect,
                 oid: r.oid,

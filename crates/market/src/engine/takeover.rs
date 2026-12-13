@@ -10,7 +10,7 @@
 //! ends at zero and the vault carries what was left, a loss included. A
 //! refused position stays for the next rung (the docs': ADL).
 use super::account::{self, FillFacts};
-use super::ledger::{FillLiquidation, LiquidationMethod};
+use super::ledger::{FillLiquidation, Forced, LiquidationMethod};
 use super::waterfall::{Leg, Pass};
 use super::Sim;
 use crate::id::AccountId;
@@ -42,7 +42,7 @@ impl Sim {
             }
             let meta = pass.feed.registry_for_lookup(coin);
             let tag = FillLiquidation::new(pass.address, *mark, LiquidationMethod::Backstop);
-            self.close_pair(pass.feed, (pass.address, vault), (&own, &theirs), (meta.as_ref(), Some(tag)))?;
+            self.close_pair(pass.feed, (pass.address, vault), (&own, &theirs), (meta.as_ref(), Forced::Liquidation(tag)))?;
             taken.push(coin.clone());
         }
         if !taken.is_empty() && taken.len() == owned.len() {

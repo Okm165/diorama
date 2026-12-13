@@ -52,8 +52,9 @@ pub struct LighterMarket {
     /// The venue's REST source, for a book needed before its stream
     /// delivers (attached by the service; a harness runs without one).
     rest: OnceLock<Arc<RestSource>>,
-    /// Each market's latest `market_stats` entry as the venue sent it.
-    stats: RwLock<BTreeMap<u16, serde_json::Value>>,
+    /// Each market's `market_stats` entry as the venue stated it, field by
+    /// field ([`Stats`]).
+    stats: RwLock<BTreeMap<u16, Stats>>,
     /// Each streamed market's tape.
     tapes: Mutex<BTreeMap<u16, Tape>>,
     /// Bumped on every live write: the served stream's change signal.
@@ -62,6 +63,28 @@ pub struct LighterMarket {
     follow: Arc<diorama_follow::metrics::FollowMetrics>,
     /// Where the owned values and the journal persist.
     file: PlaneFile,
+}
+
+/// One market's `market_stats` as the venue stated it, field by field: the
+/// value each field last had, and when the venue last carried it. An update
+/// may carry some fields only (the venue's partial form sends "the fields
+/// that changed", its WebSocket page, read 2026-12-13; the sim subscribes
+/// the complete form and holds a partial entry to the same rule): a field
+/// it omits keeps its old value and its old instant, never the update's.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stats {
+    /// The entry: every field the venue ever carried, at its latest value.
+    pub entry: serde_json::Map<String, serde_json::Value>,
+    /// When (ms, the sim's clock) the venue last carried each field.
+    pub seen: BTreeMap<String, u64>,
+}
+
+impl Stats {
+    /// When the venue last carried `field` (`None`: never).
+    #[must_use]
+    pub fn seen_at(&self, field: &str) -> Option<u64> {
+        self.seen.get(field).copied()
+    }
 }
 
 impl LighterMarket {
@@ -176,21 +199,25 @@ impl LighterMarket {
         self.changes.subscribe()
     }
 
-    /// Keep market `id`'s latest `market_stats` entry, as the venue sent it.
-    pub fn put_stats(&self, id: u16, entry: serde_json::Value) {
-        self.stats.write().unwrap_or_else(PoisonError::into_inner).insert(id, entry);
+    /// Fold the venue's `market_stats` `entry` for market `id`, received at
+    /// `now_ms`, into what is kept for it: each field the entry carries
+    /// takes its value and this instant; a field it omits keeps the value
+    /// and the instant it had. Returns the market's stats as they now stand.
+    pub fn put_stats(&self, id: u16, entry: &serde_json::Value, now_ms: u64) -> Stats {
+        let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
+        let kept = stats.entry(id).or_default();
+        for (field, value) in entry.as_object().into_iter().flatten() {
+            kept.entry.insert(field.clone(), value.clone());
+            kept.seen.insert(field.clone(), now_ms);
+        }
+        kept.clone()
     }
 
-    /// Market `id`'s latest `market_stats` entry, if the venue sent one.
+    /// Market `id`'s `market_stats` entry as it stands, if the venue ever
+    /// sent one.
     #[must_use]
     pub fn stats(&self, id: u16) -> Option<serde_json::Value> {
-        self.stats.read().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
-    }
-
-    /// Every market's latest `market_stats` entry.
-    #[must_use]
-    pub fn all_stats(&self) -> BTreeMap<u16, serde_json::Value> {
-        self.stats.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.stats.read().unwrap_or_else(PoisonError::into_inner).get(&id).map(|kept| serde_json::Value::Object(kept.entry.clone()))
     }
 
     /// Append the venue's `trades` of market `id` to its tape (one already on
@@ -447,7 +474,7 @@ mod tests {
         let px = Decimal::from(100);
         market.plane().put_quote("ETH", Quote { mark: px, oracle: px, funding: Decimal::ZERO }, now);
         let level = |px: i64| Level { px: Decimal::from(px), sz: Decimal::ONE, n: 1 };
-        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level(99)], vec![level(101)]], spread: None };
+        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level(99)], vec![level(101)]], spread: None, clocks: None };
         market.plane().put_book(book, now);
         market
     }
@@ -484,7 +511,7 @@ mod tests {
         let _ = market.ensure_book("ETH").await;
         assert_eq!(market.wanted_markets(now), ["BTC", "ETH"]);
         let level = |px: i64| Level { px: Decimal::from(px), sz: Decimal::ONE, n: 1 };
-        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level(99)], vec![level(101)]], spread: None };
+        let book = Book { coin: "ETH".into(), time: now, levels: [vec![level(99)], vec![level(101)]], spread: None, clocks: None };
         market.plane().put_book(book, now);
         let after = crate::now_ms() + diorama_follow::interest::GRACE_MS + 1;
         assert_eq!(market.wanted_markets(after), ["BTC"], "the grace ran out");

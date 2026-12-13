@@ -5,13 +5,31 @@
 //!
 //! One upstream socket carries every stream (see [`crate::feed::relay`]):
 //! `allMids` from the open, an `activeAssetCtx` for every live coin of every
-//! perp dex, and an `l2` book feed and the tape for each coin someone needs.
-//! The venue throttles the plain `l2Book` channel to one 20-level frame every
-//! 5 to 12 s, while `l2` is a snapshot plus a diff about every half second
-//! (the channel its own app uses), rebuilt into full books by
+//! perp dex, an `l2` book feed and the tape for each coin someone needs, and
+//! a `candle` stream for each coin and interval a downstream session listens
+//! to ([`crate::feed::candles`]).
+//! The plain `l2Book` channel was measured at one 20-level frame every 5 to
+//! 12 s, while `l2` is a snapshot plus a diff about every half second (the
+//! channel its own app uses), rebuilt into full books by
 //! [`crate::feed::l2`]. The session itself (the sync of the wanted set, the
 //! deadlines, the endpoint rotation, the upstream IP's meter) is the shared
 //! follower's; this module is only what is Hyperliquid's.
+//!
+//! **How often a book is pushed, as the venue states it** (its WebSocket
+//! subscriptions page, read 2026-12-13). `l2Book` (`WsBook`) is a "Snapshot
+//! feed, pushed on each block that is at least 0.5 since last push": pushed
+//! on a cadence, changed or not. `l2`, the channel carried here, is "Order
+//! book snapshot followed by incremental diffs", and the page does not say
+//! whether an unchanged book gets a diff. So a silent `l2` stream is either
+//! a book that did not change or a subscription that died, and the socket
+//! cannot tell which. Nothing here treats it as current: a book is renewed
+//! only by a frame of its own stream that the socket carries, another
+//! coin's frames and the pongs renew nothing, and a book whose stream stays
+//! silent past one poll interval is read again over REST
+//! (`crate::feed::rest`), an observation of that book; failing that it
+//! ages into stale and its orders are refused. Falsifier of the cost: wanted
+//! books re-read over REST every pass while their `l2` streams are live,
+//! which says the venue sends nothing for an unchanged book.
 //!
 //! Protocol facts (docs, §16.3): subscriptions are
 //! `{"method":"subscribe","subscription":{"type":…}}`; the server must send a
@@ -57,12 +75,24 @@ pub(crate) enum WsMessage {
     Trades {
         data: Vec<crate::feed::MarketTrade>,
     },
+    /// One candle of a subscribed coin and interval, as captured
+    /// ([`crate::feed::candles`]).
+    #[serde(rename = "candle")]
+    Candle { data: WsCandle },
     #[serde(rename = "pong")]
     Pong,
     #[serde(rename = "error")]
     Error { data: String },
     #[serde(other)]
     Other,
+}
+
+/// What routes a candle frame: its coin and its interval. The rest of the
+/// frame is handed on as the venue wrote it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct WsCandle {
+    s: String,
+    i: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +140,9 @@ enum Subscription<'a> {
     /// The public tape: new trades for the coin.
     #[serde(rename = "trades")]
     Trades { coin: &'a str },
+    /// The coin's candles at one interval.
+    #[serde(rename = "candle")]
+    Candle { coin: &'a str, interval: &'a str },
 }
 
 #[derive(Debug, Serialize)]
@@ -127,9 +160,11 @@ pub struct MarketStream {
 pub type WsClient = Follower<MarketStream>;
 
 /// The market lane for `feed` over the `pool`'s endpoints, spending from the
-/// feed's upstream meter (the one its REST reads spend from).
+/// feed's upstream meter (the one its REST reads spend from). The lane
+/// carries the feed's candle streams from here on.
 pub fn client(feed: Arc<MarketFeed>, pool: EndpointPool) -> WsClient {
     let (meter, metrics) = (feed.meter.clone(), feed.follow.clone());
+    feed.candles.carry();
     Follower::new(MarketStream { feed }, pool, meter).with_metrics(metrics)
 }
 
@@ -168,6 +203,7 @@ impl Protocol for MarketStream {
                 Stream::Book(coin) => Subscription::L2 { c: coin },
                 Stream::Ctx(coin) => Subscription::ActiveAssetCtx { coin },
                 Stream::Trades(coin) => Subscription::Trades { coin },
+                Stream::Candle(coin, interval) => Subscription::Candle { coin, interval },
             },
         )
     }
@@ -190,14 +226,21 @@ impl Protocol for MarketStream {
                 Frame::Data
             }
             WsMessage::L2Book { data } => {
-                let coin = data.coin.clone();
+                let stream = Stream::Book(data.coin.clone());
+                if !live.contains(&stream) {
+                    return Frame::Control;
+                }
                 self.feed.put_book(data, now_ms);
-                Frame::Of(Stream::Book(coin))
+                Frame::Of(stream)
             }
             WsMessage::L2 { data } => self.fold_l2(&data, live, books, now_ms),
             WsMessage::Trades { data } => {
                 self.feed.put_market_trades(data);
                 Frame::Data
+            }
+            WsMessage::Candle { data } => {
+                self.feed.put_candle(&data.s, &data.i, text);
+                Frame::Of(Stream::Candle(data.s, data.i))
             }
             // The venue's per-IP subscription limit (measured 2026-12-11 at
             // a pod's restart, its predecessor's socket still counted).
@@ -205,9 +248,12 @@ impl Protocol for MarketStream {
             WsMessage::Error { data } => match classify_subscription_error(live.iter().map(Stream::coin), &data) {
                 // One refused coin is not the lane's failure: allMids and
                 // every other stream stay live, the REST poller backfills the
-                // coin, and the relay does not ask for it again for a while.
+                // coin, and the relay does not ask for it again for a while
+                // (its book, context and tape, and the candles it carries).
                 SubscriptionFailure::Coin(coin) => {
-                    Frame::Refused(vec![Stream::Book(coin.clone()), Stream::Ctx(coin.clone()), Stream::Trades(coin)])
+                    let mut refused = vec![Stream::Book(coin.clone()), Stream::Ctx(coin.clone()), Stream::Trades(coin.clone())];
+                    refused.extend(live.iter().filter(|stream| matches!(stream, Stream::Candle(of, _) if *of == coin)).cloned());
+                    Frame::Refused(refused)
                 }
                 SubscriptionFailure::Session(error) => Frame::Failed(error),
             },
@@ -234,16 +280,6 @@ impl Protocol for MarketStream {
                 let ctxs = live.iter().filter(|s| matches!(s, Stream::Ctx(_))).count() as u64;
                 metrics.set_relay_streams(books, ctxs);
             }
-            // The venue pushes a book on change only, so a book that has
-            // delivered its first frame is current for as long as its stream
-            // is healthy.
-            Event::Current(streams, now_ms) => self.feed.confirm_books(
-                streams.into_iter().filter_map(|stream| match stream {
-                    Stream::Book(coin) => Some(coin.as_str()),
-                    Stream::Ctx(_) | Stream::Trades(_) => None,
-                }),
-                now_ms,
-            ),
             Event::Refused(stream, now_ms) => self.feed.relay.refuse(stream.clone(), now_ms),
         }
     }
@@ -252,12 +288,18 @@ impl Protocol for MarketStream {
 impl MarketStream {
     /// An `l2` frame: a snapshot or a diff rebuilt into the book the feed
     /// serves; a diff that cannot apply (no snapshot, a gap) to a live book
-    /// asks for a fresh snapshot.
+    /// asks for a fresh snapshot. A frame of a book the socket does not
+    /// carry (never subscribed, or a late one after its unsubscribe) is
+    /// folded nowhere: it lands no book and keeps none.
     fn fold_l2(&self, data: &serde_json::Value, live: &BTreeSet<Stream>, books: &mut l2::Rebuilder, now_ms: u64) -> Frame<Stream> {
         if let Some(book) = books.apply(data) {
-            let coin = book.coin.clone();
+            let stream = Stream::Book(book.coin.clone());
+            if !live.contains(&stream) {
+                books.forget(&book.coin);
+                return Frame::Control;
+            }
             self.feed.put_book(book, now_ms);
-            return Frame::Of(Stream::Book(coin));
+            return Frame::Of(stream);
         }
         match l2::frame_coin(data) {
             Some(coin) if live.contains(&Stream::Book(coin.clone())) => Frame::Resync(Stream::Book(coin)),
@@ -594,14 +636,17 @@ mod tests {
         assert!(<MarketStream as Protocol>::PING_EVERY < Duration::from_secs(60));
     }
 
-    /// The book is a WSS channel, not only a REST read: an `l2Book` push is
-    /// folded into the same cache the `/info` `l2Book` handler serves, and it
-    /// counts as live data (a session that only pushes books is healthy).
+    /// The book is a WSS channel, not only a REST read: an `l2Book` push of a
+    /// book the socket carries is folded into the same cache the `/info`
+    /// `l2Book` handler serves, and it counts as live data (a session that
+    /// only pushes books is healthy).
     #[test]
     fn an_l2_book_push_is_folded_as_a_live_book() {
         let client = client();
         let feed = Arc::clone(&stream(&client).feed);
+        assert!(feed.want_book("BTC"));
         let mut state = SessionState::default();
+        let _ = frames(&client, &mut state, crate::now_ms());
         let frame = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1700000000000,"levels":[[{"px":"100.5","sz":"1.0","n":2}],[{"px":"101.0","sz":"2.0","n":1}]],"spread":"0.5"}}"#;
         assert_eq!(handle(&client, &mut state, frame), diorama_follow::Handled::Data { first: true });
         let book = feed
@@ -658,29 +703,209 @@ mod tests {
         assert!(state.pending_resync().is_empty());
     }
 
-    /// A book whose first frame arrived is confirmed current while the socket
-    /// delivers; one that never delivered is not conjured.
+    /// An `l2` snapshot of `coin`, one bid and one ask.
+    fn l2_snapshot(coin: &str) -> String {
+        format!(r#"{{"channel":"l2","data":{{"s":{{"coin":"{coin}","time":1,"levels":[[{{"px":"100","sz":"1","n":1}}],[{{"px":"101","sz":"1","n":1}}]]}}}}}}"#)
+    }
+
+    /// An `l2` diff of `coin` resizing its best bid to `size`.
+    fn l2_diff(coin: &str, size: u64) -> String {
+        format!(r#"{{"channel":"l2","data":{{"u":{{"c":"{coin}","t":2,"l":[[{{"p":"100","s":"{size}"}}],[]],"r":[[],[]]}}}}}}"#)
+    }
+
+    fn ctx_push(coin: &str) -> String {
+        format!(
+            r#"{{"channel":"activeAssetCtx","data":{{"coin":"{coin}","ctx":{{"funding":"0.0000125","openInterest":"1","prevDayPx":"1","dayNtlVlm":"1","premium":null,"oraclePx":"100","markPx":"100","midPx":"100","impactPxs":null,"dayBaseVlm":"1"}}}}}}"#
+        )
+    }
+
+    /// D06. Law: one coin silent while the others flow goes stale on its own
+    /// clock. With BTC's and `xyz:TSLA`'s books carried, BTC's stream
+    /// delivers its snapshot and then nothing, while TSLA's diffs, BTC's own
+    /// context, the mids, the pongs and the session's syncs keep coming:
+    /// BTC's book is fresh through the window, stale one millisecond past it,
+    /// and still served with the instant of its last frame; TSLA's stays
+    /// fresh; BTC's own next frame renews it.
     #[test]
-    fn a_delivering_book_stream_is_confirmed_a_silent_one_is_not() {
+    fn a_silent_book_goes_stale_on_its_own_clock_while_the_others_flow() {
         let client = client();
-        let now = crate::now_ms();
-        assert!(stream(&client).feed.want_book("BTC"));
+        let lane = stream(&client);
+        let feed = Arc::clone(&lane.feed);
+        let start = crate::now_ms();
+        assert!(feed.want_book("BTC") && feed.want_book("xyz:TSLA"));
         let mut state = SessionState::default();
+        let _ = frames(&client, &mut state, start);
+        let at = |state: &mut SessionState, text: &str, now: u64| state.handle(lane, &feed.meter, text, now);
+        assert_eq!(at(&mut state, &l2_snapshot("BTC"), start), diorama_follow::Handled::Data { first: true });
+        at(&mut state, &l2_snapshot("xyz:TSLA"), start);
+        let window = MarketFeed::MAX_STALE_MS;
+        for (tick, now) in (start + 1_000..=start + window + 1).step_by(1_000).enumerate() {
+            feed.want_books(["BTC", "xyz:TSLA"]);
+            assert!(frames(&client, &mut state, now).is_empty(), "both books stay subscribed");
+            at(&mut state, &l2_diff("xyz:TSLA", tick as u64 + 2), now);
+            at(&mut state, &ctx_push("BTC"), now);
+            at(&mut state, r#"{"channel":"allMids","data":{"mids":{"BTC":"100"}}}"#, now);
+            assert_eq!(at(&mut state, r#"{"channel":"pong"}"#, now), diorama_follow::Handled::Quiet);
+        }
+        assert_eq!(feed.book_age("BTC", start + window, window), crate::feed::BookAge::Fresh, "at the window");
+        assert_eq!(feed.book_age("BTC", start + window + 1, window), crate::feed::BookAge::Stale(window + 1), "its own clock");
+        assert_eq!(feed.book("BTC", start + window + 1).unwrap().time, start, "served with its last frame's instant, never now");
+        assert_eq!(feed.book_age("xyz:TSLA", start + window + 1, window), crate::feed::BookAge::Fresh, "the flowing book is independent");
+        assert!(feed.stale_ms("BTC", start + window + 1).is_some_and(|age| age <= 1_000), "BTC's context is its own clock too: still live");
+        at(&mut state, &l2_diff("BTC", 9), start + window + 1);
+        assert_eq!(feed.book_age("BTC", start + window + 1, window), crate::feed::BookAge::Fresh, "its own frame renews it");
+    }
+
+    /// D06. Law: a frame of a book the socket does not carry renews nothing.
+    /// A snapshot of a coin never subscribed (listed or not) lands no book,
+    /// is no data, and does not make the socket one that has delivered; and
+    /// once a carried book is unsubscribed and dropped, a late snapshot and a
+    /// late diff of it bring nothing back.
+    #[test]
+    fn a_frame_of_a_book_the_socket_does_not_carry_renews_nothing() {
+        let client = client();
+        let lane = stream(&client);
+        let feed = Arc::clone(&lane.feed);
+        let start = crate::now_ms();
+        assert!(feed.want_book("BTC"));
+        let mut state = SessionState::default();
+        let _ = frames(&client, &mut state, start);
+        let plain = r#"{"channel":"l2Book","data":{"coin":"xyz:TSLA","time":1,"levels":[[{"px":"100","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]]}}"#;
+        for stray in [l2_snapshot("xyz:TSLA"), l2_snapshot("NOPE"), plain.to_string()] {
+            assert_eq!(state.handle(lane, &feed.meter, &stray, start), diorama_follow::Handled::Quiet, "{stray}");
+        }
+        assert!(feed.book("xyz:TSLA", start).is_none() && feed.book("NOPE", start).is_none(), "no book landed");
+        assert!(!state.has_delivered(), "frames of streams it does not carry are not the socket's data");
+
+        assert_eq!(state.handle(lane, &feed.meter, &l2_snapshot("BTC"), start), diorama_follow::Handled::Data { first: true });
+        let gone = crate::now_ms() + relay::GRACE_MS + 2_000;
+        assert!(!frames(&client, &mut state, gone).is_empty(), "BTC's grace ran out: unsubscribed");
+        assert!(feed.book("BTC", gone).is_none(), "its book went with it");
+        for late in [l2_snapshot("BTC"), l2_diff("BTC", 7)] {
+            assert_eq!(state.handle(lane, &feed.meter, &late, gone), diorama_follow::Handled::Quiet, "{late}");
+            assert!(feed.book("BTC", gone).is_none(), "a late frame brings nothing back: {late}");
+        }
+        assert_eq!(feed.book_age("BTC", gone, MarketFeed::MAX_STALE_MS), crate::feed::BookAge::Warming);
+    }
+
+    fn candle_sub(method: &str, coin: &str, interval: &str) -> String {
+        format!(r#"{{"method":"{method}","subscription":{{"type":"candle","coin":"{coin}","interval":"{interval}"}}}}"#)
+    }
+
+    /// The venue's candle frame, as captured (`api/fixtures/real.json`).
+    const CANDLE: &str = r#"{"channel":"candle","data":{"t":1794842940000,"T":1794842999999,"s":"BTC","i":"1m","o":"64283.0","c":"64276.0","h":"64283.0","l":"64270.0","v":"4.88488","n":51}}"#;
+
+    /// Law: the listeners of one coin and interval are one upstream
+    /// subscription on the follower's socket, spent from the upstream IP's
+    /// meter (one slot, one message); the venue's frame reaches each of them
+    /// untouched; the stream is unsubscribed, and its slot released, only
+    /// when the last listener leaves.
+    #[test]
+    fn listeners_of_one_candle_stream_are_one_metered_upstream_subscription() {
+        let client = client();
+        let feed = Arc::clone(&stream(&client).feed);
+        let mut state = SessionState::default();
+        let now = crate::now_ms();
         let _ = frames(&client, &mut state, now);
-        let frame = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1,"levels":[[{"px":"100","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]]}}"#;
-        handle(&client, &mut state, frame);
-        assert!(state.seen().contains(&Stream::Book("BTC".into())));
-        // 40 s on, with no new push, the confirmation keeps the quiet book fresh.
-        let later = now + 40_000;
-        assert!(matches!(
-            stream(&client).feed.book_age("BTC", later, MarketFeed::MAX_STALE_MS),
-            crate::feed::BookAge::Stale(_)
-        ));
-        stream(&client).observe(Event::Current(state.current(), later));
-        assert_eq!(
-            stream(&client).feed.book_age("BTC", later, MarketFeed::MAX_STALE_MS),
-            crate::feed::BookAge::Fresh
-        );
+        let slots = feed.meter.open().1;
+        let messages = |feed: &MarketFeed| crate::feed::limits::LIMITS.ws_messages_per_minute - feed.meter.take_messages(u32::MAX, now + 60_000 - 1);
+
+        let mut first = feed.candles.subscribe("BTC", "1m").unwrap();
+        let mut second = feed.candles.subscribe("BTC", "1m").unwrap();
+        assert_eq!(frames(&client, &mut state, now), [candle_sub("subscribe", "BTC", "1m")], "two listeners, one subscribe");
+        assert_eq!(feed.meter.open().1, slots + 1, "one subscription slot");
+        assert!(frames(&client, &mut state, now).is_empty(), "nothing more to ask");
+
+        assert_eq!(handle(&client, &mut state, CANDLE), diorama_follow::Handled::Data { first: true });
+        assert!(state.seen().contains(&Stream::Candle("BTC".into(), "1m".into())));
+        assert_eq!((first.latest().as_deref(), second.latest().as_deref()), (Some(CANDLE), Some(CANDLE)));
+
+        drop(first);
+        assert!(frames(&client, &mut state, now).is_empty(), "one listener still holds the stream");
+        drop(second);
+        assert_eq!(frames(&client, &mut state, now), [candle_sub("unsubscribe", "BTC", "1m")], "the last listener left");
+        assert_eq!(feed.meter.open().1, slots, "its slot is released");
+        // Two contexts at the first sync, then the candle's subscribe and
+        // unsubscribe: every frame sent was a counted client message.
+        assert_eq!(messages(&feed), 4);
+    }
+
+    /// Law: a candle stream waits when the venue's limits admit no more
+    /// subscriptions (nothing is sent, nothing is counted as live), and a
+    /// coin the venue refuses takes its candle streams with it for the
+    /// cooldown while the session is kept.
+    #[test]
+    fn a_candle_stream_waits_at_the_venues_limits_and_leaves_with_a_refused_coin() {
+        let client = client();
+        let feed = Arc::clone(&stream(&client).feed);
+        let mut state = SessionState::default();
+        let now = crate::now_ms();
+        let _ = frames(&client, &mut state, now);
+        let _listener = feed.candles.subscribe("BTC", "1m").unwrap();
+        let free = crate::feed::limits::LIMITS.ws_subscriptions - feed.meter.open().1;
+        assert!(feed.meter.try_subscribe(free), "every slot the venue allows the IP is held");
+        assert!(frames(&client, &mut state, now).is_empty(), "no slot: the candle stream is not asked for");
+        assert!(!state.live().contains(&Stream::Candle("BTC".into(), "1m".into())));
+        feed.meter.unsubscribed(free);
+        assert_eq!(frames(&client, &mut state, now), [candle_sub("subscribe", "BTC", "1m")]);
+
+        let handled = handle(&client, &mut state, r#"{"channel":"error","data":"Invalid subscription: candle BTC"}"#);
+        assert!(matches!(&handled, diorama_follow::Handled::Refused(streams) if streams.contains(&Stream::Candle("BTC".into(), "1m".into()))), "{handled:?}");
+        assert!(frames(&client, &mut state, now).is_empty(), "not asked for again inside the cooldown");
+    }
+
+    /// Law: a candle listener opens no connection of its own. While the
+    /// meter admits no connection (the venue's open-connection limit is
+    /// held), the venue is not connected at all; once one is free, the
+    /// follower's one socket carries the candle subscription and the
+    /// listener gets the venue's frame.
+    #[tokio::test]
+    async fn a_candle_listener_never_opens_a_connection_the_meter_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        if text.contains(r#""type":"candle""#) && socket.send(Message::Text(CANDLE.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let feed = Arc::new(MarketFeed::memory(Vec::new()));
+        feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), 1);
+        let limit = crate::feed::limits::LIMITS.ws_connections;
+        let now = crate::now_ms();
+        assert!((0..limit).all(|_| feed.meter.try_connect(now)), "every connection the venue allows the IP is open");
+        let pool = EndpointPool::new(&[format!("ws://{addr}")], diorama_anvil::Scheme::Ws, diorama_anvil::PoolPolicy::default()).unwrap();
+        let task = tokio::spawn(super::client(feed.clone(), pool).run());
+        let mut candles = feed.candles.subscribe("BTC", "1m").unwrap();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(connections.load(Ordering::Relaxed), 0, "no connection the meter refused, for the lane or for the candle");
+        assert_eq!(candles.latest(), None);
+
+        feed.meter.disconnected(0);
+        let mut got = None;
+        for _ in 0..100 {
+            got = candles.latest();
+            if got.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(got.as_deref(), Some(CANDLE), "the venue's frame, on the follower's socket");
+        assert_eq!(connections.load(Ordering::Relaxed), 1, "one connection carries it");
+        assert_eq!(feed.meter.open().0, limit, "and it is the one the meter admitted");
+        task.abort();
+        server.abort();
     }
 
     /// A fake upstream venue: accepts one websocket at a time, records every

@@ -1,8 +1,8 @@
-//! The upstream subscription relay: which `l2` book and `activeAssetCtx`
-//! streams the single upstream socket carries.
+//! The upstream subscription relay: which `l2` book, `activeAssetCtx`,
+//! `trades` and `candle` streams the single upstream socket carries.
 //!
 //! The venue sim mirrors the real venue, so every coin of every perp dex is a
-//! first-class market. Two policies decide what the socket carries:
+//! first-class market. Three policies decide what the socket carries:
 //!
 //! - **Contexts (mark/oracle/funding/OI/mid) are permanent**: every live
 //!   (non-delisted) coin of the dex registry has an `activeAssetCtx` stream.
@@ -16,6 +16,9 @@
 //!   (an order placed, a held position or resting order, an `/info` `l2Book`
 //!   read) keeps it wanted for the grace window. After the last user left plus
 //!   [`GRACE_MS`] the stream is unsubscribed.
+//! - **Candles are by listener**: a `candle` stream of one coin and interval
+//!   is carried exactly while a downstream session listens to it
+//!   (`super::candles`), with no grace: the chart that left does not read it.
 //!
 //! The venue allows 1000 subscriptions and 2000 sent messages per minute per
 //! IP (docs); the shared follower spends both from the upstream IP's meter
@@ -47,13 +50,16 @@ pub enum Stream {
     /// exactly while a downstream client subscribes to the coin's `trades`, so
     /// the upstream cost follows the demand (the lease's coin is the same one).
     Trades(String),
+    /// A coin's candles at one interval (the venue's `candle` channel),
+    /// wanted exactly while a downstream session listens to them.
+    Candle(String, String),
 }
 
 impl Stream {
     /// The coin the stream is of.
     pub(crate) fn coin(&self) -> &str {
         match self {
-            Self::Book(coin) | Self::Ctx(coin) | Self::Trades(coin) => coin,
+            Self::Book(coin) | Self::Ctx(coin) | Self::Trades(coin) | Self::Candle(coin, _) => coin,
         }
     }
 }
@@ -91,13 +97,16 @@ impl Relay {
     }
 
     /// The streams the socket should carry: a context for every permanent
-    /// coin and for every wanted coin, a book for the wanted coins in
-    /// priority order, all inside [`MAX_STREAMS`] and [`MAX_BOOKS`]. Contexts
-    /// win the cap (a book waits for REST before a mark does).
+    /// coin and for every wanted coin, a book and a tape for the wanted
+    /// coins in priority order, then the listened `candles` (each a coin and
+    /// an interval), all inside [`MAX_STREAMS`] and [`MAX_BOOKS`]. Contexts
+    /// win the cap (a book waits for REST before a mark does), and a chart
+    /// waits before a book does.
     pub(crate) fn desired(
         &self,
         permanent_ctx: &[String],
         wanted: &[String],
+        candles: &[(String, String)],
         now_ms: u64,
     ) -> BTreeSet<Stream> {
         let refused = self.refusals.current(now_ms);
@@ -132,6 +141,15 @@ impl Relay {
                 tapes += 1;
             }
         }
+        for (coin, interval) in candles {
+            let stream = Stream::Candle(coin.clone(), interval.clone());
+            if out.len() >= MAX_STREAMS {
+                break;
+            }
+            if !refused.contains(&stream) {
+                out.insert(stream);
+            }
+        }
         out
     }
 }
@@ -147,7 +165,8 @@ mod tests {
     #[test]
     fn desired_is_ctx_for_everyone_and_books_for_the_wanted_inside_the_caps() {
         let relay = Relay::default();
-        let desired = relay.desired(&coins(&["BTC", "ETH"]), &coins(&["xyz:TSLA", "BTC"]), 0);
+        let minute = [("BTC".to_string(), "1m".to_string())];
+        let desired = relay.desired(&coins(&["BTC", "ETH"]), &coins(&["xyz:TSLA", "BTC"]), &minute, 0);
         let expected: BTreeSet<Stream> = [
             Stream::Ctx("BTC".into()),
             Stream::Ctx("ETH".into()),
@@ -156,6 +175,7 @@ mod tests {
             Stream::Book("BTC".into()),
             Stream::Trades("xyz:TSLA".into()),
             Stream::Trades("BTC".into()),
+            Stream::Candle("BTC".into(), "1m".into()),
         ]
         .into_iter()
         .collect();
@@ -164,7 +184,7 @@ mod tests {
         // The book cap: the wanted list is in priority order, the first
         // MAX_BOOKS get a stream.
         let many: Vec<String> = (0..MAX_BOOKS + 20).map(|i| format!("C{i}")).collect();
-        let desired = relay.desired(&[], &many, 0);
+        let desired = relay.desired(&[], &many, &[], 0);
         let books: Vec<&Stream> = desired
             .iter()
             .filter(|s| matches!(s, Stream::Book(_)))
@@ -187,8 +207,10 @@ mod tests {
         let relay = Relay::default();
         let permanent: Vec<String> = (0..MAX_STREAMS - 10).map(|i| format!("P{i}")).collect();
         let wanted: Vec<String> = (0..50).map(|i| format!("W{i}")).collect();
-        let desired = relay.desired(&permanent, &wanted, 0);
+        let charts: Vec<(String, String)> = (0..50).map(|i| (format!("W{i}"), "1m".to_string())).collect();
+        let desired = relay.desired(&permanent, &wanted, &charts, 0);
         assert_eq!(desired.len(), MAX_STREAMS);
+        assert!(!desired.iter().any(|s| matches!(s, Stream::Candle(..))), "a chart waits before a context or a book does");
         let ctxs = desired
             .iter()
             .filter(|s| matches!(s, Stream::Ctx(_)))
@@ -203,10 +225,10 @@ mod tests {
         relay.refuse(Stream::Book("BAD".into()), 1_000);
         let wanted = coins(&["BAD"]);
         assert!(!relay
-            .desired(&[], &wanted, 2_000)
+            .desired(&[], &wanted, &[], 2_000)
             .contains(&Stream::Book("BAD".into())));
         assert!(relay
-            .desired(&[], &wanted, 1_000 + REFUSAL_COOLDOWN_MS + 1)
+            .desired(&[], &wanted, &[], 1_000 + REFUSAL_COOLDOWN_MS + 1)
             .contains(&Stream::Book("BAD".into())));
     }
 }

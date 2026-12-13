@@ -53,6 +53,7 @@ impl Fixture {
             time: NOW,
             levels: [vec![level(px - half)], vec![level(px + half)]],
             spread: None,
+            clocks: None,
         };
         self.plane.put_book(book, NOW);
     }

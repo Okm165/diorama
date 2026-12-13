@@ -56,6 +56,7 @@ fn book(px: Decimal) -> Book {
         time: crate::now_ms(),
         levels: [vec![level(px - tenth)], vec![level(px + tenth)]],
         spread: None,
+        clocks: None,
     }
 }
 

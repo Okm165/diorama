@@ -20,6 +20,7 @@ fn book(coin: &str, px: i64) -> Book {
         time: 0,
         levels: [vec![Level { px: Decimal::from(px), sz: Decimal::ONE, n: 1 }], vec![]],
         spread: None,
+        clocks: None,
     }
 }
 

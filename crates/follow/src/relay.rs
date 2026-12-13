@@ -18,11 +18,24 @@
 //! on a cached answer, `X-Cache: Miss from cloudfront` on a fresh one;
 //! measured on both, 2026-12-11).
 //!
+//! **Telling a stale answer from a fresh one.** The sim sends the venue's
+//! own headers and none of its own, so a stale answer and a hit carry the
+//! same `X-Cache: Hit from cloudfront`; what differs is `Age`, the whole
+//! seconds since the answer was read from the venue (rounded down). A hit is
+//! younger than the read's period and a stale answer at least as old, so a
+//! consumer compares `Age` with the period of what it asked (a candle
+//! resolution's length on Lighter, a relay's spacing on Hyperliquid, each
+//! stated where the venue's relay builds its [`Read`]): `Age` at or past
+//! the period is the venue's last word from then, never a current price or
+//! a complete history. A miss carries no `Age`.
+//!
 //! Equal reads at once are one read of the venue: the first a miss finds
 //! with no read of its key in flight leads it (the meter charged once); the
-//! others join it, at most [`MAX_JOINED`] of them, and are served its answer
-//! as a hit (they did not read the venue; the venue's charge for what the
-//! answer carried is the leader's to record). Without the join two
+//! others join it, at most [`MAX_JOINED`] of them, and are served what it
+//! got: its 200 as a hit (they did not read the venue, and the answer is
+//! the cache's from then; the venue's charge for what it carried is the
+//! leader's to record), anything else as it is (the venue's error stays a
+//! fresh, uncached error for each of them, never a hit). Without the join two
 //! simultaneous misses were two reads and two charges. A leader whose read is
 //! dropped (its client gone) clears its flight, and its readers look again:
 //! the next leads. Reads join only on equal keys, and a key is the caller's
@@ -60,10 +73,11 @@ pub struct Cached {
 /// How a read was answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// Read from the venue now, by this read (whatever the venue's status).
+    /// Read from the venue now (whatever the venue's status): by this read,
+    /// or, an error, by the read in flight this one joined.
     Fresh(Cached),
-    /// From the cache, inside its period, or a read in flight this one
-    /// joined.
+    /// From the cache, inside its period, or the 200 of a read in flight
+    /// this one joined.
     Hit(Cached),
     /// From the cache, past its period, with its original read time: the
     /// meter admitted no read, or the venue did not answer.
@@ -245,18 +259,22 @@ impl Cache {
 }
 
 impl Answer {
-    /// The leader's answer as a joined reader is served it: a fresh read is
-    /// a hit for every reader but the one that read.
+    /// The leader's answer as a joined reader is served it: a 200 the leader
+    /// read (cached as it landed) is a hit for every reader but the one that
+    /// read; an error is served as the error it is, fresh and uncached, and
+    /// a stale answer or no answer as the leader had it.
     fn joined(self) -> Self {
         match self {
-            Self::Fresh(c) => Self::Hit(c),
+            Self::Fresh(c) if c.status == 200 => Self::Hit(c),
             other => other,
         }
     }
 
     /// The answer as the venue serves it: the body untouched under the
-    /// venue's `content_type`, its age as CloudFront states it; a refusal is
-    /// the venue's own (`refused`), an unreachable venue a 502.
+    /// venue's `content_type`, its age as CloudFront states it (a hit and a
+    /// stale answer alike: `Age` against the read's period tells them
+    /// apart, see the module docs); a refusal is the venue's own
+    /// (`refused`), an unreachable venue a 502.
     pub fn response(self, now_ms: u64, content_type: &'static str, refused: impl FnOnce() -> Response) -> Response {
         let (cached, hit) = match self {
             Self::Fresh(c) => (c, false),
@@ -294,7 +312,7 @@ mod tests {
         Some((200, Bytes::from_static(body.as_bytes())))
     }
 
-    /// Law: a read is fetched once and served from the cache inside its
+    /// D14. Law: a read is fetched once and served from the cache inside its
     /// period; past it, read again while the relays' share admits it; past
     /// the share, served stale with its age, or the venue's refusal when
     /// nothing is cached; never a fetch the meter did not admit.
@@ -348,7 +366,7 @@ mod tests {
         gate.add_permits(n);
     }
 
-    /// Law: two equal misses in flight at once are one read of the venue and
+    /// D02. Law: two equal misses in flight at once are one read of the venue and
     /// one charge on the meter: the first reads (fresh), the second is
     /// served its answer as a hit; two different keys at once are two reads.
     #[tokio::test]
@@ -370,6 +388,47 @@ mod tests {
         );
         assert!(matches!((&b, &c), (Answer::Fresh(b), Answer::Fresh(c)) if b.body == "b" && c.body == "c"));
         assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 3, "different keys never join");
+    }
+
+    /// Law: readers that joined a read the venue answered with an error are
+    /// served that error as what it is: the venue's status and body, fresh
+    /// (`Miss`, no `Age`), never a hit; one read, one charge, nothing cached.
+    #[tokio::test]
+    async fn a_joined_error_is_served_as_the_error_it_is() {
+        let (cache, meter, gate) = (Cache::default(), meter(10), tokio::sync::Semaphore::new(0));
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let refuse = || async {
+            gated(&gate, &fetches, "").await;
+            Some((400, Bytes::from_static(b"no such window")))
+        };
+        let (leader, joined, ()) = tokio::join!(cache.answer(&meter, read("a"), 0, refuse), cache.answer(&meter, read("a"), 0, refuse), open(&gate, 2));
+        assert!(matches!(&leader, Answer::Fresh(c) if c.status == 400));
+        assert_eq!(joined, leader, "the joined reader is served the error, not a hit");
+        assert_eq!((fetches.load(std::sync::atomic::Ordering::SeqCst), meter.rest_used(0)), (1, 1), "one read, one charge");
+        assert!(cache.is_empty(), "an error is never cached");
+        let resp = joined.response(0, "application/json", || StatusCode::TOO_MANY_REQUESTS.into_response());
+        assert_eq!((resp.status(), resp.headers()["x-cache"].to_str().unwrap()), (StatusCode::BAD_REQUEST, "Miss from cloudfront"));
+        assert!(!resp.headers().contains_key(header::AGE), "a fresh error has no age");
+    }
+
+    /// Law: a hit and a stale answer are served alike but for `Age`: the
+    /// whole seconds since the answer was read, below the read's period on a
+    /// hit and at or past it on a stale answer.
+    #[tokio::test]
+    async fn age_against_the_period_tells_a_stale_answer_from_a_hit() {
+        let (cache, meter) = (Cache::default(), meter(1));
+        let period = Read { key: "a".into(), weight: 1, period_ms: 2_000 };
+        cache.answer(&meter, period.clone(), 0, || ok("one")).await;
+        let served = |answer: Answer, now| {
+            let resp = answer.response(now, "application/json", || StatusCode::TOO_MANY_REQUESTS.into_response());
+            (resp.headers()["x-cache"].to_str().unwrap().to_owned(), resp.headers()["age"].to_str().unwrap().to_owned())
+        };
+        let hit = cache.answer(&meter, period.clone(), 1_999, || ok("two")).await;
+        assert!(matches!(hit, Answer::Hit(_)));
+        assert_eq!(served(hit, 1_999), ("Hit from cloudfront".to_owned(), "1".to_owned()), "inside the period: below it");
+        let stale = cache.answer(&meter, period, 2_000, || ok("three")).await;
+        assert!(matches!(stale, Answer::Stale(_)), "the share is spent: the read is not made");
+        assert_eq!(served(stale, 2_000), ("Hit from cloudfront".to_owned(), "2".to_owned()), "at the period: stale, its true age");
     }
 
     /// Law: a leader whose read is dropped (its client gone) leaves no

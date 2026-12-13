@@ -11,8 +11,18 @@
 //! market changes, a burst coalesced over the venue's window, and every other
 //! channel on the venue's push tick (which also runs the market channels, so
 //! a quiet market is still read). A channel that has nothing new sends
-//! nothing. The socket ends when the client goes or a send fails. IO: the
-//! socket and the clock.
+//! nothing. The socket ends when the client goes, a send fails, or a send
+//! does not complete inside the venue's bound for a reader that does not
+//! keep up ([`Served::send_within`]).
+//!
+//! **A reader that never reads is bounded in time, and never in memory.**
+//! Nothing is queued for a client: a frame is composed when it is due and
+//! written at once, so a slow reader holds at most the one frame being
+//! written and the socket's own buffers. Once those are full the write
+//! stalls; past the bound the session ends and its subscriptions (and the
+//! upstream streams they lease) are released, where an unbounded write would
+//! hold them for as long as the client kept its socket open. IO: the socket
+//! and the clock.
 use axum::extract::ws::{Message, WebSocket};
 use std::future::Future;
 use std::sync::Arc;
@@ -33,6 +43,10 @@ pub trait Served: Send + Sync + 'static {
 
     /// The window a burst of market changes is coalesced over.
     fn coalesce(&self) -> Duration;
+
+    /// The longest one frame's write may take before the reader is given up
+    /// on and the session ended.
+    fn send_within(&self) -> Duration;
 
     /// The market's change signal.
     fn changes(&self) -> watch::Receiver<u64>;
@@ -56,7 +70,7 @@ pub trait Served: Send + Sync + 'static {
 /// Serve one client's socket until it goes (see the module docs).
 pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket) {
     if let Some(greeting) = served.greeting() {
-        if socket.send(Message::Text(greeting.into())).await.is_err() {
+        if !send(&mut socket, &*served, greeting).await {
             return;
         }
     }
@@ -94,6 +108,13 @@ pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket) {
     }
 }
 
+/// Write one frame, inside the venue's bound. `false` when the socket is
+/// gone or the reader let the bound pass: the session ends either way, and
+/// the frame is never kept for later.
+async fn send<S: Served>(socket: &mut WebSocket, served: &S, frame: String) -> bool {
+    matches!(tokio::time::timeout(served.send_within(), socket.send(Message::Text(frame.into()))).await, Ok(Ok(())))
+}
+
 /// When the pending flush is due; never when none is.
 async fn flushed(at: Option<Instant>) {
     match at {
@@ -108,14 +129,14 @@ async fn answer<S: Served>(socket: &mut WebSocket, subs: &mut Vec<S::Live>, serv
     served.warm(text).await;
     let before = subs.len();
     if let Some(reply) = served.request(text, subs) {
-        if socket.send(Message::Text(reply.into())).await.is_err() {
+        if !send(socket, served, reply).await {
             return false;
         }
     }
     if subs.len() > before {
         if let Some(live) = subs.last_mut() {
             for frame in served.pushes(live, diorama_anvil::now_ms()) {
-                if socket.send(Message::Text(frame.into())).await.is_err() {
+                if !send(socket, served, frame).await {
                     return false;
                 }
             }
@@ -133,7 +154,7 @@ async fn push<S: Served>(socket: &mut WebSocket, subs: &mut [S::Live], served: &
             continue;
         }
         for frame in served.pushes(live, now) {
-            if socket.send(Message::Text(frame.into())).await.is_err() {
+            if !send(socket, served, frame).await {
                 return false;
             }
         }

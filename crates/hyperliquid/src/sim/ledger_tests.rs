@@ -288,6 +288,7 @@ fn the_serialized_shapes_match_the_venue() {
         tid: 7,
         cloid: None,
         liquidation: None,
+        adl: None,
         fee_token: "USDC".into(),
         twap_id: None,
     };
@@ -301,6 +302,7 @@ fn the_serialized_shapes_match_the_venue() {
     assert!(v["twapId"].is_null());
     assert!(v.get("cloid").is_none());
     assert!(v.get("liquidation").is_none());
+    assert!(v.get("adl").is_none(), "an order's fill carries no ADL event");
     assert_eq!(v["hash"], format!("0x{}7", "0".repeat(63)));
     let back: UserFill = serde_json::from_value(v).unwrap();
     assert_eq!(back, fill);
@@ -326,7 +328,7 @@ fn the_ledger_is_bounded() {
     let facts = FillFacts::close("ETH", Side::Sell, dec("1"), dec("1"), 1);
     let effect = FillEffect::of(dec("1"), dec("-1"), Decimal::ZERO);
     let fill = FillRecord {
-        liquidation: None,
+        forced: None,
         facts: &facts,
         effect,
         oid: 1,
@@ -378,7 +380,7 @@ fn an_old_state_file_loads_and_the_ledger_round_trips() {
     let facts = FillFacts::close("ETH", Side::Buy, dec("1"), dec("2"), 1);
     let effect = FillEffect::of(dec("-1"), dec("1"), dec("3"));
     let fill = FillRecord {
-        liquidation: None,
+        forced: None,
         facts: &facts,
         effect,
         oid: 4,

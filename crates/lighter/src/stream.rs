@@ -21,10 +21,34 @@
 //!   the subscription just dropped) waits for the snapshot, so one gap never
 //!   becomes two. The served book is the top `book_depth` levels a side;
 //!   Lighter names no order count per level, so each level reads as one order.
+//!   The venue's page (read 2026-12-13): the channel "sends a complete
+//!   snapshot on subscription, but only state changes after that", "in
+//!   batches, every 50ms". A book that does not change is therefore silent,
+//!   exactly as a subscription that died is, and the socket cannot tell
+//!   them apart. Nothing here calls a silent book current: a book is
+//!   renewed only by a push of its own channel that the socket carries, and
+//!   one silent past a poll interval is read again over REST
+//!   (`crate::follow`, one of the follower's requests a book a pass);
+//!   failing that it ages into stale. Falsifier of the cost: the kept
+//!   markets' books read over REST every pass while their channels are
+//!   subscribed, which says those books really are quiet that long.
+//!   A push states two clocks of the venue's, kept as received with the book
+//!   they came with (`diorama_market::book::VenueClocks`): `order_book`'s
+//!   `last_updated_at`, when the venue last changed the book, in
+//!   microseconds, and the push's own `timestamp`, when the venue sent it,
+//!   in milliseconds (the venue's page, read 2026-12-13: its example reads
+//!   `1774884082309144` and `1774884082326`). The served stream states them
+//!   again (`crate::serve`); the sim's own clock judges only how long ago
+//!   the push arrived.
 //! - `trade/{market_id}` with each book wanted: the venue's tape (trades and
 //!   liquidation trades), kept for the served `trade` channel
-//!   (`crate::serve`); each `market_stats` entry is kept as the venue sent
-//!   it, for the served `market_stats` channel.
+//!   (`crate::serve`); each `market_stats` entry is kept field by field as
+//!   the venue stated it (`crate::market::Stats`), for the served
+//!   `market_stats` channel. An entry that carries some fields only moves
+//!   those and renews those: the market's quote takes the carried values,
+//!   its rate's sample the instant the rate was last carried, and its clock
+//!   the instant of the quote field carried longest ago, so an omitted mark,
+//!   index or rate is never made current by the fields beside it.
 //!
 //! The socket is kept alive with websocket ping frames (the docs: one frame
 //! every two minutes; a ping frame is not counted against the 200 messages a
@@ -37,7 +61,7 @@
 use crate::market::LighterMarket;
 use diorama_anvil::EndpointPool;
 use diorama_follow::{Event, Follower, Frame, Keepalive, Op, Protocol};
-use diorama_market::book::{Book, Level};
+use diorama_market::book::{Book, Level, VenueClocks};
 use diorama_market::market::Market;
 use diorama_market::meter::Meter;
 use diorama_market::plane::Quote;
@@ -88,9 +112,18 @@ struct Request<'a> {
 #[serde(tag = "type")]
 enum Push {
     #[serde(rename = "subscribed/order_book")]
-    BookSnapshot { channel: String, order_book: WireBook },
+    BookSnapshot {
+        channel: String,
+        order_book: WireBook,
+        /// When the venue sent the push (milliseconds).
+        timestamp: Option<u64>,
+    },
     #[serde(rename = "update/order_book")]
-    BookUpdate { channel: String, order_book: WireBook },
+    BookUpdate {
+        channel: String,
+        order_book: WireBook,
+        timestamp: Option<u64>,
+    },
     /// `market_stats/all`: the markets keyed by id, each read on its own (a
     /// market that does not parse is skipped, never the whole push).
     #[serde(rename = "subscribed/market_stats", alias = "update/market_stats")]
@@ -117,6 +150,8 @@ struct WireBook {
     bids: Vec<WireLevel>,
     nonce: u64,
     begin_nonce: u64,
+    /// When the venue last changed the book (microseconds).
+    last_updated_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -125,11 +160,12 @@ struct WireLevel {
     size: Decimal,
 }
 
-/// One `order_book` push: its channel, its payload, and whether it is the
-/// subscription's snapshot.
+/// One `order_book` push: its channel, its payload, when the venue sent it,
+/// and whether it is the subscription's snapshot.
 struct BookPush<'a> {
     channel: &'a str,
     book: &'a WireBook,
+    sent: Option<u64>,
     snapshot: bool,
 }
 
@@ -162,11 +198,14 @@ struct Ladder {
     asks: BTreeMap<Decimal, Decimal>,
     /// The last update's `nonce`: the next one's `begin_nonce`.
     nonce: u64,
+    /// The venue's clocks of the last push applied, when it stated both.
+    clocks: Option<VenueClocks>,
 }
 
 impl Ladder {
-    /// Apply `book`'s levels (a zero size removes one) and take its nonce.
-    fn apply(&mut self, book: &WireBook) {
+    /// Apply `book`'s levels (a zero size removes one) and take its nonce
+    /// and, with the push's `sent`, its clocks.
+    fn apply(&mut self, book: &WireBook, sent: Option<u64>) {
         for (side, levels) in [(&mut self.bids, &book.bids), (&mut self.asks, &book.asks)] {
             for level in levels {
                 if level.size.is_zero() {
@@ -177,6 +216,7 @@ impl Ladder {
             }
         }
         self.nonce = book.nonce;
+        self.clocks = book.last_updated_at.zip(sent).map(|(updated, sent)| VenueClocks { updated, sent });
     }
 
     /// The book served: the top `depth` levels a side, best first.
@@ -187,6 +227,7 @@ impl Ladder {
             time: now_ms,
             levels: [self.bids.iter().rev().take(depth).map(level).collect(), self.asks.iter().take(depth).map(level).collect()],
             spread: None,
+            clocks: self.clocks,
         }
     }
 }
@@ -270,18 +311,18 @@ impl Protocol for MarketStream {
             return Frame::Control;
         };
         match push {
-            Push::BookSnapshot { channel, order_book } => {
-                self.fold_book(&BookPush { channel: &channel, book: &order_book, snapshot: true }, live, ladders, now_ms)
+            Push::BookSnapshot { channel, order_book, timestamp } => {
+                self.fold_book(&BookPush { channel: &channel, book: &order_book, sent: timestamp, snapshot: true }, live, ladders, now_ms)
             }
-            Push::BookUpdate { channel, order_book } => {
-                self.fold_book(&BookPush { channel: &channel, book: &order_book, snapshot: false }, live, ladders, now_ms)
+            Push::BookUpdate { channel, order_book, timestamp } => {
+                self.fold_book(&BookPush { channel: &channel, book: &order_book, sent: timestamp, snapshot: false }, live, ladders, now_ms)
             }
             Push::Stats { market_stats } => {
                 self.fold_stats(&market_stats, now_ms);
                 Frame::Data
             }
             Push::Trades { channel, trades, liquidation_trades } => {
-                let Some(id) = market_id(&channel) else {
+                let Some(id) = market_id(&channel).filter(|id| live.contains(&Channel::Trades(*id))) else {
                     return Frame::Control;
                 };
                 self.market.put_trades(id, &trades);
@@ -303,44 +344,24 @@ impl Protocol for MarketStream {
         }
     }
 
-    fn observe(&self, event: Event<'_, Channel>) {
-        match event {
-            // The venue pushes a book on change only, so a book that has
-            // delivered is current while its stream is healthy.
-            Event::Current(channels, now_ms) => {
-                let Some(listing) = self.market.listing() else {
-                    return;
-                };
-                let symbols: Vec<&str> = channels
-                    .into_iter()
-                    .filter_map(|channel| match channel {
-                        Channel::Book(id) => listing.by_id(*id),
-                        Channel::Trades(_) => None,
-                    })
-                    .map(|listed| listed.detail.symbol.as_str())
-                    .collect();
-                if !self.market.plane().stalled(now_ms) {
-                    self.market.plane().confirm_books(symbols, now_ms);
-                }
-            }
-            // Lighter's errors name no channel, so no stream is refused; the
-            // socket's gauges are the follower's (no Lighter metrics yet).
-            Event::Live | Event::Down | Event::Synced(_) | Event::Refused(..) => {}
-        }
-    }
+    /// Nothing to keep: Lighter's errors name no channel, so no stream is
+    /// refused, and the socket's gauges are the follower's.
+    fn observe(&self, _event: Event<'_, Channel>) {}
 }
 
 impl MarketStream {
     /// One `order_book` push: a snapshot replaces the socket's book, an
     /// update continues it or is a gap. The rebuilt book lands in the plane.
+    /// A push of a channel the socket does not carry (never subscribed, or a
+    /// late one after its unsubscribe) is folded nowhere.
     fn fold_book(&self, push: &BookPush<'_>, live: &BTreeSet<Channel>, ladders: &mut Ladders, now_ms: u64) -> Frame<Channel> {
-        let Some(id) = market_id(push.channel) else {
+        let Some(id) = market_id(push.channel).filter(|id| live.contains(&Channel::Book(*id))) else {
             return Frame::Control;
         };
         let book = push.book;
         if push.snapshot {
             let mut ladder = Ladder::default();
-            ladder.apply(book);
+            ladder.apply(book, push.sent);
             ladders.books.insert(id, ladder);
         } else {
             // An update before its snapshot is in flight from a dropped
@@ -349,9 +370,9 @@ impl MarketStream {
                 return Frame::Control;
             };
             if book.begin_nonce != ladder.nonce {
-                return if live.contains(&Channel::Book(id)) { Frame::Resync(Channel::Book(id)) } else { Frame::Control };
+                return Frame::Resync(Channel::Book(id));
             }
-            ladder.apply(book);
+            ladder.apply(book, push.sent);
         }
         let listed = self.market.listing().and_then(|listing| listing.by_id(id).map(|l| l.detail.symbol.clone()));
         if let (Some(symbol), Some(ladder)) = (listed, ladders.books.get(&id)) {
@@ -363,28 +384,42 @@ impl MarketStream {
         Frame::Of(Channel::Book(id))
     }
 
-    /// One `market_stats` push: each market's mark, index and published rate.
+    /// One `market_stats` push: each market's entry folded field by field
+    /// into what is kept for it, and its quote (mark, index, published rate)
+    /// set from the entry as it then stands, each of the three at its own
+    /// clock ([`quote_clocks`]). A market whose kept entry does not yet hold
+    /// the three (it was never sent whole) stays unquoted.
     fn fold_stats(&self, stats: &BTreeMap<String, serde_json::Value>, now_ms: u64) {
         if self.market.plane().stalled(now_ms) {
             return;
         }
         for (id, entry) in stats {
-            let Ok(stats) = WireStats::deserialize(entry) else {
-                tracing::debug!("lighter stream: a market's stats did not parse; skipped");
+            let Ok(id) = id.parse::<u16>() else {
                 continue;
             };
-            if let Ok(id) = id.parse::<u16>() {
-                self.market.put_stats(id, entry.clone());
-            }
+            let kept = self.market.put_stats(id, entry, now_ms);
+            let whole = serde_json::Value::Object(kept.entry.clone());
+            let (Ok(stats), Some(clocks)) = (WireStats::deserialize(&whole), quote_clocks(&kept)) else {
+                tracing::debug!(market = id, "lighter stream: a market's stats hold no whole quote yet; unquoted");
+                continue;
+            };
             let quote = Quote {
                 mark: stats.mark_price,
                 oracle: stats.index_price,
                 funding: stats.current_funding_rate / Decimal::ONE_HUNDRED,
             };
-            self.market.plane().put_quote(&stats.symbol, quote, now_ms);
+            self.market.plane().put_quote_seen(&stats.symbol, quote, clocks);
         }
         self.market.changed();
     }
+}
+
+/// A kept entry's quote clocks: when its rate was last carried, and when
+/// the stalest of its mark, index and rate was (`None` until the venue has
+/// carried all three). Pure.
+fn quote_clocks(kept: &crate::market::Stats) -> Option<(u64, u64)> {
+    let [mark, index, rate] = ["mark_price", "index_price", "current_funding_rate"].map(|field| kept.seen_at(field));
+    Some((rate?, mark?.min(index?).min(rate?)))
 }
 
 #[cfg(test)]

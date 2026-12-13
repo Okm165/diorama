@@ -29,9 +29,9 @@
 //! mirrored: `allMids` for a named dex acks and pushes nothing, and
 //! `clearinghouseState`/`openOrders` for an unlisted dex are not even acked.
 //! A builder dex's clearinghouse carries that dex's own ledger.
-use super::candles::CandleSub;
 use super::ws_codec::{self, FastCtx};
 use super::ApiState;
+use crate::feed::candles::CandleSub;
 use crate::feed::dex::ALL_DEXS;
 use crate::sim::Sim;
 use crate::wire::{
@@ -160,11 +160,6 @@ fn strict_dex<'de, D: serde::Deserializer<'de>>(
 fn dex_omitted(dex: &Option<String>) -> bool {
     dex.as_deref().is_none_or(str::is_empty)
 }
-
-/// The candle intervals the venue accepts.
-const CANDLE_INTERVALS: [&str; 14] = [
-    "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d", "3d", "1w", "1M",
-];
 
 /// One client request (the client's `Subscribe`/`Ping` shapes, plus
 /// `unsubscribe`: the venue's own method set).
@@ -352,6 +347,10 @@ impl diorama_follow::serve::Served for ApiState {
         MARKET_COALESCE
     }
 
+    fn send_within(&self) -> std::time::Duration {
+        SEND_WITHIN
+    }
+
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.feed.subscribe_changes()
     }
@@ -467,6 +466,14 @@ fn is_market(sub: &Subscription) -> bool {
 /// The coalescing window for a market change burst (the venue's own cadence).
 const MARKET_COALESCE: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long one frame's write may take before a reader that does not keep up
+/// is given up on. A simulation assumption: the venue publishes no bound for
+/// a slow reader (its WebSocket pages, read 2026-12-13), so this is the sim's
+/// own, five account ticks, long enough that a reader merely late is kept
+/// and short enough that one that never reads releases its subscriptions.
+/// Falsifier: the venue stating or showing its own.
+const SEND_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The venue's answer to a request it cannot parse: the request text echoed.
 fn parse_error(text: &str) -> WsPush {
     WsPush::Error {
@@ -557,6 +564,23 @@ enum Refusal {
     Silent,
 }
 
+/// Admit a `candle` subscription: an interval the venue does not list is its
+/// parse error; a coin no dex lists is invalid and never asked of the venue
+/// (the stream rides the follower's one socket, which the venue closes on an
+/// unknown coin); with no market lane to carry it the stream is unavailable.
+fn admit_candle(feed: &crate::feed::MarketFeed, coin: &str, interval: &str) -> Result<Mem, Refusal> {
+    if crate::feed::candles::interval_ms(interval).is_none() {
+        return Err(Refusal::Parse);
+    }
+    if !feed.is_listed(coin) {
+        return Err(Refusal::Invalid);
+    }
+    feed.candles
+        .subscribe(coin, interval)
+        .map(Mem::Candle)
+        .ok_or_else(|| Refusal::Named("the venue's candle stream is unavailable".to_string()))
+}
+
 /// Admit a subscription: `Ok` with the memory its pushes diff against, or the
 /// refusal. A bookless coin is refused at subscribe time, never left silent:
 /// the composed book is the same one `/info`'s `l2Book` serves.
@@ -641,18 +665,7 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
             Ok(Mem::Whole)
         }
         Subscription::FastAssetCtxs | Subscription::Pac => Ok(Mem::Fresh),
-        Subscription::Candle { coin, interval } => {
-            if !CANDLE_INTERVALS.contains(&interval.as_str()) {
-                return Err(Refusal::Parse);
-            }
-            state
-                .candles
-                .subscribe(coin, interval)
-                .map(Mem::Candle)
-                .ok_or_else(|| {
-                    Refusal::Named("the venue's candle stream is unavailable".to_string())
-                })
-        }
+        Subscription::Candle { coin, interval } => admit_candle(feed, coin, interval),
         Subscription::UserFills { user, .. } => {
             account_ok(user)?;
             Ok(Mem::Fills(None))
@@ -733,7 +746,7 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
             };
             // The sim's resting makers join the book (see `with_resting`).
             let mut book = super::info::with_resting(book, &state.sim.resting_book(c));
-            book.time = super::info::wire_book_time(book.time, now_ms);
+            book.time = super::info::wire_book_time(feed, c, book.time, now_ms);
             let next = match s {
                 Some(_) => super::info::aggregate_book(book, *s, m.unwrap_or(1)),
                 None => book,
@@ -891,7 +904,7 @@ fn push_frame(sub: &Subscription, state: &ApiState, now_ms: u64) -> Option<Strin
             Some(book) => {
                 // The sim's resting makers join the book (see `with_resting`).
                 let mut book = super::info::with_resting(book, &state.sim.resting_book(coin));
-                book.time = super::info::wire_book_time(book.time, now_ms);
+                book.time = super::info::wire_book_time(feed, coin, book.time, now_ms);
                 let book = match n_sig_figs {
                     Some(_) => {
                         super::info::aggregate_book(book, *n_sig_figs, mantissa.unwrap_or(1))
@@ -1368,9 +1381,53 @@ mod tests {
             .collect();
         assert_eq!(bids, [("98.0".to_owned(), "3.0".to_owned()), ("96.0".to_owned(), "3.0".to_owned())], "as the wire writes them");
         let mut composed = feed.book("BTC", 2_000).unwrap();
-        composed.time = super::super::info::wire_book_time(composed.time, 2_000);
+        composed.time = super::super::info::wire_book_time(&feed, "BTC", composed.time, 2_000);
         let expected = serde_json::to_value(super::super::info::aggregate_book(composed, Some(2), 1)).unwrap();
         assert_eq!(frame["data"], expected, "the REST aggregation of the same observed levels");
+    }
+
+    /// D19. Law: the REST read and the stream serve one cut of a book alike,
+    /// for a dex-qualified coin, through the real handlers. On one frozen cut
+    /// of `xyz:TSLA` (a stalled plane: nothing lands between the two reads)
+    /// `/info`'s `l2Book` and the `l2Book` channel carry the same coin, the
+    /// same two sides at the same depth, the same decimal text and the same
+    /// `time`. A cut observed inside the staleness window is stamped with the
+    /// response's clock on both; one last observed 40 s ago is stamped, on
+    /// both, with the instant it was observed: a stale book is never served
+    /// as current.
+    #[tokio::test]
+    async fn rest_and_the_stream_serve_one_frozen_cut_alike_for_a_dex_qualified_coin() {
+        let feed = Arc::new(MarketFeed::memory(Vec::new()));
+        feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), 1);
+        feed.put_dex_meta("xyz".to_string(), crate::sim::meta_of(&[("xyz:TSLA", 10)]), 1);
+        feed.attach_rest(crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap());
+        let state = api_state(feed.clone());
+        let level = |px: &str, sz: &str| Level { px: px.parse().unwrap(), sz: sz.parse().unwrap(), n: 2 };
+        let cut = |at: u64| {
+            let book = L2Book { coin: "xyz:TSLA".into(), time: 7, levels: [vec![level("431.25", "0.50"), level("431.2", "12")], vec![level("431.30", "3.125")]], spread: None };
+            feed.put_book(book, at);
+        };
+        let rest = || async {
+            let body = axum::body::Bytes::from(r#"{"type":"l2Book","coin":"xyz:TSLA"}"#);
+            let response = super::super::info::info(State(state.clone()), body).await.expect("served");
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        let stream = |now: u64| serde_json::from_str::<serde_json::Value>(&push_frame(&book_sub("xyz:TSLA"), &state, now).unwrap()).unwrap()["data"].clone();
+
+        let observed = crate::now_ms();
+        cut(observed);
+        let (by_rest, by_stream) = (rest().await, stream(crate::now_ms()));
+        assert_eq!((&by_rest["coin"], &by_rest["levels"]), (&by_stream["coin"], &by_stream["levels"]), "one cut: the same sides, depth and text");
+        assert_eq!(by_rest["levels"], serde_json::json!([[{"px": "431.25", "sz": "0.5", "n": 2}, {"px": "431.2", "sz": "12.0", "n": 2}], [{"px": "431.3", "sz": "3.125", "n": 2}]]));
+        let current = |book: &serde_json::Value| (observed..=crate::now_ms()).contains(&book["time"].as_u64().unwrap());
+        assert!(current(&by_rest) && current(&by_stream), "observed inside the window: the response's clock");
+
+        let long_ago = crate::now_ms() - 40_000;
+        cut(long_ago);
+        diorama_market::market::Market::plane(feed.as_ref()).stall(60, crate::now_ms());
+        let (by_rest, by_stream) = (rest().await, stream(crate::now_ms()));
+        assert_eq!(by_rest, by_stream, "the frozen cut, whole: coin, levels and time");
+        assert_eq!(by_rest["time"], long_ago, "last observed 40 s ago: stamped then, not now");
     }
 
     /// One two-sided book (the same shape `/info`'s `l2Book` serves).
@@ -2045,9 +2102,7 @@ mod tests {
             (3..=5).contains(&accounts),
             "the account channel keeps the 1 s tick: {accounts}"
         );
-        // A relay confirmation (the stream says the book is unchanged) and an
-        // identical rewrite of the book are not changes.
-        feed.confirm_books(["BTC"], crate::now_ms());
+        // An identical rewrite of the book is not a change.
         feed.put_book(test_book("BTC", "100"), crate::now_ms());
         let frames = frames_within(socket, Duration::from_millis(400)).await;
         assert_eq!(
@@ -2594,18 +2649,19 @@ mod tests {
         assert_eq!(value["data"]["ctx"]["openInterest"], "7.0");
     }
 
-    /// The candle channel is wired to the relay hub: without a venue endpoint
-    /// there is nothing to listen to (the venue's error, not silence), and an
-    /// interval outside the venue's set is the venue's parse error.
+    /// The candle channel listens to the feed's candle hub: with no market
+    /// lane carrying it there is nothing to listen to (the venue's error, not
+    /// silence); an interval outside the venue's set is the venue's parse
+    /// error; a coin no dex lists is invalid and never asked of the venue; a
+    /// listed coin is acked and wanted upstream until its unsubscribe.
     #[test]
-    fn the_candle_channel_subscribes_the_relay_hub() {
-        let state = api_state(Arc::new(MarketFeed::memory(vec!["BTC".into()])));
+    fn the_candle_channel_listens_to_the_feeds_hub() {
+        let feed = Arc::new(MarketFeed::memory(vec!["BTC".into()]));
+        feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), 1);
+        let state = api_state(feed.clone());
         let mut subs: Vec<Live> = Vec::new();
-        let reply = request_reply(
-            r#"{"method":"subscribe","subscription":{"type":"candle","coin":"BTC","interval":"1m"}}"#,
-            &mut subs,
-            &state,
-        );
+        let minute = r#"{"method":"subscribe","subscription":{"type":"candle","coin":"BTC","interval":"1m"}}"#;
+        let reply = request_reply(minute, &mut subs, &state);
         assert!(
             matches!(&reply, WsPush::Error { data } if data == "the venue's candle stream is unavailable"),
             "{reply:?}"
@@ -2617,5 +2673,18 @@ mod tests {
             "{reply:?}"
         );
         assert!(subs.is_empty());
+
+        feed.candles.carry();
+        let unlisted = r#"{"method":"subscribe","subscription":{"type":"candle","coin":"NOPE","interval":"1m"}}"#;
+        let reply = request_reply(unlisted, &mut subs, &state);
+        assert!(matches!(&reply, WsPush::Error { data } if data.starts_with("Invalid subscription")), "{reply:?}");
+        assert!(feed.candles.wanted().is_empty(), "an unlisted coin is never wanted upstream");
+        assert!(matches!(request_reply(minute, &mut subs, &state), WsPush::SubscriptionResponse { .. }));
+        assert_eq!(feed.candles.wanted(), [("BTC".to_string(), "1m".to_string())]);
+        feed.put_candle("BTC", "1m", "frame");
+        assert_eq!(pushes(&mut subs[0], &state, crate::now_ms()), ["frame"], "the venue's frame, as it came");
+        let leave = minute.replace("\"subscribe\"", "\"unsubscribe\"");
+        assert!(matches!(request_reply(&leave, &mut subs, &state), WsPush::SubscriptionResponse { .. }));
+        assert!(feed.candles.wanted().is_empty(), "the last listener left");
     }
 }

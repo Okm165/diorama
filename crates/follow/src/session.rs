@@ -6,7 +6,12 @@
 //! and then stops pushing is the failure this loop exists to catch: a session
 //! is healthy only after its first data frame, and the venue's idle bound
 //! ([`Protocol::IDLE`]) fails the endpoint, cools it and rotates to the next
-//! one. A session that delivered data and then dropped was served (the drop
+//! one. Only data moves that bound: a pong, an acknowledgement or a frame of
+//! a stream the socket no longer carries shows the socket answers, not that
+//! the venue pushes, so a socket that only pongs still goes idle. No frame
+//! makes any stream fresh but that stream's own data, folded by the venue's
+//! protocol with the instant it arrived (`crate::stream`): the session
+//! confirms nothing. A session that delivered data and then dropped was served (the drop
 //! is the network's); it reconnects after the floor, never in a hot loop. A
 //! connection the meter does not admit is neither: nothing is opened, and the
 //! follower tries again after the floor.
@@ -39,12 +44,8 @@ pub const FIRST_DATA_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// The sync cadence: the wanted streams are diffed against the socket's this
-/// often, and the delivering ones confirmed current.
+/// often.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
-
-/// A stream is confirmed current only while the socket delivered a frame
-/// this recently.
-pub const CONFIRM_WINDOW: Duration = Duration::from_secs(10);
 
 type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type Source = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
@@ -82,12 +83,6 @@ enum Round {
 struct Endpoint<'a> {
     index: usize,
     url: &'a str,
-}
-
-/// The session's two clocks: the deadline that fails it, and its last data.
-struct Clock {
-    deadline: Instant,
-    last_data: Instant,
 }
 
 /// The wait before asking an all-cooling pool again: the pool's own earliest
@@ -239,11 +234,11 @@ impl<P: Protocol> Follower<P> {
     }
 
     /// The select loop: the deadline, the keepalive, the sync and the reads.
+    /// The deadline is the session's one clock: the first data is due a
+    /// [`FIRST_DATA_TIMEOUT`] after the first stream is asked for, and from
+    /// then on the next data a [`Protocol::IDLE`] after the last.
     async fn pump(&self, at: Endpoint<'_>, socket: &mut Socket<P>, sink: &mut Sink, source: &mut Source) -> Outcome {
-        let mut clock = Clock {
-            deadline: Instant::now() + FIRST_DATA_TIMEOUT,
-            last_data: Instant::now(),
-        };
+        let mut deadline = Instant::now() + FIRST_DATA_TIMEOUT;
         let mut ping = tokio::time::interval(P::PING_EVERY);
         // The first tick fires at once; the first ping is a cadence away.
         ping.tick().await;
@@ -251,14 +246,14 @@ impl<P: Protocol> Follower<P> {
         sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let ended = tokio::select! {
-                () = tokio::time::sleep_until(clock.deadline) => Some(Outcome::Failed(if socket.has_delivered() {
+                () = tokio::time::sleep_until(deadline) => Some(Outcome::Failed(if socket.has_delivered() {
                     StreamError::Idle(P::IDLE)
                 } else {
                     StreamError::NoData(FIRST_DATA_TIMEOUT)
                 })),
                 _ = ping.tick() => self.keepalive(socket, sink).await,
-                _ = sync.tick() => self.sync(socket, sink, &mut clock).await,
-                read = source.next() => self.read(at, socket, read, &mut clock),
+                _ = sync.tick() => self.sync(socket, sink, &mut deadline).await,
+                read = source.next() => self.read(at, socket, read, &mut deadline),
             };
             if let Some(outcome) = ended {
                 return outcome;
@@ -279,13 +274,12 @@ impl<P: Protocol> Follower<P> {
         }
     }
 
-    /// Bring the live set to the wanted one, and confirm the delivering
-    /// streams current while the socket delivers.
-    async fn sync(&self, socket: &mut Socket<P>, sink: &mut Sink, clock: &mut Clock) -> Option<Outcome> {
+    /// Bring the live set to the wanted one.
+    async fn sync(&self, socket: &mut Socket<P>, sink: &mut Sink, deadline: &mut Instant) -> Option<Outcome> {
         // Nothing to wait on yet (nothing wanted): the first-data clock
         // starts with the first stream.
         if !socket.has_delivered() && socket.live().is_empty() {
-            clock.deadline = Instant::now() + FIRST_DATA_TIMEOUT;
+            *deadline = Instant::now() + FIRST_DATA_TIMEOUT;
         }
         let now = now_ms();
         let frames = match socket.sync(&self.protocol, &self.meter, now) {
@@ -293,19 +287,13 @@ impl<P: Protocol> Follower<P> {
             Err(error) => return Some(Outcome::Failed(error)),
         };
         self.metrics.set_streams(socket.live().len());
-        if let Some(outcome) = send(sink, frames).await {
-            return Some(outcome);
-        }
-        if clock.last_data.elapsed() <= CONFIRM_WINDOW {
-            self.protocol.observe(Event::Current(socket.current(), now));
-        }
-        None
+        send(sink, frames).await
     }
 
-    /// Fold one read: data moves the deadline and the clock; the first data
-    /// makes the endpoint healthy; a refused session or a closed socket ends
-    /// it.
-    fn read(&self, at: Endpoint<'_>, socket: &mut Socket<P>, read: Read, clock: &mut Clock) -> Option<Outcome> {
+    /// Fold one read: data, and only data, moves the deadline; the first
+    /// data makes the endpoint healthy; a refused session or a closed socket
+    /// ends it.
+    fn read(&self, at: Endpoint<'_>, socket: &mut Socket<P>, read: Read, deadline: &mut Instant) -> Option<Outcome> {
         let text = match read {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Close(_))) | None => return Some(closed(socket.has_delivered())),
@@ -316,10 +304,9 @@ impl<P: Protocol> Follower<P> {
             }
             Some(Err(error)) => return Some(Outcome::Failed(StreamError::Read(error))),
         };
-        clock.deadline = Instant::now() + P::IDLE;
         match socket.handle(&self.protocol, &self.meter, &text, now_ms()) {
             Handled::Data { first } => {
-                clock.last_data = Instant::now();
+                *deadline = Instant::now() + P::IDLE;
                 if first {
                     self.pool.record_success(at.index, now_ms());
                     self.metrics.went_live();

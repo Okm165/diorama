@@ -16,7 +16,7 @@
 use crate::mode::MarginMode;
 use crate::id::AccountId;
 use crate::instrument::Registry;
-use super::ledger::{FillLiquidation, FillRecord, LiquidationMethod, Liquidity};
+use super::ledger::{FillLiquidation, FillRecord, Forced, LiquidationMethod, Liquidity};
 use crate::rules::{CloseFee, DeployerScale, FeeSchedule, OrderRules, Rates};
 use super::validate::{validate_order, validate_trigger_side};
 use super::Sim;
@@ -1048,7 +1048,7 @@ impl Sim {
             self.record_fill(
                 placer.address,
                 &FillRecord {
-                    liquidation: None,
+                    forced: None,
                     facts: &facts,
                     effect,
                     oid,
@@ -1191,7 +1191,7 @@ impl Sim {
             self.record_fill(
                 *maker,
                 &FillRecord {
-                    liquidation: None,
+                    forced: None,
                     facts: &facts,
                     effect,
                     oid: *oid,
@@ -1480,11 +1480,11 @@ impl Sim {
         self.record_fill(
             address,
             &FillRecord {
-                liquidation: Some(FillLiquidation::new(
+                forced: Some(Forced::Liquidation(FillLiquidation::new(
                     address,
                     feed.mark_or(coin, avg_px),
                     LiquidationMethod::Market,
-                )),
+                ))),
                 facts: &facts,
                 effect,
                 oid,
@@ -1621,7 +1621,7 @@ impl Sim {
         self.record_fill(
             address,
             &FillRecord {
-                liquidation: None,
+                forced: None,
                 facts: &facts,
                 effect,
                 oid,
@@ -1689,7 +1689,7 @@ impl Sim {
                     self.record_fill(
                         *maker,
                         &FillRecord {
-                            liquidation: None,
+                            forced: None,
                             facts: &facts,
                             effect,
                             oid: *oid,
