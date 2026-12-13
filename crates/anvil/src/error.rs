@@ -130,8 +130,8 @@ pub enum Error {
     /// Every endpoint is inside its cooldown window and no emergency probe is
     /// due. This is a retry-later signal, not a node refusal: the caller can
     /// honour `Retry-After` instead of treating it as an answer.
-    #[error("every endpoint is cooling; retry in {retry_after_ms} ms")]
-    PoolCooling { retry_after_ms: u64 },
+    #[error("{cause} in {retry_after_ms} ms")]
+    PoolCooling { retry_after_ms: u64, cause: crate::pool::Wait },
 
     /// A write was attempted through a multi-endpoint read pool. A post-send
     /// timeout is ambiguous (the bytes may have landed); failing over would

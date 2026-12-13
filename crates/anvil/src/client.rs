@@ -736,7 +736,7 @@ impl Rpc {
             });
         }
         if let Some(retry_after_ms) = self.pool.spent_for(0, now_ms()) {
-            return Err(Error::PoolCooling { retry_after_ms });
+            return Err(Error::PoolCooling { retry_after_ms, cause: crate::pool::Wait::RateWindow });
         }
         self.pool.record_attempt(0);
         let classified = self.attempt_admitted(0, method, body, witness).await;
@@ -917,9 +917,14 @@ fn pool_error(error: PoolError<Error>) -> Error {
     match error {
         PoolError::Exhausted { attempts, last } => Error::EndpointsExhausted {
             attempts,
-            last: Box::new(last.unwrap_or(Error::Unserved { what: "the client".to_string(), detail: "it names no RPC endpoint".to_string() })),
+            // No attempt and no node to wait for: no node of the set
+            // declares the request's need. Nothing was sent.
+            last: Box::new(last.unwrap_or(Error::Unserved {
+                what: "the request".to_string(),
+                detail: "no node of the set declares what it needs; nothing was sent".to_string(),
+            })),
         },
-        PoolError::Cooling { retry_after_ms } => Error::PoolCooling { retry_after_ms },
+        PoolError::Cooling { retry_after_ms, cause } => Error::PoolCooling { retry_after_ms, cause },
     }
 }
 
@@ -989,13 +994,34 @@ impl Rpc {
     /// random endpoint and fails over; the answer's own endpoint names any
     /// JSON-RPC refusal.
     pub async fn call_raw(&self, method: &str, params: impl Serialize) -> Result<Box<RawValue>> {
+        self.call_raw_requiring(method, params, Self::required_capabilities(method)).await
+    }
+
+    /// [`Self::call`] sent only to a node that declares `required` (a read
+    /// whose answer a capability defines, not its method: a full block read
+    /// for the system transactions it lists).
+    pub async fn call_requiring<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        required: &'static [&'static str],
+    ) -> Result<T> {
+        let value = self.call_raw_requiring(method, params, required).await?;
+        serde_json::from_str(value.get()).map_err(|source| Self::decode(self.url(), method, source))
+    }
+
+    async fn call_raw_requiring(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        required: &'static [&'static str],
+    ) -> Result<Box<RawValue>> {
         let value = serde_json::to_value(&params).map_err(|source| Error::Encode {
             method: method.to_string(),
             source,
         })?;
         self.check_log_range(method, &value)?;
         let request = self.request(self.url(), method, params)?;
-        let required = Self::required_capabilities(method);
         let (endpoint, packet) = self
             .post_raw_throttled(method, &request.take_request(), required, None)
             .await?;
@@ -3492,5 +3518,17 @@ mod tests {
             let to = u64::from_str_radix(filter["toBlock"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
             assert!(to - from < 50, "a query wider than the node's 50 blocks: {from}..{to}");
         }
+    }
+
+    /// Law: an exhaustion with no attempt and no node to wait for says no
+    /// node declares the need and nothing was sent; a pool that waits for a
+    /// rate window says that, never "not served".
+    #[test]
+    fn the_pools_outcomes_keep_their_own_words() {
+        let none = pool_error(PoolError::Exhausted { attempts: 0, last: None }).to_string();
+        assert!(none.contains("no node of the set declares what it needs; nothing was sent"), "{none}");
+        assert!(!none.contains("names no RPC endpoint"), "{none}");
+        let spent = pool_error(PoolError::Cooling { retry_after_ms: 900, cause: crate::pool::Wait::RateWindow }).to_string();
+        assert_eq!(spent, "every node serving it has spent its rate window; next free in 900 ms");
     }
 }

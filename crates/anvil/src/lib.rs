@@ -16,7 +16,7 @@ pub use backoff::{Backoff, Progress};
 pub use metrics::{render_upstream, render_upstream_headers, render_upstream_row, UPSTREAM_SERIES};
 pub use pool::{
     now_ms, Admission, Attempt, AttemptOutcome, EndpointPool, EndpointSnapshot, EndpointSpec,
-    PoolError, PoolPolicy, Scheme, Served, StateDepth, StateRead, DEFAULT_MAX_LOG_RANGE_BLOCKS,
+    PoolError, PoolPolicy, Scheme, Served, StateDepth, StateRead, Wait, DEFAULT_MAX_LOG_RANGE_BLOCKS,
 };
 
 /// The JSON content type every transport in the workspace sends (and the

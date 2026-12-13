@@ -188,7 +188,7 @@ impl BeaconClient {
         let at = match self.pool()?.execute(&attempt, &[]).await {
             Ok(served) => served.value,
             Err(PoolError::Exhausted { last, .. }) => return Err(last.unwrap_or(BeaconError::NotConfigured)),
-            Err(PoolError::Cooling { retry_after_ms }) => return Err(BeaconError::Cooling { retry_after_ms }),
+            Err(PoolError::Cooling { retry_after_ms, .. }) => return Err(BeaconError::Cooling { retry_after_ms }),
         };
         Ok(*self.genesis.get_or_init(|| at))
     }
@@ -214,7 +214,7 @@ impl BeaconClient {
             Err(PoolError::Exhausted { last, .. }) => {
                 Err(last.unwrap_or(BeaconError::NotConfigured))
             }
-            Err(PoolError::Cooling { retry_after_ms }) => {
+            Err(PoolError::Cooling { retry_after_ms, .. }) => {
                 Err(BeaconError::Cooling { retry_after_ms })
             }
         }
@@ -242,7 +242,7 @@ impl BeaconClient {
             Err(PoolError::Exhausted { last, .. }) => {
                 Err(last.unwrap_or(BeaconError::NotConfigured))
             }
-            Err(PoolError::Cooling { retry_after_ms }) => {
+            Err(PoolError::Cooling { retry_after_ms, .. }) => {
                 Err(BeaconError::Cooling { retry_after_ms })
             }
         }

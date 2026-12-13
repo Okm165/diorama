@@ -119,7 +119,7 @@ impl RestClient {
                 attempts,
                 last: last.map(|error| error.to_string()).unwrap_or_default(),
             }),
-            Err(PoolError::Cooling { retry_after_ms }) => Err(Error::ApiCooling { retry_after_ms }),
+            Err(PoolError::Cooling { retry_after_ms, .. }) => Err(Error::ApiCooling { retry_after_ms }),
         }
     }
 
@@ -148,7 +148,7 @@ impl RestClient {
                 attempts,
                 last: last.map(|error| error.to_string()).unwrap_or_default(),
             }),
-            Err(PoolError::Cooling { retry_after_ms }) => Err(Error::ApiCooling { retry_after_ms }),
+            Err(PoolError::Cooling { retry_after_ms, .. }) => Err(Error::ApiCooling { retry_after_ms }),
         }
     }
 

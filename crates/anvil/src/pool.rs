@@ -345,6 +345,10 @@ pub struct Admission {
     pub indices: Vec<usize>,
     pub degraded: bool,
     pub retry_after_ms: u64,
+    /// None admitted only because every serving node's rate window is
+    /// spent (none is cooling): the request waits for the window, a paced
+    /// stream, rather than failing.
+    pub rate_spent: bool,
 }
 
 /// One endpoint attempt's outcome: the transport's answer or its fault. The
@@ -366,7 +370,28 @@ pub struct Served<T> {
 #[derive(Debug)]
 pub enum PoolError<E> {
     Exhausted { attempts: u32, last: Option<E> },
-    Cooling { retry_after_ms: u64 },
+    Cooling { retry_after_ms: u64, cause: Wait },
+}
+
+/// Why no node can take a request yet: what the caller waits for. Neither
+/// is "not served": that is a node's own `-32601`, or no node declaring the
+/// need ([`crate::Error::Unserved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// Every serving node is cooling after faults.
+    Cooldown,
+    /// Every serving node has spent its rate window (the requests it was
+    /// sent in the last minute reached its stated rate).
+    RateWindow,
+}
+
+impl fmt::Display for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Wait::Cooldown => "every endpoint is cooling; retry",
+            Wait::RateWindow => "every node serving it has spent its rate window; next free",
+        })
+    }
 }
 
 impl<E: fmt::Display> fmt::Display for PoolError<E> {
@@ -376,9 +401,7 @@ impl<E: fmt::Display> fmt::Display for PoolError<E> {
                 Some(last) => write!(f, "{attempts} endpoint attempt(s) failed; last: {last}"),
                 None => write!(f, "{attempts} endpoint attempt(s) failed"),
             },
-            PoolError::Cooling { retry_after_ms } => {
-                write!(f, "every endpoint is cooling; retry in {retry_after_ms} ms")
-            }
+            PoolError::Cooling { retry_after_ms, cause } => write!(f, "{cause} in {retry_after_ms} ms"),
         }
     }
 }
@@ -671,9 +694,13 @@ impl EndpointPool {
 
     /// The nodes to try for a request of `roles` reading `read`, in the
     /// multiplexer's order (the module docs): serving, healthy and with
-    /// budget; rated nodes first, most of their minute left first; then the
-    /// unrated in weighted order. None admitted: the earliest instant a
-    /// cooldown or a rate window frees one.
+    /// budget; the unrated in weighted order first, then the rated, most of
+    /// their minute left first. A rated node's minute is the scarce one (an
+    /// IP's published budget, shared by every reader on it), so it serves
+    /// only what no unrated node does (the master's routing decision of
+    /// 2026-12-13: HyperEVM's official RPC gets only what the archive does
+    /// not serve). None admitted: the earliest instant a cooldown or a rate
+    /// window frees one.
     pub fn admit_for(&self, now_ms: u64, roles: &[&str], read: StateRead) -> Admission {
         let len = self.endpoints.len();
         let mut indices: Vec<usize> = (0..len)
@@ -704,7 +731,7 @@ impl EndpointPool {
             }
         }
         rated.sort_by_key(|a| std::cmp::Reverse(a.1));
-        let healthy: Vec<usize> = rated.into_iter().map(|(index, _)| index).chain(unrated).collect();
+        let healthy: Vec<usize> = unrated.into_iter().chain(rated.into_iter().map(|(index, _)| index)).collect();
         if healthy.is_empty() {
             let cooled = self.retry_after_ms(now_ms, &cooling);
             let spent = if spent_until == u64::MAX { 0 } else { spent_until.saturating_sub(now_ms).max(1) };
@@ -716,12 +743,14 @@ impl EndpointPool {
                 indices: Vec::new(),
                 degraded: true,
                 retry_after_ms,
+                rate_spent: cooling.is_empty() && spent_until != u64::MAX,
             }
         } else {
             Admission {
                 indices: healthy,
                 degraded: false,
                 retry_after_ms: 0,
+                rate_spent: false,
             }
         }
     }
@@ -794,19 +823,32 @@ impl EndpointPool {
     /// The next wall-clock ms at which any endpoint serving `roles` is
     /// healthy again (0 when one is healthy now).
     pub fn next_ready_ms(&self, now_ms: u64, roles: &[&str]) -> u64 {
-        let mut next = u64::MAX;
+        self.next_ready(now_ms, roles).0
+    }
+
+    /// The earliest instant a node serving `roles` can take a request, and
+    /// what it waits for: its cooldown or its rate window. `now_ms` when one
+    /// can now, or when none serves (nothing to wait for).
+    pub fn next_ready(&self, now_ms: u64, roles: &[&str]) -> (u64, Wait) {
+        let mut next = (u64::MAX, Wait::Cooldown);
         for index in 0..self.endpoints.len() {
             if !self.serves(index, roles) {
                 continue;
             }
             let down = self.health[index].down_until_ms.load(Ordering::Relaxed);
-            if down <= now_ms {
-                return now_ms;
+            let ready = if down > now_ms {
+                (down, Wait::Cooldown)
+            } else if let Some(wait) = self.spent_for(index, now_ms) {
+                (now_ms.saturating_add(wait.max(1)), Wait::RateWindow)
+            } else {
+                return (now_ms, Wait::Cooldown);
+            };
+            if ready.0 < next.0 {
+                next = ready;
             }
-            next = next.min(down);
         }
-        if next == u64::MAX {
-            now_ms
+        if next.0 == u64::MAX {
+            (now_ms, Wait::Cooldown)
         } else {
             next
         }
@@ -985,9 +1027,13 @@ impl EndpointPool {
         let mut backoff =
             crate::backoff::Backoff::new(policy.cooldown_base(), policy.cooldown_max());
         let mut round = 0u32;
+        let mut paced_ms = 0u64;
         while round < policy.rounds && attempts < budget {
             let now = now_ms();
             let admission = self.admit_for(now, roles, read);
+            if paced(&admission, &mut paced_ms).await {
+                continue;
+            }
             let indices = if admission.indices.is_empty() {
                 if let Some(index) = self.emergency_probe_for(now, roles, read) {
                     vec![index]
@@ -1018,14 +1064,19 @@ impl EndpointPool {
                 backoff.record(crate::backoff::Progress::Stalled);
             }
         }
+        Err(self.out_of_rounds(roles, attempts, last))
+    }
+
+    /// The executor's answer once its rounds are spent: a wait (a cooldown
+    /// or a rate window, with the earliest instant a serving node frees) or,
+    /// with nothing to wait for, exhaustion with what was tried.
+    fn out_of_rounds<F>(&self, roles: &[&str], attempts: u32, last: Option<F>) -> PoolError<F> {
         let now = now_ms();
-        let next = self.next_ready_ms(now, roles);
+        let (next, cause) = self.next_ready(now, roles);
         if next > now {
-            Err(PoolError::Cooling {
-                retry_after_ms: next - now,
-            })
+            PoolError::Cooling { retry_after_ms: next - now, cause }
         } else {
-            Err(PoolError::Exhausted { attempts, last })
+            PoolError::Exhausted { attempts, last }
         }
     }
 
@@ -1183,6 +1234,20 @@ fn weighted_order(indices: &mut [usize], endpoints: &[EndpointSpec], seed: u64) 
     });
 }
 
+
+/// A request every serving node of which has spent its minute (none
+/// cooling) waits for the window without spending a retry round, up to one
+/// window in all (`paced_ms`), so a burst becomes a paced stream instead of
+/// refusals. Returns whether it waited.
+async fn paced(admission: &Admission, paced_ms: &mut u64) -> bool {
+    if !admission.rate_spent || *paced_ms >= RATE_WINDOW_MS {
+        return false;
+    }
+    let wait = admission.retry_after_ms.clamp(1, RATE_WINDOW_MS - *paced_ms);
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    *paced_ms += wait;
+    true
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1683,9 +1748,11 @@ mod tests {
         assert!(latest_only.require("the follow", &[], StateRead::Latest).is_ok());
     }
 
-    /// Law: a node is sent no more than its own rate a minute. Its stated
-    /// budget is spent first; past it, the load goes to a node with budget,
-    /// and a set with none waits for the window to free one.
+    /// Law: a node is sent no more than its own rate a minute, and a rated
+    /// node's minute (the scarce one) is spent only on what no unrated node
+    /// serves: the unrated archive is tried first; a read only the rated node
+    /// serves goes to it while its budget lasts, then waits for its window
+    /// (a paced stream: the admission says the set is only rate-spent).
     #[test]
     fn a_node_takes_no_more_than_its_rate() {
         let pool = EndpointPool::from_specs(
@@ -1695,17 +1762,41 @@ mod tests {
         )
         .unwrap();
         let now = now_ms();
-        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [0, 1], "the stated budget first");
+        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [1, 0], "the unrated node first, the scarce minute last");
         pool.record_attempt(0);
         pool.record_attempt(0);
-        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [1], "spent: the other node");
+        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [1], "spent: only the other node");
         let after = now_ms();
         assert!(pool.spent_for(0, after).is_some_and(|wait| wait <= RATE_WINDOW_MS));
         let alone = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(1))], Scheme::Http, PoolPolicy::default()).unwrap();
         alone.record_attempt(0);
         let waiting = alone.admit_for(now_ms(), &[], StateRead::None);
         assert!(waiting.indices.is_empty() && waiting.retry_after_ms > 0 && waiting.retry_after_ms <= RATE_WINDOW_MS);
+        assert!(waiting.rate_spent, "only rate-spent: the request waits for the window instead of failing");
         assert!(pool.admit_for(after + RATE_WINDOW_MS + 1, &[], StateRead::None).indices.contains(&0), "the window frees it");
+    }
+
+    /// Law (the master's finding, 2026-12-13: a spent minute was reported
+    /// as "no node of the set serves it"): each outcome has its own words. A
+    /// node whose rate window is spent is waited for, named as such with its
+    /// next free instant; a cooling one as cooling; "not served" only when no
+    /// node declares the need, saying nothing was sent.
+    #[test]
+    fn a_spent_window_is_a_wait_never_not_served() {
+        let alone = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(1))], Scheme::Http, PoolPolicy::default()).unwrap();
+        let now = now_ms();
+        assert_eq!(alone.next_ready(now, &[]), (now, Wait::Cooldown), "ready now: nothing to wait for");
+        alone.record_attempt(0);
+        let (at, cause) = alone.next_ready(now_ms(), &[]);
+        assert_eq!(cause, Wait::RateWindow);
+        assert!(at > now && at <= now + RATE_WINDOW_MS + 1_000);
+        let spent = crate::Error::PoolCooling { retry_after_ms: 1_500, cause: Wait::RateWindow };
+        assert_eq!(spent.to_string(), "every node serving it has spent its rate window; next free in 1500 ms");
+        let cooling = crate::Error::PoolCooling { retry_after_ms: 1_500, cause: Wait::Cooldown };
+        assert_eq!(cooling.to_string(), "every endpoint is cooling; retry in 1500 ms");
+        let cooled: PoolError<crate::Error> = PoolError::Cooling { retry_after_ms: 1_500, cause: Wait::RateWindow };
+        assert_eq!(cooled.to_string(), spent.to_string());
+        assert!(!spent.to_string().contains("serves it:"), "a wait is never worded as not served");
     }
 
     /// Law: a body is cut to the narrowest cap of the nodes that may answer
