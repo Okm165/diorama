@@ -31,48 +31,65 @@ use diorama_devnet::state::StateFile;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-/// What the public venue source can serve (measured 2026-10-24): no BAL, no
-/// traces, no proofs, no websocket JSON-RPC; state reads are latest-only (the
-/// block parameter is ignored), and system transactions (Core→EVM completions)
-/// are exposed through their own RPC method. The follow source declares the
-/// same capabilities on its raw source (the mainnet's `source.rs` declares
-/// its own the same way: one `declared()` per source).
-pub(crate) fn declared() -> Capabilities {
-    // Measured 2026-10-24: the public RPC serves the system txs but their
-    // receipts are null (and absent from eth_getBlockReceipts); a nanoreth
-    // archive serves them.
-    Capabilities::of([Capability::SystemTxs])
+/// What the venue source's set serves, as its configured rows declare it:
+/// no BAL, no traces, no proofs, no websocket JSON-RPC; system transactions
+/// (Core→EVM completions) through `eth_getSystemTxsByBlockNumber` where a
+/// node declares `system_txs` (the official RPC, measured 2026-10-24: their
+/// receipts are null there), and listed in full blocks where a node
+/// declares `system_txs_in_blocks` (the archive, measured 2026-12-13); the
+/// composer prefers the blocks (`diorama_devnet::bal::SystemTxs::of`). Read
+/// from the rows, never fixed here: a fixed declaration hid the archive's
+/// capability from the composer (measured 2026-12-13 on a local V: the
+/// official node still took 168 system-tx reads in two minutes).
+pub(crate) fn declared(rpc: &diorama_anvil::Rpc) -> Capabilities {
+    declared_by(rpc.pool().specs().iter().flat_map(|spec| spec.roles.iter().map(String::as_str)))
+}
+
+/// [`declared`] over the set's roles. Pure.
+fn declared_by<'a>(roles: impl IntoIterator<Item = &'a str>) -> Capabilities {
+    let roles: Vec<&str> = roles.into_iter().collect();
+    let mut capabilities = Vec::new();
+    for (role, capability) in [("system_txs", Capability::SystemTxs), ("system_txs_in_blocks", Capability::SystemTxsInBlocks)] {
+        if roles.contains(&role) {
+            capabilities.push(capability);
+        }
+    }
+    Capabilities::of(capabilities)
 }
 
 /// The profile's truth source: the pin-guarded decorator over the raw reads
 /// (the guard refuses once the source's head has moved past the pin).
 pub(crate) fn pinned(rpc: Arc<diorama_anvil::Rpc>, pin: Arc<AtomicU64>) -> Arc<dyn Source> {
-    Arc::new(PinnedSource::new(rpc, pin, declared()))
+    let capabilities = declared(&rpc);
+    Arc::new(PinnedSource::new(rpc, pin, capabilities))
 }
 
 /// The profile's follow source: the pool's latest state, read forward (the
 /// pin guard would refuse the follow's reads; the floor it reads behind is
 /// the cursor's, so it survives a restart).
 pub(crate) fn follow(rpc: Arc<diorama_anvil::Rpc>, state: Shared<StateFile>) -> Arc<dyn Source> {
-    Arc::new(ForwardSource::new(rpc, state, declared()))
+    let capabilities = declared(&rpc);
+    Arc::new(ForwardSource::new(rpc, state, capabilities))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{declared, Capabilities, Capability};
+    use super::{declared_by, Capabilities, Capability};
 
-    /// The public source's declaration, pinned flag for flag: the boot audit
-    /// compares the live endpoint against exactly this, and the composer
-    /// depends on each one (no BAL, no traces, latest-only reads, system txs
-    /// exposed, their receipts absent — measured 2026-10-24). The mainnet's
-    /// `the_reth_source_declares_the_measured_capabilities` pins its own the
-    /// same way.
+    /// Law: the source declares what its rows declare, so the composer sees
+    /// the archive's blocks: the HyperEVM set (the official node's
+    /// `system_txs`, the archive's `system_txs_in_blocks`) declares both,
+    /// and the composer then reads the blocks; the official node alone
+    /// declares the method; a set claiming neither declares neither.
     #[test]
-    fn the_public_source_declares_the_measured_capabilities() {
+    fn the_source_declares_what_its_rows_declare() {
+        let both = declared_by(["system_txs", "system_txs_in_blocks"]);
+        assert_eq!(both, Capabilities::of([Capability::SystemTxs, Capability::SystemTxsInBlocks]));
         assert_eq!(
-            declared(),
-            Capabilities::of([Capability::SystemTxs]),
-            "the declaration the boot audit compares against (measured 2026-10-24)"
+            diorama_devnet::bal::SystemTxs::of(both.has(Capability::SystemTxsInBlocks), both.has(Capability::SystemTxs)),
+            diorama_devnet::bal::SystemTxs::FromBlocks
         );
+        assert_eq!(declared_by(["system_txs"]), Capabilities::of([Capability::SystemTxs]));
+        assert_eq!(declared_by([]), Capabilities::of(Vec::<Capability>::new()));
     }
 }
