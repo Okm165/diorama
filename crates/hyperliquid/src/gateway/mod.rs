@@ -45,7 +45,7 @@ use alloy_rpc_types_eth::TransactionRequest;
 use alloy_rpc_types_trace::geth::{CallFrame, GethTrace, TraceResult};
 use corewriter::{CoreAction, CORE_WRITER};
 use diorama_anvil::Rpc;
-use metrics::BridgeMetrics;
+use metrics::GatewayMetrics;
 use rust_decimal::Decimal;
 use std::sync::atomic::Ordering;
 use diorama_devnet::venue_store::ChainCursor;
@@ -56,7 +56,7 @@ use system::{TokenInfo, Transfer};
 /// The bridge's declared deployment policy: the scan cadence and the devnet
 /// gas stipend for the Core↔EVM system address.
 #[derive(Debug, Clone, Copy)]
-pub struct BridgePolicy {
+pub struct GatewayPolicy {
     pub poll: Duration,
     pub system_gas_stipend: U256,
 }
@@ -96,7 +96,7 @@ impl DexRoute {
 /// The bridge and its cursor. The cursor is the bridge's; the venue's engine
 /// file saves it in the engine's own write (`diorama_devnet::venue_store`),
 /// so a block's effects and its cursor land together.
-pub struct Bridge {
+pub struct Gateway {
     target_rpc: Rpc,
     sim: Arc<Sim>,
     feed: Arc<MarketFeed>,
@@ -120,7 +120,7 @@ pub struct Bridge {
     /// The largest backlog of the current episode behind the chain's head (0:
     /// not behind); the warn and the recovery ride its transitions.
     behind_peak: std::sync::atomic::AtomicU64,
-    pub metrics: Arc<BridgeMetrics>,
+    pub metrics: Arc<GatewayMetrics>,
 }
 
 /// How often, in blocks applied, a pass re-reads the chain's head for the lag
@@ -146,13 +146,13 @@ fn backlog_transition(peak: u64, backlog: u64) -> (u64, Option<bool>) {
     }
 }
 
-impl Bridge {
+impl Gateway {
     pub fn new(
         target_rpc: Rpc,
         (sim, cursor): (Arc<Sim>, Arc<ChainCursor>),
         feed: Arc<MarketFeed>,
-        metrics: Arc<BridgeMetrics>,
-        policy: BridgePolicy,
+        metrics: Arc<GatewayMetrics>,
+        policy: GatewayPolicy,
     ) -> Self {
         Self {
             target_rpc,

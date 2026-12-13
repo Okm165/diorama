@@ -8,5 +8,5 @@
 http = ["https://mainnet.zklighter.elliot.ai"]
 
 # Lighter's websocket: every perp's market stats and the needed order books.
-[endpoints.lighter_stream]
+[endpoints.lighter_ws]
 ws = ["wss://mainnet.zklighter.elliot.ai/stream"]

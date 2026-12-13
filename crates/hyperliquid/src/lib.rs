@@ -15,7 +15,7 @@
 //! planes, the tasks and the API, handing back the venue's `VenueControl` and
 //! its own control routes.
 mod api;
-mod bridge;
+mod gateway;
 mod error;
 mod feed;
 mod instruments;
@@ -60,8 +60,8 @@ mod design_assertions {
         is_normal::<crate::sim::account::Position>();
         is_normal::<crate::sim::account::Liquidation>();
         is_normal::<crate::api::ApiState>();
-        is_normal::<crate::bridge::Bridge>();
-        is_normal::<crate::bridge::metrics::BridgeMetrics>();
+        is_normal::<crate::gateway::Gateway>();
+        is_normal::<crate::gateway::metrics::GatewayMetrics>();
         is_normal::<crate::wire::InfoRequest>();
         is_normal::<crate::wire::ClearinghouseState>();
         is_normal::<crate::wire::MetaAndAssetCtxs>();

@@ -39,7 +39,7 @@ sol! {
     /// `destinationDex` (`u32::MAX` the spot wallet, otherwise the
     /// `perpDexs` position: `0` the default perp dex). The wallet forwards to
     /// a dex only when its owner enabled it; otherwise the deposit lands in
-    /// spot (`bridge::deposit_destination`).
+    /// spot (`gateway::deposit_destination`).
     function deposit(uint256 amount, uint32 destinationDex);
     function depositFor(address recipient, uint256 amount, uint32 destinationDex);
 }

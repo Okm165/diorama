@@ -44,7 +44,7 @@ verify_signatures = true
 # keepalive is a ping frame, not counted), no account channel.
 [venue.source]
 rest = "@lighter_rest"
-ws = "@lighter_stream"
+ws = "@lighter_ws"
 poll_interval_ms = 8000
 timeout_secs = 10
 # The follower's reserved share of the upstream IP's REST minute (Lighter's 60

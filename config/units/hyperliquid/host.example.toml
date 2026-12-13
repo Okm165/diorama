@@ -6,7 +6,7 @@
 # Hyperliquid's market REST plane. A host with a keyed provider (e.g. ZAN)
 # lists the keyed URL first and the official API after it as failover; the key
 # never enters git.
-[endpoints.hyperliquid_info]
+[endpoints.hyperliquid_rest]
 http = ["https://api.hyperliquid.xyz"]
 roles = ["market_rest"]
 

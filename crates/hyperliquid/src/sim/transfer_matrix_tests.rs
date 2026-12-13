@@ -825,9 +825,9 @@ fn a_saved_state_owes_nothing() {
 
 fn core_to_evm(sim: &Sim, feed: &MarketFeed, token: TokenRef<'_>, amount: &str) -> Applied {
     let destination = if token.coin == "HYPE" {
-        crate::bridge::system::HYPE_SYSTEM
+        crate::gateway::system::HYPE_SYSTEM
     } else {
-        crate::bridge::system::system_address(u64::from(token.index))
+        crate::gateway::system::system_address(u64::from(token.index))
     };
     sim.debit_core_to_evm(
         &CoreToEvm {
@@ -1228,17 +1228,17 @@ fn the_spot_balance_precompile_carries_the_unified_margin_hold() {
     let acct = account(&sim, ME);
     let margin = acct.positions["ETH"].margin_used;
     assert!(margin > Decimal::ZERO);
-    let tokens = [crate::bridge::system::TokenInfo {
+    let tokens = [crate::gateway::system::TokenInfo {
         index: 0,
         name: "USDC".into(),
         wei_decimals: 8,
         evm: None,
     }];
     let answers =
-        crate::bridge::precompiles::answers_of(ME, &acct, &feed, &crate::sim::hl(), &tokens);
+        crate::gateway::precompiles::answers_of(ME, &acct, &feed, &crate::sim::hl(), &tokens);
     let balance = answers
         .iter()
-        .find(|a| a.target == crate::bridge::precompiles::SPOT_BALANCE)
+        .find(|a| a.target == crate::gateway::precompiles::SPOT_BALANCE)
         .expect("a spot balance answer");
     let word = |i: usize| {
         let mut bytes = [0u8; 8];
@@ -1260,8 +1260,8 @@ fn the_spot_balance_precompile_carries_the_unified_margin_hold() {
 /// margin summary in perp-class USD, and the account's existence.
 #[test]
 fn the_precompile_answers_follow_the_sims_core_state() {
-    use crate::bridge::precompiles as p;
-    use crate::bridge::system::TokenInfo;
+    use crate::gateway::precompiles as p;
+    use crate::gateway::system::TokenInfo;
     use alloy_sol_types::SolValue;
     let feed = feed();
     let sim = crate::sim::memory();

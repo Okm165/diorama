@@ -16,7 +16,7 @@
 //! sync unsubscribes it.
 //!
 //! The frame is the venue's own text, handed on untouched. Its shape is the
-//! captured one (`api/fixtures/real.json`, `candle`): one candle object a
+//! captured one (`fixtures/real.json`, `candle`): one candle object a
 //! frame, `s` its coin and `i` its interval. The venue's subscription page
 //! lists the channel's data as `Candle[]` (read 2026-12-13); a frame that is
 //! an array does not decode here and is ignored, which a listener would see

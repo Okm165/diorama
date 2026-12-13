@@ -3,7 +3,7 @@ use diorama_devnet::metrics::push_counter;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
-pub(crate) struct BridgeMetrics {
+pub(crate) struct GatewayMetrics {
     /// EVM→Core credits applied.
     credits: AtomicU64,
     /// Core→EVM completions submitted.
@@ -28,7 +28,7 @@ pub(crate) struct BridgeMetrics {
     actions: [AtomicU64; 18],
 }
 
-impl BridgeMetrics {
+impl GatewayMetrics {
     pub fn inc_credits(&self) {
         self.credits.fetch_add(1, Ordering::Relaxed);
     }
@@ -151,7 +151,7 @@ mod tests {
     /// heartbeat at 13:53:35 must say 173 s, not "caught up".
     #[test]
     fn a_stalled_head_reads_its_age_while_the_lag_stays_zero() {
-        let metrics = BridgeMetrics::default();
+        let metrics = GatewayMetrics::default();
         assert_eq!(metrics.head_age_s(1_000), None, "no block seen yet");
         let stamped = 1_795_614_642_000; // 13:50:42Z
         metrics.set_head_time_ms(stamped);

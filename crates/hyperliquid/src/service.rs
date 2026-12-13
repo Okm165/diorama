@@ -100,7 +100,7 @@ impl Opened {
     /// Start every task and the venue's API.
     fn serve(self) -> Result<Running> {
         let process = &self.row;
-        let bridge_metrics = Arc::new(crate::bridge::metrics::BridgeMetrics::default());
+        let bridge_metrics = Arc::new(crate::gateway::metrics::GatewayMetrics::default());
         let state = Arc::new(
             crate::api::ApiState::new(
                 self.feed.clone(),
@@ -187,7 +187,7 @@ fn spawn_plane_heartbeat(
     tasks: &mut tokio::task::JoinSet<()>,
     (feed, sim): (&Arc<crate::feed::MarketFeed>, &Arc<crate::sim::Sim>),
     api_url: &str,
-    bridge: &Arc<crate::bridge::metrics::BridgeMetrics>,
+    bridge: &Arc<crate::gateway::metrics::GatewayMetrics>,
     interval: Duration,
 ) {
     let feed = feed.clone();
@@ -231,15 +231,15 @@ fn spawn_bridge(
     tasks: &mut tokio::task::JoinSet<()>,
     process: &VenueSection,
     hl: &Opened,
-    metrics: &Arc<crate::bridge::metrics::BridgeMetrics>,
+    metrics: &Arc<crate::gateway::metrics::GatewayMetrics>,
 ) -> crate::Result<()> {
     let rpc = diorama_anvil::Rpc::new(&hl.gateway.rpc, Duration::from_secs(process.rpc_timeout_secs))?;
-    let bridge = crate::bridge::Bridge::new(
+    let bridge = crate::gateway::Gateway::new(
         rpc,
         (hl.sim.clone(), hl.cursor.clone()),
         hl.feed.clone(),
         metrics.clone(),
-        crate::bridge::BridgePolicy {
+        crate::gateway::GatewayPolicy {
             poll: Duration::from_millis(hl.row.gateway_poll_interval_ms),
             system_gas_stipend: hl.params.system_gas_stipend_wei,
         },

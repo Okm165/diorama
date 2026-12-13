@@ -1520,7 +1520,7 @@ mod tests {
     async fn the_wire_errors_are_the_venues() {
         let state = builder_state();
         let real: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/real_exchange.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/real_exchange.json")).unwrap();
         for probe in real["probes"].as_array().unwrap() {
             let name = probe["name"].as_str().unwrap();
             let (status, content_type, text) =

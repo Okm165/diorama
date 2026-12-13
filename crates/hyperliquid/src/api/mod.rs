@@ -42,7 +42,7 @@ pub struct ApiState {
     pub api: RestClient,
     /// The bridge's counters (rendered with the sim's metrics), when the
     /// bridge is configured.
-    pub bridge: Option<Arc<crate::bridge::metrics::BridgeMetrics>>,
+    pub bridge: Option<Arc<crate::gateway::metrics::GatewayMetrics>>,
     /// The market websocket lane's shared pool, when the service runs one.
     /// Kept optional so the API can be built without a live plane in tests;
     /// `/metrics` renders it when present.
@@ -69,7 +69,7 @@ impl ApiState {
         feed: Arc<MarketFeed>,
         sim: Arc<Sim>,
         api: RestClient,
-        bridge: Option<Arc<crate::bridge::metrics::BridgeMetrics>>,
+        bridge: Option<Arc<crate::gateway::metrics::GatewayMetrics>>,
         push_interval: std::time::Duration,
     ) -> Self {
         Self {

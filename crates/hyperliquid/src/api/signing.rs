@@ -686,7 +686,7 @@ mod tests {
     /// key and is flagged user-signed; the L1 vectors are not.
     #[test]
     fn a_typescript_clients_user_signed_actions_recover_its_key() {
-        let vectors = include_str!("fixtures/viem_user_signed.jsonl");
+        let vectors = include_str!("../../fixtures/viem_user_signed.jsonl");
         let mut seen = Vec::new();
         for line in vectors.lines().filter(|l| !l.trim().is_empty()) {
             let recovered = recover_signer(line.as_bytes()).unwrap();
@@ -721,7 +721,7 @@ mod tests {
     /// address.
     #[test]
     fn a_changed_user_signed_field_recovers_another_address() {
-        let vectors = include_str!("fixtures/viem_user_signed.jsonl");
+        let vectors = include_str!("../../fixtures/viem_user_signed.jsonl");
         let first = vectors.lines().next().unwrap();
         for (from, to) in [
             (r#""amount":"1.5""#, r#""amount":"1.6""#),
@@ -746,7 +746,7 @@ mod tests {
     /// one the signature does not cover does not.
     #[test]
     fn an_unsigned_agent_name_recovers_another_address() {
-        let vectors = include_str!("fixtures/viem_user_signed.jsonl");
+        let vectors = include_str!("../../fixtures/viem_user_signed.jsonl");
         let nameless = vectors
             .lines()
             .find(|l| l.contains("approveAgent") && !l.contains("agentName"))

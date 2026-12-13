@@ -94,8 +94,8 @@ fn transfer(
         .resolve_token(token)
         .ok_or_else(|| format!("venue-sim: unknown token `{token}`"))?;
     let amount = amount_of(amount)?;
-    if crate::bridge::system::token_index_of(to).is_some()
-        || to == crate::bridge::system::HYPE_SYSTEM
+    if crate::gateway::system::token_index_of(to).is_some()
+        || to == crate::gateway::system::HYPE_SYSTEM
     {
         return Err(
             "venue-sim: a token's system address is the Core to EVM path, not an \

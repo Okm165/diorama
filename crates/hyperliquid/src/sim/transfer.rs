@@ -658,9 +658,9 @@ impl Transfers for Sim {
             }
             state.activated.insert(address);
             let system = if token.coin == fees::GAS_TOKEN {
-                crate::bridge::system::HYPE_SYSTEM
+                crate::gateway::system::HYPE_SYSTEM
             } else {
-                crate::bridge::system::system_address(u64::from(token.index))
+                crate::gateway::system::system_address(u64::from(token.index))
             };
             let row = TransferRow {
                 // A spot credit is the spot transfer from the system address;

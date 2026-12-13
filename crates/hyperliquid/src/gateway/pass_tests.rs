@@ -151,17 +151,17 @@ async fn serve(calls: Calls, heads: Heads) -> String {
 }
 
 /// A bridge over the node at `url`, its cursor at `cursor`, the engine `sim`.
-fn bridge_over(url: &str, sim: Arc<crate::sim::Sim>, cursor: u64, metrics: Arc<BridgeMetrics>) -> Bridge {
+fn bridge_over(url: &str, sim: Arc<crate::sim::Sim>, cursor: u64, metrics: Arc<GatewayMetrics>) -> Gateway {
     let feed = Arc::new(MarketFeed::memory(Vec::new()));
     feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![spot_token("USDC", 0), spot_token("HYPE", 150)], universe: Vec::new() });
     let at = Arc::new(ChainCursor::default());
     at.set(cursor);
-    Bridge::new(
+    Gateway::new(
         diorama_anvil::Rpc::new(url, Duration::from_secs(5)).unwrap(),
         (sim, at),
         feed,
         metrics,
-        BridgePolicy { poll: Duration::from_secs(1), system_gas_stipend: U256::ZERO },
+        GatewayPolicy { poll: Duration::from_secs(1), system_gas_stipend: U256::ZERO },
     )
 }
 
@@ -169,7 +169,7 @@ fn bridge_over(url: &str, sim: Arc<crate::sim::Sim>, cursor: u64, metrics: Arc<B
 async fn an_account_a_block_creates_exists_before_the_next_block_is_read() {
     let calls: Calls = Arc::default();
     let url = serve(calls.clone(), heads(&[HEAD])).await;
-    let bridge = bridge_over(&url, Arc::new(crate::sim::memory()), 1, Arc::new(BridgeMetrics::default()));
+    let bridge = bridge_over(&url, Arc::new(crate::sim::memory()), 1, Arc::new(GatewayMetrics::default()));
     bridge.pass().await.unwrap();
 
     let calls = calls.lock().unwrap().clone();
@@ -210,7 +210,7 @@ async fn only_a_block_that_applied_something_is_saved_before_the_next_is_read() 
         Ok(())
     });
     let sim = Arc::new(crate::sim::Sim::new(Default::default(), Some(saver), (16, crate::rules::rules()), crate::now_ms));
-    bridge_over(&url, sim.clone(), 1, Arc::new(BridgeMetrics::default())).pass().await.unwrap();
+    bridge_over(&url, sim.clone(), 1, Arc::new(GatewayMetrics::default())).pass().await.unwrap();
     let log = calls.lock().unwrap().clone();
     let written: Vec<usize> = log.iter().enumerate().filter(|(_, c)| *c == "save").map(|(i, _)| i).collect();
     assert_eq!(written.len(), 1, "one save, for the one block that applied (block {DEPOSIT}): {log:#?}");
@@ -218,7 +218,7 @@ async fn only_a_block_that_applied_something_is_saved_before_the_next_is_read() 
     assert!(written[0] < next, "the deposit's block saved at call {}, block 3 read at {next}: {log:#?}", written[0]);
 
     calls.lock().unwrap().clear();
-    bridge_over(&url, sim, DEPOSIT, Arc::new(BridgeMetrics::default())).pass().await.unwrap();
+    bridge_over(&url, sim, DEPOSIT, Arc::new(GatewayMetrics::default())).pass().await.unwrap();
     let log = calls.lock().unwrap().clone();
     assert!(!log.iter().any(|c| c == "save"), "empty blocks 3-{HEAD} saved: {log:#?}");
 }
@@ -232,7 +232,7 @@ async fn only_a_block_that_applied_something_is_saved_before_the_next_is_read() 
 async fn the_lag_gauge_moves_with_every_block_of_a_pass() {
     let calls: Calls = Arc::default();
     let url = serve(calls.clone(), heads(&[25, 30])).await;
-    let metrics = Arc::new(BridgeMetrics::default());
+    let metrics = Arc::new(GatewayMetrics::default());
     bridge_over(&url, Arc::new(crate::sim::memory()), 1, metrics.clone()).pass().await.unwrap();
     assert_eq!(metrics.lag_blocks(), 5, "the gauge after block 25 with the head re-read at 30");
 }

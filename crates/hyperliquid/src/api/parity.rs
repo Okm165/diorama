@@ -33,7 +33,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
-const REAL: &str = include_str!("fixtures/real.json");
+const REAL: &str = include_str!("../../fixtures/real.json");
 
 fn real() -> Value {
     serde_json::from_str(REAL).expect("fixture")

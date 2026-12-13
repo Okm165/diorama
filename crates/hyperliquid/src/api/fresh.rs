@@ -31,7 +31,7 @@ pub(crate) const NEUTRAL_USER: &str = "0x000000000000000000000000000000000000000
 const DAILY_VOLUME_DAYS: u64 = 15;
 
 /// The venue's answers recorded for the shapes (see the module docs).
-pub(crate) const RECORDED: &str = include_str!("fixtures/fresh.json");
+pub(crate) const RECORDED: &str = include_str!("../../fixtures/fresh.json");
 
 /// Whether `body` names any address (`0x` and 40 hex digits, standing alone)
 /// but [`NEUTRAL_USER`]: such a body is never sent to the venue.

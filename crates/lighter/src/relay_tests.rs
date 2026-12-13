@@ -11,7 +11,7 @@ use tower::ServiceExt;
 /// Real Lighter's answer for ETH (market 0), 1m candles, 2026-12-11
 /// 08:00-08:10Z, `count_back=10`, recorded at 08:4xZ from
 /// `https://mainnet.zklighter.elliot.ai/api/v1/candles`.
-const CANDLES: &str = include_str!("fixtures/candles_eth_1m.json");
+const CANDLES: &str = include_str!("../fixtures/candles_eth_1m.json");
 const WINDOW_QUERY: &str = "market_id=0&resolution=1m&start_timestamp=1796976000000&end_timestamp=1796976600000&count_back=10";
 /// The same read as the relay forwards it: its parameters in name order.
 const FORWARDED: &str = "count_back=10&end_timestamp=1796976600000&market_id=0&resolution=1m&start_timestamp=1796976000000";
@@ -295,12 +295,12 @@ async fn a_stale_answer_carries_its_true_age_and_an_unreachable_venue_is_a_502()
 }
 
 /// Real Lighter's refusal of an inverted candle window, recorded 2026-12-13.
-const INVERTED: &str = include_str!("fixtures/candles_inverted_window_400.json");
+const INVERTED: &str = include_str!("../fixtures/candles_inverted_window_400.json");
 /// Real Lighter's answers for BTC (market 1), 1m candles, 2026-12-11
 /// 00:00-00:03Z, `count_back=3`, recorded 2026-12-13: the window stated in
 /// seconds, and the same window stated in milliseconds.
-const SECONDS_WINDOW: &str = include_str!("fixtures/candles_btc_1m_seconds_window.json");
-const MILLIS_WINDOW: &str = include_str!("fixtures/candles_btc_1m_millis_window.json");
+const SECONDS_WINDOW: &str = include_str!("../fixtures/candles_btc_1m_seconds_window.json");
+const MILLIS_WINDOW: &str = include_str!("../fixtures/candles_btc_1m_millis_window.json");
 
 /// Law: a window that does not run forward is refused as the venue refuses
 /// it, HTTP 400 with the recorded body byte for byte, before anything is

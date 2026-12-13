@@ -19,7 +19,7 @@ use diorama_market::instrument::Registry;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-const REAL: &str = include_str!("fixtures/real_liquidation.json");
+const REAL: &str = include_str!("../../fixtures/real_liquidation.json");
 
 /// The captured meta read through Hyperliquid's margin schedule.
 fn margining(registry: &Registry) -> Margining<'_> {

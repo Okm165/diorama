@@ -19,7 +19,7 @@ namespace: diorama-cctp
 # `diorama-config export-env --section client`; no pod reads that map - only
 # the host harness - so it carries no roll-triggering hash.
 configMapGenerator:
-  - name: cctp-test-endpoints
+  - name: test-endpoints
     envs: [harness.env]
     options:
       disableNameSuffixHash: true
