@@ -73,6 +73,8 @@ forge test --root crates/cctp/impersonation
 
 The layout test pins every offset the relay's decoder reads (header 148 bytes,
 body 228, hook data appended at 376) and the header word the delivery guard
-reads (108); the delivery test exercises both burn entry points and the
-caller guard end to end. The acceptance test is a live cross-chain transfer
-carried by the bridge.
+reads (108); the delivery test exercises both burn entry points, the fee
+words a burn emits, the caller guard, the recipient's credit of
+`amount - feeExecuted`, and the refusals (a used nonce, an attester outside
+the enabled set, a wrong domain, a fee that leaves nothing) end to end. The
+acceptance test is a live cross-chain transfer carried by the bridge.

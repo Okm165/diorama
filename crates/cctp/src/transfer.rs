@@ -149,14 +149,30 @@ pub(crate) struct MessageHeader {
 /// The `BurnMessageV2` body as typed fields.
 ///
 /// `amount`, `max_fee` and `fee_executed` are all amounts of the burn token
-/// in its base units (USDC: micro), never rates (Circle, CCTP technical
-/// guide, "BurnMessageV2" fields:
-/// <https://developers.circle.com/cctp/references/technical-guide>). The
-/// destination credits `amount − fee_executed`, and `fee_executed ≤
-/// max_fee`. The mirror's attester writes `fee_executed = max_fee` (the
-/// approximation stated in `MirrorCctpV2.sol`, checked by its Foundry layout
-/// test), so a mirror delivery is the cap case; a production message below
-/// its cap decodes here as any other. This is not fee parity.
+/// in its base units (USDC: micro), never rates. Circle's CCTP technical
+/// guide, "Message body"
+/// (<https://developers.circle.com/cctp/references/technical-guide>, read
+/// 2026-12-13): `maxFee`, offset [`BODY_MAX_FEE_AT`], `uint256`, "Maximum
+/// fee to pay on the destination domain, specified in units of `burnToken`";
+/// `feeExecuted`, offset [`BODY_FEE_EXECUTED_AT`], `uint256`, "Actual fee
+/// charged on the destination domain, specified in units of `burnToken`
+/// (capped by `maxFee`)". The destination credits `amount − fee_executed`.
+///
+/// Who writes `fee_executed` here. A burn's *emitted* message carries none
+/// that a delivery uses: Circle's contract emits zero, and the fallback
+/// contract (`impersonation/src/MirrorCctpV2.sol`) emits its caller's
+/// `maxFee` in that word (its Foundry test
+/// `test_aBurnEmitsItsCapWhereTheAttesterWritesTheFee`). The attester then
+/// replaces the word on the message it serves and signs
+/// ([`Message::with_attester_fields`]) with [`fee_executed`]: the lane's
+/// schedule fee at the threshold it executes, at most `max_fee`. So a
+/// mirror delivery charges the cap only when the schedule's fee reaches it,
+/// and nothing on the measured Standard lane
+/// (`watcher::tests::the_attester_charges_the_schedules_fee_at_most_the_cap`).
+/// The schedule is the deployment's table ([`measured_fees`], or the one
+/// Iris is configured to serve), not Circle's live quote: this is not fee
+/// parity. Falsifier: a mirror-attested message whose `fee_executed`
+/// differs from `fee_executed(table, threshold, amount, max_fee)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BurnMessageBody {
     pub version: u32,
@@ -987,17 +1003,23 @@ mod tests {
         assert_eq!(measured_fees(19, 19), None);
     }
 
-    /// An offline message executed below its cap (not a mirror delivery,
-    /// whose fee is its cap): a gross burn of 1,000,000,000 micro with
-    /// 200,000 executed under a 500,000 cap decodes to those amounts, and the
+    /// D22. An offline message executed below its cap, decoded at the
+    /// guide's offsets: a gross burn of 1,000,000,000 micro with 200,000
+    /// executed under a 500,000 cap decodes to those amounts, and the
     /// destination's credit is 999,800,000, the fee taken once as an amount.
+    /// The attester's own fee, and its cap case, are
+    /// `watcher::tests::the_attester_charges_the_schedules_fee_at_most_the_cap`.
     #[test]
     fn a_fee_executed_below_its_cap_is_an_amount_taken_once() {
         let mut message = Message::decode(&sample_raw_message()).unwrap();
         message.body.amount = U256::from(1_000_000_000u64);
         message.body.max_fee = U256::from(500_000u64);
         message.body.fee_executed = U256::from(200_000u64);
-        let decoded = Message::decode(&message.encode()).unwrap();
+        let raw = message.encode();
+        let word = |at: usize| U256::from_be_slice(&raw[HEADER_LEN + at..HEADER_LEN + at + 32]);
+        assert_eq!((word(132), word(164)), (U256::from(500_000u64), U256::from(200_000u64)), "maxFee at body offset 132, feeExecuted at 164");
+        assert_eq!((BODY_MAX_FEE_AT, BODY_FEE_EXECUTED_AT), (132, 164));
+        let decoded = Message::decode(&raw).unwrap();
         assert!(decoded.body.fee_executed < decoded.body.max_fee, "below the cap");
         assert_eq!(decoded.body.amount - decoded.body.fee_executed, U256::from(999_800_000u64));
     }

@@ -1083,7 +1083,7 @@ mod tests {
         Message::decode(&record.message).unwrap().body.fee_executed
     }
 
-    /// The attester charges Circle's schedule for the threshold it executes
+    /// D22. The attester charges Circle's schedule for the threshold it executes
     /// (2000, finalized), in basis points of the amount and at most the
     /// sender's `maxFee`, never the cap itself: on the measured 0→19 lane a
     /// finalized message is free whatever its cap.

@@ -122,17 +122,28 @@ contract MirrorCctpV2LayoutTest {
     }
 }
 
-/// The two delivery-path facts a production client relies on, exercised
-/// end to end: a burn through **both** entry points moves the token, and a
-/// message naming a `destinationCaller` is consumable only by that caller.
+/// The delivery-path facts a production client relies on, exercised end to
+/// end: a burn through **both** entry points moves the token; a message
+/// naming a `destinationCaller` is consumable only by that caller; a delivery
+/// credits the recipient `amount - feeExecuted` once, and a used nonce, an
+/// attester outside the enabled set, a message for another domain and a fee
+/// that leaves nothing are each refused with the contract's own reason.
 ///
-/// This contract uses the two cheatcodes the flow needs (`sign`, `prank`) and
-/// nothing else — no forge-std. The token is a five-function stand-in for the
-/// six `IERC20` calls the contract makes.
+/// This contract uses the cheatcodes the flow needs (`sign`, `prank`, `addr`
+/// and the log recorder) and nothing else — no forge-std. The token is a
+/// five-function stand-in for the six `IERC20` calls the contract makes.
 interface Vm {
+    struct Log {
+        bytes32[] topics;
+        bytes data;
+        address emitter;
+    }
+
     function prank(address sender) external;
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function addr(uint256 privateKey) external returns (address);
+    function recordLogs() external;
+    function getRecordedLogs() external returns (Log[] memory);
 }
 
 contract TestToken {
@@ -228,6 +239,163 @@ contract MirrorCctpV2DeliveryTest {
         VM.prank(designated);
         require(cctp.receiveMessage(message, attestation), "the designated caller delivers");
         require(cctp.usedNonces(nonce), "nonce consumed");
+    }
+
+    /// The fee words of a burn as the contract emits it: `maxFee` (offset 280)
+    /// is the caller's cap, and `feeExecuted` (offset 312) carries that same
+    /// cap. It is a placeholder no delivery uses: the off-chain attester
+    /// replaces the word, on the message it signs, with the schedule's fee at
+    /// the threshold it executes, at most the cap (the relay's `fee_executed`).
+    /// Circle's CCTP technical guide, "Message body" (read 2026-12-13): both
+    /// are amounts "specified in units of `burnToken`", at body offsets 132
+    /// and 164 (148 bytes of header before them here).
+    function test_aBurnEmitsItsCapWhereTheAttesterWritesTheFee() public {
+        VM.recordLogs();
+        cctp.depositForBurn(100_000, 19, _recipient(), address(token), bytes32(0), 250, 1000);
+        Vm.Log[] memory logs = VM.getRecordedLogs();
+        require(logs.length == 1, "one MessageSent");
+        require(logs[0].emitter == address(cctp), "emitter");
+        require(logs[0].topics[0] == keccak256("MessageSent(bytes)"), "topic");
+        bytes memory message = abi.decode(logs[0].data, (bytes));
+        require(message.length == 376, "length");
+        require(_uintAt(message, 216) == 100_000, "body.amount");
+        require(_uintAt(message, 280) == 250, "body.maxFee is the caller's cap");
+        require(_uintAt(message, 312) == 250, "body.feeExecuted is emitted as the cap");
+    }
+
+    /// D22. A delivery credits `amount - feeExecuted`, the fee an amount of
+    /// the burn token taken once: a gross 1,000,000,000 micro with 200,000
+    /// executed under a 500,000 cap credits the recipient 999,800,000, and the
+    /// fee stays in the contract (the mirror pays out what it holds; it mints
+    /// nothing). The same message again is refused as a used nonce and moves
+    /// nothing.
+    function test_aDeliveryCreditsAmountLessTheExecutedFeeOnce() public {
+        bytes memory message = _inbound(bytes32(uint256(21)), 0, 1_000_000_000, 500_000, 200_000);
+        bytes memory attestation = _attest(ATTESTER_KEY, message);
+        token.mint(address(cctp), 1_000_000_000);
+        address recipient = address(uint160(uint256(_recipient())));
+        require(token.balanceOf(recipient) == 0, "recipient starts empty");
+
+        require(cctp.receiveMessage(message, attestation), "delivered");
+        require(token.balanceOf(recipient) == 999_800_000, "recipient credited amount - feeExecuted");
+        require(token.balanceOf(address(cctp)) == 200_000, "the executed fee stays in the contract");
+        require(cctp.usedNonces(bytes32(uint256(21))), "nonce consumed");
+
+        _refused(message, attestation, "MirrorCctpV2: nonce used");
+        require(token.balanceOf(recipient) == 999_800_000, "a second delivery credits nothing");
+        require(token.balanceOf(address(cctp)) == 200_000, "and pays nothing out");
+    }
+
+    /// A signature by a key outside the enabled attester set is refused, and
+    /// the nonce stays unused: the same message under the enabled attester's
+    /// signature still delivers.
+    function test_anAttesterOutsideTheEnabledSetIsRefused() public {
+        bytes memory message = _inbound(bytes32(uint256(22)), 0, 1_000, 0, 0);
+        token.mint(address(cctp), 1_000);
+        _refused(message, _attest(0xBADA77E57E2, message), "MirrorCctpV2: attester");
+        require(!cctp.usedNonces(bytes32(uint256(22))), "a refused delivery consumes no nonce");
+        require(token.balanceOf(address(uint160(uint256(_recipient())))) == 0, "and credits nothing");
+        require(cctp.receiveMessage(message, _attest(ATTESTER_KEY, message)), "the enabled attester delivers");
+    }
+
+    /// Domains are checked on both lanes. Inbound: a validly attested message
+    /// whose destination domain is not this chain's is refused. Outbound: a
+    /// burn to this chain's own domain, or to a domain with no peer messenger,
+    /// is refused and pulls no token.
+    function test_aWrongDomainIsRefusedOnBothLanes() public {
+        bytes memory message = _inbound(bytes32(uint256(23)), 19, 1_000, 0, 0);
+        token.mint(address(cctp), 1_000);
+        _refused(message, _attest(ATTESTER_KEY, message), "MirrorCctpV2: destination domain");
+        require(!cctp.usedNonces(bytes32(uint256(23))), "nonce unused");
+
+        _burnRefused(1_000, 0, 0, "MirrorCctpV2: same domain");
+        _burnRefused(1_000, 7, 0, "MirrorCctpV2: no peer messenger");
+        require(token.balanceOf(address(this)) == 1_000_000, "a refused burn pulls nothing");
+    }
+
+    /// The fee bounds the contract itself holds: a burn's cap must be below
+    /// its amount, and a delivery whose executed fee would leave nothing is
+    /// refused. The cap `feeExecuted <= maxFee` is the attester's to hold (it
+    /// writes the fee); this contract reads no `maxFee` on delivery.
+    function test_feeBoundsAreHeldAtTheBurnAndAtTheDelivery() public {
+        _burnRefused(1_000, 19, 1_000, "MirrorCctpV2: maxFee");
+        bytes memory message = _inbound(bytes32(uint256(24)), 0, 1_000, 1_000, 1_000);
+        token.mint(address(cctp), 1_000);
+        _refused(message, _attest(ATTESTER_KEY, message), "MirrorCctpV2: fee");
+        require(token.balanceOf(address(uint160(uint256(_recipient())))) == 0, "nothing credited");
+    }
+
+    /// An inbound message for `_recipient()` from domain 19's lane, naming no
+    /// destination caller, executed at the finalized threshold.
+    function _inbound(bytes32 nonce, uint32 destinationDomain, uint256 amount, uint256 maxFee, uint256 feeExecuted)
+        private
+        returns (bytes memory)
+    {
+        return cctp.buildMessage(
+            nonce,
+            destinationDomain,
+            bytes32(uint256(uint160(address(cctp)))),
+            _recipient(),
+            address(token),
+            amount,
+            bytes32(uint256(uint160(address(this)))),
+            maxFee,
+            feeExecuted,
+            bytes32(0),
+            2000,
+            2000,
+            new bytes(0)
+        );
+    }
+
+    /// The 65-byte `r ‖ s ‖ v` attestation of `message` under `key`.
+    function _attest(uint256 key, bytes memory message) private returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = VM.sign(key, keccak256(message));
+        return abi.encodePacked(r, s, v);
+    }
+
+    /// The delivery reverts with exactly `reason`.
+    function _refused(bytes memory message, bytes memory attestation, string memory reason) private {
+        (bool ok, bytes memory ret) =
+            address(cctp).call(abi.encodeWithSignature("receiveMessage(bytes,bytes)", message, attestation));
+        require(!ok, "the delivery must be refused");
+        require(keccak256(bytes(_reason(ret))) == keccak256(bytes(reason)), _reason(ret));
+    }
+
+    /// A burn of `amount` to `destinationDomain` capped at `maxFee` reverts
+    /// with exactly `reason`.
+    function _burnRefused(uint256 amount, uint32 destinationDomain, uint256 maxFee, string memory reason) private {
+        (bool ok, bytes memory ret) = address(cctp).call(
+            abi.encodeWithSignature(
+                "depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)",
+                amount,
+                destinationDomain,
+                _recipient(),
+                address(token),
+                bytes32(0),
+                maxFee,
+                uint32(2000)
+            )
+        );
+        require(!ok, "the burn must be refused");
+        require(keccak256(bytes(_reason(ret))) == keccak256(bytes(reason)), _reason(ret));
+    }
+
+    /// The string of an `Error(string)` revert.
+    function _reason(bytes memory ret) private pure returns (string memory) {
+        require(ret.length >= 68 && bytes4(ret) == 0x08c379a0, "not an Error(string) revert");
+        bytes memory encoded = new bytes(ret.length - 4);
+        for (uint256 i = 4; i < ret.length; i++) {
+            encoded[i - 4] = ret[i];
+        }
+        return abi.decode(encoded, (string));
+    }
+
+    function _uintAt(bytes memory data, uint256 offset) private pure returns (uint256 out) {
+        require(offset + 32 <= data.length, "read");
+        assembly {
+            out := mload(add(add(data, 0x20), offset))
+        }
     }
 
     function _recipient() private returns (bytes32) {
