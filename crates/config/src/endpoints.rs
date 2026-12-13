@@ -85,6 +85,14 @@ pub enum Capability {
     SystemTxs,
     /// Receipts for system transactions.
     SystemTxReceipts,
+    /// The node's full blocks (`eth_getBlockByNumber` with transactions)
+    /// list the block's system transactions, each at gas price 0: a nanoreth
+    /// archive's convention, which the official RPC does not follow. Measured
+    /// 2026-12-13 on rpc.hyperlend.finance/archive over eleven blocks: every
+    /// official system transaction present, same sender, recipient, input,
+    /// nonce, value, gas and position; only the hash differs (the signature
+    /// placeholder is r = 1, s = the sender).
+    SystemTxsInBlocks,
     /// Legacy claim, superseded by the typed `batch_max` (the multiplexer
     /// cuts bodies to the eligible nodes' narrowest cap); parsed so an old
     /// host file still loads, routed on nothing.
@@ -104,6 +112,7 @@ impl Capability {
             Self::Bal => "bal",
             Self::SystemTxs => "system_txs",
             Self::SystemTxReceipts => "system_tx_receipts",
+            Self::SystemTxsInBlocks => "system_txs_in_blocks",
             Self::Batch => "batch",
             Self::MarketRest => "market_rest",
             Self::MarketWs => "market_ws",
@@ -119,6 +128,7 @@ impl Capability {
             "bal" => Self::Bal,
             "system_txs" => Self::SystemTxs,
             "system_tx_receipts" => Self::SystemTxReceipts,
+            "system_txs_in_blocks" => Self::SystemTxsInBlocks,
             "batch" => Self::Batch,
             "market_rest" => Self::MarketRest,
             "market_ws" => Self::MarketWs,

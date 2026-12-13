@@ -426,21 +426,36 @@ pub fn changes_in(acct: &AccountChanges) -> usize {
 /// L1-attribute and beacon-root transactions) as well as the ordinary ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemTxs {
-    /// Fold them in (the source declares the capability).
+    /// Fold them in, read from the node that lists them in its full blocks
+    /// (`system_txs_in_blocks`: one `eth_getBlockByNumber` a block, the
+    /// gas-price-0 transactions; [`system_txs_in_block`]).
+    FromBlocks,
+    /// Fold them in, read with `eth_getSystemTxsByBlockNumber` (the source
+    /// declares `system_txs`).
     Fold,
     /// Ordinary txs only (a chain without the method answers an empty list).
     Skip,
 }
 
 impl SystemTxs {
-    /// The source's own answer: the capability is declared or not.
-    pub fn of(declared: bool) -> Self {
-        if declared {
-            SystemTxs::Fold
-        } else {
-            SystemTxs::Skip
+    /// The source's own answer: a node lists them in its full blocks, or a
+    /// node serves the method, or neither. Blocks first: the official RPC
+    /// serving the method is the IP's scarce minute (100 requests).
+    pub fn of(in_blocks: bool, declared: bool) -> Self {
+        match (in_blocks, declared) {
+            (true, _) => SystemTxs::FromBlocks,
+            (false, true) => SystemTxs::Fold,
+            (false, false) => SystemTxs::Skip,
         }
     }
+}
+
+/// The system transactions a nanoreth archive's full block lists: its
+/// transactions at gas price 0 (a user transaction pays the block's base
+/// fee). Pure.
+pub fn system_txs_in_block(transactions: Vec<Transaction>) -> Vec<Transaction> {
+    use alloy_consensus::Transaction as _;
+    transactions.into_iter().filter(|tx| tx.max_fee_per_gas() == 0).collect()
 }
 
 /// The public venue RPC serves no writes, so the touches are what it can
@@ -516,6 +531,25 @@ pub async fn envelope_touches(
     system_txs: SystemTxs,
 ) -> diorama_anvil::Result<TouchedSet> {
     let mut touched = fetch_logs(rpc, from, to).await?;
+    if system_txs == SystemTxs::FromBlocks {
+        for n in (from + 1)..=to {
+            // The block must be there: a missing one would silently drop
+            // its Core-EVM effects.
+            let block = rpc
+                .call_requiring::<Option<alloy_rpc_types_eth::Block<Transaction>>>(
+                    "eth_getBlockByNumber",
+                    (alloy_primitives::U64::from(n), true),
+                    &["system_txs_in_blocks"],
+                )
+                .await?
+                .ok_or_else(|| diorama_anvil::Error::Corrupt {
+                    what: "a block whose system transactions the follow reads",
+                    detail: format!("block {n} answered null"),
+                })?;
+            let txs = block.transactions.into_transactions().collect();
+            absorb_system_txs(&mut touched, &system_txs_in_block(txs));
+        }
+    }
     if system_txs == SystemTxs::Fold {
         // One-element *tuples*: a JSON-RPC call's params are an array, and a
         // bare `U64` serializes as a scalar — the endpoint answers `-32602
@@ -1156,5 +1190,51 @@ mod tests {
         assert_eq!(halve_log_range(2), 1);
         assert_eq!(halve_log_range(1), 1);
         assert_eq!(halve_log_range(0), 1);
+    }
+
+    /// Law (the master's routing decision, 2026-12-13): HyperEVM's system
+    /// transactions are read from the archive's full blocks. Eleven blocks
+    /// recorded that day (`fixtures/hyperevm_system_txs_11_blocks.json`:
+    /// eleven system transactions, among 73 transactions, one from a sender
+    /// outside the 0x20... form): the archive's gas-price-0 transactions are
+    /// the official node's `eth_getSystemTxsByBlockNumber` answer, field for
+    /// field (every field the official answer carries) except the hash and
+    /// the signature placeholder it is computed from (`r`, `s`, `v`: the
+    /// official node writes r = s = 0, the archive r = 1, s = the sender);
+    /// the follow reads neither. Both fold into the same touched accounts
+    /// and reconstructed logs; no user transaction is among them.
+    #[test]
+    fn the_archives_blocks_list_the_official_system_transactions() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/hyperevm_system_txs_11_blocks.json")).unwrap();
+        let blocks = file["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 11);
+        let mut system = 0;
+        for recorded in blocks {
+            let block: alloy_rpc_types_eth::Block<Transaction> = serde_json::from_value(recorded["archive_block"].clone()).unwrap();
+            let official_json = recorded["official_system_txs"].as_array().unwrap();
+            let official: Vec<Transaction> = serde_json::from_value(recorded["official_system_txs"].clone()).unwrap();
+            let listed = system_txs_in_block(block.transactions.into_transactions().collect());
+            let listed_json: Vec<serde_json::Value> = listed.iter().map(|tx| serde_json::to_value(tx).unwrap()).collect();
+            assert_eq!(listed.len(), official.len(), "block {}", recorded["number"]);
+            for (mine, theirs) in listed_json.iter().zip(official_json) {
+                for (field, value) in theirs.as_object().unwrap() {
+                    if matches!(field.as_str(), "hash" | "r" | "s" | "v" | "yParity") {
+                        continue;
+                    }
+                    assert_eq!(&mine[field], value, "block {} field {field}", recorded["number"]);
+                }
+            }
+            let (mut from_blocks, mut from_method) = (TouchedSet::default(), TouchedSet::default());
+            absorb_system_txs(&mut from_blocks, &listed);
+            absorb_system_txs(&mut from_method, &official);
+            assert_eq!(from_blocks.addresses, from_method.addresses);
+            assert_eq!(from_blocks.logs, from_method.logs);
+            system += listed.len();
+        }
+        assert_eq!(system, 11);
+        assert_eq!(SystemTxs::of(true, true), SystemTxs::FromBlocks, "blocks first: the official minute is scarce");
+        assert_eq!(SystemTxs::of(false, true), SystemTxs::Fold);
+        assert_eq!(SystemTxs::of(false, false), SystemTxs::Skip);
     }
 }

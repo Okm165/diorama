@@ -40,9 +40,14 @@ max_log_range = "Hyperliquid docs, HyperEVM > JSON-RPC, read 2026-12-13: eth_get
 
 # The HyperEVM fork archive, in the same set: the one stated exception to
 # the provider rule. The multiplexer sends it the reads that need state at a
-# block (the fork's, at its pin) and the follow load the official node has
-# no budget for; it serves no system transactions (eth_getSystemTxsByBlockNumber
-# answers -32601, measured 2026-12-13), so those stay on the official node.
+# block (the fork's, at its pin) and, being unrated, every read it serves
+# before the official node's scarce minute. It has no
+# eth_getSystemTxsByBlockNumber (-32601), but its full blocks list the
+# system transactions at gas price 0 (`system_txs_in_blocks`; measured
+# 2026-12-13 over eleven blocks against the official node's
+# eth_getSystemTxsByBlockNumber: the same sender, recipient, input, nonce,
+# value, gas and position for every one, only the hash differs), so the
+# follow needs the official node for nothing.
 # No published limits; kept as the HyperEVM fork archive, the owner's decision
 # of 13 Dec; delete when we run our own node. Evidence (2026-12-13, two runs,
 # by block number and by block hash): the WHYPE RedStone feed's
@@ -56,12 +61,13 @@ max_log_range = "Hyperliquid docs, HyperEVM > JSON-RPC, read 2026-12-13: eth_get
 # batched: no published batch cap. Re-check with scripts/probe-endpoint.sh.
 [[endpoints.evm.entries]]
 url = "https://rpc.hyperlend.finance/archive"
+capabilities = ["system_txs_in_blocks"]
 state = "archive"
 batch_max = 1
 [endpoints.evm.entries.sources]
 state = "the owner's stated exception (13 Dec 2026): kept as the HyperEVM fork archive, delete when we run our own node. Evidence 2026-12-13, two runs, by block number and by hash: the WHYPE RedStone feed's latestRoundData() at the pin 53780515 answers a round updated at 1797151524, before that block's timestamp 1797156044; 80,000 blocks earlier an older round; latest a third"
 batch_max = "unpublished: no batch cap published, so one call per request"
-rate_per_minute = "unpublished: no rate published; spent only after the official node's budget (the multiplexer's order)"
+rate_per_minute = "none stated: the provider publishes no rate limit for rpc.hyperlend.finance/archive, and the owner's exception (13 Dec 2026) states none; so no rate_per_minute row (unrated), and the multiplexer sends it every read it serves before a rated node's minute"
 
 # The explicit fork base — the epoch's identity. `make epoch` writes this line
 # (`V_PIN=<block>`, or the fork source's head minus a small offset resolved

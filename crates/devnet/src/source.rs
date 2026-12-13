@@ -37,6 +37,9 @@ pub enum Capability {
     /// system txs' calldata for their touched accounts; a nanoreth archive
     /// serves the receipts.
     SystemTxReceipts,
+    /// The system txs listed in the node's full blocks at gas price 0
+    /// ([`diorama_config::Capability::SystemTxsInBlocks`]).
+    SystemTxsInBlocks,
 }
 
 impl Capability {
@@ -48,6 +51,7 @@ impl Capability {
             Capability::Historical => "historical",
             Capability::SystemTxs => "system_txs",
             Capability::SystemTxReceipts => "system_tx_receipts",
+            Capability::SystemTxsInBlocks => "system_txs_in_blocks",
         }
     }
 
@@ -62,6 +66,7 @@ impl Capability {
             diorama_config::Capability::Historical => Self::Historical,
             diorama_config::Capability::SystemTxs => Self::SystemTxs,
             diorama_config::Capability::SystemTxReceipts => Self::SystemTxReceipts,
+            diorama_config::Capability::SystemTxsInBlocks => Self::SystemTxsInBlocks,
             diorama_config::Capability::Batch
             | diorama_config::Capability::MarketRest
             | diorama_config::Capability::MarketWs => return None,
@@ -252,7 +257,7 @@ impl Capabilities {
                 "eth_getSystemTxsByBlockNumber",
                 serde_json::json!([U64::from(head.saturating_sub(SYSTEM_TX_PROBE_LAG))]),
             ),
-            Capability::Historical | Capability::SystemTxReceipts => {
+            Capability::Historical | Capability::SystemTxReceipts | Capability::SystemTxsInBlocks => {
                 return None
             }
         })
@@ -537,7 +542,10 @@ impl Source for RawSource {
         from: u64,
         to: u64,
     ) -> BoxFuture<'_, diorama_anvil::Result<crate::closure::TouchedSet>> {
-        let system_txs = crate::bal::SystemTxs::of(self.capabilities.has(Capability::SystemTxs));
+        let system_txs = crate::bal::SystemTxs::of(
+            self.capabilities.has(Capability::SystemTxsInBlocks),
+            self.capabilities.has(Capability::SystemTxs),
+        );
         Box::pin(crate::bal::envelope_touches(
             &self.rpc, from, to, system_txs,
         ))

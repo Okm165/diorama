@@ -78,7 +78,10 @@ impl diorama_devnet::engine::EngineService for Ctx {
         // head the follow saw when no node of the set batches the
         // head-witnessed form).
         let pool = ctx.source_rpc.pool();
-        pool.require("the follow's system transactions", &["system_txs"], diorama_anvil::StateRead::None)?;
+        // Listed in a node's full blocks, or served by the method.
+        if pool.require("the follow's system transactions", &["system_txs_in_blocks"], diorama_anvil::StateRead::None).is_err() {
+            pool.require("the follow's system transactions", &["system_txs"], diorama_anvil::StateRead::None)?;
+        }
         pool.require("the follow's oracle words at a named block", &[], diorama_anvil::StateRead::ByHash)?;
         Ok(ctx)
     }
