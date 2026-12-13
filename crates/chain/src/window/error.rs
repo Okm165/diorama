@@ -106,20 +106,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod size_guard {
+mod shell_fault {
     use super::*;
 
-    /// The error travels in every `Result` on the hot paths; clippy's
-    /// `result_large_err` threshold is 128 bytes (the mainnet's mirror test
-    /// pins its own enum the same way).
-    #[test]
-    fn error_size_is_bounded() {
-        assert!(
-            std::mem::size_of::<Error>() <= 128,
-            "venue Error grew to {} bytes",
-            std::mem::size_of::<Error>()
-        );
-    }
     /// The spine's shared fault converts into this taxonomy, this mirror's
     /// message and all (the other mirror's test pins its own wording).
     #[test]

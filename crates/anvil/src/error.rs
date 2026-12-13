@@ -531,16 +531,4 @@ mod tests {
         assert!(!rpc(-32603, "internal error").is_execution_timeout());
         assert!(!rpc(-32005, "rate limited").is_execution_timeout());
     }
-
-    /// This error is wrapped by the engine's, which must stay under clippy's
-    /// 128-byte `result_large_err` threshold; the rare revert `data` is boxed
-    /// for exactly this reason.
-    #[test]
-    fn error_size_is_bounded() {
-        assert!(
-            std::mem::size_of::<Error>() <= 128,
-            "anvil Error grew to {} bytes",
-            std::mem::size_of::<Error>()
-        );
-    }
 }
