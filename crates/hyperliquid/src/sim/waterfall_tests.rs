@@ -615,3 +615,60 @@ fn the_isolated_margin_rides_the_totals() {
         crate::render::clearinghouse(&acc, &feed, &crate::sim::hl(), "", 0).unwrap();
     assert!(crate::render::identity_holds(&state));
 }
+
+/// One cross long of 1 ETH entered at 70, marked at 60 under a 10x table:
+/// maintenance 60 / 10 / 2 = 3, ⅔ of it exactly 2, equity `balance − 10`.
+/// `bid`: a book with one bid of 1 at 60, or none. Returns the sim, the
+/// trader, and whether the backstop vault took the position.
+fn two_thirds_case(balance: &str, bid: bool) -> (Sim, Address, bool) {
+    let now = crate::now_ms();
+    let feed = feed_with(&[("ETH", "60", "60")]);
+    feed.put_meta(meta_with("ETH", 10), now);
+    if bid {
+        let level = crate::wire::Level { px: Decimal::from(60), sz: Decimal::ONE, n: 1 };
+        feed.put_book(crate::wire::L2Book { coin: "ETH".into(), time: now, levels: [vec![level], Vec::new()], spread: None }, now);
+    }
+    let sim = crate::sim::memory();
+    let a = Address::repeat_byte(0xaa);
+    put_account(&sim, a, (balance.parse().unwrap(), Decimal::from(70), Decimal::ONE, 10));
+    sim.check_all(&feed, now).unwrap();
+    let taken = sim.account(BACKSTOP).unwrap().is_some_and(|vault| vault.positions.contains_key("ETH"));
+    (sim, a, taken)
+}
+
+/// Law (fixture-only reading of the venue's rule, cited at `rules::ladder`):
+/// a cross backstop needs both an unsuccessful book close and equity
+/// strictly below ⅔ of maintenance. With no book, equity 1.99 is taken over;
+/// equity exactly 2 (the boundary, exact in the engine's decimals) and 2.01
+/// are not: the trader keeps the position for the book's next attempt.
+/// With a bid to sell into, equity 1.99 is closed at the book and the vault
+/// takes nothing.
+#[test]
+fn the_cross_backstop_needs_a_failed_book_close_and_equity_below_two_thirds() {
+    for (balance, expected) in [("11.99", true), ("12", false), ("12.01", false)] {
+        let (sim, a, taken) = two_thirds_case(balance, false);
+        assert_eq!(taken, expected, "balance {balance}");
+        let held = sim.account(a).unwrap().unwrap().positions.get("ETH").map(|p| p.szi);
+        assert_eq!(held, (!expected).then_some(Decimal::ONE), "balance {balance}");
+    }
+    let (sim, a, taken) = two_thirds_case("11.99", true);
+    assert!(!taken, "the book acted: no backstop");
+    assert!(sim.account(a).unwrap().unwrap().positions.is_empty(), "closed at the book's bid");
+    assert_eq!(sim.metrics.backstop_liquidations_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// Law: a profitable position alone is no auto-deleveraging: a short in
+/// profit beside a healthy counterparty is never closed, and no ADL is
+/// counted; ADL is an explicit event of an account below zero.
+#[test]
+fn a_profitable_short_alone_is_not_deleveraged() {
+    let feed = feed_with(&[("ETH", "60", "60")]);
+    feed.put_meta(meta_with("ETH", 10), crate::now_ms());
+    let sim = crate::sim::memory();
+    let (long, short) = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbb));
+    put_account(&sim, long, (Decimal::from(1_000), Decimal::from(100), Decimal::ONE, 10));
+    put_account(&sim, short, (Decimal::from(10), Decimal::from(100), -Decimal::ONE, 10));
+    assert!(sim.check_all(&feed, crate::now_ms()).unwrap().is_empty());
+    assert_eq!(sim.account(short).unwrap().unwrap().positions.get("ETH").map(|p| p.szi), Some(-Decimal::ONE));
+    assert_eq!(sim.metrics.adl_closes_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+}

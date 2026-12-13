@@ -84,6 +84,17 @@ fn orders() -> OrderRules {
 /// maintenance requirement to the backstop vault. A rescue that found no
 /// executable action backs off for one partial cooldown (30 s; without it the
 /// thin venue retried the same refused close at 1 Hz for 63 minutes).
+///
+/// Sources: Hyperliquid Docs, Trading › Liquidations
+/// (<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations>)
+/// and Trading › Auto-deleveraging
+/// (<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging>).
+/// The pages carry no version; the rule is the text these rungs were built
+/// from and was not re-read against the live pages for the boundary laws
+/// (`sim::waterfall_tests`): the backstop's strict "below ⅔" with a failed
+/// book close first, and ADL only for an account below zero, are
+/// fixture-only readings until a captured liquidation shows them. Lighter's
+/// waterfall is its own (`diorama_lighter`), never this one.
 fn ladder() -> Ladder {
     Ladder {
         rungs: vec![
