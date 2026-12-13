@@ -36,8 +36,8 @@ build from a tree clean at it; no command reads git.
 just up diorama-venue <tag>     # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
 just up diorama-mainnet <tag>   # the Ethereum mirror (reth, lighthouse, anvil-t, engine)
 just up diorama-cctp <tag>      # the bridge (its relay key goes in config/units/cctp/host.toml first)
-just apply diorama-venue        # what the manifests hold, applied (compiles nothing)
-just diff diorama-venue         # what `just apply` would change
+just apply diorama-venue <tag>  # what the manifests hold, images at <tag>, applied (compiles nothing)
+just diff diorama-venue <tag>   # what `just apply` would change
 just check-pins diorama-venue   # every image pinned by tag+digest and present
 ```
 
@@ -238,7 +238,7 @@ documented in its template):
   the source and inside the source's state window (past that, every unwritten
   read fails with `pruned history unavailable`) and inside the engine's replay
   bound (10 064 blocks; past that the engine pauses for good). A host starts
-  its epoch with `make epoch T_PIN=<a finalized source block>`.
+  its epoch with `make epoch TAG=<commit> T_PIN=<a finalized source block>`.
   **Measured 2026-11-19:** the pin was 12 045 blocks old — 1 981 past the
   10 064-block window; the applier stalled and the mirror head fell five hours
   behind wall time. A pin outside the state window needs a re-pin plus the full
@@ -439,7 +439,7 @@ applies there. It is the *source* host's cleanup if it keeps running:
    mirror-retain`). On the source host a bound claim's class is immutable:
    scale the bridge to 0, delete the claim (760Ki of cursors; the volume stays
    `Retain`), re-apply — or leave it bound and accept one Invalid object on the
-   next `make apply INSTANCE=diorama-cctp`.
+   next `make apply INSTANCE=diorama-cctp TAG=<commit>`.
 3. **NodePorts.** Each venue's API is the one intentional NodePort, from the
    `venue` kind's template (`k8s/kinds/venue`; the unit names the port:
    `hyperliquid-nodeport` 31090, `lighter-nodeport` 31092): a trading surface
@@ -650,14 +650,14 @@ process: a restarted engine puts every feed back on its source.
 **The reset is one command, for both chains at once:**
 
 ```sh
-make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
+make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
 ```
 
 A chain rewrite on either chain is a full reset of the harness, so there is no
 per-instance re-pin: `make epoch` stops all three instances, clears every piece
 of the old epoch's state (anvil dumps, pins and boot markers; engine cursors,
 shadow registries and journals; both simulators' and the bridge's state), writes
-the pins, builds the images at their sources' commit, applies, and ends with
+the pins, builds the images at `TAG`, applies them, and ends with
 assertions and a five-minute soak. It exits 0 only when every assertion holds
 (`scripts/epoch.sh` lists them). `T_PIN` must be final on the source; without
 `V_PIN` the fork source's head minus 20 is resolved once, printed and written
@@ -682,9 +682,12 @@ again (`venue_restores_total`). On both, the devnet's recorded writes of the
 lost blocks are applied again; their transactions and receipts are gone with
 the blocks.
 
-Images carry their sources' commit as the tag. `make build` writes the tag
-into the manifests, so `make diff` shows a built-but-unrolled change and
-`make apply` rolls it; commit the manifest edit.
+Images carry the commit they are built from as the tag (`TAG`). The tracked
+manifests name this repo's images without one and a build writes nothing into
+the tree: `make apply TAG=<commit>` sets the tag in a stage kustomization
+(`scripts/staged.sh`, kustomize `images:`), so a new tag rolls the pods and
+`make diff TAG=<commit>` shows what it would change. What runs is the
+cluster's to say (`kubectl -n <instance> get deploy -o wide`).
 
 Snapshots and blob pruning for the optional local reth are the `snapshot` and
 `prune-blobs` targets in `make help`.

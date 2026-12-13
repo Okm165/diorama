@@ -7,7 +7,7 @@
 #
 # Only the overlay that runs the pool keeper includes this unit. The generated
 # name's hash suffix rolls pool-keeper when the table changes, so an edited row
-# is live after `make apply INSTANCE=diorama-venue` and never before.
+# is live after `make apply INSTANCE=diorama-venue TAG=<commit>` and never before.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

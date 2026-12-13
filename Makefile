@@ -52,16 +52,15 @@ IMG_TAR      := target/diorama-img.tar
 PATH         := $(HOME)/.cargo/bin:$(PATH)
 export PATH
 
-# The identity of this repo's images: the commit their sources were last
-# changed in. `make build` tags each image with it and writes the tag into the
-# manifest that names the image, so a rebuilt image is a changed pod template:
-# `make diff` shows the drift and `make apply` rolls it. (A fixed tag rebuilt in
-# place changed nothing in the template, and fixes sat in the repository for
-# days without ever reaching the cluster.) The manifest edit is committed like
-# any other change; it does not move the tag, which follows the sources only.
-BUILD_INPUTS := Cargo.toml Cargo.lock Dockerfile crates bins config/defaults.toml
-# The image tag: stated by whoever builds, never asked of git — a command surface reads no repository state
-# (the owner's rule). Build from a tree clean at the commit the tag names: the tag's honesty is the caller's.
+# The image tag: the commit this repo's images are built from, stated by whoever
+# builds and applies, never asked of git (a command surface reads no repository
+# state, the owner's rule). Build from a tree clean at the commit the tag names:
+# the tag's honesty is the caller's. The tracked manifests name this repo's
+# images without a tag and a build writes nothing into them; `make apply` and
+# `make diff` set the tag in a stage kustomization (`scripts/staged.sh`), so a
+# new tag is a changed pod template and rolls the pods, and the tree never
+# disagrees with the cluster until a commit catches up. What runs is the
+# cluster's to say (`kubectl get deploy -o wide`).
 TAG          ?=
 
 # The images a manifest of the selected instance pins (`localhost/…` are this
@@ -74,12 +73,6 @@ INSTANCE_UNITS := $(shell sed -n 's|^ *- \.\./\.\./\.\./config/units/\([a-z0-9-]
 INSTANCE_KINDS := $(sort $(foreach u,$(INSTANCE_UNITS),$(shell sed -n 's|^ *- \.\./\.\./\.\./\(k8s/kinds/[a-z0-9-]*\).*|\1|p' config/units/$(u)/kustomization.yaml 2>/dev/null)))
 INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY) $(INSTANCE_KINDS) \
   $(patsubst ../../components/%,k8s/components/%,$(shell sed -n 's|^ *- \(\.\./\.\./components/[^ ]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null))
-# The engine's template: the `chain` kind's, when the instance's units take it.
-ENGINE_MANIFEST    := $(firstword $(wildcard $(addsuffix /engine.yaml,$(INSTANCE_KINDS))))
-ENGINE_REF         := $(shell grep -ohE 'image: localhost/[^ ]+' $(ENGINE_MANIFEST) 2>/dev/null | head -1 | awk '{print $$2}')
-ENGINE_IMAGE       := $(word 1,$(subst :, ,$(ENGINE_REF)))
-ENGINE_TAG         := $(lastword $(subst :, ,$(ENGINE_REF)))
-ENGINE_BIN         := $(notdir $(ENGINE_IMAGE))
 # The claim binder's image (a move's `bind-claims`): the pinned alpine the anvil
 # pods already import, read from the manifest so the digest has one home.
 BINDER_IMAGE       := $(shell grep -rhoE 'image: docker.io/library/alpine:[^ ]+' k8s/base --include="*.yaml" | head -1 | awk '{print $$2}')
@@ -144,11 +137,15 @@ up: spec-present build secrets $(if $(SKIP_SNAPSHOT),,snapshot-$(INSTANCE)) appl
 # the cluster (2026-12-10: its old last step, `make endpoints`, ran cargo in a
 # fresh export for 25 minutes and failed on a full disk, mid-roll). The harness
 # env is `make endpoints`, run on its own.
-apply: spec-present secrets anvil-env ## Apply the selected instance's stack (compiles nothing)
-	$(KUBECTL) apply -k $(OVERLAY)
+# The tag the apply rolls to: an apply names what it runs.
+tag-present:
+	@[ -n "$(TAG)" ] || { echo "no TAG: name the commit the images were built from (make $(MAKECMDGOALS) TAG=<commit>)" >&2; exit 1; }
 
-diff: spec-present anvil-env ## Show what `make apply` would change
-	$(KUBECTL) diff -k $(OVERLAY) || true
+apply: spec-present tag-present secrets anvil-env ## Apply the selected instance's stack, its images at TAG (compiles nothing)
+	./scripts/staged.sh $(OVERLAY) "$(TAG)" $(KUBECTL) apply -k
+
+diff: spec-present tag-present anvil-env ## Show what `make apply TAG=<commit>` would change
+	./scripts/staged.sh $(OVERLAY) "$(TAG)" $(KUBECTL) diff -k || true
 
 # The anvil pod's start values for each chain unit of the instance
 # (config/units/<chain>/anvil.env, gitignored: it carries the host's pin), by
@@ -156,8 +153,8 @@ diff: spec-present anvil-env ## Show what `make apply` would change
 # run, so nothing compiles and the values are the deployed code's. The unit's
 # kustomization makes them a hash-named ConfigMap, the only unit input of the
 # anvil pod.
-ANVIL_ENV_IMAGE = $(shell grep -m1 -oE 'localhost/diorama-chain-engine:[0-9a-f]+' k8s/kinds/chain/engine.yaml)
-anvil-env: spec-present ## Render each chain unit's anvil start values from the engine image (compiles nothing)
+ANVIL_ENV_IMAGE = $(shell grep -m1 -oE 'localhost/diorama-chain-engine' k8s/kinds/chain/engine.yaml):$(TAG)
+anvil-env: spec-present tag-present ## Render each chain unit's anvil start values from the engine image at TAG (compiles nothing)
 	@for u in $(INSTANCE_UNITS); do \
 	  grep -q '^\[chain\]' config/units/$$u/unit.toml || continue; \
 	  $(RUNTIME) image exists "$(ANVIL_ENV_IMAGE)" \
@@ -242,8 +239,9 @@ deps: ## Pull the selected instance's pinned third-party images into k3s (no bui
 #
 # The tag is `TAG`, stated by whoever builds (a tree clean at the commit it
 # names), so an unnamed build is refused, and an image already in the cluster
-# store under this tag is this build (REBUILD=1 builds it again anyway).
-build: ## Build + import the instance's images, tagged with `TAG`, written into the manifests
+# store under this tag is this build (REBUILD=1 builds it again anyway). The
+# build writes nothing into the tree: `make apply TAG=<commit>` sets the tag.
+build: ## Build + import the instance's images, tagged with `TAG` (the tree is not written)
 	@[ -n "$(TAG)" ] || { echo "no TAG: name the commit the image is built from (make build TAG=<commit>)" >&2; exit 1; }
 	@for ref in $(LOCAL_IMAGES); do \
 	  name=$${ref%:*}; bin=$${name##*/}; want="$$name:$(TAG)"; \
@@ -259,7 +257,6 @@ build: ## Build + import the instance's images, tagged with `TAG`, written into 
 	    $(RUNTIME) save -o "$(IMG_TAR)" "$$want" || exit 1; \
 	    $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \
 	  fi; \
-	  grep -rlF "image: $$name:" k8s/base k8s/kinds --include="*.yaml" | xargs -r sed -i "s#image: $$name:[^ ]*#image: $$want#"; \
 	done
 	@rm -f "$(IMG_TAR)"
 	@echo "local images at $(TAG): $(foreach ref,$(LOCAL_IMAGES),$(firstword $(subst :, ,$(ref))))"
@@ -273,9 +270,9 @@ import: build ## Alias of `build` (kept for the documented pipeline: build + imp
 # name the cluster pulls. Nothing else names a registry or a path.
 REGISTRY_COMPONENT := k8s/components/registry/kustomization.yaml
 
-registry-push: ## Tag + push this instance's images to the registry the component names (registry hosts)
+registry-push: tag-present ## Tag + push this instance's images at TAG to the registry the component names (registry hosts)
 	@set -u; pushed=0; \
-	for ref in $(LOCAL_IMAGES); do \
+	for ref in $(addsuffix :$(TAG),$(LOCAL_IMAGES)); do \
 	  want=$$(awk -v old="$$ref" '\
 	    /^  - name: /{n=$$3} \
 	    /newName: /{ if (n != "" && index(old, n ":") == 1) print $$2 ":" substr(old, length(n) + 2); n="" }' \
@@ -295,7 +292,7 @@ check-pins: ## Verify every image reference is pinned by tag+digest and present 
 	for ref in $(INSTANCE_IMAGES); do \
 	  case "$$ref" in \
 	    localhost/*) \
-	      printf "  %-62s local build, tag pinned\n" "$$ref" ;; \
+	      printf "  %-62s local build, its tag set at apply (TAG)\n" "$$ref" ;; \
 	    *@sha256:*) \
 	      if $(CTR) images ls -q 2>/dev/null | grep -qF "$${ref%%@*}@$${ref##*@}" \
 	         || $(CTR) images ls -q 2>/dev/null | grep -qF "$${ref##*@}"; then \
@@ -380,8 +377,8 @@ snapshot-status: ## Show the reth snapshot job status + progress (mainnet)
 # and journals; both simulators' and the bridge's state), both anvils fork again
 # at the given pins, and the run ends with assertions - it exits 0 only when
 # they all hold. No prompt: the pins are the confirmation. See scripts/epoch.sh.
-epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
-	@KUBECTL="$(KUBECTL)" MAKE="$(MAKE)" ./scripts/epoch.sh "$(T_PIN)" "$(V_PIN)"
+epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
+	@KUBECTL="$(KUBECTL)" MAKE="$(MAKE)" TAG="$(TAG)" ./scripts/epoch.sh "$(T_PIN)" "$(V_PIN)"
 
 ##@ Host access (loopback only: the services bind ClusterIP by design)
 
@@ -569,7 +566,7 @@ help: ## Show this help
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 	@echo
 
-.PHONY: up spec-present harness-env apply diff delete bind-claims unbind-claims deps build import registry-push check-pins deploy-engine \
+.PHONY: up spec-present tag-present harness-env apply diff delete bind-claims unbind-claims deps build import registry-push check-pins deploy-engine \
 	secrets snapshot snapshot-force snapshot-diorama-mainnet snapshot-diorama-venue snapshot-diorama-cctp \
 	snapshot-status epoch port-forward endpoints status logs logs-check smoke \
 	mirror-freshness substrate-attest pin-show backfill prune-blobs \

@@ -17,7 +17,7 @@ Deployment mounts that Secret at `/etc/mirror`, not a ConfigMap generation.
 3. Fund the **new** address with mirror gas on both chains (the mirrors' anvil
    default account is unlocked; 1 ETH each is ample). The relay refuses to start
    below its balance threshold.
-4. Apply the unit (`make apply INSTANCE=diorama-cctp`): the generator mints a
+4. Apply the unit (`make apply INSTANCE=diorama-cctp TAG=<the running commit>`): the generator mints a
    new `cctp-unit-<hash>` Secret from `unit.toml` and `host.toml`, and the
    changed name rolls the Deployment.
 5. Wait for the rollout: `kubectl -n diorama-cctp rollout status deploy/cctp-bridge`.

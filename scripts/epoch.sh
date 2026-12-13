@@ -2,7 +2,7 @@
 # epoch.sh — start a fresh epoch on both mirror chains: one command, explicit
 # pins, no prompts.
 #
-#   make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
+#   make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
 #
 # A chain rewrite on either chain is a full reset of the harness: every piece
 # of state that belongs to the old epoch is cleared on all three instances,
@@ -10,6 +10,10 @@
 # It exits 0 only when every assertion holds.
 #
 # Inputs
+#   TAG     the commit the images are built from, stated by whoever runs the
+#           epoch from a tree clean at it (the script reads no repository
+#           state). The build tags the images with it and the apply sets it
+#           (`scripts/staged.sh`); the tracked manifests are not written.
 #   T_PIN   the chain-1 fork block. It must be final on the source and inside
 #           the engine's replay window. The source's finalized block:
 #             curl -s -H 'content-type: application/json' \
@@ -30,9 +34,8 @@
 #      cctp.json. No past state is kept. The fork RPC caches and any parked
 #      or backup file are left alone;
 #   3. writes the pins into the chains' host files (`fork_pin`);
-#   4. builds the images the manifests name (tagged with the commit of their
-#      sources, written back into the manifests);
-#   5. applies the three instances and waits for the rollouts;
+#   4. builds the images the manifests name, tagged TAG;
+#   5. applies the three instances at TAG and waits for the rollouts;
 #   6. asserts, one line per check, and soaks for SOAK_SECS.
 #
 # Idempotent: every step is "delete if present, then create". A re-run with
@@ -114,7 +117,8 @@ done
 for f in "$T_SPEC" "$V_SPEC" "$C_SPEC"; do
   [ -f "$f" ] || die "$f is missing (copy its host.example.toml and fill it in)"
 done
-[[ "$T_PIN" =~ ^[0-9]+$ ]] || die "usage: make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]"
+[ -n "${TAG:-}" ] || die "usage: make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]"
+[[ "$T_PIN" =~ ^[0-9]+$ ]] || die "usage: make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]"
 [ -z "$V_PIN" ] || [[ "$V_PIN" =~ ^[0-9]+$ ]] || die "V_PIN must be a block number"
 
 T_SOURCE=$(cfg_get ethereum chain.source | head -n1)
@@ -164,11 +168,6 @@ done
 
 echo "chain 1    pin $T_PIN  hash $T_PIN_HASH  (source head $T_HEAD, finalized $T_FINAL, pin is $((T_HEAD - T_PIN)) behind head)"
 echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
-
-# The images are built from a commit: their tag is that commit (`make build
-# TAG=<commit>`), stated by whoever runs the epoch from a tree clean at it. The
-# script reads no repository state.
-BUILD_INPUTS="Cargo.toml Cargo.lock Dockerfile crates bins config/defaults.toml"
 
 # ---- 1. stop ------------------------------------------------------------------
 
@@ -268,9 +267,9 @@ echo "$V_SPEC: fork_pin = $(spec_pin "$V_SPEC")"
 
 step "build the images (one at a time)"
 for i in "$T_NS" "$V_NS" "$C_NS"; do
-  $MAKE --no-print-directory build INSTANCE="$i"
+  $MAKE --no-print-directory build INSTANCE="$i" TAG="$TAG"
 done
-IMAGES=$(grep -rhoE 'image: localhost/[^ ]+' k8s/base --include='*.yaml' | awk '{print $2}' | sort -u | tr '\n' ' ')
+IMAGES=$(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds --include='*.yaml' | awk -v tag="$TAG" '{print $2 ":" tag}' | sort -u | tr '\n' ' ')
 echo "images: $IMAGES"
 
 # ---- 5. apply ------------------------------------------------------------------
@@ -278,7 +277,7 @@ echo "images: $IMAGES"
 step "apply the three instances"
 APPLIED_AT=$(now)
 for i in "$T_NS" "$V_NS" "$C_NS"; do
-  $MAKE --no-print-directory apply INSTANCE="$i" >/dev/null
+  $MAKE --no-print-directory apply INSTANCE="$i" TAG="$TAG" >/dev/null
   echo "$i: applied"
 done
 # The forwarders first (each anvil forks through its own), then the anvils,
@@ -431,4 +430,4 @@ if [ "$FAILED" -ne 0 ]; then
   echo "epoch: $FAILED assertion(s) FAILED - this epoch is not usable as it stands" >&2
   exit 1
 fi
-echo "epoch: every assertion holds. Re-run with: make epoch T_PIN=$T_PIN V_PIN=$V_PIN"
+echo "epoch: every assertion holds. Re-run with: make epoch TAG=$TAG T_PIN=$T_PIN V_PIN=$V_PIN"

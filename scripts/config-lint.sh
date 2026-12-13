@@ -126,14 +126,19 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
         case "$hit" in k8s/base/shared/storageclass.yaml:*provisioner:*) continue ;; esac
         bad "a k3s/local-path literal in a tracked manifest line: $hit"
     done < <(grep -rnE '^[^#]*(local-path|k3s|/var/lib/rancher)' k8s/ --include="*.yaml")
-    # 7c. Every repo image is mapped in the one registry component, and every
-    #     mapping names an image a manifest actually uses.
+    # 7c. Every repo image is mapped in the one registry component, every
+    #     mapping names an image a manifest actually uses, and no manifest
+    #     tags a repo image: the tag is the apply's (`scripts/staged.sh`), so a
+    #     build never writes the tree.
+    while read -r hit; do
+        bad "a repo image carries a tag in a tracked manifest (the tag is set at apply: make apply TAG=<commit>): $hit"
+    done < <(grep -rnE 'image: localhost/[^ :]+:' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml")
     for ref in $(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sed 's/:.*//' | sort -u); do
         grep -qE "^  - name: $ref\$" k8s/components/registry/kustomization.yaml \
             || bad "image $ref is used by a manifest but not mapped in k8s/components/registry/kustomization.yaml"
     done
     while read -r mapped; do
-        grep -rqE "image: $mapped:" k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" \
+        grep -rqE "image: $mapped(:|\$)" k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" \
             || bad "k8s/components/registry maps $mapped but no manifest uses it"
     done < <(awk '/^  - name: /{print $3}' k8s/components/registry/kustomization.yaml)
     # 7d. The namespace is instance-parameterized: the overlay's transform

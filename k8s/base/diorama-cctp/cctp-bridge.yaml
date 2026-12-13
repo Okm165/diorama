@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: cctp-bridge
-          image: localhost/diorama-cctp-bridge:e8d3ffd
+          image: localhost/diorama-cctp-bridge
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
           # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their

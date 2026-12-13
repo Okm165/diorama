@@ -42,7 +42,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: endpoint-guard
-          image: localhost/diorama-chain-engine:e8d3ffd
+          image: localhost/diorama-chain-engine
           imagePullPolicy: IfNotPresent
           args: ["endpoint-guard", "--config", "/etc/mirror/unit.toml"]
           # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their

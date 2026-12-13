@@ -44,7 +44,7 @@ spec:
       terminationGracePeriodSeconds: 25
       containers:
         - name: fork-source
-          image: localhost/diorama-chain-engine:e8d3ffd
+          image: localhost/diorama-chain-engine
           imagePullPolicy: IfNotPresent
           args: ["fork-source", "--config", "/etc/mirror/unit.toml"]
           # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their

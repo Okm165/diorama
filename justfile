@@ -9,7 +9,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list --unsorted
 
-# The instance's images built at `tag` and imported; the manifests name them.
+# The instance's images built at `tag` and imported (the tree is not written).
 build instance tag:
     @make build INSTANCE={{ instance }} TAG={{ tag }}
 
@@ -18,13 +18,13 @@ build instance tag:
 up instance tag:
     @make up INSTANCE={{ instance }} TAG={{ tag }}
 
-# Apply what the manifests hold (compiles nothing).
-apply instance:
-    @make apply INSTANCE={{ instance }}
+# Apply what the manifests hold, this repo's images at `tag` (compiles nothing).
+apply instance tag:
+    @make apply INSTANCE={{ instance }} TAG={{ tag }}
 
 # What `just apply` would change.
-diff instance:
-    @make diff INSTANCE={{ instance }}
+diff instance tag:
+    @make diff INSTANCE={{ instance }} TAG={{ tag }}
 
 # Every image pinned by tag+digest and present.
 check-pins instance:

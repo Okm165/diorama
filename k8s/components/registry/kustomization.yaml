@@ -5,9 +5,9 @@
 # the manifests name the builds `make build` produced and imported, and no
 # registry is contacted. A host without k3s (or one that pulls from a real
 # registry) overrides the *registry path* here — one `newName` per repo image,
-# all four in this file — and `make registry-push` pushes the same tags there.
-# The tag stays in the manifest beside the image (it is the build identity),
-# so this file never carries a version.
+# all four in this file — and `make registry-push TAG=<commit>` pushes the same
+# tags there. The tag is the apply's (`scripts/staged.sh` sets it on these
+# `newName`s), so neither this file nor a manifest carries a version.
 #
 # The third-party images are not rewritten here: they are already absolute
 # (`docker.io/...`, `ghcr.io/...`) and pinned by digest in the manifests.

@@ -228,7 +228,7 @@ def check_logs(rendered):
 def check_rolls(rendered):
     """An image roll of ours and a unit setting other than anvil's start values
     leave every anvil pod as it is: render a copy of the tree with every
-    `localhost/diorama-*` tag changed and a line added to every unit file, and
+    `localhost/diorama-*` image at another tag and a line added to every unit file, and
     compare. The guard must change (the roll reaches it), anvil must not."""
     with tempfile.TemporaryDirectory(prefix="kinds-roll-") as tmp:
         for part in ("k8s", "config"):
@@ -240,7 +240,7 @@ def check_rolls(rendered):
                     with open(path) as fh:
                         text = fh.read()
                     with open(path, "w") as fh:
-                        fh.write(re.sub(r"(image: localhost/diorama-[a-z-]+):[0-9a-z]+", r"\1:rolled", text))
+                        fh.write(re.sub(r"(image: localhost/diorama-[a-z-]+)(:[0-9a-z]+)?", r"\1:rolled", text))
         for name, _ in units("chain") + units("venue"):
             with open(os.path.join(tmp, "config/units", name, "unit.toml"), "a") as fh:
                 fh.write("\n# a unit setting changed\n")
