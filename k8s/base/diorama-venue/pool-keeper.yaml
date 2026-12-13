@@ -33,7 +33,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: pool-keeper
-          image: localhost/diorama-pool-keeper:b59f0e5
+          image: localhost/diorama-pool-keeper:e8d3ffd
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/unit.toml"]
           # Logs, not configuration (that is the mounted unit file): Diorama's own crates at debug, their
