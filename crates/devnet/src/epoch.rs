@@ -226,7 +226,7 @@ mod tests {
         }
     }
 
-    /// The decision table's non-network paths: the anchor, the fail-closed
+    /// D17. The decision table's non-network paths: the anchor, the fail-closed
     /// clear (including a values-only registry), the changed-pin clear, the
     /// same-pin steady, and the journal dropped on every reconcile.
     #[tokio::test]
@@ -373,7 +373,7 @@ mod tests {
         (Rpc::new(&url, Duration::from_secs(5)).unwrap(), seen)
     }
 
-    /// Law: a pinned read is made only of the chain it names, and a restart
+    /// D17. Law: a pinned read is made only of the chain it names, and a restart
     /// at the same pin restores the devnet's own state exactly. The node's
     /// chain id is verified (another id is refused by name); the epoch pin
     /// anchored before the restart is kept; the recorded storage word and

@@ -275,7 +275,26 @@ pub fn next_block(cursor: Option<&ChainCursor>, chain_head: u64) -> (u64, Start)
 /// rebase, a gap the caller handles). Both drivers read it: the applier
 /// clears the anchor and carries on (its writes are absolute post-values),
 /// the window follow alarms and recomposes from latest; neither refuses,
-/// because the source's own branch is the truth followed. Pure.
+/// because the source's own branch is the truth followed.
+///
+/// **A conflict at an anchor the source had finalized is met the same
+/// way.** The rule reads no finality tag, so a mismatch below the source's
+/// finalized head (a source that broke its own finality, or an endpoint now
+/// serving another history) is counted and alarmed like any other
+/// (`diorama_reorgs_detected_total`; the window follow's
+/// `venue_source_reorg_total` and its drift row), and the follow continues
+/// on the branch the source serves. The mirror does not refuse, at any
+/// depth, for what it is: the devnet's own chain is never rewritten (its
+/// blocks and their hashes stand, so whatever a consumer anchored on the
+/// devnet still holds; only mirrored values move); the mirror keeps no
+/// evidence of the old branch to weigh against its one source; and a
+/// follower that stopped would stand on a branch nobody serves, with a new
+/// epoch as its only way out. What it cannot heal it says: a key only the
+/// orphaned blocks wrote stays until the source writes it again, which is
+/// why the counters are alarms. Whether a final conflict stops work is the
+/// decision of whoever holds evidence bound to that finality, read from the
+/// alarm. Falsifier: a conflict after which a devnet block's hash changed.
+/// Pure.
 #[must_use]
 pub fn reorged((block, hash): (u64, B256), next: u64, parent: B256) -> bool {
     block.checked_add(1) == Some(next) && parent != hash

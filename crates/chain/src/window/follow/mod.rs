@@ -440,7 +440,59 @@ async fn advance_source_cursor(ctx: &Ctx, source_head: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::catchup_window;
+    use super::{catchup_window, continuity_check};
+    use crate::fake_node::{word, Chain, FakeNode};
+    use crate::window::ctx::Ctx;
+    use std::sync::atomic::Ordering;
+
+    /// The follow's context over the tracked HyperEVM unit, its state under
+    /// a scratch directory named for the law. No node is read: the check is
+    /// the state's and the block's.
+    fn ctx(law: &str) -> (Ctx, std::path::PathBuf) {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperevm/unit.toml");
+        let (mut cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
+        let dir = std::env::temp_dir().join(format!("diorama-chain-window-{law}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = cfg.engine.as_mut().unwrap();
+        engine.state_dir = dir.clone();
+        engine.journal.dir = dir.join("journal");
+        let sources = diorama_config::Endpoints::parse(["http://127.0.0.1:1".to_string()]).unwrap();
+        (Ctx::new(cfg, &sources, "http://127.0.0.1:1").unwrap(), dir)
+    }
+
+    /// D11. Law: the window follow's reaction to a source reorg, soft or
+    /// final, is one reaction. The block after the last composed one names
+    /// another parent than the recorded anchor: the mismatch is counted and
+    /// written to the drift log with both hashes, the anchor is left for the
+    /// window's own advance to replace (the window recomposes from latest),
+    /// and nothing is halted. An anchor above the source's finalized head and
+    /// one below it are met alike; the anchor's own branch is no reorg.
+    #[tokio::test]
+    async fn the_window_follow_counts_and_logs_a_reorg_and_recomposes_soft_or_final() {
+        const FOLLOWED: u64 = 5_000;
+        let source = FakeNode::start(Chain::of(0x50, FOLLOWED..=FOLLOWED + 200, |n| word(0xaa, n))).await;
+        let next = source.rpc().block_by_number(FOLLOWED + 1, diorama_anvil::Txs::Hashes).await.unwrap();
+        assert_eq!(next.header.parent_hash, word(0x50, FOLLOWED), "the source's branch");
+        for (law, finalized) in [("soft-reorg", FOLLOWED - 64), ("final-conflict", FOLLOWED + 64)] {
+            source.chain().finalized = Some(finalized);
+            let (ctx, dir) = ctx(law);
+            ctx.plane.state.set_source_last(FOLLOWED, word(0x51, FOLLOWED), 1_700_000_000).unwrap();
+            continuity_check(&ctx, FOLLOWED, Some(&next)).unwrap();
+            assert_eq!(ctx.follow_metrics.source_reorg_total.load(Ordering::Relaxed), 1, "{law}");
+            let drift = std::fs::read_to_string(dir.join("drift.jsonl")).unwrap();
+            let row: serde_json::Value = serde_json::from_str(drift.lines().next().unwrap()).unwrap();
+            assert_eq!((row["kind"].as_str(), row["block"].as_u64()), (Some("source_reorg"), Some(FOLLOWED + 1)), "{law}: {drift}");
+            assert_eq!((row["expected"].as_str(), row["found"].as_str()), (Some(word(0x51, FOLLOWED).to_string().as_str()), Some(word(0x50, FOLLOWED).to_string().as_str())), "{law}");
+            assert_eq!(ctx.plane.state.source_last_block().unwrap(), Some(FOLLOWED), "{law}: the window's advance replaces the anchor");
+            assert!(!ctx.plane.is_halted() && !ctx.plane.is_gap_paused(), "{law}: the follow does not refuse");
+        }
+        let (ctx, dir) = ctx("same-branch");
+        ctx.plane.state.set_source_last(FOLLOWED, word(0x50, FOLLOWED), 1_700_000_000).unwrap();
+        continuity_check(&ctx, FOLLOWED, Some(&next)).unwrap();
+        continuity_check(&ctx, FOLLOWED, None).unwrap();
+        assert_eq!(ctx.follow_metrics.source_reorg_total.load(Ordering::Relaxed), 0, "the anchor's own branch");
+        assert!(!dir.join("drift.jsonl").exists() || std::fs::read_to_string(dir.join("drift.jsonl")).unwrap().is_empty());
+    }
 
     /// The catch-up window: one bounded window per pass — the policy's limit
     /// caps the width, never the following itself (the latching pause it

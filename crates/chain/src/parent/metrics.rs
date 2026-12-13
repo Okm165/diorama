@@ -20,6 +20,11 @@ diorama_devnet::registry! {
         /// The engine re-applies the devnet's recorded writes; the chain history is
         /// gone. A steady increase means T is restarting often (check its RSS).
         counter epochs_total = "diorama_t_resets_total", "times T was re-forked under the engine (the epoch rule ran; devnet writes re-applied)";
+        /// Times T came back from its own exit dump with its history kept and
+        /// the engine resumed at the slot T's head proves, nothing replayed
+        /// from the pin (`crate::parent::driver::proven_slot`). T's memory
+        /// watch is the planned cause: a steady increase is its cadence.
+        counter restores_total = "diorama_t_restores_total", "times T came back from its own dump and the applier resumed at the slot its head proves";
         /// `T's head - T's fork block`: reads below the fork block are served by
         /// reth, whose state window is 10,064 blocks. Past that, any slot T has
         /// not written cannot be read at all - start a fresh epoch (make epoch) before it.

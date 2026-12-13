@@ -17,6 +17,8 @@
 //! The substrate's half is the shared crates': the devnet plane
 //! (`diorama-devnet`: the shadow registry, the journal, the cursor and epoch,
 //! the admin surface, the spine) and the anvil boundary (`diorama-anvil`).
+#[cfg(test)]
+mod fake_node;
 mod parent;
 mod service;
 mod window;

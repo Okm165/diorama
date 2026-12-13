@@ -76,6 +76,9 @@ pub struct Ctx {
     /// interval remains the reconciliation net.
     pub(crate) feed_wake: Arc<tokio::sync::Notify>,
     pub(crate) drift: Drift,
+    /// The start from the pin the applier last announced
+    /// (`crate::parent::driver::RebasedAt`): none while it runs from a cursor.
+    pub(crate) rebased_at: std::sync::Mutex<Option<crate::parent::driver::RebasedAt>>,
 }
 
 impl Ctx {
@@ -115,7 +118,6 @@ impl Ctx {
             Duration::from_secs(engine.beacon.request_timeout_secs),
         )?;
         let engine_api = build_engine_api(&engine)?;
-        let probe_lags = diorama_devnet::probes::Lags::new(engine.verifier.probe_lag_blocks);
         Ok(Self {
             controls: cfg.unit.controls,
             chain,
@@ -123,6 +125,7 @@ impl Ctx {
             source_chain_id,
             fork,
             lenders: crate::parent::reserves::Lenders::new(engine.ownership.lenders.clone()),
+            probe_lags: diorama_devnet::probes::Lags::new(engine.verifier.probe_lag_blocks),
             engine,
             target_rpc,
             source_rpc,
@@ -132,10 +135,10 @@ impl Ctx {
             engine_api,
             plane,
             follow_metrics: ParentMetrics::default(),
-            probe_lags,
             feed_bridge_metrics: Arc::new(crate::parent::feed::FeedBridgeMetrics::default()),
             feed_wake: Arc::new(tokio::sync::Notify::new()),
             drift,
+            rebased_at: std::sync::Mutex::new(None),
         })
     }
 
