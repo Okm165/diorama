@@ -35,7 +35,9 @@ async fn fake_lighter_with(answer: fn(&str) -> String) -> (String, Seen) {
     };
     let app = Router::new()
         .route("/api/v1/candles", route("/api/v1/candles", seen.clone()))
-        .route("/api/v1/markPriceCandles", route("/api/v1/markPriceCandles", seen.clone()));
+        .route("/api/v1/markPriceCandles", route("/api/v1/markPriceCandles", seen.clone()))
+        .route("/api/v1/fundings", route("/api/v1/fundings", seen.clone()))
+        .route("/api/v1/funding-rates", route("/api/v1/funding-rates", seen.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -351,5 +353,48 @@ async fn a_seconds_window_and_a_milliseconds_window_are_forwarded_as_written_and
             "/api/v1/candles?count_back=3&end_timestamp=1796947380000&market_id=1&resolution=1m&start_timestamp=1796947200000",
         ],
         "the bounds as the client wrote them, never converted"
+    );
+}
+
+/// Real Lighter's funding history for ETH (market 0) at `1h`, 2026-12-13
+/// 10:00-13:00Z, `count_back=3`, and an excerpt of its funding rates (six
+/// rows), recorded 2026-12-13 from `https://mainnet.zklighter.elliot.ai`.
+const FUNDINGS: &str = include_str!("../fixtures/fundings_eth_1h.json");
+const FUNDING_RATES: &str = include_str!("../fixtures/funding_rates.json");
+
+/// Law (QA: the mirror's Lighter funding routes answered 404): a listed
+/// market's funding history is real Lighter's for the same window, byte for
+/// byte, cached for an hour at `1h`; a resolution Lighter does not document
+/// (`5m`), an unlisted market and an inverted window are refused and never
+/// sent; the funding rates are real Lighter's, cached, and take no
+/// parameter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_markets_fundings_and_the_funding_rates_are_real_lighters() {
+    let (url, seen) = fake_lighter_with(|query| if query.is_empty() { FUNDING_RATES.to_string() } else { FUNDINGS.to_string() }).await;
+    let relay = relay(&url);
+    let read = "market_id=0&resolution=1h&start_timestamp=1797141600000&end_timestamp=1797152400000&count_back=3";
+    let (status, headers, body) = get_path(&relay, &format!("/api/v1/fundings?{read}")).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, FUNDINGS));
+    assert_eq!(headers["x-cache"], "Miss from cloudfront");
+    let (_, again, _) = get_path(&relay, &format!("/api/v1/fundings?{read}")).await;
+    assert_eq!(again["x-cache"], "Hit from cloudfront");
+    for refused in [read.replace("1h", "5m"), read.replace("market_id=0", "market_id=7"), read.replace("start_timestamp=1797141600000", "start_timestamp=1797152400001")] {
+        let (status, _, _) = get_path(&relay, &format!("/api/v1/fundings?{refused}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    let (status, _, body) = get_path(&relay, "/api/v1/funding-rates").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, FUNDING_RATES));
+    let (_, again, _) = get_path(&relay, "/api/v1/funding-rates").await;
+    assert_eq!(again["x-cache"], "Hit from cloudfront");
+    let (status, _, _) = get_path(&relay, "/api/v1/funding-rates?market_id=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        [
+            "/api/v1/fundings?count_back=3&end_timestamp=1797152400000&market_id=0&resolution=1h&start_timestamp=1797141600000".to_string(),
+            "/api/v1/funding-rates?".to_string(), // the fake logs `path?query`; the query is absent
+        ],
+        "one read each, at the venue's paths"
     );
 }
