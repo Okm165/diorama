@@ -437,15 +437,29 @@ impl Sim {
     }
 
     /// Record one applied fill on `address`'s ledger (a no-op for an address
-    /// the sim holds no account for: nothing to attribute it to). The clock is
-    /// read before the lock (`clock()` takes the same mutex).
+    /// the sim holds no account for: nothing to attribute it to), stamped at
+    /// the sim clock now ([`Self::event_ms`]): a fill no order row stands
+    /// beside (a tick's, a liquidation's).
     pub fn record_fill(
         &self,
         address: impl Into<AccountId>,
         fill: &FillRecord<'_>,
     ) -> crate::Result<()> {
+        let at = self.event_ms()?;
+        self.record_fill_at(address, at, fill)
+    }
+
+    /// Record one applied fill stamped `time`: a placement's fills take the
+    /// placement's own instant, the one its order row carries (QA #25: the
+    /// order's timestamp came after its fills', by the milliseconds between
+    /// two clock reads and by the sim clock's offset).
+    pub fn record_fill_at(
+        &self,
+        address: impl Into<AccountId>,
+        time: u64,
+        fill: &FillRecord<'_>,
+    ) -> crate::Result<()> {
         let address: AccountId = address.into();
-        let time = self.clock(self.now())?;
         self.with_state(|st| {
             if let Some(account) = st.accounts.get_mut(&address) {
                 record_fill(account, &mut st.next_tid, time, fill);

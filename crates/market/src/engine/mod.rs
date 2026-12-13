@@ -401,6 +401,14 @@ impl Sim {
         Ok(offset_ms)
     }
 
+    /// The instant an order or fill event happens now: the sim clock at the
+    /// wall clock's now. Every order row and every fill reads this one clock
+    /// (QA #25); never call it inside a state closure (`clock` takes the same
+    /// lock).
+    pub fn event_ms(&self) -> Result<u64> {
+        self.clock(self.now())
+    }
+
     /// The sim clock (ms) at wall time `now_ms`.
     pub fn clock(&self, now_ms: u64) -> Result<u64> {
         let offset = self.with_state(|state| Ok(state.clock_offset_ms))?;

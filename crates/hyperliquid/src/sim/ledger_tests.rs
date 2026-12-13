@@ -199,6 +199,41 @@ fn a_resting_maker_fill_is_not_crossed() {
     assert!(m.tid != t.tid);
 }
 
+/// Law (QA #25: an order's timestamp came after its fill's, by 16-98 ms
+/// and by 2.5 s and 17.2 s on some closes): an order and the fills it makes
+/// carry one instant, the sim clock's, whatever its offset from the wall.
+/// With the clock 17.2 s behind the wall: a taker's order row, its fill and
+/// its terminal status read the same instant; a resting maker's row is
+/// stamped at its placement, before its fill, and its fill and terminal
+/// status at the taker's instant.
+#[test]
+fn an_order_and_its_fills_read_one_clock() {
+    let feed = feed_with_book(book(&[], &[("101", "5")]), crate::sim::meta_with("ETH", 10));
+    let sim = crate::sim::memory();
+    sim.set_clock_offset(-17_200).unwrap();
+    let maker = Address::repeat_byte(0xaa);
+    let taker = Address::repeat_byte(0xbb);
+    deal(&sim, &feed, maker, "1000");
+    deal(&sim, &feed, taker, "1000");
+    let rest = Order { limit_px: Some(dec("100")), tif: Tif::Gtc, ..market(true, "1") };
+    let maker_oid = sim.place(&feed, maker, &rest).unwrap().resting.unwrap();
+    let rested = sim.resting_orders(None).unwrap().into_iter().find(|r| r.oid == maker_oid).unwrap().placed_ms;
+    let wall = crate::now_ms();
+    assert!(rested + 17_000 <= wall, "the order row is on the sim clock, not the wall's");
+
+    let hit = Order { limit_px: Some(dec("100")), ..market(false, "1") };
+    sim.place(&feed, taker, &hit).unwrap();
+    let t = &sim.user_fills(taker).unwrap()[0];
+    let taker_row = sim.terminal_by_oid(taker, t.oid).unwrap().expect("the taker's order row");
+    assert_eq!(taker_row.order.placed_ms, t.time, "the taker's order and its fill: one instant");
+    assert_eq!(taker_row.status_ms, t.time);
+    let m = &sim.user_fills(maker).unwrap()[0];
+    assert_eq!(m.time, t.time, "both sides of one match");
+    assert!(rested <= m.time, "the maker's order before its fill");
+    let maker_row = sim.terminal_by_oid(maker, maker_oid).unwrap().expect("the maker's filled row");
+    assert_eq!((maker_row.order.placed_ms, maker_row.status_ms), (rested, m.time));
+}
+
 /// A resting order the live book crosses fills passively on the tick: the
 /// maker side again, not crossed.
 #[test]

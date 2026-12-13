@@ -509,12 +509,14 @@ pub struct BuilderCharge {
     pub amount: Decimal,
 }
 
-/// Who is placing, and the builder fee their order carries: the pair every
-/// placement step needs, kept as one argument.
+/// Who is placing, the builder fee their order carries, and the placement's
+/// instant (the sim clock, read once: its order row and every fill it makes
+/// carry it, QA #25): what every placement step needs, kept as one argument.
 #[derive(Debug, Clone, Copy)]
 struct Placer {
     address: AccountId,
     builder: Option<BuilderFee>,
+    at: u64,
 }
 
 /// A resting **spot** order's balance reservation: the `hold` the venue
@@ -677,7 +679,7 @@ impl Sim {
         req: &Order,
         builder: Option<BuilderFee>,
     ) -> Result<Placed> {
-        let placer = Placer { address, builder };
+        let placer = Placer { address, builder, at: self.event_ms()? };
         // A spot pair is a market with its own settlement: no leverage, no
         // funding, no positions — the fill moves tokens in the spot ledger.
         if let Some(pair) = feed.spot_pair(&req.coin) {
@@ -819,7 +821,7 @@ impl Sim {
             tif: req.tif,
             cloid: req.cloid,
             trigger: req.trigger,
-            placed_ms: self.now(),
+            placed_ms: placer.at,
             filled_sz: fill.total_sz,
             filled_ntl,
             builder: placer.builder,
@@ -827,7 +829,7 @@ impl Sim {
         };
         let limit = self.terminal_orders;
         self.mutate_state(|st| {
-            terminalize(&mut st.terminal, order, status, (limit, self.now()));
+            terminalize(&mut st.terminal, order, status, (limit, placer.at));
             Ok(())
         })
     }
@@ -843,6 +845,7 @@ impl Sim {
     /// the oid. Mutates the sim's state.
     pub fn record_rejected(&self, address: impl Into<AccountId>, req: &Order, refusal: Refusal) -> Result<u64> {
         let oid = self.next_oid()?;
+        let at = self.event_ms()?;
         let order = RestingOrder {
             oid,
             account: address.into(),
@@ -855,7 +858,7 @@ impl Sim {
             tif: req.tif,
             cloid: req.cloid,
             trigger: req.trigger,
-            placed_ms: self.now(),
+            placed_ms: at,
             filled_sz: Decimal::ZERO,
             filled_ntl: Decimal::ZERO,
             builder: None,
@@ -863,7 +866,7 @@ impl Sim {
         };
         let limit = self.terminal_orders;
         self.mutate_state(|st| {
-            terminalize(&mut st.terminal, order, TerminalStatus::Rejected(refusal), (limit, self.now()));
+            terminalize(&mut st.terminal, order, TerminalStatus::Rejected(refusal), (limit, at));
             Ok(())
         })?;
         Ok(oid)
@@ -1031,7 +1034,7 @@ impl Sim {
         };
         // The resting spot makers this take consumed: their token legs settle
         // here (holds released pro rata), never in the perp path.
-        let maker_sz = self.settle_spot_makers(feed, req, &legs)?;
+        let maker_sz = self.settle_spot_makers(feed, req, &legs, placer.at)?;
         let oid = self.next_oid()?;
         let facts = super::account::FillFacts {
             coin: req.coin.clone(),
@@ -1045,8 +1048,9 @@ impl Sim {
             builder,
         };
         if filled > Decimal::ZERO {
-            self.record_fill(
+            self.record_fill_at(
                 placer.address,
+                placer.at,
                 &FillRecord {
                     forced: None,
                     facts: &facts,
@@ -1054,11 +1058,7 @@ impl Sim {
                     oid,
                     cloid: req.cloid,
                     liquidity: Liquidity::Taker,
-                    fee_token: if req.side() == Side::Buy {
-                        &base.name
-                    } else {
-                        &quote.name
-                    },
+                    fee_token: if req.side() == Side::Buy { &base.name } else { &quote.name },
                 },
             )?;
             for leg in &legs {
@@ -1117,6 +1117,7 @@ impl Sim {
         feed: &dyn Market,
         req: &Order,
         legs: &[Candidate],
+        at: u64,
     ) -> Result<Decimal> {
         let pair = feed.spot_pair(&req.coin).ok_or(Error::Warming)?;
         let base = feed.spot_token(pair.tokens[0]).ok_or(Error::Warming)?;
@@ -1152,12 +1153,7 @@ impl Sim {
                 }
                 if r.sz <= Decimal::ZERO {
                     let done = st.resting.remove(oid).expect("just read");
-                    terminalize(
-                        &mut st.terminal,
-                        done,
-                        TerminalStatus::Filled,
-                        (self.terminal_orders, self.now()),
-                    );
+                    terminalize(&mut st.terminal, done, TerminalStatus::Filled, (self.terminal_orders, at));
                 }
                 Ok(out)
             })?;
@@ -1188,8 +1184,9 @@ impl Sim {
                 fee: fee_recorded,
                 builder,
             };
-            self.record_fill(
+            self.record_fill_at(
                 *maker,
+                at,
                 &FillRecord {
                     forced: None,
                     facts: &facts,
@@ -1477,8 +1474,10 @@ impl Sim {
             super::account::apply_fill(account, &facts, meta.as_ref())
         })?;
         let oid = self.next_oid()?;
-        self.record_fill(
+        let at = self.event_ms()?;
+        self.record_fill_at(
             address,
+            at,
             &FillRecord {
                 forced: Some(Forced::Liquidation(FillLiquidation::new(
                     address,
@@ -1493,7 +1492,7 @@ impl Sim {
                 fee_token: &feed.fee_token_of_coin(coin),
             },
         )?;
-        self.settle_legs(feed, &req, &legs, meta.as_ref())?;
+        self.settle_legs(feed, &req, &legs, (meta.as_ref(), at))?;
         self.pay_close_fee(close, facts.fee)?;
         self.mark_dirty()?;
         Ok(Fill {
@@ -1578,6 +1577,7 @@ impl Sim {
             Placer {
                 address,
                 builder: None,
+                at: self.event_ms()?,
             },
             req,
         )
@@ -1618,8 +1618,9 @@ impl Sim {
         let effect = self.land_fill(feed, address, &facts, meta.as_ref())?;
         self.credit_builder(facts.builder, scope_of(&req.coin))?;
         let oid = self.next_oid()?;
-        self.record_fill(
+        self.record_fill_at(
             address,
+            placer.at,
             &FillRecord {
                 forced: None,
                 facts: &facts,
@@ -1630,7 +1631,7 @@ impl Sim {
                 fee_token: &feed.fee_token_of_coin(&req.coin),
             },
         )?;
-        let consumed = self.settle_legs(feed, req, &legs, meta.as_ref())?;
+        let consumed = self.settle_legs(feed, req, &legs, (meta.as_ref(), placer.at))?;
         self.metrics
             .orders_filled_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1654,7 +1655,7 @@ impl Sim {
         feed: &dyn Market,
         req: &Order,
         legs: &[Candidate],
-        meta: Option<&Registry>,
+        (meta, at): (Option<&Registry>, u64),
     ) -> Result<Vec<Consumption>> {
         let mut consumed = Vec::new();
         for leg in legs {
@@ -1686,8 +1687,9 @@ impl Sim {
                         super::account::apply_fill(account, &facts, meta)
                     })?;
                     self.credit_builder(facts.builder, scope_of(&req.coin))?;
-                    self.record_fill(
+                    self.record_fill_at(
                         *maker,
+                        at,
                         &FillRecord {
                             forced: None,
                             facts: &facts,
@@ -1698,7 +1700,7 @@ impl Sim {
                             fee_token: &feed.fee_token_of_coin(&req.coin),
                         },
                     )?;
-                    self.fill_resting(*oid, *sz, *px)?;
+                    self.fill_resting(*oid, *sz, *px, at)?;
                     tracing::info!(maker = %maker, oid, "resting order filled");
                 }
             }
@@ -1708,7 +1710,7 @@ impl Sim {
 
     /// Reduce a resting order by a fill; a fully filled order moves to the
     /// terminal history (`orderStatus` reports it, as the venue does).
-    fn fill_resting(&self, oid: u64, sz: Decimal, px: Decimal) -> Result<()> {
+    fn fill_resting(&self, oid: u64, sz: Decimal, px: Decimal, at: u64) -> Result<()> {
         self.with_state(|st| {
             let Some(order) = st.resting.get_mut(&oid) else {
                 return Ok(());
@@ -1744,7 +1746,7 @@ impl Sim {
                 &mut st.terminal,
                 done,
                 TerminalStatus::Filled,
-                (self.terminal_orders, self.now()),
+                (self.terminal_orders, at),
             );
             Ok(())
         })
@@ -1935,7 +1937,8 @@ impl Sim {
 
     /// The tick's passive fill (`fill_resting`, one implementation).
     pub fn fill_resting_pub(&self, oid: u64, sz: Decimal, px: Decimal) -> Result<()> {
-        self.fill_resting(oid, sz, px)
+        let at = self.event_ms()?;
+        self.fill_resting(oid, sz, px, at)
     }
 
     /// Every resting order, or one account's (`openOrders`).
@@ -1985,7 +1988,7 @@ impl Sim {
             tif: req.tif,
             cloid: req.cloid,
             trigger: req.trigger,
-            placed_ms: self.now(),
+            placed_ms: placer.at,
             filled_sz,
             filled_ntl,
             builder: placer.builder,
@@ -2058,6 +2061,7 @@ impl Sim {
     /// under the given status.
     fn cancel_with(&self, account: AccountId, coin: &str, oid: u64, mode: CancelMode) -> Result<()> {
         let CancelMode { status, speed } = mode;
+        let at = self.event_ms()?;
         self.with_state(|st| match st.resting.get(&oid) {
             Some(r) if r.account == account && r.coin == coin => {
                 if matches!(speed, CancelSpeed::Fast) && r.trigger.is_some() {
@@ -2084,7 +2088,7 @@ impl Sim {
                     &mut st.terminal,
                     done,
                     status,
-                    (self.terminal_orders, self.now()),
+                    (self.terminal_orders, at),
                 );
                 Ok(())
             }
