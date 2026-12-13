@@ -567,7 +567,7 @@ move goes to each venue pod, and one that does not list the asset answers
 | `GET /control/references?markets=ETH,@166` | | each market's reference price, its oracle and whether the oracle is live (what the pool keeper holds pools and prints to) |
 | `POST /control/deal` | the venue's own deal shape | credit an account (a venue whose accounts hold only its gateway's deposits, Lighter, refuses: 409) |
 | `POST /control/reset`, `/control/epoch_new` | `{"confirm": "reset"}` (`"epoch_new"`), `"dry_run": true` | blank every account (and, `epoch_new`, re-pin the venue's gateway chain first); refused (409) where the deal is |
-| `GET /healthz`, `/readyz`, `/metrics` | | the probes (the venue's state can serve; its market plane serves) and the venue's metrics |
+| `GET /healthz`, `/readyz`, `/metrics` | | the probes and the venue's metrics: `/healthz` (the venue's state can serve) is readiness and liveness, so the pod stays in its Service while the process serves; `/readyz` (its market plane serves) is the startup gate and the operator's freshness read. A stale feed is said in the data (each answer's own time; an order on a stale book refused in the venue's shape) |
 
 A venue's own control routes ride the same port: Hyperliquid's are hl_mock's
 (`/control/order`, `cancel`, `advance`, `clock`, `set_book`, `set_funding`,

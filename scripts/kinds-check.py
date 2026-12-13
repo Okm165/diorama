@@ -21,6 +21,9 @@ here) and refuses:
     fixed node port, or a venue whose API and control (8090, 8091) the
     tracked harness does not both forward (`k8s/kinds/venue` is the one
     template);
+  * a venue whose readiness or liveness asks anything but `/healthz`, or
+    whose startup gate is not `/readyz` (a stale feed is said in the data,
+    never by leaving the Service);
   * a process of ours (a `localhost/diorama-*` image) without a startup,
     readiness and liveness probe, or probing a path outside /livez, /healthz,
     /readyz.
@@ -138,9 +141,27 @@ def harness_forwards(namespace):
     return forwards
 
 
+# A venue's probes: in its Service while the process serves (readiness and
+# liveness ask `/healthz`), its market plane's freshness the startup gate only
+# (`/readyz`). Measured 2026-12-13: with readiness on `/readyz`, Lighter's own
+# outage took the pod out of its Service and a consumer's sendTx met a refused
+# connection; a real venue does not leave the network when a feed blips.
+VENUE_PROBES = {"startupProbe": "/readyz", "readinessProbe": "/healthz", "livenessProbe": "/healthz"}
+
+
+def venue_probes(name, deploy):
+    for c in deploy["spec"]["template"]["spec"]["containers"]:
+        for kind, path in VENUE_PROBES.items():
+            got = c.get(kind, {}).get("httpGet", {}).get("path")
+            if got != path:
+                faults.append(f"venue {name}: its {kind} asks {got}, not {path} (a stale feed is said in the data; "
+                              "the pod stays in its Service while the process serves)")
+
+
 def check_venues(rendered):
     """Every venue alike: one Deployment shape, its API (and only its API) on a
-    fixed node port, its API and control forwarded to the host."""
+    fixed node port, its API and control forwarded to the host, and its
+    probes by [`VENUE_PROBES`]."""
     venues = units("venue")
     shapes = []
     for name, unit in venues:
@@ -151,6 +172,7 @@ def check_venues(rendered):
         if len(deploys) != 1:
             faults.append(f"venue {name}: {len(deploys)} Deployments named after it (the venue kind has one)")
             continue
+        venue_probes(name, deploys[0])
         shape = normal(deploys[0], name)
         shape["metadata"]["name"] = "<venue>"
         for meta in (shape["metadata"], shape["spec"]["template"]["metadata"]):

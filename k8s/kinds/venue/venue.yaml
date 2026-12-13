@@ -49,24 +49,32 @@ spec:
           volumeMounts:
             - { name: unit, mountPath: /etc/mirror, readOnly: true }
             - { name: state, mountPath: /state }
-          # The probes are the control API's, the same for every venue:
+          # The probes are the control API's, the same for every venue.
           # `/healthz` answers 503 once the venue's state is poisoned (a panic
-          # mid-update, the one state a restart repairs), `/readyz` while the
+          # mid-update, the one state a restart repairs); `/readyz` while the
           # venue's market plane is not serving (the body names the gate).
-          # The startupProbe suspends the others through a boot that may
-          # outlast a dependency's restart (measured: exit 137 at ~2 minutes
-          # when a dependency restarted under a rolling engine). The 3 s
-          # timeouts date from 2026-11-21, when the default 1 s reported
-          # `context deadline exceeded` on a healthy pod (a worker waiting on
-          # an fsync; the write now runs off the workers).
+          # Readiness is `/healthz`: the pod stays in its Service while the
+          # process serves, as a real venue stays on the network when one of
+          # its feeds blips (measured 2026-12-13 13:01-13:11Z: Lighter's own
+          # outage made `/readyz` flap, the pod left the Service, and a
+          # consumer's sendTx met a refused connection). A stale feed is said
+          # in the data instead: each answer carries its data's own time, and
+          # an order on a stale book is refused in the venue's own error
+          # shape. `/readyz` is the startup gate only: no consumer reaches a
+          # venue whose plane never served. Its budget is ten minutes
+          # (measured boots: 20 s Hyperliquid, under a minute Lighter); past
+          # it the pod restarts. The operator scripts read `/readyz` directly
+          # as the freshness signal. The 3 s timeouts date from 2026-11-21,
+          # when the default 1 s reported `context deadline exceeded` on a
+          # healthy pod (a worker waiting on an fsync; the write now runs off
+          # the workers).
           startupProbe:
-            httpGet: { path: /healthz, port: 8091 }
+            httpGet: { path: /readyz, port: 8091 }
             periodSeconds: 10
             timeoutSeconds: 3
-            failureThreshold: 30
+            failureThreshold: 60
           readinessProbe:
-            httpGet: { path: /readyz, port: 8091 }
-            initialDelaySeconds: 5
+            httpGet: { path: /healthz, port: 8091 }
             periodSeconds: 10
             timeoutSeconds: 3
           livenessProbe:

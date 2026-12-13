@@ -940,3 +940,31 @@ async fn a_read_only_token_reads_its_account_and_signs_nothing() {
     assert_eq!(revoked, json!({"code": 200, "token_id": 1, "revoked": true}));
     assert_eq!(read_with(&venue, &ro, "/api/v1/withdraw/history?account_index=700").await.1["code"], json!(20013), "revoked");
 }
+
+/// Law: a feed that is down is said in the data, never by leaving the
+/// network. With ETH last observed 40 s ago (the venue's own outage,
+/// 2026-12-13 13:01-13:11Z), the readiness probe's question (`/healthz`, the
+/// state serves) still answers yes, the startup gate's (`/readyz`, the plane
+/// serves) names the stale market, and an order on the stale book is
+/// answered, 200, as Lighter answers an order its engine refuses: a canceled
+/// order inside an executed transaction.
+#[tokio::test]
+async fn a_stale_feed_is_answered_in_the_data_and_the_venue_stays_up() {
+    use diorama_market::control::VenueControl;
+    use diorama_market::market::Market;
+    let venue = funded();
+    let then = crate::now_ms() - 40_000;
+    let book = venue.market.plane().book("ETH", then).expect("the quoted book");
+    venue.market.plane().put_book(book, then);
+    let quote = diorama_market::plane::Quote { mark: Decimal::from(100), oracle: Decimal::from(100), funding: Decimal::ZERO };
+    venue.market.plane().put_quote("ETH", quote, then);
+
+    assert!(VenueControl::live(venue.as_ref()).is_ok(), "the readiness probe's question: the state serves");
+    let gate = VenueControl::ready(venue.as_ref()).unwrap_err().to_string();
+    assert!(gate.contains("ETH"), "the startup gate names the stale market: {gate}");
+
+    let (status, sent) = send(&venue, 14, &create_order(1, (5, 10_000, 10_100), (0, 0, 0))).await;
+    assert_eq!(status, StatusCode::OK, "an answer, never a refused connection: {sent}");
+    let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=5").await;
+    assert!(orders["orders"][0]["status"].as_str().unwrap().starts_with("canceled"), "{orders}");
+}
