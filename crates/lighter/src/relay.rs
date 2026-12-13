@@ -18,61 +18,68 @@
 //! with its age, CloudFront's headers) is the one both sims share
 //! (`diorama_follow::relay`): at the unit's reserve of 50, Lighter's relays
 //! get 10 of the IP's 60 requests a minute. What is Lighter's here: which
-//! markets are relayed, the cache key (a request's parameters, the window's
-//! timestamps on the resolution's grid), how long an answer stays fresh (one
-//! period of its resolution; a recent-trades answer one relay's spacing,
+//! markets are relayed, which parameters a read must carry, the cache key
+//! ([`key`]: the URL the read is forwarded as), how long an answer stays fresh
+//! (one period of its resolution; a recent-trades answer one relay's spacing,
 //! 60 s / the share), and Lighter's 429.
 use crate::error::{Error, INVALID_PARAM};
 use crate::market::LighterMarket;
-use axum::extract::{Query, RawQuery, State};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use diorama_follow::relay::{Cache, Read};
 use diorama_market::meter::Meter;
+use reqwest::Url;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// A candle read's integer parameters, each required: the market, the
+/// window's bounds and how many candles back. The bounds are the client's
+/// native values in whatever unit it states them; the relay checks they are
+/// integers and never converts, rounds or guesses their magnitude.
+const WINDOW: [&str; 4] = ["market_id", "start_timestamp", "end_timestamp", "count_back"];
 
 /// The relay: the real venue's base URL, the cache, and the upstream's meter.
 pub struct Relay {
     market: Arc<LighterMarket>,
     http: reqwest::Client,
-    base: String,
+    base: Url,
     meter: Arc<Meter>,
     cache: Cache,
 }
 
 impl Relay {
     /// A relay to the venue at `base` for `market`'s listed markets,
-    /// spending the relays' share of `meter`.
+    /// spending the relays' share of `meter`. Errors: a `base` that is not a
+    /// URL.
     pub fn new(market: Arc<LighterMarket>, base: &str, meter: Arc<Meter>, timeout: Duration) -> crate::Result<Self> {
+        let base = Url::parse(base.trim_end_matches('/')).map_err(|e| Error::Config { reason: format!("lighter relay: the venue's base {base}: {e}") })?;
         Ok(Self {
             market,
             http: reqwest::Client::builder().timeout(timeout).build()?,
-            base: base.trim_end_matches('/').to_string(),
+            base,
             meter,
             cache: Cache::default(),
         })
     }
 
-    /// Whether `market_id` names a market of the current listing.
-    fn listed(&self, market_id: Option<&String>) -> bool {
-        let (Some(id), Some(listing)) = (market_id.and_then(|id| id.parse::<u16>().ok()), self.market.listing()) else {
+    /// Whether `params` names a market of the current listing.
+    fn listed(&self, params: &BTreeMap<String, String>) -> bool {
+        let (Some(id), Some(listing)) = (params.get("market_id").and_then(|id| id.parse::<u16>().ok()), self.market.listing()) else {
             return false;
         };
         listing.by_id(id).is_some()
     }
 
-    /// The answer for `path?query`, cached under `key` for `period_ms`
+    /// The answer for the read forwarded as `url` (its own cache key, see
+    /// [`key`]), fresh for `period_ms` of the sim's clock from `now_ms`
     /// (`diorama_follow::relay`). IO: the venue, once per miss the meter
     /// admits.
-    async fn answer(&self, path: &str, query: &str, key: String, period_ms: u64) -> Response {
-        let now = crate::now_ms();
-        let url = format!("{}{path}?{query}", self.base);
-        let read = Read { key, weight: 1, period_ms };
+    async fn answer(&self, url: Url, period_ms: u64, now_ms: u64) -> Response {
+        let read = Read { key: url.as_str().to_owned(), weight: 1, period_ms };
         let fetch = || async {
             match self.http.get(url).send().await {
                 Ok(resp) => {
@@ -80,12 +87,12 @@ impl Relay {
                     resp.bytes().await.ok().map(|body| (status, body))
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, path, "lighter relay: the venue did not answer");
+                    tracing::warn!(error = %e, "lighter relay: the venue did not answer");
                     None
                 }
             }
         };
-        self.cache.answer(&self.meter, read, now, fetch).await.response(now, "application/json; charset=utf-8", too_many)
+        self.cache.answer(&self.meter, read, now_ms, fetch).await.response(now_ms, "application/json; charset=utf-8", too_many)
     }
 }
 
@@ -96,7 +103,9 @@ fn too_many() -> Response {
 }
 
 /// A candle resolution's period in milliseconds (`1m`, `5m`, `1h`, `1d`,
-/// `1w`...); `None` for one Lighter does not name. Pure.
+/// `1w`...): how long the sim's cache holds an answer, never a unit of the
+/// query's window. `None` for one Lighter does not name, or whose period does
+/// not fit a `u64`. Pure.
 fn period_ms(resolution: &str) -> Option<u64> {
     let (n, unit) = resolution.split_at(resolution.find(|c: char| !c.is_ascii_digit())?);
     let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
@@ -107,55 +116,90 @@ fn period_ms(resolution: &str) -> Option<u64> {
         "w" => 604_800_000,
         _ => return None,
     };
-    Some(n * unit)
+    n.checked_mul(unit)
 }
 
-/// The cache key of a request: its path and parameters in order, the window's
-/// timestamps on the `period_ms` grid. Pure.
-fn key(path: &str, params: &BTreeMap<String, String>, period_ms: u64) -> String {
-    let mut key = path.to_string();
-    for (name, value) in params {
-        let value = match (name.as_str(), value.parse::<u64>()) {
-            ("start_timestamp" | "end_timestamp", Ok(ms)) => (ms - ms % period_ms).to_string(),
-            _ => value.clone(),
-        };
-        let _ = write!(key, "&{name}={value}");
+/// A read's query as the relay forwards it: each parameter named once (a
+/// repeated name is ambiguous, whichever copy the venue would read), the
+/// `integers` present and rewritten as canonical decimal integers (`0060` is
+/// `60`), every other parameter carried as given. Errors: the name of the
+/// first parameter that is repeated, absent or not an integer. Pure.
+fn query(pairs: Vec<(String, String)>, integers: &[&str]) -> Result<BTreeMap<String, String>, String> {
+    let mut params = BTreeMap::new();
+    for (name, value) in pairs {
+        if params.contains_key(&name) {
+            return Err(name);
+        }
+        params.insert(name, value);
     }
-    key
+    for name in integers {
+        let value = params.get(*name).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| (*name).to_string())?;
+        params.insert((*name).to_string(), value.to_string());
+    }
+    Ok(params)
 }
 
-/// A candle history at `path` (trade or mark-price candles), relayed for a
-/// listed market and cached for one period of its resolution.
-async fn candle_history(relay: &Relay, path: &str, params: &BTreeMap<String, String>, query: Option<String>) -> Response {
-    if !relay.listed(params.get("market_id")) {
-        return Error::rejected_with(INVALID_PARAM, "market_id").into_response();
+/// The cache key of a read: the URL it is forwarded as, the venue's `base`,
+/// its `path` and its `params` form-encoded in name order. The key's bytes
+/// are exactly the request sent, so two reads share an answer only when they
+/// ask the venue the same thing: the encoding escapes `&` and `=`, and names
+/// are unique ([`query`]), so it is injective. The window's bounds are the
+/// client's own values, never moved to a resolution's grid: rounded down to
+/// the 60,000 ms of a `1m` period, the second-valued bounds a client sends
+/// (1800000000, 1800000060, 1800000120) were one key, and the window
+/// [1800000060, 1800000120) was answered with [1800000000, 1800000060)'s
+/// candles. Order is normalized because a form query with unique names is
+/// read by name, not position. Pure.
+fn key(base: &Url, path: &str, params: &BTreeMap<String, String>) -> Url {
+    let mut url = base.clone();
+    url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
+    url.query_pairs_mut().clear().extend_pairs(params);
+    url
+}
+
+/// The read a client's `pairs` ask of `path`, checked: every parameter named
+/// once, the market listed, the `integers` integers. Errors: Lighter's
+/// invalid-param refusal naming the parameter.
+fn checked(relay: &Relay, path: &str, pairs: Vec<(String, String)>, integers: &[&str]) -> Result<(Url, BTreeMap<String, String>), Error> {
+    let params = query(pairs, integers).map_err(|name| Error::rejected_with(INVALID_PARAM, &name))?;
+    if !relay.listed(&params) {
+        return Err(Error::rejected_with(INVALID_PARAM, "market_id"));
     }
+    Ok((key(&relay.base, path, &params), params))
+}
+
+/// A candle history at `path` (trade or mark-price candles) at `now_ms`,
+/// relayed for a listed market and cached for one period of its resolution.
+async fn candle_history(relay: &Relay, path: &str, pairs: Vec<(String, String)>, now_ms: u64) -> Response {
+    let (url, params) = match checked(relay, path, pairs, &WINDOW) {
+        Ok(read) => read,
+        Err(e) => return e.into_response(),
+    };
     let Some(period) = params.get("resolution").and_then(|r| period_ms(r)) else {
         return Error::rejected_with(INVALID_PARAM, "resolution").into_response();
     };
-    let key = key(path, params, period);
-    relay.answer(path, &query.unwrap_or_default(), key, period).await
+    relay.answer(url, period, now_ms).await
 }
 
 /// `GET /api/v1/candles`, relayed for a listed market.
-async fn candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
-    candle_history(&relay, "/api/v1/candles", &params, query).await
+async fn candles(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
+    candle_history(&relay, "/api/v1/candles", pairs, crate::now_ms()).await
 }
 
 /// `GET /api/v1/markPriceCandles`, relayed for a listed market.
-async fn mark_price_candles(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
-    candle_history(&relay, "/api/v1/markPriceCandles", &params, query).await
+async fn mark_price_candles(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
+    candle_history(&relay, "/api/v1/markPriceCandles", pairs, crate::now_ms()).await
 }
 
 /// `GET /api/v1/recentTrades`, relayed for a listed market, cached for one
 /// relay's spacing (60 s / the share).
-async fn recent_trades(State(relay): State<Arc<Relay>>, Query(params): Query<BTreeMap<String, String>>, RawQuery(query): RawQuery) -> Response {
-    if !relay.listed(params.get("market_id")) {
-        return Error::rejected_with(INVALID_PARAM, "market_id").into_response();
-    }
+async fn recent_trades(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
+    let url = match checked(&relay, "/api/v1/recentTrades", pairs, &["market_id"]) {
+        Ok((url, _)) => url,
+        Err(e) => return e.into_response(),
+    };
     let period = 60_000 / relay.meter.relay_share().max(1);
-    let key = key("/api/v1/recentTrades", &params, period);
-    relay.answer("/api/v1/recentTrades", &query.unwrap_or_default(), key, period).await
+    relay.answer(url, period, crate::now_ms()).await
 }
 
 /// The relay's routes, merged into the venue's API.
