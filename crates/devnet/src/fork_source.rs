@@ -41,7 +41,7 @@ use axum::{
     Router,
 };
 use diorama_config::ForkSourceSection;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +71,11 @@ const POINT_READS: [&str; 16] = [
 struct Upstream {
     url: String,
     host: String,
+    /// The bodies sent to it, the calls they carried and the attempts it
+    /// failed (`diorama_anvil::UPSTREAM_SERIES`).
+    requests: AtomicU64,
+    calls: AtomicU64,
+    faults: AtomicU64,
 }
 
 struct Forwarder {
@@ -94,13 +99,13 @@ fn budgets<'a>(section: &'a ForkSourceSection, body: &[u8]) -> &'a [u64] {
     }
 }
 
-/// What a request asks, for its log lines: its method, a batch's size, or
-/// `?`. Pure.
-fn asked(body: &[u8]) -> String {
+/// What a request asks, for its log lines (its method, a batch's size, or
+/// `?`), and the calls it carries. Pure.
+fn asked(body: &[u8]) -> (String, u64) {
     match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(serde_json::Value::Array(calls)) => format!("batch of {}", calls.len()),
-        Ok(call) => call.get("method").and_then(serde_json::Value::as_str).unwrap_or("?").to_owned(),
-        Err(_) => "?".to_owned(),
+        Ok(serde_json::Value::Array(calls)) => (format!("batch of {}", calls.len()), calls.len() as u64),
+        Ok(call) => (call.get("method").and_then(serde_json::Value::as_str).unwrap_or("?").to_owned(), 1),
+        Err(_) => ("?".to_owned(), 1),
     }
 }
 
@@ -151,14 +156,19 @@ impl Forwarder {
     async fn forward(&self, body: Bytes) -> Response {
         let preferred = self.preferred.load(Ordering::Relaxed);
         let mut last = String::from("no attempt was made");
-        let method = asked(&body);
+        let (method, calls) = asked(&body);
         for (attempt, budget_ms) in budgets(&self.section, &body).iter().enumerate() {
             let index = upstream_for(preferred, attempt, self.upstreams.len());
             let upstream = &self.upstreams[index];
             let budget = Duration::from_millis(*budget_ms);
             let started = std::time::Instant::now();
+            upstream.requests.fetch_add(1, Ordering::Relaxed);
+            upstream.calls.fetch_add(calls, Ordering::Relaxed);
             let fetched = self.attempt(upstream, body.clone(), budget).await;
             self.timed(&method, &upstream.host, started.elapsed(), &fetched);
+            if !matches!(&fetched, Ok((status, _)) if !try_elsewhere(*status)) {
+                upstream.faults.fetch_add(1, Ordering::Relaxed);
+            }
             match fetched {
                 Ok((status, bytes)) if !try_elsewhere(status) => {
                     if index != preferred {
@@ -198,6 +208,18 @@ async fn forward(State(forwarder): State<Arc<Forwarder>>, body: Bytes) -> Respon
     forwarder.forward(body).await
 }
 
+/// `GET /metrics`: each fork source's requests, calls and faults, as every
+/// process exports its upstreams (`diorama_anvil::render_upstream`).
+async fn metrics(State(forwarder): State<Arc<Forwarder>>) -> String {
+    let mut out = String::new();
+    diorama_anvil::render_upstream_headers(&mut out);
+    for (index, upstream) in forwarder.upstreams.iter().enumerate() {
+        let values = [&upstream.requests, &upstream.calls, &upstream.faults].map(|n| n.load(Ordering::Relaxed));
+        diorama_anvil::render_upstream_row(&mut out, "fork", (&upstream.url, index), values);
+    }
+    out
+}
+
 /// The instance's fork sources, each with the host its log lines may carry.
 fn upstreams_of(instance: &diorama_config::Unit) -> Vec<Upstream> {
     instance
@@ -209,6 +231,9 @@ fn upstreams_of(instance: &diorama_config::Unit) -> Vec<Upstream> {
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_else(|| "?".to_owned()),
             url,
+            requests: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            faults: AtomicU64::new(0),
         })
         .collect()
 }
@@ -263,6 +288,7 @@ where
     let router = Router::new()
         .route("/", post(forward))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(forwarder);
     let stop = diorama_config::boot::shutdown_signal();
@@ -343,11 +369,32 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, source).await });
         Forwarder {
-            upstreams: vec![Upstream { url, host: "source.test".into() }],
+            upstreams: vec![Upstream {
+                url,
+                host: "source.test".into(),
+                requests: AtomicU64::new(0),
+                calls: AtomicU64::new(0),
+                faults: AtomicU64::new(0),
+            }],
             section: section(),
             client: client().unwrap(),
             preferred: AtomicUsize::new(0),
         }
+    }
+
+    /// Law: the forwarder counts each source's bodies and the calls they
+    /// carried (a batch array's items), in the upstream series every process
+    /// exports.
+    #[tokio::test]
+    async fn each_source_counts_its_bodies_and_their_calls() {
+        let forwarder = Arc::new(forwarder_over(0).await);
+        let one = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00","latest"]}"#);
+        let batch = Bytes::from_static(br#"[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}]"#);
+        forwarder.forward(one).await;
+        forwarder.forward(batch).await;
+        let out = metrics(State(forwarder)).await;
+        assert!(out.contains(r#"diorama_upstream_requests_total{upstream="fork",endpoint="#) && out.contains(r#"index="0"} 2"#), "{out}");
+        assert!(out.contains(r#"diorama_upstream_calls_total{upstream="fork""#) && out.contains(r#"index="0"} 4"#), "{out}");
     }
 
     /// Law: every fetch is a DEBUG line naming its method, source, duration

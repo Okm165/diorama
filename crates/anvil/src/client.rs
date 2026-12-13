@@ -69,6 +69,15 @@ pub fn call(method: &'static str, params: impl Serialize) -> Result<Call> {
     Ok(Request::new(method, Id::None, params))
 }
 
+/// The calls one JSON-RPC body carries: a batch array's items, else one.
+fn body_items(body: &RawValue) -> u64 {
+    let text = body.get();
+    if !text.trim_start().starts_with('[') {
+        return 1;
+    }
+    serde_json::from_str::<Vec<&RawValue>>(text).map_or(1, |items| items.len() as u64)
+}
+
 /// The batch's sub-chunk concurrency: four bodies in flight. The batching's
 /// win is the request *count* (a wide window is a handful of bodies, not one
 /// per block), and the follow's 900-block window is dominated by the
@@ -616,6 +625,7 @@ impl Rpc {
         method: &str,
         body: &RawValue,
     ) -> Result<(reqwest::StatusCode, String)> {
+        self.pool.record_items(endpoint, body_items(body));
         let resp = self
             .http
             .post(endpoint)

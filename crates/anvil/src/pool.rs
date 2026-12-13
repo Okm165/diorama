@@ -190,6 +190,9 @@ struct Health {
     down_until_ms: AtomicU64,
     failures: AtomicU32,
     attempts: AtomicU64,
+    /// The calls the bodies sent to it carried (a JSON-RPC batch array's
+    /// items; one for a single call or a REST read).
+    items: AtomicU64,
     faults: AtomicU64,
     last_ok_ms: AtomicU64,
     /// Declared roles this endpoint has been measured **not** to serve, as a
@@ -206,6 +209,7 @@ impl Health {
             down_until_ms: AtomicU64::new(0),
             failures: AtomicU32::new(0),
             attempts: AtomicU64::new(0),
+            items: AtomicU64::new(0),
             faults: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(0),
             retired: AtomicU64::new(0),
@@ -227,7 +231,10 @@ pub struct EndpointSnapshot {
     pub max_log_range: u64,
     pub down_until_ms: u64,
     pub failures: u32,
+    /// The bodies sent to the endpoint (one request each).
     pub attempts: u64,
+    /// The calls those bodies carried.
+    pub items: u64,
     pub faults: u64,
     pub last_ok_ms: u64,
 }
@@ -678,6 +685,22 @@ impl EndpointPool {
         self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record the calls one body sent to `url` carried (a batch's items; one
+    /// for a REST read): counted on the endpoint whose URL is the longest
+    /// prefix of `url` (a REST read's URL is its endpoint's plus a path). A
+    /// URL outside the pool records nothing.
+    pub fn record_items(&self, url: &str, items: u64) {
+        let owner = self
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, endpoint)| url.starts_with(endpoint.url.trim_end_matches('/')))
+            .max_by_key(|(_, endpoint)| endpoint.url.len());
+        if let Some((index, _)) = owner {
+            self.health[index].items.fetch_add(items, Ordering::Relaxed);
+        }
+    }
+
     /// A served answer: the endpoint is healthy again.
     pub fn record_success(&self, index: usize, now_ms: u64) {
         let health = &self.health[index];
@@ -845,6 +868,7 @@ impl EndpointPool {
                 down_until_ms: health.down_until_ms.load(Ordering::Relaxed),
                 failures: health.failures.load(Ordering::Relaxed),
                 attempts: health.attempts.load(Ordering::Relaxed),
+                items: health.items.load(Ordering::Relaxed),
                 faults: health.faults.load(Ordering::Relaxed),
                 last_ok_ms: health.last_ok_ms.load(Ordering::Relaxed),
             })

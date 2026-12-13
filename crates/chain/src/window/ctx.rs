@@ -195,7 +195,10 @@ impl Engine for Ctx {
     }
 
     fn profile_metrics(&self) -> String {
-        self.follow_metrics.render()
+        let mut out = self.follow_metrics.render();
+        diorama_anvil::render_upstream_headers(&mut out);
+        diorama_anvil::render_upstream(&mut out, "source", self.source_rpc.pool());
+        out
     }
 
     fn scenario_holds_feed(&self, feed: alloy_primitives::Address) -> bool {

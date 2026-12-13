@@ -164,6 +164,12 @@ impl BeaconClient {
         })
     }
 
+    /// The beacon endpoints' pool (`None` when none is configured), for the
+    /// upstream request series.
+    pub fn endpoint_pool(&self) -> Option<&EndpointPool> {
+        self.pool.as_ref()
+    }
+
     pub fn enabled(&self) -> bool {
         self.pool.is_some()
     }
@@ -272,6 +278,9 @@ impl BeaconClient {
 
     /// GET a URL; a non-2xx is a named status fault.
     async fn get_text(&self, url: &str) -> Result<String, BeaconError> {
+        if let Some(pool) = &self.pool {
+            pool.record_items(url, 1);
+        }
         let resp = self
             .http
             .get(url)

@@ -172,6 +172,11 @@ pub async fn metrics(State(state): State<Arc<ControlState>>) -> Result<String> {
     let counts = state.store.counts()?;
     let mut out = state.metrics.render();
     render_counts(&mut out, &counts);
+    diorama_anvil::render_upstream_headers(&mut out);
+    for chain in &state.chains {
+        diorama_anvil::render_upstream(&mut out, &format!("cctp_{}", chain.name), chain.rpc.pool());
+        diorama_anvil::render_upstream(&mut out, &format!("cctp_{}_write", chain.name), chain.write_rpc.pool());
+    }
     Ok(out)
 }
 

@@ -194,6 +194,11 @@ impl Engine for Ctx {
     fn profile_metrics(&self) -> String {
         let mut out = self.follow_metrics.render();
         out.push_str(&self.feed_bridge_metrics.render());
+        diorama_anvil::render_upstream_headers(&mut out);
+        diorama_anvil::render_upstream(&mut out, "source", self.source_rpc.pool());
+        if let Some(pool) = self.beacon.endpoint_pool() {
+            diorama_anvil::render_upstream(&mut out, "beacon", pool);
+        }
         out
     }
 

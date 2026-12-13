@@ -153,6 +153,7 @@ impl RestClient {
     }
 
     async fn info_at<T: DeserializeOwned>(&self, base: &str, req: &InfoRequest) -> Result<T> {
+        self.pool.record_items(base, 1);
         let resp = self
             .http
             .post(format!("{base}/info"))
@@ -183,6 +184,7 @@ impl RestClient {
     }
 
     async fn raw_at(&self, base: &str, body: &[u8]) -> Result<reqwest::Response> {
+        self.pool.record_items(base, 1);
         Ok(self
             .http
             .post(format!("{base}/info"))
