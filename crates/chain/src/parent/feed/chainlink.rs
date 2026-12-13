@@ -209,14 +209,17 @@ fn install_writes(target: Address, decimals: u8) -> [Write; 8] {
 /// under [`next_round_id`]. `served` is what the target serves now (`None`:
 /// its words do not decode as a round); `next` is the round to write with the
 /// source round's own id (`None`: a scenario's round, which has no source).
+/// Returns the id the round is served under.
 pub(crate) async fn write_round(
     rpc: &diorama_anvil::Rpc,
     target: Address,
     served: Option<(Round, u128)>,
     next: (Round, Option<u128>),
     chunk_size: usize,
-) -> Result<()> {
-    apply(rpc, &round_writes(target, served, next)?, chunk_size).await
+) -> Result<u128> {
+    let id = next_round_id(served, next.1);
+    apply(rpc, &round_writes(target, served, next)?, chunk_size).await?;
+    Ok(id)
 }
 
 /// The id a new round is served under: **one past the round it supersedes**,

@@ -51,6 +51,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
         "pools: keeping the scenario table's pools on every chain at the venues' reference prices (inside each pool's own fee band)"
     );
     arbitrageurs.spawn();
+    tokio::spawn(api::deadlines(arbitrageurs.clone()));
     let chain = cfg.chain_row(&pools.print_sync.chain)?;
     print_sync::spawn(
         &pools.print_sync,
@@ -64,7 +65,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
         "pool keeper control api",
         diorama_config::served::Requests::Control,
         addr,
-        api::router(arbitrageurs, cfg.unit.controls),
+        api::router(arbitrageurs),
     ));
     boot::shutdown_signal().await;
     tracing::info!("shutdown signal received");

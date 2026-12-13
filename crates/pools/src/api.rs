@@ -13,9 +13,17 @@
 //! | `POST /control/arbitrage/pass` | `{}` | one pass on every chain now: every pool outside its fee band is traded back |
 //! | `POST /control/arbitrage/check` | `{"prices": [{"venue": "hyperliquid", "market": "ETH", "price": "861.5"}]}` | nothing sent: each kept pool's verdict at the new prices (`inside`, `moves` with the input it needs and the stock, `held`, `silent`, `refused` with the reason) and `ok` |
 //!
+//! | `POST /control/run/start` | a `diorama_devnet::runs::RunStart` (`names`: pools) | open a recorded test run |
+//! | `POST /control/run/end` | `{"id": "…"}` | end it: each pool released and stepped to its venue's price |
+//! | `GET /control/runs` | | the open runs and the audit log |
+//!
 //! `pool` is the asset's name in `config/scenario.toml` (its first pool) or a
 //! pool's address, on whichever chain declares it. The step and the pass are
-//! how `scripts/price.sh` moves pools: there is no second sender.
+//! how `scripts/price.sh` moves pools: there is no second sender. A step to a
+//! stated price, a joint step and a hold move a pool away from its venue's
+//! price: each is taken only inside an open test run naming the pool (the
+//! owner's decision, 2026-12-13; 403 outside one); a step to the venue's
+//! price, a release and a pass are always served.
 use crate::arbitrage::{Arbitrageurs, HoldStatus, Move, Statuses};
 use crate::error::{Error, Result};
 use axum::extract::State;
@@ -25,26 +33,24 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// The routes, over the keeper's arbitrageurs: the status, the check, a pass
-/// and a release always; a scenario's step and hold (which move or keep a
-/// pool away from the venue's price) only when the unit's `[unit] controls`
-/// says so.
-pub(crate) fn router(state: Arc<Arbitrageurs>, controls: bool) -> Router {
+/// The routes, over the keeper's arbitrageurs, served whatever the unit's
+/// `[unit] controls` says: a scenario's priced step, joint step and hold are
+/// taken only inside an open test run naming the pool (the owner's decision,
+/// 2026-12-13; 403 outside one).
+pub(crate) fn router(state: Arc<Arbitrageurs>) -> Router {
     let routes = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/control/arbitrage", get(status))
         .route("/control/arbitrage/pass", post(pass))
         .route("/control/arbitrage/check", post(check))
-        .route("/control/arbitrage/release", post(release));
-    let routes = if controls {
-        routes
-            .route("/control/arbitrage/step", post(step))
-            .route("/control/arbitrage/steps", post(steps))
-            .route("/control/arbitrage/hold", post(hold))
-    } else {
-        routes
-    };
+        .route("/control/arbitrage/release", post(release))
+        .route("/control/runs", get(runs_view))
+        .route("/control/run/start", post(run_start))
+        .route("/control/run/end", post(run_end))
+        .route("/control/arbitrage/step", post(step))
+        .route("/control/arbitrage/steps", post(steps))
+        .route("/control/arbitrage/hold", post(hold));
     routes.with_state(state)
 }
 
@@ -107,10 +113,17 @@ pub(crate) async fn step(
     if req.price.is_some_and(|price| price <= Decimal::ZERO) {
         return Err(Error::bad_request("price must be positive"));
     }
+    let run = match req.price {
+        Some(_) => Some(in_run(&state, &req.pool)?),
+        None => None,
+    };
     let moved = state
         .lane(&req.pool)?
         .step(&req.pool, req.price)
         .await?;
+    if let (Some((run, name)), Some(price)) = (run, req.price) {
+        state.runs.moved(&run, &name, format!("stepped to {price}"), crate::now_ms())?;
+    }
     Ok(Json(moved))
 }
 
@@ -152,8 +165,13 @@ pub(crate) async fn steps(
             )));
         }
     }
+    let runs = req.pools.iter().map(|p| in_run(&state, &p.pool)).collect::<Result<Vec<_>>>()?;
     let moves: Vec<(String, Decimal)> = req.pools.iter().map(|p| (p.pool.clone(), p.price)).collect();
-    Ok(Json(lane.step_together(&moves).await?))
+    let swaps = lane.step_together(&moves).await?;
+    for ((run, name), p) in runs.into_iter().zip(&req.pools) {
+        state.runs.moved(&run, &name, format!("stepped jointly to {}", p.price), crate::now_ms())?;
+    }
+    Ok(Json(swaps))
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,10 +189,12 @@ pub(crate) async fn hold(
     State(state): State<Arc<Arbitrageurs>>,
     Json(req): Json<HoldRequest>,
 ) -> Result<Json<HoldStatus>> {
-    state
+    let (run, name) = in_run(&state, &req.pool)?;
+    let held = state
         .lane(&req.pool)?
-        .hold(&req.pool, req.seconds, &req.reason, crate::now_ms())
-        .map(Json)
+        .hold(&req.pool, req.seconds, &req.reason, crate::now_ms())?;
+    state.runs.moved(&run, &name, format!("held {} s", req.seconds), crate::now_ms())?;
+    Ok(Json(held))
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,4 +220,64 @@ pub(crate) async fn release(
         pool: req.pool,
         released,
     }))
+}
+
+/// The open run that may move `pool` (its id, and the pool as runs name it);
+/// outside one, the refusal.
+fn in_run(state: &Arbitrageurs, pool: &str) -> Result<(String, String)> {
+    let name = state.pool_name(pool)?;
+    let run = state.runs.allows(&name, crate::now_ms())?;
+    Ok((run, name))
+}
+
+/// `POST /control/run/start`: open a run on the keeper; every name is a
+/// pool it keeps (an asset or an address), recorded as its address.
+pub(crate) async fn run_start(
+    State(state): State<Arc<Arbitrageurs>>,
+    Json(mut start): Json<diorama_devnet::runs::RunStart>,
+) -> Result<Json<diorama_devnet::runs::Run>> {
+    start.names = start.names.iter().map(|pool| state.pool_name(pool)).collect::<Result<_>>()?;
+    let run = state.runs.start(start, crate::now_ms())?;
+    tracing::warn!(run = %run.start.id, asset = %run.start.asset, pools = ?run.start.names, by = %run.start.by, "test run started");
+    Ok(Json(run))
+}
+
+/// `POST /control/run/end`: end a run now (served without controls too).
+pub(crate) async fn run_end(
+    State(state): State<Arc<Arbitrageurs>>,
+    Json(end): Json<diorama_devnet::runs::RunEnd>,
+) -> Result<Json<diorama_devnet::runs::Run>> {
+    Ok(Json(end_run(&state, &end.id, diorama_devnet::runs::EndWhy::Ended).await?))
+}
+
+/// `GET /control/runs`: the open runs and the audit log.
+pub(crate) async fn runs_view(State(state): State<Arc<Arbitrageurs>>) -> Json<diorama_devnet::runs::RunsView> {
+    Json(state.runs.view())
+}
+
+/// End run `id`: release each of its pools and step it to its venue's
+/// price, then record the end. A step that fails leaves the run open, ended
+/// again by the next request or poll.
+async fn end_run(state: &Arbitrageurs, id: &str, why: diorama_devnet::runs::EndWhy) -> Result<diorama_devnet::runs::Run> {
+    let run = state.runs.to_end(id)?;
+    for pool in &run.start.names {
+        let lane = state.lane(pool)?;
+        lane.release(pool)?;
+        lane.step(pool, None).await?;
+    }
+    state.runs.ended(id, why, run.start.names.clone(), crate::now_ms())?;
+    tracing::warn!(run = id, ?why, pools = ?run.start.names, "test run ended: its pools follow their venues' prices again");
+    Ok(run)
+}
+
+/// The deadline loop: the keeper ends its runs by itself.
+pub(crate) async fn deadlines(state: Arc<Arbitrageurs>) {
+    loop {
+        for run in state.runs.due(crate::now_ms()) {
+            if let Err(e) = end_run(&state, &run.start.id, diorama_devnet::runs::EndWhy::Deadline).await {
+                tracing::warn!(run = %run.start.id, error = %e, "ending a test run at its deadline failed; will retry");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }

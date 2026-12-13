@@ -9,7 +9,9 @@
 //! asset-wide hold is the reference, a perp-only one is not:
 //! `diorama_market::reference`). An asset this venue does not list is
 //! refused (404), so a scenario's fan-out over every venue reads which ones
-//! took the move.
+//! took the move. A move (a figure or a percentage) is taken only inside an
+//! open test run naming the coin (`super::runs`, 403 outside one) and is
+//! recorded in the run's log; the hand-back is always served.
 use super::{Control, Fault, State};
 use axum::extract::Query;
 use axum::Json;
@@ -99,21 +101,44 @@ pub(crate) async fn crash(
     axum::extract::State(control): State,
     Json(req): Json<PriceMoveRequest>,
 ) -> Result<Json<PriceMoveResponse>, Fault> {
-    move_price(control.venue.as_ref(), req, PriceMove::Crash).map(Json)
+    let run = in_run(&control, &req.coin, req.pct.is_some())?;
+    let out = move_price(control.venue.as_ref(), req, PriceMove::Crash)?;
+    record(&control, run, out)
 }
 
 pub(crate) async fn rally(
     axum::extract::State(control): State,
     Json(req): Json<PriceMoveRequest>,
 ) -> Result<Json<PriceMoveResponse>, Fault> {
-    move_price(control.venue.as_ref(), req, PriceMove::Rally).map(Json)
+    let run = in_run(&control, &req.coin, req.pct.is_some())?;
+    let out = move_price(control.venue.as_ref(), req, PriceMove::Rally)?;
+    record(&control, run, out)
 }
 
 pub(crate) async fn price(
     axum::extract::State(control): State,
     Json(req): Json<PriceSetRequest>,
 ) -> Result<Json<PriceMoveResponse>, Fault> {
-    set_price(control.venue.as_ref(), req).map(Json)
+    let run = in_run(&control, &req.coin, req.price.is_some())?;
+    let out = set_price(control.venue.as_ref(), req)?;
+    record(&control, run, out)
+}
+
+/// The open run a move of `coin` is taken in (`None`: a hand-back, which
+/// needs none); outside one, the refusal.
+fn in_run(control: &Control, coin: &str, moves: bool) -> Result<Option<String>, Fault> {
+    if !moves {
+        return Ok(None);
+    }
+    Ok(Some(control.runs.allows(coin, now_ms())?))
+}
+
+/// Record the move in its run's log.
+fn record(control: &Control, run: Option<String>, out: PriceMoveResponse) -> Result<Json<PriceMoveResponse>, Fault> {
+    if let (Some(run), Some(mark)) = (run, out.mark) {
+        control.runs.moved(&run, &out.coin, format!("mark and oracle held at {mark}"), now_ms())?;
+    }
+    Ok(Json(out))
 }
 
 fn move_price(venue: &dyn VenueControl, req: PriceMoveRequest, dir: PriceMove) -> Result<PriceMoveResponse, Fault> {

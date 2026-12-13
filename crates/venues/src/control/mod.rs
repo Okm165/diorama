@@ -6,12 +6,16 @@
 //!   `/readyz` (its market plane serves), `/metrics`;
 //! - the price controls on this venue's book (`prices`): `price`, `crash`,
 //!   `rally`, `stall`, the scenario record and the reference prices;
-//! - the account controls (`accounts`): `deal`, `reset`, `epoch_new`.
+//! - the account controls (`accounts`): `deal`, `reset`, `epoch_new`;
+//! - the recorded test runs (`runs`): a price, crash or rally that moves a
+//!   market is taken only inside an open run naming it (the owner's
+//!   decision, 2026-12-13); the hand-back is always served.
 //!
 //! A move across several venues is its caller's: this API acts on its own
 //! venue only (the scenario verb asks every venue's API in turn).
 mod accounts;
 mod prices;
+pub(crate) mod runs;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -28,32 +32,39 @@ pub(crate) struct Control {
     pub gateway_admin: String,
     /// The client for the engine admin call (the deployment's timeout).
     pub http: reqwest::Client,
+    /// This venue's recorded test runs (`diorama_devnet::runs`).
+    pub runs: diorama_devnet::runs::RunBook,
 }
 
-/// The venue-neutral routes: the reads and the funding deal always; the
-/// operator controls (a price move or hold, a crash or rally, a stall, an
-/// account reset, a new epoch) only when the unit's `[unit] controls` says so
+/// The venue-neutral routes: the reads, the funding deal and the recorded
+/// test runs always, a price move, crash or rally among them (each taken only
+/// inside an open run naming its market, the owner's decision of
+/// 2026-12-13); the other operator controls (a stall, an account reset, a
+/// new epoch) only when the unit's `[unit] controls` says so
 /// (`diorama_config::UnitMeta::controls`).
-pub(crate) fn router(control: Control, controls: bool) -> Router {
+pub(crate) fn router(control: Arc<Control>, controls: bool) -> Router {
     let reads = Router::new()
         .route(diorama_devnet::handlers::HEALTHZ, get(healthz))
         .route("/readyz", get(readyz))
         .route(diorama_devnet::handlers::METRICS, get(metrics))
         .route("/control/scenarios", get(prices::scenarios))
         .route("/control/references", get(prices::references))
-        .route("/control/deal", post(accounts::deal));
+        .route("/control/deal", post(accounts::deal))
+        .route("/control/runs", get(runs::view))
+        .route("/control/run/start", post(runs::start))
+        .route("/control/run/end", post(runs::end))
+        .route("/control/price", post(prices::price))
+        .route("/control/crash", post(prices::crash))
+        .route("/control/rally", post(prices::rally));
     let routes = if controls {
         reads
-            .route("/control/price", post(prices::price))
-            .route("/control/crash", post(prices::crash))
-            .route("/control/rally", post(prices::rally))
             .route("/control/stall", post(prices::stall))
             .route("/control/reset", post(accounts::reset))
             .route("/control/epoch_new", post(accounts::epoch_new))
     } else {
         reads
     };
-    routes.with_state(Arc::new(control))
+    routes.with_state(control)
 }
 
 type State = axum::extract::State<Arc<Control>>;
@@ -96,6 +107,10 @@ pub(crate) enum Fault {
     /// The gateway chain's engine could not be reached or read.
     #[error("the gateway engine: {0}")]
     Unreachable(String),
+    /// The run book refused (outside a run, a conflict, an unknown run) or
+    /// could not record.
+    #[error(transparent)]
+    Run(#[from] diorama_devnet::Error),
 }
 
 impl IntoResponse for Fault {
@@ -110,6 +125,7 @@ impl IntoResponse for Fault {
             Fault::Venue(E::Warming | E::Poisoned { .. }) => StatusCode::SERVICE_UNAVAILABLE,
             Fault::Engine { .. } | Fault::Unreachable(_) => StatusCode::BAD_GATEWAY,
             Fault::Venue(E::Venue { .. }) => StatusCode::INTERNAL_SERVER_ERROR,
+            Fault::Run(e) => diorama_devnet::handlers::devnet_status(e).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "control request failed");
@@ -128,7 +144,8 @@ pub(crate) mod tests {
     use rust_decimal::Decimal;
     use std::sync::Mutex;
 
-    /// A venue listing HYPE, quoted at 60, whose accounts reset.
+    /// A venue listing HYPE, quoted at 60, and ETH at 1,500, whose accounts
+    /// reset.
     pub(crate) struct Fake {
         pub plane: PricePlane,
         pub epoch: Mutex<u64>,
@@ -144,6 +161,8 @@ pub(crate) mod tests {
                 funding: Decimal::ZERO,
             };
             plane.put_quote("HYPE", quote, diorama_config::boot::now_ms());
+            let eth = Quote { mark: Decimal::from(1_500), oracle: Decimal::from(1_500), funding: Decimal::ZERO };
+            plane.put_quote("ETH", eth, diorama_config::boot::now_ms());
             Arc::new(Self {
                 plane,
                 epoch: Mutex::new(1),
@@ -157,7 +176,7 @@ pub(crate) mod tests {
             &self.plane
         }
         fn instrument_of(&self, asset: &str) -> Option<String> {
-            (asset == "HYPE").then(|| asset.to_string())
+            matches!(asset, "HYPE" | "ETH").then(|| asset.to_string())
         }
         fn hold_at(&self, instrument: &str, price: Decimal, hold: Hold) -> diorama_market::Result<()> {
             let now = diorama_config::boot::now_ms();
@@ -200,6 +219,7 @@ pub(crate) mod tests {
             venue,
             gateway_admin: gateway_admin.to_string(),
             http: reqwest::Client::new(),
+            runs: diorama_devnet::runs::RunBook::open(None).unwrap(),
         })
     }
 
@@ -211,23 +231,39 @@ pub(crate) mod tests {
         reqwest::Client::new().request(method, url).json(&serde_json::json!({})).send().await.unwrap().status().as_u16()
     }
 
-    /// Law: a venue's operator controls (a price move or hold, a crash or a
-    /// rally, a stall, an account reset, a new epoch) are served only when the
-    /// unit's `[unit] controls` says so; the reads and the funding deal are
-    /// served either way (the owner's order, 2026-12-11: nobody overrides the
-    /// mirror's prices).
+    /// Law: a venue's other operator controls (a stall, an account reset, a
+    /// new epoch) are served only when the unit's `[unit] controls` says so;
+    /// the reads, the funding deal and the run doors are served either way,
+    /// and a price move outside a run is refused (403; the owner's decision,
+    /// 2026-12-13: moves only inside a recorded test run).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_operator_controls_are_served_only_when_the_unit_says_so() {
         use reqwest::Method;
         let routes = |controls| {
             let venue = Fake::new(true);
-            router(Control { venue, gateway_admin: "http://127.0.0.1:1".into(), http: reqwest::Client::new() }, controls)
+            router(control(venue, "http://127.0.0.1:1"), controls)
         };
-        for path in ["/control/price", "/control/crash", "/control/rally", "/control/stall", "/control/reset", "/control/epoch_new"] {
+        for path in ["/control/stall", "/control/reset", "/control/epoch_new"] {
             assert_eq!(status_of(routes(false), Method::POST, path).await, 404, "{path} served with controls off");
             assert_ne!(status_of(routes(true), Method::POST, path).await, 404, "{path} not served with controls on");
         }
         assert_eq!(status_of(routes(false), Method::GET, "/control/scenarios").await, 200, "a read");
         assert_ne!(status_of(routes(false), Method::POST, "/control/deal").await, 404, "the funding deal");
+        assert_eq!(status_of(routes(false), Method::GET, "/control/runs").await, 200, "the run log");
+        assert_ne!(status_of(routes(false), Method::POST, "/control/run/end").await, 404, "a run's end only hands back");
+        assert_ne!(status_of(routes(false), Method::POST, "/control/run/start").await, 404, "a run opens without controls");
+        let refused = |path: &'static str, body: serde_json::Value| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, routes(false)).await });
+            reqwest::Client::new().post(url).json(&body).send().await.unwrap().status().as_u16()
+        };
+        for (path, body) in [
+            ("/control/price", serde_json::json!({"coin": "ETH", "price": "1230"})),
+            ("/control/crash", serde_json::json!({"coin": "ETH", "pct": "18"})),
+            ("/control/rally", serde_json::json!({"coin": "ETH", "pct": "18"})),
+        ] {
+            assert_eq!(refused(path, body).await, 403, "{path} outside a run");
+        }
     }
 }

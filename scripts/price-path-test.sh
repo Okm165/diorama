@@ -27,8 +27,14 @@
 #   7. a path starts from where an earlier path left its asset held, from
 #      the held price, counts its walk back to the live source, and still
 #      refuses a hold that is not a path's;
-#   8. every verb that moves or holds a price, and the venue order proof,
-#      refuse before they reach the cluster (the owner's order, 2026-12-11).
+#   8. outside a recorded test run every verb that moves or holds a price
+#      refuses before it reaches the cluster (the owner's decision,
+#      2026-12-13), and the venue order proof refuses (2026-12-11);
+#   9. a run opens on every plane the asset names (each venue with its
+#      markets, each chain's engine with its feeds), with its id, asset,
+#      stated move, steps, who and deadline, before anything moves; its move
+#      is the asset's; its end reaches every plane; a run without who or a
+#      deadline is refused.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -263,12 +269,57 @@ echo "$out" | grep -qE "back \(.*\): $want_back steps .*still 1450" \
 out=$(chain_case "make price ASSET=WETH PCT=-10") || true
 echo "$out" | grep -q "^die: .*already held by a scenario" || fail "a hold that is not a path's was not refused: $(echo "$out" | tr '\n' ';' | cut -c1-200)"
 echo "  chain: a path continues from an earlier path's hold at the held price; a hold by hand is refused"
-# 8. Every price override refuses before it reaches the cluster.
+# 8. Outside a run, every price override refuses before it reaches the cluster.
 for verb in move basis outage hold path; do
-  out=$(KUBECTL=false ./scripts/price.sh "$verb" WETH 2>&1) && fail "price.sh $verb ran"
-  echo "$out" | grep -q "disabled by the owner's order" || fail "price.sh $verb did not refuse by the order: $out"
+  out=$(KUBECTL=false RUN= ./scripts/price.sh "$verb" WETH 2>&1) && fail "price.sh $verb ran"
+  echo "$out" | grep -q "only inside a recorded test run" || fail "price.sh $verb did not refuse outside a run: $out"
 done
 out=$(KUBECTL=false bash scripts/venue-order-proof.sh 2>&1) && fail "venue-order-proof ran"
 echo "$out" | grep -q "disabled by the owner's order" || fail "venue-order-proof did not refuse by the order: $(echo "$out" | head -2)"
-echo "  overrides: every price move, hold and the order proof refuse by the owner's order"
+echo "  overrides: outside a run every price move and hold refuses, and the order proof refuses"
+
+# 9. A run opens on every plane before it moves; its end reaches every plane.
+runlog="$tmp/run"
+(
+  die() { echo "die: $*" >> "$runlog"; exit 1; }
+  eval "$(sed -n '/^run_body() {/,/^}/p; /^feeds_on() {/p; /^run_start() {/,/^}/p; /^run_end() {/,/^}/p' scripts/price.sh)"
+  V_NS=v
+  now() { echo T; }
+  engine_ns() { [ "$1" = 1 ] && echo t || echo v; }
+  venues() { echo "v/hyperliquid v/lighter"; }
+  resolve() { MARKETS=ETH; POOL_999=""; }
+  feeds() { printf '999 ETH/USD\n1 WETH/USD (guard)\n1 ETH/USD (Aave)\n'; }
+  drop_unseeded() { :; }
+  plane_post() {
+    echo "post $2 $3 $4" >> "$runlog"
+    case "$2:$3" in lighter:*/run/start) ;; *run/start) echo '{}' ;; *run/end) echo '{"names":["x"]}' ;; esac
+  }
+  move() { echo "move $*" >> "$runlog"; }
+  run_start weth-18 WETH "" -18 2 30 market 30 master
+  run_end weth-18
+) > /dev/null || fail "the run did not run: $(cat "$runlog" 2>/dev/null)"
+python3 -I - "$runlog" <<'PY' || exit 1
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+starts = [l for l in lines if "/run/start " in l]
+moves = [i for i, l in enumerate(lines) if l.startswith("move ")]
+assert len(moves) == 1 and all(lines.index(l) < moves[0] for l in starts), f"a plane opened after the move: {lines}"
+assert lines[moves[0]] == "move WETH  -18 2 30 market", lines[moves[0]]
+body = lambda who: json.loads([l for l in starts if l.split()[1] == who][0].split(" ", 3)[3])
+venue = body("hyperliquid")
+assert venue == {"id": "weth-18", "asset": "WETH", "names": ["ETH"], "moves": "PCT=-18 STEPS=2 STEP_SECS=30 MODE=market", "steps": 2, "by": "master", "deadline_secs": 1800}, venue
+engines = [json.loads(l.split(" ", 3)[3])["names"] for l in starts if l.split()[1] == "engine"]
+assert engines == [["WETH/USD (guard)", "ETH/USD (Aave)"], ["ETH/USD"]], engines
+ends = sorted(l.split()[1] for l in lines if "/run/end " in l)
+assert ends == ["engine", "engine", "hyperliquid", "lighter", "pool-keeper"], ends
+PY
+for missing in "BY" "DEADLINE"; do
+  out=$( (
+    die() { echo "die: $*"; exit 1; }
+    eval "$(sed -n '/^run_start() {/,/^}/p' scripts/price.sh)"
+    if [ "$missing" = BY ]; then run_start r WETH "" -18 2 30 market 30 ""; else run_start r WETH "" -18 2 30 market "" master; fi
+  ) 2>&1) && fail "a run without $missing was started"
+  echo "$out" | grep -q "^die: $missing=" || fail "a run without $missing was not refused by name: $out"
+done
+echo "  runs: a run opens on every plane the asset names before it moves, its end reaches every plane, and it states who and a deadline"
 echo "price path: ${#files[@]} path files keep their real fall's shape per asset under half each one's spread bound; a joint step moves all venues, then all pools in one bundle, then all feeds; a path's reset walks all its assets back together in that step and order; a resume starts at its step, priced from the path's start; a path's holds end only by the reset; a jump is one step per close; a path continues from an earlier path's hold"

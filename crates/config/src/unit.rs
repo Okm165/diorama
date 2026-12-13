@@ -55,12 +55,14 @@ pub struct UnitMeta {
     pub kind: Kind,
     pub namespace: String,
     /// Whether the unit serves its operator controls: the routes that write a
-    /// price, a book, a funding rate, a stall, an account or a clock (a venue
-    /// sim's scenario and fixture routes, a chain engine's feed override and
-    /// pause and its time, the pool keeper's hold and step). Off unless a unit
-    /// says so: the mirror's prices and markets follow reality 1:1 and nobody
-    /// overrides them (the owner's order, 2026-12-11); a test stack or a proof
-    /// turns them on. Reads, funding deals and the services' own writers stay.
+    /// book, a funding rate, a stall, an account or a clock (a venue sim's
+    /// scenario and fixture routes, a chain engine's time). Off unless a unit
+    /// says so (the owner's order, 2026-12-11); a test stack or a proof turns
+    /// them on. Reads, funding deals and the services' own writers stay. A
+    /// price move (a venue's price, crash or rally, an engine's feed override
+    /// or pause, the keeper's priced step or hold) is not among them: it is
+    /// served everywhere and taken only inside a recorded test run naming it
+    /// (`diorama_devnet::runs`, the owner's decision of 2026-12-13).
     #[serde(default)]
     pub controls: bool,
 }

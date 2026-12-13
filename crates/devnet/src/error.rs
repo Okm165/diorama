@@ -83,6 +83,11 @@ pub enum Error {
     #[error("feed control: {reason}")]
     FeedControlRefused { reason: String },
 
+    /// A recorded test run refused the act (`crate::runs`): outside a run,
+    /// a conflicting or unknown run, a malformed start.
+    #[error(transparent)]
+    Run(#[from] crate::runs::Refusal),
+
     /// A devnet block's shadow scan could not trace some of its txs. The scan
     /// stops before that block (the watermark must not advance past it): its
     /// writes would stay unmarked, and the next parent diff would overwrite

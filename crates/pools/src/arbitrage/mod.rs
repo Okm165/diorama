@@ -963,17 +963,29 @@ impl Arbitrageur {
 /// Every chain's arbitrageur (one per chain the table declares pools on):
 /// the passes run per chain at its own interval, and a control route finds
 /// a pool on whichever chain declares it.
-pub(crate) struct Arbitrageurs(Vec<Arc<Arbitrageur>>);
+pub(crate) struct Arbitrageurs {
+    lanes: Vec<Arc<Arbitrageur>>,
+    /// The keeper's recorded test runs (`diorama_devnet::runs`), in memory:
+    /// the keeper has no state directory, and its holds do not outlive it
+    /// either.
+    pub(crate) runs: diorama_devnet::runs::RunBook,
+}
 
 impl Arbitrageurs {
     /// The chains' arbitrageurs (`None`: no chain declares a pool).
     pub(crate) fn new(lanes: Vec<Arc<Arbitrageur>>) -> Option<Self> {
-        (!lanes.is_empty()).then_some(Self(lanes))
+        (!lanes.is_empty()).then(|| Self { lanes, runs: diorama_devnet::runs::RunBook::in_memory() })
+    }
+
+    /// The pool `selector` names (its asset or its address), as a run names
+    /// it: the address, lowercase.
+    pub(crate) fn pool_name(&self, selector: &str) -> Result<String> {
+        Ok(format!("{:?}", self.lane(selector)?.row(selector)?.pool).to_lowercase())
     }
 
     /// Every kept pool as `chain:asset@market`, for the boot line.
     pub(crate) fn kept(&self) -> Vec<String> {
-        self.0
+        self.lanes
             .iter()
             .flat_map(|lane| lane.kept().into_iter().map(move |pool| format!("{}:{pool}", lane.chain_id)))
             .collect()
@@ -982,12 +994,12 @@ impl Arbitrageurs {
     /// What keeps the keeper from holding every kept pool now, lane by lane
     /// (empty: ready; `GET /readyz`).
     pub(crate) fn unready(&self) -> Vec<String> {
-        self.0.iter().flat_map(|lane| lane.unready()).collect()
+        self.lanes.iter().flat_map(|lane| lane.unready()).collect()
     }
 
     /// Every chain's loop.
     pub(crate) fn spawn(&self) {
-        for lane in &self.0 {
+        for lane in &self.lanes {
             tokio::spawn(lane.clone().run());
         }
     }
@@ -997,7 +1009,7 @@ impl Arbitrageurs {
     /// band in the same step. Answers the swaps it made.
     pub(crate) async fn pass(&self, now_ms: u64) -> Vec<Move> {
         let mut moved = Vec::new();
-        for lane in &self.0 {
+        for lane in &self.lanes {
             let before = lane.moves_now();
             lane.pass(now_ms).await;
             moved.extend(lane.moves_now().into_iter().filter(|m| !before.contains(m)));
@@ -1008,7 +1020,7 @@ impl Arbitrageurs {
     /// The arbitrageur whose table names `selector` (an asset names its first
     /// chain's first pool; a pool address names one pool).
     pub(crate) fn lane(&self, selector: &str) -> Result<&Arc<Arbitrageur>> {
-        self.0
+        self.lanes
             .iter()
             .find(|lane| lane.row(selector).is_ok())
             .ok_or_else(|| unknown_pool(selector))
@@ -1016,9 +1028,9 @@ impl Arbitrageurs {
 
     /// Every chain's status, the pools gathered.
     pub(crate) async fn status(&self, now_ms: u64) -> Statuses {
-        let mut chains = Vec::with_capacity(self.0.len());
+        let mut chains = Vec::with_capacity(self.lanes.len());
         let mut pools = Vec::new();
-        for lane in &self.0 {
+        for lane in &self.lanes {
             let mut status = lane.status(now_ms).await;
             pools.append(&mut status.pools);
             chains.push(status);

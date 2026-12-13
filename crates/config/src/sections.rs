@@ -515,6 +515,10 @@ pub struct EndpointGuardSection {
 /// `(value, blockTimestamp, dataTimestamp)` word the follow mirrors from the
 /// source through a fixed closure, and the `/admin/feed` routes script by
 /// name. `feed` is the aggregator address a consumer reads the word through.
+/// `data_feed_id` is the RedStone data-feed id the adapter's `ValueUpdate`
+/// names for this word (ASCII, at most 32 bytes): what a scripted round
+/// emits, and which of the source's events the follow holds back while a
+/// scenario holds the word.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OracleWord {
@@ -522,6 +526,7 @@ pub struct OracleWord {
     pub adapter: Address,
     pub slot: U256,
     pub feed: Address,
+    pub data_feed_id: String,
 }
 
 /// `[engine.feed_bridge]`: the parent chain's feed rounds → the

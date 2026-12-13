@@ -82,18 +82,18 @@ diorama_devnet::http_status_map!(Error, "request failed" {
 ///
 /// The named-feed contract (`diorama_devnet::named_feeds`): the same routes
 /// and shapes the mainnet engine serves for its bridge; the override and the
-/// pause only when the unit's `[unit] controls` says so.
+/// pause are taken only inside an open test run naming the feed (the owner's
+/// decision, 2026-12-13; 403 outside one), so they are served whatever the
+/// unit's `[unit] controls` says.
 pub(crate) fn app(ctx: Arc<Ctx>) -> Router {
     let routes = diorama_devnet::handlers::shared_routes::<Ctx>()
         .route("/admin/feed", get(feed_list))
-        .route("/admin/feed/resume", post(feed_resume));
-    let routes = if ctx.controls {
-        routes
-            .route("/admin/feed/override", post(feed_override))
-            .route("/admin/feed/pause", post(feed_pause))
-    } else {
-        routes
-    };
+        .route("/admin/feed/resume", post(feed_resume))
+        .route("/admin/runs", get(runs_view))
+        .route("/admin/run/start", post(run_start))
+        .route("/admin/run/end", post(run_end))
+        .route("/admin/feed/override", post(feed_override))
+        .route("/admin/feed/pause", post(feed_pause));
     routes.with_state(ctx)
 }
 
@@ -102,24 +102,32 @@ async fn feed_list(State(ctx): State<Arc<Ctx>>) -> Json<Vec<FeedStatus>> {
     Json(ctx.feeds.list(&ctx).await)
 }
 
-/// `POST /admin/feed/override` — hold a feed at a scripted answer.
+/// `POST /admin/feed/override` — hold a feed at a scripted answer, inside
+/// an open test run that names it (403 outside one).
 async fn feed_override(
     State(ctx): State<Arc<Ctx>>,
     Json(req): Json<FeedOverrideRequest>,
 ) -> Result<Json<FeedAck>> {
+    let run = ctx.feeds.runs.allows(&req.name, now_ms())?;
     ctx.feeds.override_answer(&ctx, &req.name, req.answer).await?;
+    ctx.feeds
+        .runs
+        .moved(&run, &req.name, format!("override: answer {}", req.answer), now_ms())?;
     Ok(Json(FeedAck {
         name: req.name,
         owner: FeedOwner::Scenario,
     }))
 }
 
-/// `POST /admin/feed/pause` — the outage: the feed's round ages.
+/// `POST /admin/feed/pause` — the outage: the feed's round ages; inside an
+/// open test run that names it (403 outside one).
 async fn feed_pause(
     State(ctx): State<Arc<Ctx>>,
     Json(req): Json<FeedNameRequest>,
 ) -> Result<Json<FeedAck>> {
+    let run = ctx.feeds.runs.allows(&req.name, now_ms())?;
     ctx.feeds.pause(&ctx, &req.name)?;
+    ctx.feeds.runs.moved(&run, &req.name, "pause".into(), now_ms())?;
     Ok(Json(FeedAck {
         name: req.name,
         owner: FeedOwner::Scenario,
@@ -136,6 +144,37 @@ async fn feed_resume(
         name: req.name,
         owner: FeedOwner::Bridge,
     }))
+}
+
+/// `POST /admin/run/start` — open a recorded test run on V
+/// (`diorama_devnet::runs`): its names are V's feeds.
+async fn run_start(
+    State(ctx): State<Arc<Ctx>>,
+    Json(start): Json<diorama_devnet::runs::RunStart>,
+) -> Result<Json<diorama_devnet::runs::Run>> {
+    Ok(Json(ctx.feeds.start_run(start)?))
+}
+
+/// `POST /admin/run/end` — end a run now: its feeds follow their sources
+/// again (served without controls too: an end only hands back).
+async fn run_end(
+    State(ctx): State<Arc<Ctx>>,
+    Json(end): Json<diorama_devnet::runs::RunEnd>,
+) -> Result<Json<diorama_devnet::runs::Run>> {
+    Ok(Json(
+        ctx.feeds
+            .end_run(&ctx, &end.id, diorama_devnet::runs::EndWhy::Ended)
+            .await?,
+    ))
+}
+
+/// `GET /admin/runs` — the open runs and the audit log.
+async fn runs_view(State(ctx): State<Arc<Ctx>>) -> Json<diorama_devnet::runs::RunsView> {
+    Json(ctx.feeds.runs.view())
+}
+
+fn now_ms() -> u64 {
+    diorama_config::boot::now_ms()
 }
 
 #[cfg(test)]

@@ -23,6 +23,14 @@
 //! The hold is this process's state. A word found marked at boot with no hold
 //! behind it is one a previous process left; it is released, because a
 //! scenario nobody is restating must not look like a live feed.
+//!
+//! A hold is taken only inside a recorded test run (`diorama_devnet::runs`,
+//! the owner's decision of 2026-12-13): the run book is V's, kept in the
+//! engine's state directory; a run's end, or its deadline (checked every
+//! pass), resumes every feed it named. A scripted word emits the adapter's
+//! production event, `ValueUpdate(value, dataFeedId, updatedAt)`, at the
+//! adapter, and while a word is held the follow holds back the source's
+//! `ValueUpdate`s of that feed (`held_feed_ids`).
 use crate::window::ctx::Ctx;
 use crate::window::error::{Error, Result};
 use alloy_primitives::{Address, B256, U256};
@@ -30,11 +38,15 @@ use alloy_sol_types::sol;
 use diorama_devnet::engine::Engine as _;
 use diorama_devnet::feeds::{FeedControlRequest, FeedMode};
 use diorama_devnet::named_feeds::{restate_due, FeedOwner, FeedStatus};
+use diorama_devnet::runs::{EndWhy, Run, RunBook, RunStart};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 sol! {
+    /// RedStone's adapter event (one topic, the three words as data).
+    event ValueUpdate(uint256 value, bytes32 dataFeedId, uint256 updatedAt);
+
     interface Aggregator {
         function decimals() external view returns (uint8);
     }
@@ -130,11 +142,13 @@ impl Hold {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A mirrored adapter word; `feed` is the aggregator a consumer reads.
+    /// A mirrored adapter word; `feed` is the aggregator a consumer reads,
+    /// `data_feed_id` the id the adapter's `ValueUpdate` names it by.
     Word {
         adapter: Address,
         slot: U256,
         feed: Address,
+        data_feed_id: B256,
     },
     /// A simulator print (a `MirrorPriceFeed` aggregator).
     Print { aggregator: Address },
@@ -179,12 +193,15 @@ pub(crate) struct NamedFeeds {
     heartbeat_secs: u64,
     /// Whether the words a previous process left marked have been released.
     leftovers_released: AtomicBool,
+    /// V's recorded test runs: the only door to a hold.
+    pub(crate) runs: RunBook,
 }
 
 impl NamedFeeds {
     /// The table: the chain's oracle words, then its prints (each named by
-    /// the venue market it is kept at).
-    pub(crate) fn new(engine: &diorama_config::EngineSection) -> Self {
+    /// the venue market it is kept at); the run book from the state
+    /// directory.
+    pub(crate) fn new(engine: &diorama_config::EngineSection) -> Result<Self> {
         let words = engine.oracle_words.iter().map(|w| {
             Feed::new(
                 w.name.clone(),
@@ -192,6 +209,7 @@ impl NamedFeeds {
                     adapter: w.adapter,
                     slot: w.slot,
                     feed: w.feed,
+                    data_feed_id: data_feed_id(&w.data_feed_id),
                 },
             )
         });
@@ -203,10 +221,55 @@ impl NamedFeeds {
                 },
             )
         });
-        Self {
+        Ok(Self {
             feeds: words.chain(prints).collect(),
             heartbeat_secs: engine.scripted_feed_heartbeat_secs,
             leftovers_released: AtomicBool::new(false),
+            runs: RunBook::open(Some(engine.state_dir.join("runs.jsonl")))?,
+        })
+    }
+
+    /// The (adapter, data-feed id) of every word a scenario holds: the
+    /// source's `ValueUpdate`s the follow does not echo while it does.
+    pub(crate) fn held_feed_ids(&self) -> Vec<(Address, B256)> {
+        self.feeds
+            .iter()
+            .filter(|feed| feed.hold() != Hold::Source)
+            .filter_map(|feed| match feed.kind {
+                Kind::Word { adapter, data_feed_id, .. } => Some((adapter, data_feed_id)),
+                Kind::Print { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Open a run on V: every name it lists is one of V's feeds.
+    pub(crate) fn start_run(&self, start: RunStart) -> Result<Run> {
+        for name in &start.names {
+            self.find(name)?;
+        }
+        Ok(self.runs.start(start, diorama_config::boot::now_ms())?)
+    }
+
+    /// End run `id`: resume every feed it named (their sources' values at
+    /// once), then record the end. A resume that fails leaves the run open,
+    /// ended again by the next request or pass.
+    pub(crate) async fn end_run(&self, ctx: &Ctx, id: &str, why: EndWhy) -> Result<Run> {
+        let run = self.runs.to_end(id)?;
+        for name in &run.start.names {
+            self.resume(ctx, name).await?;
+        }
+        self.runs
+            .ended(id, why, run.start.names.clone(), diorama_config::boot::now_ms())?;
+        tracing::warn!(run = id, ?why, feeds = ?run.start.names, "test run ended: its feeds follow their sources again");
+        Ok(run)
+    }
+
+    /// End every run whose deadline passed.
+    async fn end_due_runs(&self, ctx: &Ctx) {
+        for run in self.runs.due(diorama_config::boot::now_ms()) {
+            if let Err(e) = self.end_run(ctx, &run.start.id, EndWhy::Deadline).await {
+                tracing::warn!(run = %run.start.id, error = %e, "named feeds: ending a test run at its deadline failed; will retry");
+            }
         }
     }
 
@@ -242,6 +305,7 @@ impl NamedFeeds {
                     adapter,
                     slot,
                     feed: aggregator,
+                    ..
                 } => (
                     format!("{aggregator:?}").to_lowercase(),
                     format!("{adapter:?} word {slot:#066x}").to_lowercase(),
@@ -335,6 +399,7 @@ impl NamedFeeds {
     /// One pass of the loop: release what a previous process left held, then
     /// restate every scripted round that is due.
     async fn pass(&self, ctx: &Ctx) {
+        self.end_due_runs(ctx).await;
         if !self.leftovers_released.load(Ordering::Relaxed) {
             match self.release_leftovers(ctx).await {
                 Ok(()) => self.leftovers_released.store(true, Ordering::Relaxed),
@@ -455,15 +520,17 @@ async fn decimals(ctx: &Ctx, kind: Kind) -> u8 {
 /// Write the scripted answer as a fresh round; returns its stamp.
 async fn write_scripted(ctx: &Ctx, kind: Kind, answer: i128) -> Result<u64> {
     match kind {
-        Kind::Word { adapter, slot, .. } => {
+        Kind::Word { adapter, slot, data_feed_id, .. } => {
             let current = Word::unpack(read_word(&ctx.target_rpc, adapter, slot).await?);
             // Never at or below the stamp already served: a consumer reads a
             // lower stamp as a feed that went backwards.
             let stamp = head_timestamp(ctx).await?.max(current.block_ts + 1);
-            let word = current.scripted(answer, stamp)?.pack();
+            let scripted = current.scripted(answer, stamp)?;
             ctx.target_rpc
-                .anvil_set_storage_at(adapter, slot, B256::from(word.to_be_bytes::<32>()))
+                .anvil_set_storage_at(adapter, slot, B256::from(scripted.pack().to_be_bytes::<32>()))
                 .await?;
+            let event = value_update(data_feed_id, scripted.value, stamp);
+            diorama_devnet::echo::emit(&ctx.target_rpc, adapter, diorama_devnet::echo::SENDER, &[event]).await?;
             Ok(stamp)
         }
         Kind::Print { aggregator } => {
@@ -495,6 +562,21 @@ async fn write_scripted(ctx: &Ctx, kind: Kind, answer: i128) -> Result<u64> {
             head_timestamp(ctx).await
         }
     }
+}
+
+/// A data-feed id as the adapter stores it: the ASCII bytes, right-padded.
+fn data_feed_id(id: &str) -> B256 {
+    let mut word = [0u8; 32];
+    let bytes = id.as_bytes();
+    word[..bytes.len().min(32)].copy_from_slice(&bytes[..bytes.len().min(32)]);
+    B256::from(word)
+}
+
+/// The adapter's `ValueUpdate` for a word's round, as the source emits it.
+fn value_update(data_feed_id: B256, value: U256, stamp: u64) -> diorama_devnet::echo::Echo {
+    use alloy_sol_types::SolEvent;
+    let event = ValueUpdate { value, dataFeedId: data_feed_id, updatedAt: U256::from(stamp) };
+    diorama_devnet::echo::Echo::from(&event.encode_log_data())
 }
 
 /// Mark the word devnet-owned: the follow's copy-on-write rule skips it.
@@ -606,5 +688,20 @@ mod tests {
         assert_eq!(Hold::Source.owner(), FeedOwner::Bridge);
         assert_eq!(Hold::Paused.owner(), FeedOwner::Scenario);
         assert_eq!(Hold::Scripted(1).owner(), FeedOwner::Scenario);
+    }
+
+    /// Law: a scripted word's `ValueUpdate` is the adapter's production
+    /// event: given the recorded BTC update's figures (2026-12-13, block
+    /// 53,798,593), it is that log byte for byte, topic and data.
+    #[test]
+    fn a_scripted_value_update_is_the_adapters_event_byte_for_byte() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../devnet/fixtures/recorded-logs.json")).unwrap();
+        let log = &file["redstone"][0];
+        let topics: Vec<B256> = log["topics"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().parse().unwrap()).collect();
+        let data = alloy_primitives::hex::decode(log["data"].as_str().unwrap()).unwrap();
+        let event = value_update(data_feed_id("BTC"), U256::from(0x045c_e460_03c0_u64), 0x6b1e_b241);
+        assert_eq!(event.topics, topics);
+        assert_eq!(event.data.as_ref(), data.as_slice());
     }
 }

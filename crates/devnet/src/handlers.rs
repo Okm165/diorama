@@ -41,6 +41,9 @@ pub const METRICS: &str = "/metrics";
 /// maps its own refusals beside this, so the same shared refusal can never
 /// answer two statuses.
 pub fn devnet_status(error: &crate::Error) -> Option<StatusCode> {
+    if let crate::Error::Run(refusal) = error {
+        return StatusCode::from_u16(refusal.status()).ok();
+    }
     if error.is_request_refusal() {
         return Some(StatusCode::BAD_REQUEST);
     }

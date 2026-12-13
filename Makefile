@@ -407,14 +407,23 @@ logs-check: ## Deep log scan: warnings/errors per component (last 30 min, normal
 # `controlOwned`, so the consumer reads the move as a market (it is still a
 # journaled scenario; see the README's "Market mode"). `basis` moves the venue's
 # perp alone and leaves the spot pair, the feeds and the pool on their sources.
+run-start: ## Open a recorded test run on every plane the asset names, then move it (the only door to a price move): make run-start RUN=<id> ASSET=WETH PCT=-18 | PRICE=<usd> STEPS=2 STEP_SECS=30 DEADLINE=<minutes> BY=<who> [MODE=owned|market]
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh run-start "$(RUN)" "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)" "$(DEADLINE)" "$(BY)"
+
+run-end: ## End a test run on every plane now; each hands its names back to the real market and logs it: make run-end RUN=<id>
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh run-end "$(RUN)"
+
+runs: ## Every plane's open test runs and the last entries of its audit log
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh runs
+
 price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRICE=52 [STEPS=3 STEP_SECS=20] [MODE=owned|market]
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh move "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
+	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh move "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
 
 basis: ## Move an asset's venue perp alone (basis widening): make basis ASSET=WHYPE BP=+80 [STEPS=1 STEP_SECS=20] [MODE=owned|market]
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh basis "$(ASSET)" "$(BP)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
+	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh basis "$(ASSET)" "$(BP)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
 
 price-path: ## Walk an asset along a real fall's steps, only the planes its file names: make price-path FILE=config/paths/eth-crash-19.toml [DRY=1] [MODE=owned|market] [FROM=<step> ORIGIN="<start price per asset>"]
-	@KUBECTL="$(KUBECTL)" ORIGIN="$(ORIGIN)" ./scripts/price.sh path "$(FILE)" "$(or $(MODE),market)" "$(DRY)" "$(or $(FROM),0)"
+	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ORIGIN="$(ORIGIN)" ./scripts/price.sh path "$(FILE)" "$(or $(MODE),market)" "$(DRY)" "$(or $(FROM),0)"
 
 price-reset: ## Release scenarios to their sources, walked back over [release] of config/scenario.toml: make price-reset [ASSET=WHYPE] [INSTANT=1]
 	@KUBECTL="$(KUBECTL)" INSTANT="$(INSTANT)" ./scripts/price.sh reset "$(ASSET)"
@@ -423,10 +432,10 @@ price-status: ## Every plane's price for an asset, read-only: make price-status 
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh status "$(ASSET)"
 
 feed-outage: ## Stop writing an asset's feeds so they age (price-reset resumes): make feed-outage ASSET=WHYPE
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh outage "$(ASSET)"
+	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh outage "$(ASSET)"
 
 pool-hold: ## Keep a pool away from the venue's price for SECS (price-reset ends it): make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh hold "$(ASSET)" "$(SECS)" "$(PRICE)" "$(PCT)"
+	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh hold "$(ASSET)" "$(SECS)" "$(PRICE)" "$(PCT)"
 
 # The selected instance's anvils (one per mirror; the bridge has none), read
 # lazily: the recipes that need them query the cluster when they run, never at

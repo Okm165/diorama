@@ -28,6 +28,9 @@ pub enum Error {
     Client(#[from] reqwest::Error),
     #[error(transparent)]
     Shell(#[from] diorama_devnet::engine::ShellFault),
+    /// The run book in the state directory could not be read.
+    #[error(transparent)]
+    Runs(#[from] diorama_devnet::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -44,11 +47,13 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(venue.admin_timeout_secs))
         .build()?;
-    let control = control::Control {
+    let control = std::sync::Arc::new(control::Control {
         venue: started.control.clone(),
         gateway_admin: cfg.chain_row(&venue.gateway)?.admin.clone(),
         http,
-    };
+        runs: diorama_devnet::runs::RunBook::open(Some(venue.state_dir.join("runs.jsonl")))?,
+    });
+    tokio::spawn(control::runs::deadlines(control.clone()));
     if !venue.clock.is_empty() {
         let chains = venue
             .clock

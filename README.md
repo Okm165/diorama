@@ -451,7 +451,37 @@ make substrate-attest                # read-only substrate invariants
 make logs-check                      # warnings/errors per component, normalized
 ```
 
-**A price scenario is one verb, for every plane at once:**
+**A price moves only inside a recorded test run** (the owner's decision,
+2026-12-13). Outside one, every plane refuses an override (HTTP 403, and
+`scripts/price.sh` refuses before it reaches the cluster):
+
+```sh
+make run-start RUN=weth-18 ASSET=WETH PCT=-18 STEPS=2 STEP_SECS=30 DEADLINE=30 BY=<who>
+make run-end RUN=weth-18              # end it now: every plane hands back
+make runs                             # every plane's open runs and its audit log
+```
+
+- `run-start` opens the run on every plane the asset names (each venue that
+  lists its markets, each chain engine for its feeds, the pool keeper for its
+  stepped pool), with the run's id, asset, stated move and steps, who started
+  it and its deadline, then moves the asset as `make price` does. The move
+  reaches the venue marks and books, the chain feeds (each scripted round
+  emits the oracle's production events: Chainlink's `NewTransmission`,
+  `NewRound` and `AnswerUpdated` at the aggregator on Ethereum, RedStone's
+  `ValueUpdate` at the adapter on HyperEVM), and so the lenders' oracle reads.
+- `DEADLINE` (minutes, 1 to 240) is required: each plane ends the run by
+  itself then, whether or not anyone runs `run-end`, hands its names back to
+  the real market and logs the restore. A run survives a venue or engine
+  restart (its book is in the state directory); the pool keeper's is in
+  memory, and its holds end with it anyway.
+- Every start, move, refusal and end is in the plane's audit log:
+  `GET /control/runs` (venues: 8091; pool keeper: 8097) and
+  `GET /admin/runs` (engines: 8080). `make runs` prints them all.
+- Inside an open run, the verbs below take `RUN=<id>` (`make price RUN=weth-18
+  ASSET=WETH PCT=-25`, `make feed-outage RUN=…`, `make pool-hold RUN=…`); a
+  plane takes a move only of a name its run lists.
+
+**A price scenario is one verb, for every plane at once (inside a run):**
 
 ```sh
 make price ASSET=WHYPE PCT=-10        # or PRICE=52; STEPS=3 STEP_SECS=20 walks it in steps

@@ -34,6 +34,10 @@ pub enum Error {
     /// a silent venue (`crate::arbitrage::Fault` names which).
     #[error(transparent)]
     Arbitrage(Box<crate::arbitrage::Fault>),
+
+    /// The run book refused (outside a run, a conflict, an unknown run).
+    #[error(transparent)]
+    Run(#[from] diorama_devnet::Error),
 }
 
 impl From<reqwest::Error> for Error {
@@ -63,6 +67,7 @@ impl IntoResponse for Error {
             Error::NotConfigured { .. } | Error::Arbitrage(_) => StatusCode::CONFLICT,
             Error::Rpc(_) | Error::Http(_) => StatusCode::BAD_GATEWAY,
             Error::Config(_) | Error::Shell(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::Run(e) => diorama_devnet::handlers::devnet_status(e).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "request failed");

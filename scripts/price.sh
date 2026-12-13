@@ -2,6 +2,13 @@
 # price.sh — the scenario verb: one asset's price, moved on every plane of the
 # harness together, and released together.
 #
+#   make run-start RUN=<id> ASSET=WETH PCT=-18 STEPS=2 STEP_SECS=30 DEADLINE=30 BY=<who>
+#                                           a recorded test run: the only door to
+#                                           every move below (see "recorded test
+#                                           runs"); the others take RUN=<id> of an
+#                                           open run
+#   make run-end RUN=<id>                   end it now: every plane hands back
+#   make runs                               every plane's runs and audit log
 #   make price ASSET=WHYPE PCT=-10          a signed percentage of where it is now
 #   make price ASSET=WHYPE PRICE=52         an absolute price (USD)
 #   make price ASSET=WHYPE PCT=-30 STEPS=3  the same move in equal steps, STEP_SECS apart
@@ -508,7 +515,7 @@ move() { # move <asset> <price> <pct> <steps> <step_secs> <mode>
   [ -z "$price" ] || [ -z "$pct" ] || die "give PRICE or PCT, not both"
   if [ "$mode" = market ]; then need_scenarios "MODE=market"; else scenarios; fi
   drop_unseeded
-  reason="make price ASSET=$1${pct:+ PCT=$pct}${price:+ PRICE=$price} STEPS=$steps MODE=$mode"
+  reason="${RUN:+run $RUN: }make price ASSET=$1${pct:+ PCT=$pct}${price:+ PRICE=$price} STEPS=$steps MODE=$mode"
   ref=$(reference)
   # The steps: equal parts of the way from where the asset is to the target,
   # at the feed's precision (8 decimals).
@@ -961,13 +968,115 @@ status() { # status [asset]
   done
 }
 
-# The owner's order (2026-12-11): prices and markets follow reality 1:1, and
-# nobody overrides them. Every verb that moves or holds a price, a feed or a
-# pool refuses here, before it reaches the cluster; the reads (`status`) and
-# the release (`reset`, which only hands prices back) remain. The verbs stay in
-# the repository; reverting the commit that added this brings them back.
+# ---- recorded test runs ------------------------------------------------------
+
+# The owner's decision (2026-12-13), replacing the order of 2026-12-11 that
+# refused every override: a price moves away from the real market only inside
+# a named test run. `run-start` opens the run on every plane the asset names
+# (each venue listing its markets, each chain's engine for its feeds, the pool
+# keeper for its stepped pool) with the run's id, asset, stated move, steps,
+# who started it and its deadline, then moves the asset as `move` does. Each
+# plane refuses a move of a name no open run of its own lists (403), records
+# every act in the log it serves (`GET …/runs`), and ends the run by itself at
+# its deadline, handing its names back to their sources and logging it, so a
+# run outlives neither its deadline nor this script. `run-end` ends it now on
+# every plane. Outside a run, every verb that moves or holds a price refuses
+# here, before it reaches the cluster.
+
+# plane_post <namespace> <deployment> <url> <body> -> the body on 2xx, nothing
+# on 404 (the plane does not list the name, or has no such run), death on any
+# other refusal with the plane's own words.
+plane_post() {
+  local out code
+  out=$($KUBECTL -n "$1" exec "deploy/$2" -- curl -sS -m 60 -H 'content-type: application/json' \
+    -w '\n%{http_code}' -d "$4" "$3") || die "$2 in $1 did not answer"
+  code=${out##*$'\n'}
+  case "$code" in
+    2*) printf '%s\n' "${out%$'\n'*}" ;;
+    404) ;;
+    *) die "$2 refused (HTTP $code): ${out%$'\n'*}" ;;
+  esac
+}
+# plane_get <namespace> <deployment> <url> -> the body (nothing if it fails).
+plane_get() { $KUBECTL -n "$1" exec "deploy/$2" -- curl -sS -m 30 "$3" 2>/dev/null || true; }
+# run_body <names, one a line> -> one plane's run start.
+run_body() {
+  jq -cn --arg id "$RUN" --arg asset "$RUN_ASSET" --arg moves "$RUN_MOVES" --argjson steps "$RUN_STEPS" \
+    --arg by "$RUN_BY" --argjson deadline "$RUN_DEADLINE_SECS" --arg names "$1" \
+    '{id: $id, asset: $asset, names: ($names | split("\n") | map(select(length > 0))),
+      moves: $moves, steps: $steps, by: $by, deadline_secs: $deadline}'
+}
+feeds_on() { feeds | awk -v c="$1" '$1 == c { sub(/^[0-9]+ /, ""); print }'; }
+
+run_start() { # run_start <id> <asset> <price> <pct> <steps> <step_secs> <mode> <deadline minutes> <by>
+  RUN="$1"
+  local asset="$2" price="$3" pct="$4" steps="${5:-1}" step_secs="${6:-20}" mode="${7:-owned}" minutes="$8" by="$9"
+  local venue chain names opened=""
+  [[ "$RUN" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "RUN=<id> is required: 1 to 64 of [A-Za-z0-9._-]"
+  [ -n "$by" ] || die "BY=<who starts the run> is required"
+  { [[ "$minutes" =~ ^[0-9]+$ ]] && [ "$minutes" -ge 1 ] && [ "$minutes" -le 240 ]; } \
+    || die "DEADLINE=<minutes, 1 to 240> is required: every plane ends the run by itself then"
+  [ -n "$price" ] || [ -n "$pct" ] || die "give PRICE=<usd> or PCT=<signed percent>"
+  [[ "$steps" =~ ^[1-9][0-9]*$ ]] || die "STEPS must be a positive count"
+  resolve "$asset"
+  drop_unseeded
+  RUN_ASSET="$asset"; RUN_STEPS="$steps"; RUN_BY="$by"; RUN_DEADLINE_SECS=$((minutes * 60))
+  RUN_MOVES="${pct:+PCT=$pct}${price:+PRICE=$price} STEPS=$steps STEP_SECS=$step_secs MODE=$mode"
+  names=$(printf '%s\n' $MARKETS)
+  for venue in $(venues); do
+    [ -z "$(plane_post "${venue%/*}" "${venue#*/}" localhost:8091/control/run/start "$(run_body "$names")")" ] \
+      || opened="$opened venue:${venue#*/}"
+  done
+  for chain in 1 999; do
+    names=$(feeds_on "$chain")
+    [ -n "$names" ] || continue
+    plane_post "$(engine_ns "$chain")" engine localhost:8080/admin/run/start "$(run_body "$names")" >/dev/null
+    opened="$opened engine:$chain"
+  done
+  if [ -n "$POOL_999" ]; then
+    plane_post "$V_NS" pool-keeper localhost:8097/control/run/start "$(run_body "$POOL_999")" >/dev/null
+    opened="$opened pool-keeper"
+  fi
+  [[ "$opened" == *venue:* ]] || die "no venue lists $MARKETS: run $RUN moves nothing"
+  echo "== $(now)  run $RUN ($asset, $RUN_MOVES, by $by) opened on:$opened; every plane ends it by itself in $minutes min; end it now: make run-end RUN=$RUN"
+  move "$asset" "$price" "$pct" "$steps" "$step_secs" "$mode"
+}
+
+run_end() { # run_end <id>: end it on every plane, each handing its names back
+  local id="$1" body venue chain out ended=""
+  [[ "$id" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "RUN=<id> is required"
+  body=$(jq -cn --arg id "$id" '{id: $id}')
+  for venue in $(venues); do
+    out=$(plane_post "${venue%/*}" "${venue#*/}" localhost:8091/control/run/end "$body")
+    [ -z "$out" ] || { ended="$ended venue:${venue#*/}"; printf '  %s  venue  %-14s handed back: %s\n' "$(now)" "${venue#*/}" "$(echo "$out" | jq -r '.names | join(", ")')"; }
+  done
+  for chain in 1 999; do
+    out=$(plane_post "$(engine_ns "$chain")" engine localhost:8080/admin/run/end "$body")
+    [ -z "$out" ] || { ended="$ended engine:$chain"; printf '  %s  feed   %-14s resumed: %s\n' "$(now)" "chain $chain" "$(echo "$out" | jq -r '.names | join(", ")')"; }
+  done
+  out=$(plane_post "$V_NS" pool-keeper localhost:8097/control/run/end "$body")
+  [ -z "$out" ] || { ended="$ended pool-keeper"; printf '  %s  pool   %-14s released and stepped to the venue: %s\n' "$(now)" keeper "$(echo "$out" | jq -r '.names | join(", ")')"; }
+  [ -n "$ended" ] || die "no plane has an open run $id (ended already, or at its deadline: make runs)"
+  echo "== $(now)  run $id ended on:$ended; every plane logged its restore"
+}
+
+runs() { # runs: every plane's open runs and its log's last entries
+  local venue chain
+  for venue in $(venues); do
+    echo "== venue ${venue#*/}"; plane_get "${venue%/*}" "${venue#*/}" localhost:8091/control/runs | jq -c '{open: [.open[].id], log: .log[-8:]}'
+  done
+  for chain in 1 999; do
+    echo "== engine $chain"; plane_get "$(engine_ns "$chain")" engine localhost:8080/admin/runs | jq -c '{open: [.open[].id], log: .log[-8:]}'
+  done
+  echo "== pool keeper"; plane_get "$V_NS" pool-keeper localhost:8097/control/runs | jq -c '{open: [.open[].id], log: .log[-8:]}'
+}
+
 case "${1:-}" in
-  move|basis|outage|hold|path) die "price overrides are disabled by the owner's order (2026-12-11): the mirror's prices, books and feeds follow the real markets 1:1 and nobody overrides them (revert the commit that disabled them to bring them back)" ;;
+  run-start) shift; run_start "$@"; exit ;;
+  run-end) run_end "${2:-}"; exit ;;
+  runs) runs; exit ;;
+  move|basis|outage|hold|path)
+    [ -n "${RUN:-}" ] || die "price overrides are taken only inside a recorded test run (the owner's decision, 2026-12-13): make run-start RUN=<id> ASSET=<asset> PCT=<signed %>|PRICE=<usd> STEPS=<n> STEP_SECS=<s> DEADLINE=<minutes> BY=<who>; outside one every plane refuses them" ;;
 esac
 
 case "${1:-}" in

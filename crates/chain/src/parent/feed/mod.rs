@@ -31,6 +31,12 @@
 //! write that did not come through those doors is a scenario too: the bridge
 //! detects it (the target no longer holds the round it last wrote) and
 //! pauses the feed instead of overwriting the value.
+//!
+//! An override or a pause is taken only inside a recorded test run
+//! (`diorama_devnet::runs`, the owner's decision of 2026-12-13): T's run book
+//! is the bridge's, in the engine's state directory; a run's end, or its
+//! deadline (checked every pass), resumes every feed it named. A scripted
+//! round emits the production update's events ([`events::scripted_round`]).
 pub(crate) mod chainlink;
 pub(crate) mod events;
 pub(crate) mod http;
@@ -43,6 +49,7 @@ use crate::parent::error::{Error, Result};
 use diorama_config::FeedSection;
 use diorama_devnet::facts::Fact;
 use diorama_devnet::named_feeds::{restate_due, FeedOwner, FeedStatus};
+use diorama_devnet::runs::{EndWhy, Run, RunBook, RunStart};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -152,6 +159,8 @@ pub(crate) struct FeedBridge {
     scripted_heartbeat_secs: u64,
     /// Shared with the Ctx so `/metrics` renders the bridge's counters.
     pub metrics: Arc<FeedBridgeMetrics>,
+    /// T's recorded test runs: the only door to an override or a pause.
+    pub runs: RunBook,
 }
 
 impl FeedBridge {
@@ -188,6 +197,7 @@ impl FeedBridge {
             chunk_size: ctx.engine.loops.chunk_size,
             scripted_heartbeat_secs: ctx.engine.scripted_feed_heartbeat_secs,
             metrics: ctx.feed_bridge_metrics.clone(),
+            runs: RunBook::open(Some(ctx.engine.state_dir.join("runs.jsonl")))?,
         })
     }
 
@@ -201,6 +211,7 @@ impl FeedBridge {
     /// that does not wake per block).
     pub async fn run(self: Arc<Self>, ctx: Arc<Ctx>) {
         loop {
+            self.end_due_runs();
             for feed in &self.feeds {
                 if let Err(e) = self.pass_one(&ctx, feed).await {
                     self.metrics.inc_pass_errors();
@@ -341,7 +352,7 @@ impl FeedBridge {
             answer,
             updated_at: head_ts,
         };
-        write_round(
+        let id = write_round(
             &ctx.target_rpc,
             feed.section.target,
             Some((target, served_round_id)),
@@ -350,6 +361,7 @@ impl FeedBridge {
         )
         .await?;
         feed.set_written(Some(round));
+        emit_scripted(ctx, feed, id, round).await?;
         tracing::info!(
             feed = %feed.section.name,
             answer,
@@ -514,7 +526,7 @@ impl FeedBridge {
         // The hold first: a pass racing the write must not read the
         // scenario's round as a foreign one, nor as its own to overwrite.
         feed.set_hold(Hold::Scripted(answer));
-        write_round(
+        let id = write_round(
             &ctx.target_rpc,
             feed.section.target,
             served,
@@ -523,8 +535,40 @@ impl FeedBridge {
         )
         .await?;
         feed.set_written(Some(round));
+        emit_scripted(ctx, feed, id, round).await?;
         tracing::warn!(feed = %feed.section.name, answer, stamp = round.updated_at, "feed overridden: a scenario holds its answer");
         Ok(())
+    }
+
+    /// Open a run on T: every name it lists is one of the bridged feeds.
+    pub fn start_run(&self, start: RunStart) -> Result<Run> {
+        for name in &start.names {
+            self.find(name)?;
+        }
+        Ok(self.runs.start(start, diorama_config::boot::now_ms())?)
+    }
+
+    /// End run `id`: hand every feed it named back to its source (the next
+    /// pass publishes the source's round and echoes its events), then record
+    /// the end.
+    pub fn end_run(&self, id: &str, why: EndWhy) -> Result<Run> {
+        let run = self.runs.to_end(id)?;
+        for name in &run.start.names {
+            self.resume(name)?;
+        }
+        self.runs
+            .ended(id, why, run.start.names.clone(), diorama_config::boot::now_ms())?;
+        tracing::warn!(run = id, ?why, feeds = ?run.start.names, "test run ended: its feeds follow their sources again");
+        Ok(run)
+    }
+
+    /// End every run whose deadline passed.
+    fn end_due_runs(&self) {
+        for run in self.runs.due(diorama_config::boot::now_ms()) {
+            if let Err(e) = self.end_run(&run.start.id, EndWhy::Deadline) {
+                tracing::warn!(run = %run.start.id, error = %e, "feed bridge: ending a test run at its deadline failed; will retry");
+            }
+        }
     }
 
     fn find(&self, name: &str) -> Result<&FeedRuntime> {
@@ -535,6 +579,13 @@ impl FeedBridge {
                 feed: name.to_string(),
             })
     }
+}
+
+/// A scripted round's production events at the feed's target, shaped on
+/// the source's latest update before the block T mirrors.
+async fn emit_scripted(ctx: &Ctx, feed: &FeedRuntime, id: u128, round: Round) -> Result<()> {
+    let at = ctx.plane.state.source_last_block()?.unwrap_or(0);
+    events::emit_scripted(ctx, feed.section.target, at, (id, round.answer, round.updated_at)).await
 }
 
 /// T's head timestamp: the devnet's own clock, which a scripted round is

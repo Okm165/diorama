@@ -58,16 +58,21 @@ fixture_addresses = ["0xb88339CB7199b77E23DB6E890353E22632Ba630f", "0xC02aaA39b2
 # same routes and shapes every chain unit's engine serves). `feed` is the
 # aggregator a consumer reads the word through. Every word is one of the fixed
 # closure's slots below: the follow is its writer until a scenario holds it.
+# Each word's `data_feed_id` is the id the adapter's `ValueUpdate` names for
+# it, measured 2026-12-13: for each id in the adapter's own logs (20,000
+# blocks), the configured word at that log's block (the HyperEVM archive)
+# carries that log's value for exactly one id: HYPE, USDC, USDT and BTC at
+# 0xe4aE…C6a6, ETH at 0x24c8…42Cc.
 oracle_words = [
-  { name = "WHYPE/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1", feed = "0xb60224122830FD6cF5119f548477a190310D2c94" },
-  { name = "USDC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0", feed = "0xEdC6287D3D41b322AF600317628D7E226DD3add4" },
-  { name = "USDT/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61", feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6" },
+  { name = "WHYPE/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1", feed = "0xb60224122830FD6cF5119f548477a190310D2c94", data_feed_id = "HYPE" },
+  { name = "USDC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0", feed = "0xEdC6287D3D41b322AF600317628D7E226DD3add4", data_feed_id = "USDC" },
+  { name = "USDT/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61", feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6", data_feed_id = "USDT" },
   # The feeds HyperLend prices UETH and UBTC with (its oracle's
   # getSourceOfAsset, read 2026-12-08); each word's slot is the one the feed's
   # latestRoundData reads (an access list on the fork). ETH's feed reads its
   # own adapter.
-  { name = "ETH/USD", adapter = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc", slot = "0x5b571ba02c48d3853dc284403ff36dead2af3f806e3cbf00d5b0dad64966f13a", feed = "0x4BAD96DD1C7D541270a0C92e1D4e5f12EEEA7a57" },
-  { name = "BTC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xcd621226b7bdc759897574c42a4f734984fad7513a8c54f2f7260b3befac2df8", feed = "0x89621c11aAD52C1535E36EB9Dbf43E638E9A3E9a" },
+  { name = "ETH/USD", adapter = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc", slot = "0x5b571ba02c48d3853dc284403ff36dead2af3f806e3cbf00d5b0dad64966f13a", feed = "0x4BAD96DD1C7D541270a0C92e1D4e5f12EEEA7a57", data_feed_id = "ETH" },
+  { name = "BTC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xcd621226b7bdc759897574c42a4f734984fad7513a8c54f2f7260b3befac2df8", feed = "0x89621c11aAD52C1535E36EB9Dbf43E638E9A3E9a", data_feed_id = "BTC" },
 ]
 
 # The prints this chain names: `MirrorPriceFeed` aggregators the pool keeper

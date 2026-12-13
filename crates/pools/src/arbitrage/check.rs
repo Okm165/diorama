@@ -57,7 +57,7 @@ impl Arbitrageurs {
             .map(|p| (VenueMarket { venue: p.venue.clone(), market: p.market.clone() }, p.price))
             .collect();
         let mut pools = Vec::new();
-        for lane in &self.0 {
+        for lane in &self.lanes {
             pools.extend(lane.check(&overrides, now_ms).await);
         }
         Checked {

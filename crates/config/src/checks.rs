@@ -734,6 +734,13 @@ fn check_oracle_words(eng: &EngineSection, issues: &mut Vec<String>) {
                 word.name, word.adapter
             ));
         }
+        let id = &word.data_feed_id;
+        if id.is_empty() || id.len() > 32 || !id.is_ascii() {
+            issues.push(format!(
+                "engine.oracle_words[{i}] `{}`: data_feed_id `{id}` must be 1 to 32 ASCII bytes (the adapter's ValueUpdate names it)",
+                word.name
+            ));
+        }
     }
 }
 

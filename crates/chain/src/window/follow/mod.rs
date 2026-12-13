@@ -412,7 +412,8 @@ async fn apply_window(ctx: &Ctx, plan: &diorama_devnet::bal::WindowPlan) -> Resu
 
 /// Emit on V, at their own addresses, the window's logs of the oracle
 /// adapters the mirror follows (`oracle_words`): the source's events byte for
-/// byte, in source order (`diorama_devnet::echo`). Production consumers
+/// byte, in source order (`diorama_devnet::echo`), but a held feed's
+/// (`names_held_feed`). Production consumers
 /// subscribe to them (RedStone's `ValueUpdate`, measured 2026-12-13); the
 /// window's storage writes alone emit nothing. Sent after the window lands
 /// and before its cursor advances: a window composed again after a failure
@@ -420,8 +421,12 @@ async fn apply_window(ctx: &Ctx, plan: &diorama_devnet::bal::WindowPlan) -> Resu
 async fn echo_window(ctx: &Ctx, logs: &[alloy_primitives::Log]) -> Result<()> {
     let adapters: std::collections::BTreeSet<alloy_primitives::Address> =
         ctx.engine.oracle_words.iter().map(|word| word.adapter).collect();
+    let held = ctx.feeds.held_feed_ids();
     let mut echoed = 0usize;
-    for log in logs.iter().filter(|log| adapters.contains(&log.address)) {
+    for log in logs
+        .iter()
+        .filter(|log| adapters.contains(&log.address) && !names_held_feed(log, &held))
+    {
         let echo = diorama_devnet::echo::Echo {
             topics: log.data.topics().to_vec(),
             data: log.data.data.clone(),
@@ -433,6 +438,21 @@ async fn echo_window(ctx: &Ctx, logs: &[alloy_primitives::Log]) -> Result<()> {
         tracing::debug!(echoed, "follow: the window's adapter logs echoed on V");
     }
     Ok(())
+}
+
+/// Whether `log` is a `ValueUpdate` of a feed a scenario holds (its data's
+/// second word is the data-feed id): the source's price under a scripted
+/// word, which V does not emit while the scenario holds it.
+fn names_held_feed(log: &alloy_primitives::Log, held: &[(alloy_primitives::Address, alloy_primitives::B256)]) -> bool {
+    // keccak256("ValueUpdate(uint256,bytes32,uint256)"), the adapter's
+    // price event (its fixture: diorama_devnet's recorded-logs.json).
+    const VALUE_UPDATE: alloy_primitives::B256 = alloy_primitives::b256!(
+        "f36866d965ee70c8632ff558f5cf8d41ee9ca1d0d0bc7700786e57be60747390"
+    );
+    let data = &log.data.data;
+    log.data.topics().first() == Some(&VALUE_UPDATE)
+        && data.len() >= 64
+        && held.iter().any(|(adapter, id)| *adapter == log.address && data[32..64] == id[..])
 }
 
 /// The poll's gauges: what the window's composition touched, planned and
