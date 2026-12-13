@@ -745,8 +745,8 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
                 });
             };
             // The sim's resting makers join the book (see `with_resting`).
-            let mut book = super::info::with_resting(book, &state.sim.resting_book(c));
-            book.time = super::info::wire_book_time(feed, c, book.time, now_ms);
+            // Stamped with its last observation (`info::l2_book`'s rule).
+            let book = super::info::with_resting(book, &state.sim.resting_book(c));
             let next = match s {
                 Some(_) => super::info::aggregate_book(book, *s, m.unwrap_or(1)),
                 None => book,
@@ -903,8 +903,7 @@ fn push_frame(sub: &Subscription, state: &ApiState, now_ms: u64) -> Option<Strin
         } => match feed.book(coin, now_ms) {
             Some(book) => {
                 // The sim's resting makers join the book (see `with_resting`).
-                let mut book = super::info::with_resting(book, &state.sim.resting_book(coin));
-                book.time = super::info::wire_book_time(feed, coin, book.time, now_ms);
+                let book = super::info::with_resting(book, &state.sim.resting_book(coin));
                 let book = match n_sig_figs {
                     Some(_) => {
                         super::info::aggregate_book(book, *n_sig_figs, mantissa.unwrap_or(1))
@@ -1380,8 +1379,7 @@ mod tests {
             .map(|l| (l["px"].as_str().unwrap().to_owned(), l["sz"].as_str().unwrap().to_owned()))
             .collect();
         assert_eq!(bids, [("98.0".to_owned(), "3.0".to_owned()), ("96.0".to_owned(), "3.0".to_owned())], "as the wire writes them");
-        let mut composed = feed.book("BTC", 2_000).unwrap();
-        composed.time = super::super::info::wire_book_time(&feed, "BTC", composed.time, 2_000);
+        let composed = feed.book("BTC", 2_000).unwrap();
         let expected = serde_json::to_value(super::super::info::aggregate_book(composed, Some(2), 1)).unwrap();
         assert_eq!(frame["data"], expected, "the REST aggregation of the same observed levels");
     }
@@ -1391,9 +1389,8 @@ mod tests {
     /// of `xyz:TSLA` (a stalled plane: nothing lands between the two reads)
     /// `/info`'s `l2Book` and the `l2Book` channel carry the same coin, the
     /// same two sides at the same depth, the same decimal text and the same
-    /// `time`. A cut observed inside the staleness window is stamped with the
-    /// response's clock on both; one last observed 40 s ago is stamped, on
-    /// both, with the instant it was observed: a stale book is never served
+    /// `time`: the instant the cut was observed, on both, inside the
+    /// staleness window and 40 s past it alike; a stale book is never served
     /// as current.
     #[tokio::test]
     async fn rest_and_the_stream_serve_one_frozen_cut_alike_for_a_dex_qualified_coin() {
@@ -1419,8 +1416,8 @@ mod tests {
         let (by_rest, by_stream) = (rest().await, stream(crate::now_ms()));
         assert_eq!((&by_rest["coin"], &by_rest["levels"]), (&by_stream["coin"], &by_stream["levels"]), "one cut: the same sides, depth and text");
         assert_eq!(by_rest["levels"], serde_json::json!([[{"px": "431.25", "sz": "0.5", "n": 2}, {"px": "431.2", "sz": "12.0", "n": 2}], [{"px": "431.3", "sz": "3.125", "n": 2}]]));
-        let current = |book: &serde_json::Value| (observed..=crate::now_ms()).contains(&book["time"].as_u64().unwrap());
-        assert!(current(&by_rest) && current(&by_stream), "observed inside the window: the response's clock");
+        let at = serde_json::Value::from(observed);
+        assert_eq!((&by_rest["time"], &by_stream["time"]), (&at, &at), "its observation's instant, never the response's clock");
 
         let long_ago = crate::now_ms() - 40_000;
         cut(long_ago);
@@ -1570,10 +1567,7 @@ mod tests {
                     );
                     let data: L2Book = serde_json::from_value(value["data"].clone()).unwrap();
                     assert_eq!(data.coin, "BTC");
-                    assert!(
-                        data.time >= 2_000,
-                        "the live book's stamp is the served clock"
-                    );
+                    assert_eq!(data.time, 1_000, "the live book's last observation");
                 }
                 "clearinghouseState" => {
                     let data = &value["data"];
@@ -1820,10 +1814,9 @@ mod tests {
         ));
     }
 
-    /// `l2Book` pushes the composed book: a live book is stamped with the
-    /// served clock (never older than its update — the venue's own contract,
-    /// measured: `l2Book.time` advances while the levels stand still), a
-    /// scripted book is the scenario's present, and the order lane's
+    /// `l2Book` pushes the composed book: a live book is stamped with its
+    /// last observation (`info::l2_book`'s rule), a scripted book with the
+    /// scenario's present, and the order lane's
     /// consumption shows in the served size (the same read `/info` serves).
     #[test]
     fn l2_book_push_is_the_composed_book() {
@@ -1835,9 +1828,9 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&live).unwrap();
         assert_eq!(value["channel"], "l2Book");
         let book: L2Book = serde_json::from_value(value["data"].clone()).unwrap();
-        assert!(
-            book.time >= 5_000,
-            "the live book's stamp is the served clock, never older than its update"
+        assert_eq!(
+            book.time, 1_000,
+            "the live book's last observation, not the push's clock"
         );
         assert_eq!(book.levels[0][0].px, Decimal::from(100));
 

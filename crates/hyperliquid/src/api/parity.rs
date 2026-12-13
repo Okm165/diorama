@@ -1618,3 +1618,38 @@ fn fast_asset_ctxs_is_one_map_over_every_dex() {
     keys.sort_unstable();
     assert_eq!(keys, ["ETH", "flx:TSLA", "xyz:TSLA"]);
 }
+
+/// Law (H4): a stale feed is served as the venue serves a lagging node: 200,
+/// the data as it stands, each clock the data's own. ETH last observed 40 s
+/// ago, its book's re-read failing (the venue unreachable), then the
+/// staleness drill: `metaAndAssetCtxs` answers 200 with the frozen mark,
+/// `l2Book.time` is the book's observation and `clearinghouseState.time` its
+/// position mark's, never the read's clock.
+#[tokio::test]
+async fn a_stalled_feed_is_served_with_its_own_time_never_the_reads() {
+    let (state, user) = world();
+    let feed = &state.feed;
+    feed.attach_rest(
+        crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap(),
+    );
+    let observed = crate::now_ms() - 40_000;
+    feed.put_ctx("ETH".into(), crate::wire::funding_ctx("97", "97"), observed);
+    feed.put_book(book("ETH"), observed);
+    let book_of = || info_json(&state, serde_json::json!({"type": "l2Book", "coin": "ETH"}));
+    assert_eq!(
+        book_of().await["time"],
+        observed,
+        "the re-read failed: as it stands"
+    );
+    diorama_market::market::Market::plane(feed.as_ref()).stall(60, crate::now_ms());
+
+    let ctxs = info_json(&state, serde_json::json!({"type": "metaAndAssetCtxs"})).await;
+    assert_eq!(ctxs[1][0]["markPx"], "97.0", "200 with the frozen mark");
+    assert_eq!(book_of().await["time"], observed, "the book's observation");
+    let account = info_json(
+        &state,
+        serde_json::json!({"type": "clearinghouseState", "user": user}),
+    )
+    .await;
+    assert_eq!(account["time"], observed, "the position mark's observation");
+}

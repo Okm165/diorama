@@ -1138,28 +1138,24 @@ fn open_interest_caps(dex: &Option<String>, state: &ApiState) -> Result<Response
 /// request's parameters (docs: `nSigFigs ∈ {2,3,4,5}`, `mantissa ∈ {1,2,5}`
 /// only with `nSigFigs = 5`). A parameter outside the documented set is a
 /// named 400 — never silently ignored.
-/// The wire's `l2Book.time` for `coin`'s book, on REST and on the stream
-/// alike. While the book is current by its own clock (observed inside the
-/// plane's staleness window by a frame of its own stream or a read of it, or
-/// a scenario's) the stamp is the response's clock, never older than the
-/// book's last change: on the venue `l2Book.time` advances while the levels
-/// stand (measured 2026-11-21: an 8 s gap, the same level hash; its page,
-/// read 2026-12-13: a "Snapshot feed, pushed on each block"), so a thin book
-/// whose levels have not moved for minutes does not read as a stalled feed.
-/// A book the mirror has **not** observed inside the window is not current,
-/// and is not stamped as if it were: it is served with the instant it was
-/// last observed, so a reader's own freshness gate sees its true age (the
-/// follower down, the venue's reads refused, a stream gone silent). Other
-/// coins' frames never make it current (`diorama_market::plane`).
-/// Falsifier: a served `time` later than the book's last observation while
-/// `book_age` reads stale.
-pub(crate) fn wire_book_time(feed: &MarketFeed, coin: &str, book_time: u64, now_ms: u64) -> u64 {
-    match feed.book_age(coin, now_ms, MarketFeed::MAX_STALE_MS) {
-        crate::feed::BookAge::Stale(_) => book_time,
-        _ => book_time.max(Sim::served_time(now_ms)),
-    }
-}
-
+/// **A stale feed is served as the venue serves a lagging node: 200, its
+/// own data, stamped with its own time.** The venue documents no info status
+/// for data it cannot keep current (its info and error pages, read
+/// 2026-12-13); an info answer is the node's state at its latest block, and
+/// where the answer has a clock that clock is the state's (`l2Book.time` was
+/// the book's block, about 1 s before the read, an empty delisted book
+/// included; `clearinghouseState.time` the read's instant, measured
+/// 2026-12-13). So the mirror never answers 503 for an old observation and
+/// never stamps one with the answer's clock: a live book's `time` is the
+/// instant the mirror last observed it (a frame of its own stream or a read
+/// of it, `diorama_market::plane`), a scenario's book the scenario's present,
+/// on REST and on the stream alike; `clearinghouseState.time` is its oldest
+/// position mark's observation ([`dex_clearinghouse_of`]). `metaAndAssetCtxs`
+/// and `allMids` carry no clock on the venue's wire and are served as they
+/// stand: a reader gates their age on a clocked read or its own. Cost: a
+/// quiet book the socket does not re-push reads up to one poll interval old
+/// until the poller re-reads it. Falsifier: a served `time` later than the
+/// book's last observation.
 async fn l2_book(
     coin: &str,
     (n_sig_figs, mantissa): (Option<u8>, Option<u8>),
@@ -1193,8 +1189,7 @@ async fn l2_book(
     };
     // The sim's resting makers are participants: their orders join the book
     // before the aggregation (see `with_resting`).
-    let mut book = with_resting(book, &state.sim.resting_book(coin));
-    book.time = wire_book_time(&state.feed, coin, book.time, crate::now_ms());
+    let book = with_resting(book, &state.sim.resting_book(coin));
     Ok(Json(aggregate_book(book, n_sig_figs, mantissa.unwrap_or(1))).into_response())
 }
 
@@ -1404,15 +1399,16 @@ pub(crate) fn dex_clearinghouse_of(
         return Ok(None);
     };
     // The served `time` is the **oldest live mark** the account is priced
-    // from, not the read's clock. A stalled feed keeps its old mark; stamping
-    // the read's clock made that stale mark look fresh and passed the
-    // client's age gate. Scenario-owned coins are exempt (their stamp is the
-    // scenario's present, not a market observation).
+    // from, not the read's clock (`l2_book`'s rule). A stalled feed keeps its
+    // old mark; stamping the read's clock made that stale mark look fresh and
+    // passed the client's age gate. Coins whose price the scenario sets are
+    // exempt (their stamp is the scenario's present, not a market
+    // observation); the staleness drill sets none, it freezes observations.
     let observation_time = account
         .positions
         .keys()
         .filter(|coin| dex_of_coin(coin) == dex)
-        .filter(|coin| !state.feed.market_is_owned(coin))
+        .filter(|coin| !state.feed.price_is_scripted(coin))
         .filter_map(|coin| state.feed.last_ctx_at(coin))
         .min()
         .map_or(served_time, |oldest| served_time.min(oldest));

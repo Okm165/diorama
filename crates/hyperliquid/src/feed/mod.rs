@@ -454,6 +454,14 @@ impl MarketFeed {
         self.plane.market_is_owned(coin, crate::now_ms())
     }
 
+    /// Whether the scenario sets a price input of `coin` (a held price or a
+    /// scripted book), the staleness drill not counted: a stalled plane
+    /// serves the live values as they stood, which are observations with a
+    /// time, not the scenario's present.
+    pub(crate) fn price_is_scripted(&self, coin: &str) -> bool {
+        self.plane.overrides().control_owns(coin, false)
+    }
+
     /// Whether this coin's hourly funding rate is scenario-owned and still
     /// inside its declared deadline. The price inputs are unaffected.
     pub fn funding_is_owned(&self, coin: &str) -> bool {
@@ -984,27 +992,20 @@ impl MarketFeed {
     }
 
     /// The coin's book, fetching it from the venue once when it is not cached
-    /// (or is older than the freshness window). `None` for a coin no dex
-    /// lists, a feed with no venue client, a spent request budget, or a venue
-    /// that did not answer in time: the caller carries on as it did without
-    /// the book.
+    /// (or is older than the freshness window). When the read cannot be made
+    /// or fails (no venue client, a spent request budget, a stalled plane, a
+    /// venue that did not answer in time) the cached book is returned as it
+    /// stands, stamped with its last observation: a lagging node's answer,
+    /// never a refusal and never current (`api::info::l2_book`). `None` for
+    /// a coin no dex lists or one with no book yet: the caller carries on as
+    /// it did without the book.
     // The fork's demand-driven relay keeps a wanted coin's `l2Book`
     // stream live (an order, a held position or a downstream subscription);
     // this one-shot read is the order door's and the ws subscription's gap
     // fill until then.
     pub(crate) async fn ensure_book(&self, coin: &str) -> Option<L2Book> {
         let now = crate::now_ms();
-        let perp_listed = self
-            .meta_of(dex_of_coin(coin))
-            .is_some_and(|meta| meta.universe.iter().any(|a| a.name == coin));
-        let spot_listed = {
-            let cache = self.read();
-            cache
-                .spot_meta
-                .as_ref()
-                .is_some_and(|meta| meta.universe.iter().any(|pair| pair.name == coin))
-        };
-        if !perp_listed && !spot_listed {
+        if !self.is_listed(coin) {
             return None;
         }
         // A read is a use: the coin stays wanted (the poller keeps its book
@@ -1016,7 +1017,9 @@ impl MarketFeed {
         ) {
             return self.book(coin, now);
         }
-        let rest = self.rest.get()?;
+        let Some(rest) = self.rest.get() else {
+            return self.book(coin, now);
+        };
         let req = InfoRequest::L2Book {
             coin: coin.to_string(),
             n_sig_figs: None,
@@ -1031,16 +1034,15 @@ impl MarketFeed {
                 self.put_book(book, now);
                 self.book(coin, now)
             }
-            Ok(Ok(_)) => None,
-            Ok(Err(e)) => {
+            Ok(Ok(_)) => self.book(coin, now),
+            failed => {
                 self.metrics.inc_rest_errors();
-                tracing::warn!(coin, error = %e, "on-demand l2Book read failed");
-                None
-            }
-            Err(_) => {
-                self.metrics.inc_rest_errors();
-                tracing::warn!(coin, "on-demand l2Book read timed out");
-                None
+                let error = match failed {
+                    Ok(Err(e)) => e.to_string(),
+                    _ => "timed out".to_string(),
+                };
+                tracing::warn!(coin, %error, "on-demand l2Book read failed");
+                self.book(coin, now)
             }
         }
     }
