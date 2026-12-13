@@ -144,12 +144,17 @@ impl Ctx {
 
     /// The source's follow head (safe/latest/finalized per config).
     pub async fn follow_head(&self) -> Result<Option<u64>> {
+        Ok(self.follow_head_block().await?.map(|(number, _)| number))
+    }
+
+    /// The source's follow head and its timestamp (seconds): one read.
+    pub async fn follow_head_block(&self) -> Result<Option<(u64, u64)>> {
         let tag = self.chain.follow.tag();
         let block = self
             .source_rpc
             .block_by_tag(tag, diorama_anvil::Txs::Hashes)
             .await?;
-        Ok(block.map(|b| b.header.number))
+        Ok(block.map(|b| (b.header.number, b.header.timestamp)))
     }
 
     /// The source's follow tag (safe/latest/finalized per config) — the config's own

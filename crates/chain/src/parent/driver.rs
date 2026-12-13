@@ -81,27 +81,44 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// The pass's next move: the parent block to apply, or idle (the reason is
-/// logged at its own site: at the follow head, gap-paused, or the head read
-/// failing).
+/// The pass's next move: the parent block to apply, idle at the follow head
+/// (its timestamp, seconds: the next block's due time follows from it), or
+/// idle for another reason (logged at its own site: gap-paused, or the head
+/// read failing).
 enum Next {
     Apply(u64),
+    AtHead { head_ts: u64 },
     Idle,
+}
+
+/// How long an idle pass at the follow head sleeps: until the source's next
+/// block is due (the head's timestamp plus the block time), never less than
+/// the loop's cadence and never more than one block time; a block that is
+/// late (a missed slot) is polled at the loop's cadence. With no block time
+/// configured, the loop's cadence. Measured 2026-12-13 on the running T:
+/// 54.7 head polls a minute against 5 Ethereum blocks a minute. Pure.
+fn pace(poll: Duration, block_time_ms: Option<u64>, head_ts_secs: u64, now_ms: u64) -> Duration {
+    let Some(block_ms) = block_time_ms else {
+        return poll;
+    };
+    let due_ms = head_ts_secs.saturating_mul(1_000).saturating_add(block_ms);
+    let wait = Duration::from_millis(due_ms.saturating_sub(now_ms));
+    wait.clamp(poll, Duration::from_millis(block_ms).max(poll))
 }
 
 /// The next parent block to apply, or `None`. Applies the cursor, rebase,
 /// gap, and reorg rules.
 async fn next_block(ctx: &Ctx) -> Result<Next> {
-    let Some(follow) = ctx.follow_head().await? else {
+    let Some((follow, head_ts)) = ctx.follow_head_block().await? else {
         tracing::debug!("follow head unavailable");
         return Ok(Next::Idle);
     };
     ctx.follow_metrics
         .set(&ctx.follow_metrics.source_follow_head, follow);
+    observe_source_head(ctx, follow).await;
     // Schedule a small margin behind the head: the applier mines one T block
     // per applied parent block, so the follow head *is* the devnet's cadence.
     let follow = follow.saturating_sub(ctx.chain.follow_margin_blocks);
-    observe_source_head(ctx).await;
 
     let head = ctx.target_rpc.block_number().await?;
     ctx.follow_metrics.set(&ctx.follow_metrics.head, head);
@@ -128,7 +145,7 @@ async fn next_block(ctx: &Ctx) -> Result<Next> {
     note_start(ctx, start_kind, (head, follow, start)).await?;
     if start > follow {
         tracing::debug!(head, follow, start, "chain is at the follow head");
-        return Ok(Next::Idle);
+        return Ok(Next::AtHead { head_ts });
     }
     let gap = follow.saturating_sub(start);
     if !gap_within_limit(gap, ctx.mirror.policies().gap, start_kind) {
@@ -149,10 +166,16 @@ async fn next_block(ctx: &Ctx) -> Result<Next> {
     Ok(Next::Apply(start))
 }
 
-/// Metrics-only read: a source blip must not fail the poll. A failed read
-/// leaves the gauge at its last observation — writing 0 would claim the
-/// source's head fell to genesis.
-async fn observe_source_head(ctx: &Ctx) {
+/// The source-head gauge. Following `latest`, the follow head just read is
+/// the source head: no second read. Otherwise a metrics-only read: a source
+/// blip must not fail the poll, and a failed read leaves the gauge at its
+/// last observation (writing 0 would claim the source's head fell to
+/// genesis).
+async fn observe_source_head(ctx: &Ctx, follow_head: u64) {
+    if ctx.follow_tag() == "latest" {
+        ctx.follow_metrics.set(&ctx.follow_metrics.source_head, follow_head);
+        return;
+    }
     if let Ok(source_head) = ctx.source_rpc.block_number().await {
         ctx.follow_metrics
             .set(&ctx.follow_metrics.source_head, source_head);
@@ -477,6 +500,7 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
                     wake_feed_if_near_head(&ctx, n);
                 }
             }
+            Ok(Next::AtHead { head_ts }) => idle(&ctx, &mut adoption, at_head_wait(&ctx, poll, head_ts)).await,
             Ok(Next::Idle) => idle(&ctx, &mut adoption, poll).await,
             Err(e) => {
                 tracing::warn!(error = %e, "apply loop poll failed");
@@ -484,6 +508,11 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
             }
         }
     }
+}
+
+/// The sleep of an idle pass at the follow head ([`pace`], on the wall clock).
+fn at_head_wait(ctx: &Ctx, poll: Duration, head_ts: u64) -> Duration {
+    pace(poll, ctx.chain.block_time_ms, head_ts, diorama_config::boot::now_ms())
 }
 
 /// Nothing to apply. The applier's spare time is the adoption's: a watched
@@ -614,7 +643,37 @@ mod restart_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{gap_within_limit, state};
+    use super::{gap_within_limit, pace, state};
+    use std::time::Duration;
+
+    /// Law (the master's measurement, 2026-12-13: 54.7 head polls a minute
+    /// against 5 blocks): at the follow head the applier sleeps until the
+    /// next block is due, so a 12 s chain is read about once a block; a late
+    /// block is polled at the loop's cadence; a sleep never exceeds a block
+    /// time; with no block time the loop's cadence is unchanged.
+    #[test]
+    fn at_the_head_the_follow_sleeps_until_the_next_block_is_due() {
+        let poll = Duration::from_secs(1);
+        let head = 1_797_160_000; // seconds
+        let at = |offset_ms: u64| head * 1_000 + offset_ms;
+        assert_eq!(pace(poll, Some(12_000), head, at(500)), Duration::from_millis(11_500));
+        assert_eq!(pace(poll, Some(12_000), head, at(11_600)), poll, "never under the cadence");
+        assert_eq!(pace(poll, Some(12_000), head, at(30_000)), poll, "a late block: the cadence");
+        assert_eq!(pace(poll, Some(12_000), head, head * 1_000 - 60_000), Duration::from_secs(12), "a clock behind: one block time at most");
+        assert_eq!(pace(poll, None, head, at(500)), poll);
+        let polls_a_minute = (0..5)
+            .map(|block| {
+                let mut reads = 0;
+                let mut now = at(block * 12_000 + 300);
+                while now < at((block + 1) * 12_000 + 300) {
+                    reads += 1;
+                    now += pace(poll, Some(12_000), head + block * 12, now).as_millis() as u64;
+                }
+                reads
+            })
+            .sum::<u64>();
+        assert!(polls_a_minute <= 10, "{polls_a_minute} reads for 5 blocks");
+    }
 
     /// The gap guard: a configured limit applies, a rebased cursor gets the
     /// plan's 10,064-block replay bound instead, and no limit means no guard

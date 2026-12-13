@@ -62,7 +62,7 @@ fn recorded_past_the_dump(ctx: &Ctx) {
 fn applies(next: &Next) -> Option<u64> {
     match next {
         Next::Apply(n) => Some(*n),
-        Next::Idle => None,
+        Next::AtHead { .. } | Next::Idle => None,
     }
 }
 

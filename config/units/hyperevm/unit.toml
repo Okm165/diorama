@@ -19,6 +19,10 @@ fork = "@evm"
 # The source serves `latest` at archive depth: the follow reads it, no margin.
 follow = "latest"
 follow_margin_blocks = 0
+# HyperEVM's fast block: 1 s (Hyperliquid docs, "Dual-block architecture":
+# "Fast block duration is set to 1 seconds"; the 1-minute big blocks share
+# the same sequence). Equal to this follow's loop cadence.
+block_time_ms = 1000
 # No pin set: the anvil pod forks at the source's head.
 fork_offset = 0
 

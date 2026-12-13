@@ -20,6 +20,11 @@ follow = "latest"
 # ~every blob block), so the applier would hold the fork and retry on every
 # blob block. A 2-block margin costs ~24 s of lag and removes the stall.
 follow_margin_blocks = 2
+# Ethereum's slot: 12 s (the consensus specs' SECONDS_PER_SLOT); a follow
+# at its head sleeps until the next block is due instead of polling every
+# second (measured 2026-12-13 on the running T: 54.7 head polls a minute
+# against 5 blocks).
+block_time_ms = 12000
 # Blocks between the follow head and the fork base, when no pin is set (the
 # anvil pod resolves `source head - fork_offset`): clear of the safe-head lag
 # (~32-64 blocks, measured) and well inside the source's 10,064-block state

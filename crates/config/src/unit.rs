@@ -142,6 +142,12 @@ pub struct ChainSection {
     pub follow: FollowHead,
     /// Blocks the follow stays behind its head.
     pub follow_margin_blocks: u64,
+    /// The source's block time, when it has a fixed one (a published figure,
+    /// cited at the unit): a follow at its head sleeps until the next block
+    /// is due instead of polling the head at the loop's cadence. Unset: the
+    /// loop's cadence (`[engine.loops] poll_interval_ms`).
+    #[serde(default)]
+    pub block_time_ms: Option<u64>,
     /// Blocks between the source head and the fork base when no pin is set.
     pub fork_offset: u64,
     /// The explicit fork base (the host's, written by `make epoch`). `None`
