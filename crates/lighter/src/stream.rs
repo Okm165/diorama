@@ -273,6 +273,13 @@ impl Protocol for MarketStream {
     /// Half the docs' two minutes.
     const PING_EVERY: Duration = Duration::from_secs(60);
     const IDLE: Duration = DATA_IDLE_TIMEOUT;
+    /// The venue's "Max Inflight Messages: 50" (its rate-limits page, read
+    /// 2026-12-13), with ten held back for the messages the count cannot see
+    /// answered (an unsubscribe). Past it the venue answers each message
+    /// `30009 Too Many Websocket Messages!` and may close the socket
+    /// (measured 13:11Z that day: a reconnect's single burst drew 21 and a
+    /// close).
+    const MAX_INFLIGHT: usize = 40;
 
     fn opening(&self) -> Result<Vec<String>, serde_json::Error> {
         Ok(vec![request("subscribe", "market_stats/all")?])

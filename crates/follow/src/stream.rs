@@ -7,7 +7,11 @@
 //! against the live ones ([`plan`]: unsubscribes first, they free slots) and
 //! sends only what the upstream IP's meter admits: a subscribe needs a
 //! subscription slot and a client message, an unsubscribe a message; the rest
-//! waits for the next sync. A stream whose sequence broke is unsubscribed and
+//! waits for the next sync. It also sends no more than the venue lets a
+//! client have in flight ([`Protocol::MAX_INFLIGHT`]): a subscription counts
+//! from its send until its stream's first frame, a refusal, or
+//! [`INFLIGHT_WINDOW`], so a reconnect resubscribes in waves the venue
+//! accepts, never one burst it answers with errors and a close. A stream whose sequence broke is unsubscribed and
 //! subscribed again for a fresh snapshot; a stream the venue refused leaves
 //! the live set and its slot is freed.
 //!
@@ -23,7 +27,7 @@
 //! and what the venue's [`Protocol`] folds.
 use crate::error::StreamError;
 use diorama_market::meter::Meter;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::Duration;
 
@@ -44,6 +48,10 @@ pub trait Protocol: Send + Sync + 'static {
     /// bound on the server's sends, with a margin. Past it the socket is
     /// half-open, whatever pongs it still answers.
     const IDLE: Duration;
+    /// The most client messages the venue lets a socket have in flight (sent,
+    /// not yet answered); a sync sends no more ([`Socket::sync`]). Unbounded
+    /// unless the venue states a bound.
+    const MAX_INFLIGHT: usize = usize::MAX;
 
     /// The subscriptions every socket opens with, whatever is wanted (a
     /// venue-wide channel).
@@ -132,6 +140,11 @@ pub enum Frame<S> {
     Control,
 }
 
+/// How long a sent subscription counts as in flight without an answer: a
+/// stream that sends nothing on subscribe must not hold the venue's in-flight
+/// bound for ever.
+pub const INFLIGHT_WINDOW: Duration = Duration::from_secs(5);
+
 /// How long a socket adds no subscription after the venue said the IP holds
 /// all it allows.
 pub const SATURATED_PAUSE: Duration = Duration::from_secs(10);
@@ -185,6 +198,11 @@ pub struct Socket<P: Protocol> {
     resync: BTreeSet<P::Stream>,
     /// The opening subscriptions held.
     opened: u32,
+    /// When the opening frames were sent (ms): in flight until the window.
+    opened_at: u64,
+    /// The subscriptions sent and not yet answered, each with when it was
+    /// sent (ms): the in-flight bound counts these.
+    inflight: BTreeMap<P::Stream, u64>,
     /// No subscription is added before this (ms): the venue said the IP is
     /// full.
     paused_until: u64,
@@ -202,6 +220,8 @@ impl<P: Protocol> Default for Socket<P> {
             seen: BTreeSet::new(),
             resync: BTreeSet::new(),
             opened: 0,
+            opened_at: 0,
+            inflight: BTreeMap::new(),
             paused_until: 0,
             delivered: false,
             venue: P::Socket::default(),
@@ -226,6 +246,7 @@ impl<P: Protocol> Socket<P> {
             return Ok(None);
         }
         self.opened = n;
+        self.opened_at = now_ms;
         Ok(Some(frames))
     }
 
@@ -241,15 +262,22 @@ impl<P: Protocol> Socket<P> {
     }
 
     /// The frames that bring the live set to the wanted one, as far as the
-    /// meter admits (the rest waits for the next sync). Updates the live set
-    /// as if the frames were sent, and tells the protocol the result.
+    /// meter and the venue's in-flight bound admit (the rest waits for the
+    /// next sync). Updates the live set as if the frames were sent, and tells
+    /// the protocol the result.
     ///
     /// # Errors
     /// A frame that does not encode.
     pub fn sync(&mut self, protocol: &P, meter: &Meter, now_ms: u64) -> Result<Vec<String>, StreamError> {
         let mut frames = Vec::new();
+        let mut room = P::MAX_INFLIGHT.saturating_sub(self.in_flight(now_ms));
         for stream in std::mem::take(&mut self.resync) {
             if !self.live.contains(&stream) {
+                continue;
+            }
+            if room == 0 {
+                // Not sent: the next sync resubscribes it.
+                self.resync.insert(stream);
                 continue;
             }
             let op = Op::Unsubscribe(stream);
@@ -258,10 +286,11 @@ impl<P: Protocol> Socket<P> {
                 break;
             }
             frames.push(frame);
-            self.apply(protocol, meter, op);
+            room -= 1;
+            self.apply(protocol, meter, op, now_ms);
         }
         for op in plan(&protocol.desired(now_ms), &self.live) {
-            if matches!(op, Op::Subscribe(_)) && now_ms < self.paused_until {
+            if room == 0 || (matches!(op, Op::Subscribe(_)) && now_ms < self.paused_until) {
                 break;
             }
             let frame = protocol.request(&op).map_err(StreamError::Encode)?;
@@ -269,16 +298,27 @@ impl<P: Protocol> Socket<P> {
                 break;
             }
             frames.push(frame);
-            self.apply(protocol, meter, op);
+            room -= 1;
+            self.apply(protocol, meter, op, now_ms);
         }
         protocol.observe(Event::Synced(&self.live));
         Ok(frames)
     }
 
+    /// The messages in flight at `now_ms`: the opening frames and the
+    /// subscriptions sent inside [`INFLIGHT_WINDOW`] and not yet answered.
+    fn in_flight(&mut self, now_ms: u64) -> usize {
+        let window = u64::try_from(INFLIGHT_WINDOW.as_millis()).unwrap_or(u64::MAX);
+        self.inflight.retain(|_, at| now_ms.saturating_sub(*at) < window);
+        let opening = if now_ms.saturating_sub(self.opened_at) < window { self.opened as usize } else { 0 };
+        self.inflight.len() + opening
+    }
+
     /// One admitted change, applied to the live set.
-    fn apply(&mut self, protocol: &P, meter: &Meter, op: Op<P::Stream>) {
+    fn apply(&mut self, protocol: &P, meter: &Meter, op: Op<P::Stream>, now_ms: u64) {
         match op {
             Op::Subscribe(stream) => {
+                self.inflight.insert(stream.clone(), now_ms);
                 self.live.insert(stream);
             }
             Op::Unsubscribe(stream) => {
@@ -291,6 +331,7 @@ impl<P: Protocol> Socket<P> {
     /// The stream leaves the socket: no longer live, seen or kept.
     fn drop_stream(&mut self, protocol: &P, stream: &P::Stream) -> bool {
         self.seen.remove(stream);
+        self.inflight.remove(stream);
         protocol.forget(&mut self.venue, stream);
         self.live.remove(stream)
     }
@@ -305,6 +346,7 @@ impl<P: Protocol> Socket<P> {
                 if !self.live.contains(&stream) {
                     return Handled::Quiet;
                 }
+                self.inflight.remove(&stream);
                 self.seen.insert(stream);
                 self.data()
             }

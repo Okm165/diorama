@@ -233,3 +233,62 @@ fn a_pong_an_unknown_stream_a_quiet_stream_and_a_late_frame_are_no_observation()
     assert!(socket.seen().is_empty() && !socket.live().contains(&1) && socket.venue_mut().is_empty());
     assert!(socket.sync(&toy, &meter, 0).unwrap().is_empty(), "nor a reason to subscribe again");
 }
+
+/// [`Toy`] behind a venue that lets three messages be in flight.
+#[derive(Default)]
+struct Narrow(Toy);
+
+impl Protocol for Narrow {
+    type Stream = u32;
+    type Socket = BTreeSet<u32>;
+    const PING_EVERY: Duration = Toy::PING_EVERY;
+    const IDLE: Duration = Toy::IDLE;
+    const MAX_INFLIGHT: usize = 3;
+
+    fn opening(&self) -> Result<Vec<String>, serde_json::Error> {
+        Ok(Vec::new())
+    }
+    fn ping(&self) -> Result<Keepalive, serde_json::Error> {
+        self.0.ping()
+    }
+    fn desired(&self, now_ms: u64) -> BTreeSet<u32> {
+        self.0.desired(now_ms)
+    }
+    fn request(&self, op: &Op<u32>) -> Result<String, serde_json::Error> {
+        self.0.request(op)
+    }
+    fn fold(&self, text: &str, live: &BTreeSet<u32>, socket: &mut BTreeSet<u32>, now_ms: u64) -> Frame<u32> {
+        self.0.fold(text, live, socket, now_ms)
+    }
+    fn forget(&self, socket: &mut BTreeSet<u32>, stream: &u32) {
+        self.0.forget(socket, stream);
+    }
+    fn observe(&self, event: Event<'_, u32>) {
+        self.0.observe(event);
+    }
+}
+
+/// Law: a sync never puts more in flight than the venue allows (Lighter's
+/// 50, measured 2026-12-13 13:11Z: a reconnect sent its whole wanted set in
+/// one burst, the venue answered `30009 Too Many Websocket Messages!` 21
+/// times and closed the socket). A subscription is in flight until its
+/// stream's first frame, a refusal, or the window; the rest wait for a later
+/// sync, and the whole set is subscribed in waves.
+#[test]
+fn a_sync_puts_no_more_in_flight_than_the_venue_allows() {
+    let narrow = Narrow(toy(0..8));
+    let meter = Meter::new(limits(1_000, 1_000), 0);
+    let mut socket = Socket::<Narrow>::default();
+    assert_eq!(socket.sync(&narrow, &meter, 0).unwrap(), ["sub 0", "sub 1", "sub 2"]);
+    assert!(socket.sync(&narrow, &meter, 1_000).unwrap().is_empty(), "three in flight: nothing more");
+
+    socket.handle(&narrow, &meter, "of 0", 1_500);
+    socket.handle(&narrow, &meter, "refuse 1", 1_500);
+    assert_eq!(socket.sync(&narrow, &meter, 2_000).unwrap(), ["sub 3", "sub 4"], "an answer frees its place");
+
+    let window = u64::try_from(INFLIGHT_WINDOW.as_millis()).unwrap();
+    assert!(socket.sync(&narrow, &meter, window - 1).unwrap().is_empty());
+    assert_eq!(socket.sync(&narrow, &meter, window).unwrap(), ["sub 5"], "stream 2 never answered: its place lapses");
+    assert_eq!(socket.sync(&narrow, &meter, 2_000 + window).unwrap(), ["sub 6", "sub 7"]);
+    assert_eq!(socket.live().len(), 7, "every wanted stream subscribed, 1 refused");
+}
