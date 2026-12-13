@@ -3,20 +3,27 @@
 # defaults already set). The live `host.toml` beside this template is
 # gitignored; a fresh clone loads this template instead. No `${VAR}` reference.
 
-# The chain-1 source: one Ethereum node, http only. It must serve the native
-# block-access-list rung (EIP-7928, `eth_getBlockAccessList`), the debug/trace
-# rung, state at historical blocks and batch bodies; the boot audit probes
-# each claim per endpoint and capability-gated calls route on them. Measured
-# 2026-11-25 on this deployment's node (reth v2.8.0, chain id 1, not syncing):
-# state is served at least 40,000 blocks back, and there is no WebSocket
-# listener, so `heads_ws` is not claimed. The fork pin must stay inside the
-# node's state window: a pin older than the window makes every unwritten read
-# fail with "pruned history".
+# The chain-1 node set: exactly our own reth node, which serves every
+# Ethereum read. Its rows are ours to state, each measured on it (reth
+# v2.8.0, chain id 1, 2026-12-13): it serves the block-access-list rung
+# (EIP-7928), the debug/trace rung and state back to a fixed block; its
+# receipts reach about 22,100 blocks behind its head; it answers 2,000-call
+# batch bodies whole; it has no WebSocket listener. The fork pin must stay
+# inside its state window.
 [endpoints.evm]
 chain_id = 1
-roles = ["bal", "traces", "historical", "batch"]
-# Replace with this host's reth/archive endpoint.
+roles = ["bal", "traces", "historical"]
+state = { archive_from = 26450000 }
+batch_max = 2000
+max_log_range = 20000
+# Replace with this host's reth endpoint.
 http = ["http://SOURCE_RPC_HOST:8545"]
+[endpoints.evm.sources]
+state = "our node, measured 2026-12-13: eth_getBalance answers back to block 26,450,000 and below it \"pruned history unavailable: earliest available 26450000\""
+batch_max = "our node, measured 2026-12-13: a 2,000-call eth_chainId batch answered whole"
+rate_per_minute = "our node: no limit"
+max_log_range = "our node, measured 2026-12-13: a 20,000-block eth_getLogs answered; its receipts reach about 22,100 blocks behind its head, so a wider or deeper range answers \"pruned history unavailable\""
+ws = "our node, measured 2026-12-13: no WebSocket (an upgrade on its port answers HTTP 403)"
 
 # The explicit fork base: the epoch's identity. `make epoch T_PIN=<block>`
 # writes this line (and resets everything that belongs to the old epoch); it

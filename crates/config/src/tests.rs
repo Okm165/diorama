@@ -42,9 +42,18 @@ name = "ethereum"
 kind = "chain"
 namespace = "t"
 
+[endpoints.reth]
+http = ["http://reth:8545"]
+state = "archive"
+batch_max = 500
+[endpoints.reth.sources]
+state = "the test's own node"
+batch_max = "the test's own node"
+rate_per_minute = "the test's own node: no limit"
+
 [chain]
-source = "http://reth:8545"
-fork = "http://reth:8545"
+source = "@reth"
+fork = "@reth"
 follow = "latest"
 follow_margin_blocks = 2
 fork_offset = 128
@@ -372,7 +381,7 @@ fn the_merge_rules_and_the_override_layer_hold() {
     let bad = vars(&[("DIORAMA__ENGINE__NOPE__X", "1")]);
     assert!(load_with(CHAIN, None, &bad).is_err());
 
-    let wired = CHAIN.replace("source = \"http://reth:8545\"", "source = \"${SOURCE_URL}\"");
+    let wired = CHAIN.replace("source = \"@reth\"", "source = \"${SOURCE_URL}\"");
     let (_, unresolved) = load_with(&wired, None, &[]).unwrap();
     assert_eq!(unresolved, ["SOURCE_URL"]);
 }

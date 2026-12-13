@@ -23,13 +23,27 @@
 //!    failover. A transport implements [`Attempt`] (one request against one
 //!    endpoint) and never re-implements rotation or sleep.
 //!
+//! **It is the multiplexer.** One pool holds the configured set of nodes
+//! of one chain or venue, each with its typed capabilities
+//! ([`EndpointSpec`]: the roles it serves, its [`StateDepth`], its
+//! `max_log_range`, its `batch_max` and its `rate_per_minute`), and routes
+//! every request only on them: a node is admitted for a request when it
+//! serves the request's roles and its state read ([`StateRead`]: an archive
+//! read never reaches a latest-only node) and has budget left in its rate
+//! window. Among the admitted, the nodes with a stated rate are tried first,
+//! the one with the most of its minute left first, then the nodes with no
+//! stated rate: a published budget is spent before load reaches a node that
+//! states none (the owner's stated exception), and no node is sent more than
+//! its own row allows. A need no node declares is refused at start
+//! ([`EndpointPool::require`]), never discovered at runtime.
+//!
 //! The pool is transport-free: it validates URL schemes and owns health, not
 //! HTTP. `diorama_anvil::Rpc`, the venue's REST/WS clients and the beacon
 //! client all consume the same executor, so "both mirrors use the same logic"
 //! is a type-level fact rather than a convention.
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -120,11 +134,75 @@ impl PoolPolicy {
     }
 }
 
+/// A node's rate window: `rate_per_minute` counts the bodies of the last
+/// minute.
+const RATE_WINDOW_MS: u64 = 60_000;
+
 /// The client-side `eth_getLogs` range cap when an endpoint does not declare
 /// one. It is the public HyperEVM RPC's measured free-plan cap (a larger range
 /// is refused or stalls the provider); a deployment whose endpoint allows
 /// more can raise it per group, and the public HyperEVM source pins 900.
 pub const DEFAULT_MAX_LOG_RANGE_BLOCKS: u64 = 10_000;
+
+/// How deep a node serves state, its one routing fact for state reads
+/// (`eth_call`, `eth_getBalance`, `eth_getStorageAt`, `eth_getCode`,
+/// `eth_getTransactionCount`, `eth_getProof` at a block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StateDepth {
+    /// State at the latest block only (Hyperliquid's own HyperEVM RPC:
+    /// "only the latest block is supported").
+    Latest,
+    /// State at every block from this one on (a pruned node).
+    ArchiveFrom(u64),
+    /// State at every block (the mirror's own anvils).
+    #[default]
+    Archive,
+}
+
+/// What state a request reads, as the multiplexer routes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateRead {
+    /// Not a state read (a block, a receipt, logs, the head).
+    #[default]
+    None,
+    /// State at `latest`.
+    Latest,
+    /// State at this block number: an archive read.
+    At(u64),
+    /// State at a block named by its hash: an archive read of unknown depth.
+    ByHash,
+}
+
+impl StateRead {
+    /// The more demanding of two reads (a body lands on one node, which must
+    /// serve every read in it). Pure.
+    #[must_use]
+    pub fn and(self, other: StateRead) -> StateRead {
+        use StateRead::{At, ByHash, Latest, None};
+        match (self, other) {
+            (ByHash, _) | (_, ByHash) => ByHash,
+            (At(a), At(b)) => At(a.min(b)),
+            (At(n), _) | (_, At(n)) => At(n),
+            (Latest, _) | (_, Latest) => Latest,
+            (None, None) => None,
+        }
+    }
+}
+
+impl StateDepth {
+    /// Whether a node of this depth serves `read`. Pure.
+    #[must_use]
+    pub fn serves(self, read: StateRead) -> bool {
+        match (self, read) {
+            (_, StateRead::None | StateRead::Latest) | (StateDepth::Archive, _) => true,
+            (StateDepth::Latest, StateRead::At(_) | StateRead::ByHash) => false,
+            (StateDepth::ArchiveFrom(from), StateRead::At(block)) => block >= from,
+            // A hash names no number; a pruned archive may not reach it.
+            (StateDepth::ArchiveFrom(_), StateRead::ByHash) => false,
+        }
+    }
+}
 
 /// One endpoint: its URL plus the attributes that make a pool more than a
 /// blind URL list. `roles` empty means "serves every role"; a required role is
@@ -153,6 +231,16 @@ pub struct EndpointSpec {
     /// bound.
     #[serde(default = "default_max_log_range")]
     pub max_log_range: u64,
+    /// How deep the node serves state.
+    #[serde(default)]
+    pub state: StateDepth,
+    /// The most calls one body may carry. `1`: one call per body, never a
+    /// batch array (a provider that publishes no batch cap).
+    #[serde(default = "one")]
+    pub batch_max: u32,
+    /// The requests the node takes a minute (`None`: no stated limit).
+    #[serde(default)]
+    pub rate_per_minute: Option<u32>,
 }
 
 const fn one() -> u32 {
@@ -172,6 +260,12 @@ impl EndpointSpec {
             chain_id: None,
             weight: 1,
             max_log_range: DEFAULT_MAX_LOG_RANGE_BLOCKS,
+            state: StateDepth::Archive,
+            // A URL built in code is one of the mirror's own nodes (an
+            // anvil, measured to answer 500-item bodies); an upstream node's
+            // cap is its configured row.
+            batch_max: u32::try_from(crate::ANVIL_BATCH_MAX_ITEMS).unwrap_or(u32::MAX),
+            rate_per_minute: None,
         }
     }
 
@@ -201,6 +295,9 @@ struct Health {
     /// capability claim is a nominal fact; an endpoint that answers `-32601`
     /// for the method it gated has retired that claim for this process.
     retired: AtomicU64,
+    /// When the bodies of the last minute were sent (ms), for the node's
+    /// `rate_per_minute`.
+    sent: std::sync::Mutex<VecDeque<u64>>,
 }
 
 impl Health {
@@ -213,6 +310,7 @@ impl Health {
             faults: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(0),
             retired: AtomicU64::new(0),
+            sent: std::sync::Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -381,7 +479,7 @@ impl EndpointPool {
             }
         }
         if endpoints.is_empty() {
-            return Err(Error::NoEndpoints);
+            return Err(Error::Unserved { what: "the client".to_string(), detail: "it names no RPC endpoint".to_string() });
         }
         let health: Vec<Health> = endpoints.iter().map(|_| Health::new()).collect();
         Ok(Self {
@@ -568,29 +666,56 @@ impl EndpointPool {
     /// random order. Cooling endpoints are omitted; if none is healthy the
     /// caller gets the earliest retry instead of the whole cooling set.
     pub fn admit(&self, now_ms: u64, roles: &[&str]) -> Admission {
+        self.admit_for(now_ms, roles, StateRead::None)
+    }
+
+    /// The nodes to try for a request of `roles` reading `read`, in the
+    /// multiplexer's order (the module docs): serving, healthy and with
+    /// budget; rated nodes first, most of their minute left first; then the
+    /// unrated in weighted order. None admitted: the earliest instant a
+    /// cooldown or a rate window frees one.
+    pub fn admit_for(&self, now_ms: u64, roles: &[&str], read: StateRead) -> Admission {
         let len = self.endpoints.len();
         let mut indices: Vec<usize> = (0..len)
-            .filter(|index| self.serves(*index, roles))
+            .filter(|index| self.serves_need(*index, roles, read))
             .collect();
         weighted_order(
             &mut indices,
             &self.endpoints,
             splitmix64(self.start.fetch_add(1, Ordering::Relaxed) ^ self.seed),
         );
-        let mut healthy = Vec::with_capacity(indices.len());
+        let mut rated: Vec<(usize, u64)> = Vec::new();
+        let mut unrated = Vec::with_capacity(indices.len());
         let mut cooling = Vec::with_capacity(indices.len());
+        let mut spent_until = u64::MAX;
         for index in indices {
-            if self.health[index].down_until_ms.load(Ordering::Relaxed) <= now_ms {
-                healthy.push(index);
-            } else {
+            if self.health[index].down_until_ms.load(Ordering::Relaxed) > now_ms {
                 cooling.push(index);
+                continue;
+            }
+            match self.budget(index, now_ms) {
+                (None, _) => unrated.push(index),
+                (Some(0), free_at) => spent_until = spent_until.min(free_at),
+                (Some(left), _) => {
+                    let rate = u64::from(self.endpoints[index].rate_per_minute.unwrap_or(1).max(1));
+                    // Most of its minute left first: left / rate, compared exactly.
+                    rated.push((index, u64::from(left) * 1_000_000 / rate));
+                }
             }
         }
+        rated.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let healthy: Vec<usize> = rated.into_iter().map(|(index, _)| index).chain(unrated).collect();
         if healthy.is_empty() {
+            let cooled = self.retry_after_ms(now_ms, &cooling);
+            let spent = if spent_until == u64::MAX { 0 } else { spent_until.saturating_sub(now_ms).max(1) };
+            let retry_after_ms = match (cooled, spent) {
+                (0, wait) | (wait, 0) => wait,
+                (a, b) => a.min(b),
+            };
             Admission {
                 indices: Vec::new(),
                 degraded: true,
-                retry_after_ms: self.retry_after_ms(now_ms, &cooling),
+                retry_after_ms,
             }
         } else {
             Admission {
@@ -605,6 +730,12 @@ impl EndpointPool {
     /// rate-limited per pool (not per caller), so an outage cannot be turned
     /// into a request storm by concurrency. `None` means "wait".
     pub fn emergency_probe(&self, now_ms: u64, roles: &[&str]) -> Option<usize> {
+        self.emergency_probe_for(now_ms, roles, StateRead::None)
+    }
+
+    /// [`Self::emergency_probe`] for a request reading `read`: only a node
+    /// that serves it, and never one whose rate window is spent.
+    pub fn emergency_probe_for(&self, now_ms: u64, roles: &[&str], read: StateRead) -> Option<usize> {
         if !self.policy.emergency_probe {
             return None;
         }
@@ -613,7 +744,8 @@ impl EndpointPool {
             return None;
         }
         let mut candidates: Vec<usize> = (0..self.endpoints.len())
-            .filter(|index| self.serves(*index, roles))
+            .filter(|index| self.serves_need(*index, roles, read))
+            .filter(|index| self.budget(*index, now_ms).0 != Some(0))
             .collect();
         if candidates.is_empty() {
             return None;
@@ -683,6 +815,75 @@ impl EndpointPool {
     /// Record one attempt against `index` (before the request is sent).
     pub fn record_attempt(&self, index: usize) {
         self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
+        if self.endpoints[index].rate_per_minute.is_some() {
+            let mut sent = self.health[index].sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sent.push_back(now_ms());
+        }
+    }
+
+    /// The bodies `index` may still take in the minute ending at `now_ms`
+    /// (`None`: no stated rate), and when its oldest send leaves the window.
+    fn budget(&self, index: usize, now_ms: u64) -> (Option<u32>, u64) {
+        let Some(rate) = self.endpoints[index].rate_per_minute else {
+            return (None, 0);
+        };
+        let mut sent = self.health[index].sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while sent.front().is_some_and(|at| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS) {
+            sent.pop_front();
+        }
+        let used = u32::try_from(sent.len()).unwrap_or(u32::MAX);
+        let free_at = sent.front().map_or(now_ms, |at| at.saturating_add(RATE_WINDOW_MS));
+        (Some(rate.saturating_sub(used)), free_at)
+    }
+
+    /// When `index`'s rate window frees a body, if it is spent now (`None`:
+    /// it has budget, or no stated rate): a wait in ms.
+    #[must_use]
+    pub fn spent_for(&self, index: usize, now_ms: u64) -> Option<u64> {
+        match self.budget(index, now_ms) {
+            (Some(0), free_at) => Some(free_at.saturating_sub(now_ms).max(1)),
+            _ => None,
+        }
+    }
+
+    /// Whether `index` serves `roles` and `read` (its declared, unretired
+    /// roles and its state depth).
+    fn serves_need(&self, index: usize, roles: &[&str], read: StateRead) -> bool {
+        self.serves(index, roles) && self.endpoints[index].state.serves(read)
+    }
+
+    /// The most calls one body may carry to any node serving `roles` and
+    /// `read`: a body is cut before a node is chosen, so it fits every
+    /// eligible node. `1` when none batches (or none serves).
+    #[must_use]
+    pub fn batch_cap(&self, roles: &[&str], read: StateRead) -> usize {
+        (0..self.endpoints.len())
+            .filter(|index| self.serves_need(*index, roles, read))
+            .map(|index| self.endpoints[index].batch_max)
+            .min()
+            .map_or(1, |cap| usize::try_from(cap.max(1)).unwrap_or(usize::MAX))
+    }
+
+    /// Refuse at start a need no node declares: `roles` and `read` (the
+    /// caller's own requirement, named in the error).
+    ///
+    /// # Errors
+    /// [`Error::Unserved`] naming the need when no node of the set serves it.
+    pub fn require(&self, what: &str, roles: &[&str], read: StateRead) -> Result<()> {
+        if (0..self.endpoints.len()).any(|index| self.serves_need(index, roles, read)) {
+            return Ok(());
+        }
+        Err(Error::Unserved {
+            what: what.to_string(),
+            detail: format!(
+                "roles {roles:?}, state read {read:?}; declared: {}",
+                self.endpoints
+                    .iter()
+                    .map(|spec| format!("{} {:?} roles {:?}", crate::endpoint_label(&spec.url), spec.state, spec.roles))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        })
     }
 
     /// Record the calls one body sent to `url` carried (a batch's items; one
@@ -766,6 +967,17 @@ impl EndpointPool {
         attempt: &A,
         roles: &[&str],
     ) -> std::result::Result<Served<A::Output>, PoolError<A::Fault>> {
+        self.execute_for(attempt, roles, StateRead::None).await
+    }
+
+    /// [`Self::execute`] for a request reading `read`: the multiplexer's
+    /// admission ([`Self::admit_for`]) every round.
+    pub async fn execute_for<A: Attempt>(
+        &self,
+        attempt: &A,
+        roles: &[&str],
+        read: StateRead,
+    ) -> std::result::Result<Served<A::Output>, PoolError<A::Fault>> {
         let policy = self.policy;
         let budget = policy.attempts_budget();
         let mut attempts = 0u32;
@@ -775,9 +987,9 @@ impl EndpointPool {
         let mut round = 0u32;
         while round < policy.rounds && attempts < budget {
             let now = now_ms();
-            let admission = self.admit(now, roles);
+            let admission = self.admit_for(now, roles, read);
             let indices = if admission.indices.is_empty() {
-                if let Some(index) = self.emergency_probe(now, roles) {
+                if let Some(index) = self.emergency_probe_for(now, roles, read) {
                     vec![index]
                 } else if admission.retry_after_ms == 0 {
                     // No endpoint serves the requested roles (or the pool has
@@ -1425,5 +1637,90 @@ mod tests {
             .emergency_probe(10_000, &[])
             .expect("one probe is due after both cooldowns");
         assert_eq!(pick, 0);
+    }
+
+    fn node(url: &str, state: StateDepth, batch_max: u32, rate: Option<u32>) -> EndpointSpec {
+        EndpointSpec {
+            state,
+            batch_max,
+            rate_per_minute: rate,
+            ..EndpointSpec::url(url)
+        }
+    }
+
+    /// The HyperEVM set: the official node (latest-only, 100 a minute, no
+    /// published batch cap) and the archive (no stated limit).
+    fn hyperevm() -> EndpointPool {
+        EndpointPool::from_specs(
+            [
+                node("https://official.example", StateDepth::Latest, 1, Some(100)),
+                node("https://archive.example", StateDepth::Archive, 1, None),
+            ],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap()
+    }
+
+    /// Law: an archive read never reaches a latest-only node, a pruned node
+    /// serves only blocks at or above its depth, and a need no node declares
+    /// is refused at start.
+    #[test]
+    fn an_archive_read_never_reaches_a_latest_only_node() {
+        let pool = hyperevm();
+        for read in [StateRead::At(53_780_515), StateRead::ByHash] {
+            assert_eq!(pool.admit_for(0, &[], read).indices, [1], "{read:?}");
+        }
+        let mut both = pool.admit_for(0, &[], StateRead::Latest).indices;
+        both.sort_unstable();
+        assert_eq!(both, [0, 1], "latest state and plain reads go to either");
+        let pruned = node("https://reth.example", StateDepth::ArchiveFrom(26_450_000), 2_000, None);
+        assert!(pruned.state.serves(StateRead::At(26_450_000)) && !pruned.state.serves(StateRead::At(26_449_999)));
+
+        let latest_only = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(100))], Scheme::Http, PoolPolicy::default()).unwrap();
+        let refused = latest_only.require("the fork", &[], StateRead::At(1)).unwrap_err().to_string();
+        assert!(refused.contains("the fork") && refused.contains("no node"), "{refused}");
+        assert!(latest_only.require("the follow", &[], StateRead::Latest).is_ok());
+    }
+
+    /// Law: a node is sent no more than its own rate a minute. Its stated
+    /// budget is spent first; past it, the load goes to a node with budget,
+    /// and a set with none waits for the window to free one.
+    #[test]
+    fn a_node_takes_no_more_than_its_rate() {
+        let pool = EndpointPool::from_specs(
+            [node("https://official.example", StateDepth::Latest, 1, Some(2)), node("https://archive.example", StateDepth::Archive, 1, None)],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap();
+        let now = now_ms();
+        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [0, 1], "the stated budget first");
+        pool.record_attempt(0);
+        pool.record_attempt(0);
+        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [1], "spent: the other node");
+        let after = now_ms();
+        assert!(pool.spent_for(0, after).is_some_and(|wait| wait <= RATE_WINDOW_MS));
+        let alone = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(1))], Scheme::Http, PoolPolicy::default()).unwrap();
+        alone.record_attempt(0);
+        let waiting = alone.admit_for(now_ms(), &[], StateRead::None);
+        assert!(waiting.indices.is_empty() && waiting.retry_after_ms > 0 && waiting.retry_after_ms <= RATE_WINDOW_MS);
+        assert!(pool.admit_for(after + RATE_WINDOW_MS + 1, &[], StateRead::None).indices.contains(&0), "the window frees it");
+    }
+
+    /// Law: a body is cut to the narrowest cap of the nodes that may answer
+    /// it: a set where one eligible node takes no batch sends one call per
+    /// body, while a read only the batching node serves is cut to its cap.
+    #[test]
+    fn a_body_fits_every_node_that_may_answer_it() {
+        let pool = EndpointPool::from_specs(
+            [node("https://official.example", StateDepth::Latest, 1, Some(100)), node("https://reth.example", StateDepth::Archive, 2_000, None)],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(pool.batch_cap(&[], StateRead::Latest), 1);
+        assert_eq!(pool.batch_cap(&[], StateRead::At(5)), 2_000);
+        assert_eq!(hyperevm().batch_cap(&[], StateRead::None), 1);
     }
 }

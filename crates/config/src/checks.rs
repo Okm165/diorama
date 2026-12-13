@@ -98,6 +98,7 @@ impl Unit {
         self.check_kind(&mut issues);
         self.check_chains(&mut issues);
         self.check_endpoint_groups(&mut issues);
+        self.check_node_rows(&mut issues);
         self.check_endpoint_policy(&mut issues);
         self.check_sections(&mut issues);
         if issues.is_empty() {
@@ -230,6 +231,82 @@ impl Unit {
                     check_seen(&mut seen, &key, part, &attributes, issues);
                 }
             }
+        }
+    }
+
+    /// The multiplexer's node rows. Every stated limit names its source (an
+    /// orphan value is a guess); a chain's source and fork nodes state their
+    /// state depth, batch cap and rate source (the rate may be absent, its
+    /// source saying why); and a fork's set holds a node that serves state at
+    /// a past block (the fork's pin), so the need is refused here rather than
+    /// at runtime.
+    fn check_node_rows(&self, issues: &mut Vec<String>) {
+        use crate::endpoints::Sources;
+        let orphans = |key: &str, (state, batch, rate): (bool, bool, bool), sources: &Sources, issues: &mut Vec<String>| {
+            for (stated, source, field) in [
+                (state, &sources.state, "state"),
+                (batch, &sources.batch_max, "batch_max"),
+                (rate, &sources.rate_per_minute, "rate_per_minute"),
+            ] {
+                if stated && source.is_none() {
+                    issues.push(format!("{key}: `{field}` is stated without `sources.{field}`"));
+                }
+            }
+        };
+        for (name, group) in &self.endpoints {
+            let key = format!("endpoints.{name}");
+            orphans(&key, (group.state.is_some(), group.batch_max.is_some(), group.rate_per_minute.is_some()), &group.sources, issues);
+            if group.batch_max == Some(0) || group.rate_per_minute == Some(0) {
+                issues.push(format!("{key}: batch_max and rate_per_minute must be >= 1"));
+            }
+            for entry in &group.entries {
+                let key = format!("{key} entry {}", diorama_anvil::endpoint_label(&entry.url));
+                orphans(&key, (entry.state.is_some(), entry.batch_max.is_some(), entry.rate_per_minute.is_some()), &entry.sources, issues);
+                if entry.batch_max == Some(0) || entry.rate_per_minute == Some(0) {
+                    issues.push(format!("{key}: batch_max and rate_per_minute must be >= 1"));
+                }
+            }
+        }
+        self.check_chain_rows(issues);
+    }
+
+    /// A chain's source and fork nodes state their rows, and the fork's set
+    /// holds a node that serves state at a past block ([`Self::check_node_rows`]).
+    fn check_chain_rows(&self, issues: &mut Vec<String>) {
+        use crate::endpoints::EndpointEntry;
+        let Some(chain) = &self.chain else {
+            return;
+        };
+        let row = |url: &str| -> Option<(&crate::endpoints::EndpointGroup, Option<&EndpointEntry>)> {
+            self.endpoints.values().find_map(|group| {
+                let listed = group.http_all().iter().flat_map(|v| v.split(',').map(str::trim).map(str::to_owned).collect::<Vec<_>>()).any(|v| v.trim_end_matches('/') == url);
+                listed.then(|| (group, group.entry_attrs(url)))
+            })
+        };
+        let mut fork_archive = chain.fork.as_slice().is_empty();
+        for (lane, urls) in [("chain.source", chain.source.as_slice()), ("chain.fork", chain.fork.as_slice())] {
+            for url in urls {
+                let label = diorama_anvil::endpoint_label(url);
+                let Some((group, entry)) = row(url.trim_end_matches('/')) else {
+                    issues.push(format!("{lane}: {label} is in no [endpoints] group, so it states no capabilities"));
+                    continue;
+                };
+                let state = entry.and_then(|e| e.state).or(group.state);
+                let sources = entry.map_or(&group.sources, |e| &e.sources);
+                let batch = entry.and_then(|e| e.batch_max).or(group.batch_max);
+                if state.is_none() || batch.is_none() || sources.rate_per_minute.is_none() {
+                    issues.push(format!("{lane}: {label} must state `state`, `batch_max` and `sources.rate_per_minute` (its own row, each sourced)"));
+                }
+                // The fork reads state at its pin through the multiplexer,
+                // which never asks a latest-only node for it: the set needs
+                // one node that serves that depth, the rest may be latest-only.
+                if lane == "chain.fork" && state.is_some_and(|depth| depth != diorama_anvil::StateDepth::Latest) {
+                    fork_archive = true;
+                }
+            }
+        }
+        if !fork_archive {
+            issues.push("chain.fork: no node of the set serves state at a past block; the fork reads state at its pin".into());
         }
     }
 

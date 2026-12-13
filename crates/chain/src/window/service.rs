@@ -71,7 +71,16 @@ impl diorama_devnet::engine::EngineService for Ctx {
         source_urls: &diorama_config::Endpoints,
         target_url: &str,
     ) -> Result<Self> {
-        Ctx::new(cfg, source_urls, target_url)
+        let ctx = Ctx::new(cfg, source_urls, target_url)?;
+        // The follow's two needs, refused at start when no node of the
+        // configured set declares them: the system transactions of every
+        // block, and state at a named block (the oracle words, read at the
+        // head the follow saw when no node of the set batches the
+        // head-witnessed form).
+        let pool = ctx.source_rpc.pool();
+        pool.require("the follow's system transactions", &["system_txs"], diorama_anvil::StateRead::None)?;
+        pool.require("the follow's oracle words at a named block", &[], diorama_anvil::StateRead::ByHash)?;
+        Ok(ctx)
     }
 
     fn boot(ctx: &Self) -> futures_util::future::BoxFuture<'_, Result<()>> {

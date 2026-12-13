@@ -10,12 +10,12 @@ kind = "chain"
 namespace = "diorama-venue"
 
 [chain]
-# The read pool (`[endpoints.evm]`, the host's): the engine fans out over it.
+# The chain's one node set (`[endpoints.evm]`, the host's): the engine and
+# the fork read through the same multiplexer, which sends each request only
+# to a node whose typed rows serve it (the fork's reads, state at its pin,
+# only to an archive node).
 source = "@evm"
-# The pool the fork reads through its `fork-source` forwarder
-# (`[endpoints.fork]`, the host's): archive-deep sources, deliberately not the
-# read pool (the measured archive plane refuses the pool's batched calls).
-fork = "@fork"
+fork = "@evm"
 # The source serves `latest` at archive depth: the follow reads it, no margin.
 follow = "latest"
 follow_margin_blocks = 0

@@ -19,12 +19,16 @@
 //!
 //! What it does
 //! ------------
-//! It gives each request several bounded attempts instead of one long one.
-//! Every attempt after the first goes to the next of the instance's fork
-//! sources, on a fresh connection, and the source that answered stays the
-//! preferred one. A request nobody answered comes back as HTTP 503 — the one
-//! refusal anvil's own retry layer does retry — so the caller sees an error
-//! only when every source has been tried several times over.
+//! It gives each request several bounded attempts instead of one long one,
+//! each on a fresh connection, to the node the chain's multiplexer admits
+//! (`diorama_anvil::EndpointPool`, the one set of nodes the chain reads
+//! through): every forwarded read is a state read at the fork's pin, so only
+//! a node that serves state at that depth is ever asked (a latest-only node
+//! in the set never is), within its own rate row. A need no node of the set
+//! serves is refused at start. A request nobody answered comes back as HTTP
+//! 503 — the one refusal anvil's own retry layer does retry — so the caller
+//! sees an error only when every admitted node has been tried several times
+//! over.
 //!
 //! It forwards bodies verbatim and holds no state: an answer is the
 //! source's, byte for byte, and an HTTP 200 carrying a JSON-RPC error is an
@@ -41,7 +45,7 @@ use axum::{
     Router,
 };
 use diorama_config::ForkSourceSection;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use diorama_anvil::{EndpointPool, StateRead};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,24 +70,14 @@ const POINT_READS: [&str; 16] = [
     "net_version",
 ];
 
-/// One upstream: where it is, and the name the logs may carry (a fork source
-/// can be a keyed URL; only its host is ever logged).
-struct Upstream {
-    url: String,
-    host: String,
-    /// The bodies sent to it, the calls they carried and the attempts it
-    /// failed (`diorama_anvil::UPSTREAM_SERIES`).
-    requests: AtomicU64,
-    calls: AtomicU64,
-    faults: AtomicU64,
-}
-
 struct Forwarder {
-    upstreams: Vec<Upstream>,
+    /// The chain's node set, as its multiplexer admits them.
+    pool: EndpointPool,
+    /// The state every forwarded read asks: the fork's pin (before one is
+    /// set, an archive read of unknown depth).
+    read: StateRead,
     section: ForkSourceSection,
     client: reqwest::Client,
-    /// The upstream that answered last: the next request starts there.
-    preferred: AtomicUsize,
 }
 
 /// The per-attempt budgets a request gets: a single point read's short
@@ -115,17 +109,11 @@ fn try_elsewhere(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
-/// The upstream an attempt goes to: the preferred one first, then the others
-/// in order, wrapping.
-fn upstream_for(preferred: usize, attempt: usize, upstreams: usize) -> usize {
-    (preferred + attempt) % upstreams
-}
-
 impl Forwarder {
-    async fn attempt(&self, upstream: &Upstream, body: Bytes, budget: Duration) -> Result<(StatusCode, Bytes), String> {
+    async fn attempt(&self, url: &str, body: Bytes, budget: Duration) -> Result<(StatusCode, Bytes), String> {
         let response = self
             .client
-            .post(&upstream.url)
+            .post(url)
             .header(header::CONTENT_TYPE, "application/json")
             .timeout(budget)
             .body(body)
@@ -154,34 +142,34 @@ impl Forwarder {
     }
 
     async fn forward(&self, body: Bytes) -> Response {
-        let preferred = self.preferred.load(Ordering::Relaxed);
         let mut last = String::from("no attempt was made");
         let (method, calls) = asked(&body);
         for (attempt, budget_ms) in budgets(&self.section, &body).iter().enumerate() {
-            let index = upstream_for(preferred, attempt, self.upstreams.len());
-            let upstream = &self.upstreams[index];
+            let admission = self.pool.admit_for(diorama_anvil::now_ms(), &[], self.read);
+            let Some(&index) = admission.indices.get(attempt % admission.indices.len().max(1)) else {
+                last = format!("no node serving the fork's state is admitted (retry in {} ms)", admission.retry_after_ms);
+                break;
+            };
+            let url = self.pool.url(index).to_owned();
+            let host = diorama_anvil::endpoint_host(&url).to_owned();
             let budget = Duration::from_millis(*budget_ms);
             let started = std::time::Instant::now();
-            upstream.requests.fetch_add(1, Ordering::Relaxed);
-            upstream.calls.fetch_add(calls, Ordering::Relaxed);
-            let fetched = self.attempt(upstream, body.clone(), budget).await;
-            self.timed(&method, &upstream.host, started.elapsed(), &fetched);
-            if !matches!(&fetched, Ok((status, _)) if !try_elsewhere(*status)) {
-                upstream.faults.fetch_add(1, Ordering::Relaxed);
-            }
+            self.pool.record_attempt(index);
+            self.pool.record_items(&url, calls);
+            let fetched = self.attempt(&url, body.clone(), budget).await;
+            self.timed(&method, &host, started.elapsed(), &fetched);
             match fetched {
                 Ok((status, bytes)) if !try_elsewhere(status) => {
-                    if index != preferred {
-                        self.preferred.store(index, Ordering::Relaxed);
-                        tracing::warn!(source = %upstream.host, attempt = attempt + 1, "fork source: answered after a failover; it is the preferred source now");
-                    } else if attempt > 0 {
-                        tracing::warn!(source = %upstream.host, attempt = attempt + 1, "fork source: answered on a retry");
+                    self.pool.record_success(index, diorama_anvil::now_ms());
+                    if attempt > 0 {
+                        tracing::warn!(source = %host, attempt = attempt + 1, "fork source: answered on a retry");
                     }
                     return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
                 }
-                Ok((status, _)) => last = format!("{} answered HTTP {status}", upstream.host),
-                Err(e) => last = format!("{}: {e}", upstream.host),
+                Ok((status, _)) => last = format!("{host} answered HTTP {status}"),
+                Err(e) => last = format!("{host}: {e}"),
             }
+            self.pool.record_failure(index, diorama_anvil::now_ms());
             tracing::warn!(attempt = attempt + 1, budget_ms, fault = %last, "fork source: an attempt failed");
         }
         // 503 is the one refusal anvil's own retry layer retries.
@@ -213,29 +201,8 @@ async fn forward(State(forwarder): State<Arc<Forwarder>>, body: Bytes) -> Respon
 async fn metrics(State(forwarder): State<Arc<Forwarder>>) -> String {
     let mut out = String::new();
     diorama_anvil::render_upstream_headers(&mut out);
-    for (index, upstream) in forwarder.upstreams.iter().enumerate() {
-        let values = [&upstream.requests, &upstream.calls, &upstream.faults].map(|n| n.load(Ordering::Relaxed));
-        diorama_anvil::render_upstream_row(&mut out, "fork", (&upstream.url, index), values);
-    }
+    diorama_anvil::render_upstream(&mut out, "fork", &forwarder.pool);
     out
-}
-
-/// The instance's fork sources, each with the host its log lines may carry.
-fn upstreams_of(instance: &diorama_config::Unit) -> Vec<Upstream> {
-    instance
-        .fork_upstreams()
-        .into_iter()
-        .map(|url| Upstream {
-            host: reqwest::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "?".to_owned()),
-            url,
-            requests: AtomicU64::new(0),
-            calls: AtomicU64::new(0),
-            faults: AtomicU64::new(0),
-        })
-        .collect()
 }
 
 /// The upstream client. HTTP/1 only, on purpose: a request that timed out
@@ -267,23 +234,28 @@ where
         .as_ref()
         .map(|engine| engine.fork_source.clone())
         .ok_or_else(|| fault("fork source", "the unit has no [engine]".to_owned()))?;
-    let upstreams = upstreams_of(&instance);
-    if upstreams.is_empty() {
+    let urls = instance.fork_upstreams();
+    if urls.is_empty() {
         return Err(fault("fork source", "the unit names no fork source ([chain] fork)".to_owned()));
     }
+    let pool = EndpointPool::from_specs(instance.endpoint_specs(&urls), diorama_anvil::Scheme::Http, instance.endpoint_policy())
+        .map_err(|e| fault("fork source nodes", e.to_string()))?;
+    let read = instance.chain.as_ref().and_then(|chain| chain.fork_pin).map_or(StateRead::ByHash, StateRead::At);
+    pool.require("the fork source", &[], read).map_err(|e| fault("fork source nodes", e.to_string()))?;
     let client = client().map_err(|e| fault("fork source http client", e.to_string()))?;
     let addr = format!("{}:{}", section.addr, section.port);
     tracing::info!(
-        sources = ?upstreams.iter().map(|u| u.host.as_str()).collect::<Vec<_>>(),
+        nodes = ?urls.iter().map(|u| diorama_anvil::endpoint_host(u).to_owned()).collect::<Vec<_>>(),
+        read = ?read,
         point_read_timeouts_ms = ?section.point_read_timeouts_ms,
         other_timeouts_ms = ?section.other_timeouts_ms,
         "fork source starting"
     );
     let forwarder = Arc::new(Forwarder {
-        upstreams,
+        pool,
+        read,
         section,
         client,
-        preferred: AtomicUsize::new(0),
     });
     let router = Router::new()
         .route("/", post(forward))
@@ -358,6 +330,18 @@ mod tests {
         }
     }
 
+    /// A DEBUG subscriber writing nowhere, for this thread: a test that
+    /// drives the forwarder without one would cache its log callsites as
+    /// disabled for the whole process, and the log law beside it would read
+    /// nothing.
+    fn debug_sink() -> tracing::subscriber::DefaultGuard {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
     /// A source answering `eth_getBalance` after `delay_ms`, and the
     /// forwarder in front of it.
     async fn forwarder_over(delay_ms: u64) -> Forwarder {
@@ -369,16 +353,10 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, source).await });
         Forwarder {
-            upstreams: vec![Upstream {
-                url,
-                host: "source.test".into(),
-                requests: AtomicU64::new(0),
-                calls: AtomicU64::new(0),
-                faults: AtomicU64::new(0),
-            }],
+            pool: EndpointPool::new(&[url], diorama_anvil::Scheme::Http, diorama_anvil::PoolPolicy::default()).unwrap(),
+            read: StateRead::At(100),
             section: section(),
             client: client().unwrap(),
-            preferred: AtomicUsize::new(0),
         }
     }
 
@@ -387,6 +365,7 @@ mod tests {
     /// exports.
     #[tokio::test]
     async fn each_source_counts_its_bodies_and_their_calls() {
+        let _logs = debug_sink();
         let forwarder = Arc::new(forwarder_over(0).await);
         let one = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00","latest"]}"#);
         let batch = Bytes::from_static(br#"[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}]"#);
@@ -412,11 +391,14 @@ mod tests {
             .with_writer(move || Captured(std::sync::Arc::clone(&sink)))
             .finish();
         let _scope = tracing::subscriber::set_default(subscriber);
+        // Another test may have met the same callsites with no subscriber,
+        // and their interest is cached process-wide.
+        tracing::callsite::rebuild_interest_cache();
         let read = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00","latest"]}"#);
         let text = || String::from_utf8(written.lock().unwrap().clone()).unwrap();
 
         forwarder_over(0).await.forward(read.clone()).await;
-        assert!(text().contains("fork source: fetched method=\"eth_getBalance\" source=\"source.test\""), "{}", text());
+        assert!(text().contains("fork source: fetched method=\"eth_getBalance\" source=\"127.0.0.1\""), "{}", text());
         assert!(!text().contains("WARN"), "a fast fetch is no WARN: {}", text());
 
         forwarder_over(1200).await.forward(read).await;
@@ -427,12 +409,46 @@ mod tests {
         assert!(warn.contains("outcome=\"HTTP 200\""), "{warn}");
     }
 
-    /// The attempts walk the sources from the preferred one, wrapping; a
-    /// single source is retried (on a fresh connection).
-    #[test]
-    fn attempts_rotate_from_the_preferred_source() {
-        assert_eq!((0..3).map(|a| upstream_for(0, a, 3)).collect::<Vec<_>>(), [0, 1, 2]);
-        assert_eq!((0..3).map(|a| upstream_for(2, a, 3)).collect::<Vec<_>>(), [2, 0, 1]);
-        assert_eq!((0..3).map(|a| upstream_for(0, a, 1)).collect::<Vec<_>>(), [0, 0, 0]);
+    /// Law: the fork is read only from a node that serves state at its pin:
+    /// in a set of a latest-only node and an archive, every attempt goes to
+    /// the archive, and a set with no such node is refused at start.
+    #[tokio::test]
+    async fn the_fork_reads_only_from_a_node_serving_its_pin() {
+        let _logs = debug_sink();
+        let (latest_url, latest_hits) = counting_source().await;
+        let (archive_url, archive_hits) = counting_source().await;
+        let latest = diorama_anvil::EndpointSpec { state: diorama_anvil::StateDepth::Latest, ..diorama_anvil::EndpointSpec::url(latest_url.clone()) };
+        let archive = diorama_anvil::EndpointSpec { state: diorama_anvil::StateDepth::Archive, ..diorama_anvil::EndpointSpec::url(archive_url) };
+        let forwarder = Forwarder {
+            pool: EndpointPool::from_specs([latest.clone(), archive], diorama_anvil::Scheme::Http, diorama_anvil::PoolPolicy::default()).unwrap(),
+            read: StateRead::At(53_780_515),
+            section: section(),
+            client: client().unwrap(),
+        };
+        let read = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_getStorageAt","params":["0x00","0x0","0x334a0a3"]}"#);
+        for _ in 0..5 {
+            forwarder.forward(read.clone()).await;
+        }
+        assert_eq!(latest_hits.load(std::sync::atomic::Ordering::Relaxed), 0, "a latest-only node is never asked");
+        assert_eq!(archive_hits.load(std::sync::atomic::Ordering::Relaxed), 5);
+        let alone = EndpointPool::from_specs([latest], diorama_anvil::Scheme::Http, diorama_anvil::PoolPolicy::default()).unwrap();
+        assert!(alone.require("the fork source", &[], StateRead::At(53_780_515)).is_err());
+    }
+
+    /// A source answering every read and counting them.
+    async fn counting_source() -> (String, Arc<std::sync::atomic::AtomicU64>) {
+        let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = Arc::clone(&hits);
+        let source = Router::new().route("/", post(move || {
+            let count = Arc::clone(&count);
+            async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, source).await });
+        (url, hits)
     }
 }

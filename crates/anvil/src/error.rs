@@ -48,10 +48,11 @@ pub enum Error {
         source: reqwest::Error,
     },
 
-    /// A client was built with no endpoint: the source's read pool must name
-    /// at least one node.
-    #[error("at least one RPC endpoint is required")]
-    NoEndpoints,
+    /// No node serves a need: a client built with no node at all (the read
+    /// pool must name one), or a need no node of the set declares, refused
+    /// at start (`EndpointPool::require`).
+    #[error("{what}: no node of the set serves it: {detail}")]
+    Unserved { what: String, detail: String },
 
     /// An endpoint that does not carry the pool's scheme. The config boundary
     /// validates the list, but the transport keeps its own guard so a
@@ -366,7 +367,7 @@ impl Error {
     pub fn endpoint(&self) -> &str {
         match self {
             Error::ClientBuild { .. }
-            | Error::NoEndpoints
+            | Error::Unserved { .. }
             | Error::InvalidEndpoint { .. }
             | Error::InvalidEndpointAttribute { .. }
             | Error::ConflictingEndpointAttributes { .. }

@@ -84,6 +84,12 @@ impl Unit {
                             .map(|cap| cap.as_str().to_string())
                             .collect();
                         let entry = group.entry_attrs(url);
+                        // The typed rows: the entry's, else the group's;
+                        // a node that states none is one of the mirror's
+                        // own (the defaults `EndpointSpec::url` carries),
+                        // and a chain's source or fork node must state its
+                        // own (`checks::check_node_rows`).
+                        let own = diorama_anvil::EndpointSpec::url(url.clone());
                         diorama_anvil::EndpointSpec {
                             url: url.clone(),
                             roles: capabilities,
@@ -93,6 +99,9 @@ impl Unit {
                                 .and_then(|e| e.max_log_range)
                                 .or(group.max_log_range)
                                 .unwrap_or(diorama_anvil::DEFAULT_MAX_LOG_RANGE_BLOCKS),
+                            state: entry.and_then(|e| e.state).or(group.state).unwrap_or(own.state),
+                            batch_max: entry.and_then(|e| e.batch_max).or(group.batch_max).unwrap_or(own.batch_max),
+                            rate_per_minute: entry.and_then(|e| e.rate_per_minute).or(group.rate_per_minute),
                         }
                     }
                     None => diorama_anvil::EndpointSpec::url(url.clone()),

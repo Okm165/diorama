@@ -27,9 +27,22 @@ max_log_range = 50
 
 [[endpoints.evm.entries]]
 url = "https://rpc.hyperliquid.xyz/evm"
-capabilities = ["system_txs", "batch"]
+capabilities = ["system_txs"]
+state = "latest"
+batch_max = 1
+rate_per_minute = 100
+max_log_range = 50
+[endpoints.evm.entries.sources]
+state = "Hyperliquid docs, HyperEVM > JSON-RPC (hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/json-rpc), read 2026-12-13: \"only the latest block is supported\"; historical state \"not supported at this time on the default RPC implementation\""
+batch_max = "unpublished: the same page states no batch cap, so one call per request"
+rate_per_minute = "Hyperliquid docs, Rate limits and user limits (hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits), read 2026-12-13: \"Maximum of 100 EVM JSON-RPC requests per minute for rpc.hyperliquid.xyz/evm\""
+max_log_range = "Hyperliquid docs, HyperEVM > JSON-RPC, read 2026-12-13: eth_getLogs \"up to 50 blocks in query range\""
 
-# The HyperEVM fork archive: the one stated exception to the provider rule.
+# The HyperEVM fork archive, in the same set: the one stated exception to
+# the provider rule. The multiplexer sends it the reads that need state at a
+# block (the fork's, at its pin) and the follow load the official node has
+# no budget for; it serves no system transactions (eth_getSystemTxsByBlockNumber
+# answers -32601, measured 2026-12-13), so those stay on the official node.
 # No published limits; kept as the HyperEVM fork archive, the owner's decision
 # of 13 Dec; delete when we run our own node. Evidence (2026-12-13, two runs,
 # by block number and by block hash): the WHYPE RedStone feed's
@@ -41,9 +54,14 @@ capabilities = ["system_txs", "batch"]
 # answers one round for all three and poisons a fork silently. In production
 # it served the V fork 10:19-14:50Z that day with no failed attempt. Not
 # batched: no published batch cap. Re-check with scripts/probe-endpoint.sh.
-[[endpoints.fork.entries]]
+[[endpoints.evm.entries]]
 url = "https://rpc.hyperlend.finance/archive"
-capabilities = []
+state = "archive"
+batch_max = 1
+[endpoints.evm.entries.sources]
+state = "the owner's stated exception (13 Dec 2026): kept as the HyperEVM fork archive, delete when we run our own node. Evidence 2026-12-13, two runs, by block number and by hash: the WHYPE RedStone feed's latestRoundData() at the pin 53780515 answers a round updated at 1797151524, before that block's timestamp 1797156044; 80,000 blocks earlier an older round; latest a third"
+batch_max = "unpublished: no batch cap published, so one call per request"
+rate_per_minute = "unpublished: no rate published; spent only after the official node's budget (the multiplexer's order)"
 
 # The explicit fork base — the epoch's identity. `make epoch` writes this line
 # (`V_PIN=<block>`, or the fork source's head minus a small offset resolved

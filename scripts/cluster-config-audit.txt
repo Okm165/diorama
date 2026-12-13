@@ -27,11 +27,11 @@ ethereum|chain.fork_pin|host-fact
 ethereum|chain.fork_offset|live-read
 ethereum|chains.ethereum.evm_chain_id|live-read
 #
-# hyperevm: the public read pool and the archive fork sources are the host's.
+# hyperevm: the one node set (the official node and the archive) is the host's.
 hyperevm|endpoints.anvil.http|live-read
 hyperevm|endpoints.evm.entries[0]|live-read
 hyperevm|endpoints.evm.max_log_range|live-read
-hyperevm|endpoints.fork.entries[0]|live-read
+hyperevm|endpoints.evm.entries[1]|live-read
 hyperevm|chain.fork_pin|host-fact
 hyperevm|engine.state_dir|live-read
 hyperevm|chains.hyperevm.evm_chain_id|live-read

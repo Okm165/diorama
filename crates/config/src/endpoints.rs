@@ -85,7 +85,9 @@ pub enum Capability {
     SystemTxs,
     /// Receipts for system transactions.
     SystemTxReceipts,
-    /// Accepts JSON-RPC **batch** bodies.
+    /// Legacy claim, superseded by the typed `batch_max` (the multiplexer
+    /// cuts bodies to the eligible nodes' narrowest cap); parsed so an old
+    /// host file still loads, routed on nothing.
     Batch,
     /// Hyperliquid `/info` REST plane.
     MarketRest,
@@ -122,6 +124,32 @@ impl Capability {
             "market_ws" => Self::MarketWs,
             _ => return None,
         })
+    }
+}
+
+/// Where each of a node's typed limits comes from: the official page and the
+/// date it was read, "our node" with what was measured (a value ours to
+/// state), or the owner's stated exception. Closed: one key per typed limit,
+/// and a stated limit without its source is a load error
+/// (`checks::check_node_rows`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_minute: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_log_range: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<String>,
+}
+
+impl Sources {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -162,6 +190,20 @@ pub struct EndpointEntry {
     /// The chain id this endpoint must answer (default: the group's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_id: Option<u64>,
+    /// How deep the node serves state (`"latest"`, `{ archive_from = N }`,
+    /// `"archive"`): the multiplexer sends a state read at a block only to a
+    /// node that serves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<diorama_anvil::StateDepth>,
+    /// The most calls one body may carry (`1`: one call per body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max: Option<u32>,
+    /// The requests the node takes a minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_minute: Option<u32>,
+    /// Where each stated limit comes from.
+    #[serde(default, skip_serializing_if = "Sources::is_empty")]
+    pub sources: Sources,
 }
 
 impl fmt::Debug for EndpointEntry {
@@ -173,6 +215,10 @@ impl fmt::Debug for EndpointEntry {
             .field("weight", &self.weight)
             .field("max_log_range", &self.max_log_range)
             .field("chain_id", &self.chain_id)
+            .field("state", &self.state)
+            .field("batch_max", &self.batch_max)
+            .field("rate_per_minute", &self.rate_per_minute)
+            .field("sources", &self.sources)
             .finish()
     }
 }
@@ -218,6 +264,16 @@ pub struct EndpointGroup {
     /// source uses 900).
     #[serde(default)]
     pub max_log_range: Option<u64>,
+    /// The flat-list URLs' state depth, batch cap and rate (each node of a
+    /// nested entry states its own), with their sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<diorama_anvil::StateDepth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Sources::is_empty")]
+    pub sources: Sources,
     /// The nested per-endpoint declarations (capabilities, weights, log
     /// caps, http/ws pairs). Flat lists and entries compose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -233,6 +289,10 @@ impl fmt::Debug for EndpointGroup {
             .field("chain_id", &self.chain_id)
             .field("weight", &self.weight)
             .field("max_log_range", &self.max_log_range)
+            .field("state", &self.state)
+            .field("batch_max", &self.batch_max)
+            .field("rate_per_minute", &self.rate_per_minute)
+            .field("sources", &self.sources)
             .field("entries", &self.entries)
             .finish()
     }
@@ -754,6 +814,10 @@ mod tests {
                 weight: 1,
                 max_log_range: None,
                 chain_id: None,
+                state: None,
+                batch_max: None,
+                rate_per_minute: None,
+                sources: Sources::default(),
             }],
             ..EndpointGroup::default()
         };
@@ -823,8 +887,7 @@ mod tests {
                 roles: Vec::new(),
                 chain_id: None,
                 weight: 1,
-                max_log_range: None,
-                entries: Vec::new(),
+                ..EndpointGroup::default()
             },
         );
         let mut endpoints = one("@hyperevm");

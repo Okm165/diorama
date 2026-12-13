@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::pool::{now_ms, Attempt, AttemptOutcome, EndpointPool, PoolError, PoolPolicy, Scheme};
+use crate::pool::{now_ms, Attempt, AttemptOutcome, EndpointPool, PoolError, PoolPolicy, Scheme, StateRead};
 
 /// Positional params for methods that take none: the spec's `[]` (the
 /// discouraged alternative is `null`, which not every node accepts). Public
@@ -67,6 +67,56 @@ pub fn call(method: &'static str, params: impl Serialize) -> Result<Call> {
         source,
     })?;
     Ok(Request::new(method, Id::None, params))
+}
+
+/// The state methods and the position of their block parameter: the reads
+/// the multiplexer routes by state depth ([`StateRead`]).
+const STATE_READS: [(&str, usize); 8] = [
+    ("eth_getBalance", 1),
+    ("eth_getCode", 1),
+    ("eth_getTransactionCount", 1),
+    ("eth_getStorageAt", 2),
+    ("eth_call", 1),
+    ("eth_getProof", 2),
+    ("eth_estimateGas", 1),
+    ("eth_createAccessList", 1),
+];
+
+/// The state one call reads: none for a method that reads no state; for a
+/// state method, `latest` (or `pending`, or no block parameter) is the
+/// latest state, a number is an archive read at it, and a hash or any other
+/// tag (`safe`, `finalized`, `earliest`) an archive read of unknown depth.
+/// Pure.
+fn call_state_read(method: &str, params: Option<&serde_json::Value>) -> StateRead {
+    let Some((_, at)) = STATE_READS.iter().find(|(name, _)| *name == method) else {
+        return StateRead::None;
+    };
+    let block = params.and_then(|p| p.as_array()).and_then(|p| p.get(*at));
+    match block {
+        None | Some(serde_json::Value::Null) => StateRead::Latest,
+        Some(serde_json::Value::String(tag)) => match tag.as_str() {
+            "latest" | "pending" => StateRead::Latest,
+            hex => u64::from_str_radix(hex.trim_start_matches("0x"), 16).map_or(StateRead::ByHash, StateRead::At),
+        },
+        Some(serde_json::Value::Object(named)) => match named.get("blockNumber").and_then(|n| n.as_str()) {
+            Some(hex) => u64::from_str_radix(hex.trim_start_matches("0x"), 16).map_or(StateRead::ByHash, StateRead::At),
+            None => StateRead::ByHash,
+        },
+        Some(_) => StateRead::ByHash,
+    }
+}
+
+/// The state a JSON-RPC body reads: a single call's, or the most demanding
+/// of a batch's (one node answers the whole body). Pure.
+fn body_state_read(body: &RawValue) -> StateRead {
+    let one = |value: &serde_json::Value| {
+        call_state_read(value.get("method").and_then(|m| m.as_str()).unwrap_or(""), value.get("params"))
+    };
+    match serde_json::from_str::<serde_json::Value>(body.get()) {
+        Ok(serde_json::Value::Array(calls)) => calls.iter().map(one).fold(StateRead::None, StateRead::and),
+        Ok(call) => one(&call),
+        Err(_) => StateRead::None,
+    }
 }
 
 /// The calls one JSON-RPC body carries: a batch array's items, else one.
@@ -116,15 +166,12 @@ pub enum Automine {
     Off,
 }
 
-/// The batch's item cap, measured: the public HyperEVM RPC answers
-/// `Exceeded max limit of 20` for a larger batch (live), so every sub-batch
-/// stays at or below it — the client chunks transparently and sequentially.
-const BATCH_MAX_ITEMS: usize = 20;
-
 /// The local anvil's item contract, measured live: 500 items per body are
 /// answered (1000 too — 500 is the conservative bound the write path
-/// documents). Callers that *know* their target is the local devnet chain
-/// ride this; the public cap stays [`BATCH_MAX_ITEMS`].
+/// documents). A node built from a URL in code (the mirror's own anvils)
+/// carries it as its `batch_max`; an upstream node's cap is its configured
+/// row, and a body is never cut wider than the node set's narrowest cap
+/// ([`EndpointPool::batch_cap`]).
 pub const ANVIL_BATCH_MAX_ITEMS: usize = 500;
 
 /// The throttle's JSON-RPC code (outside the protocol ranges, like the
@@ -582,9 +629,10 @@ impl Rpc {
         }
     }
 
-    /// The admission requirement of a **batch**, as a set: the transport
-    /// capability it needs (`batch` — providers exist that refuse batch
-    /// bodies outright) plus the union of its items' method requirements.
+    /// The admission requirement of a **batch**: the union of its items'
+    /// method requirements. Whether a node takes a batch at all, and how
+    /// wide, is its typed `batch_max` (a body is cut to the eligible nodes'
+    /// narrowest cap before it is sent, [`EndpointPool::batch_cap`]).
     ///
     /// The union is the part that was missing: one body carries many methods,
     /// and an endpoint that serves batch transport but not one of the methods
@@ -592,8 +640,19 @@ impl Rpc {
     /// 2026-11-12: the venue follow's four-item `eth_getSystemTxsByBlockNumber`
     /// batch rotated onto a pool member that claimed `batch` but not
     /// `system_txs`, and every such pass failed.
+    /// The state a set of calls reads, the most demanding of theirs. Pure.
+    fn calls_state_read(calls: &[Call]) -> StateRead {
+        calls
+            .iter()
+            .map(|call| {
+                let params = serde_json::from_str::<serde_json::Value>(call.params.get()).ok();
+                call_state_read(call.meta.method.as_ref(), params.as_ref())
+            })
+            .fold(StateRead::None, StateRead::and)
+    }
+
     fn batch_capabilities(calls: &[Call]) -> Vec<&'static str> {
-        let mut required: Vec<&'static str> = vec!["batch"];
+        let mut required: Vec<&'static str> = Vec::new();
         for call in calls {
             for cap in Self::required_capabilities(call.meta.method.as_ref()) {
                 if !required.contains(cap) {
@@ -623,8 +682,9 @@ impl Rpc {
         // node's answer whatever it is (the caller's `answer` classifies a
         // throttle/refusal). This preserves the write client's semantics and
         // avoids turning one node's retryable refusal into a pool outage.
+        let read = body_state_read(body);
         if self.pool.len() == 1 {
-            return self.post_raw_once(method, body, witness).await;
+            return self.post_raw_once(method, body, read, witness).await;
         }
         let attempt = RpcAttempt {
             rpc: self,
@@ -632,7 +692,7 @@ impl Rpc {
             body,
             witness,
         };
-        match self.pool.execute(&attempt, required).await {
+        match self.pool.execute_for(&attempt, required, read).await {
             Ok(served) => Ok((self.pool.url(served.index).to_string(), served.value)),
             Err(error) => {
                 let typed = pool_error(error);
@@ -663,9 +723,21 @@ impl Rpc {
         &self,
         method: &str,
         body: &RawValue,
+        read: StateRead,
         witness: Option<HeadWitness>,
     ) -> Result<(String, ResponsePacket)> {
         let endpoint = self.pool.url(0);
+        // The one node's own row still holds: a state read it does not serve
+        // is refused here, never sent; a spent rate window is a wait.
+        if !self.pool.specs()[0].state.serves(read) {
+            return Err(Error::Unserved {
+                what: method.to_string(),
+                detail: format!("{} serves {:?} state, not {read:?}", crate::endpoint_label(endpoint), self.pool.specs()[0].state),
+            });
+        }
+        if let Some(retry_after_ms) = self.pool.spent_for(0, now_ms()) {
+            return Err(Error::PoolCooling { retry_after_ms });
+        }
         self.pool.record_attempt(0);
         let classified = self.attempt_admitted(0, method, body, witness).await;
         match &classified {
@@ -845,7 +917,7 @@ fn pool_error(error: PoolError<Error>) -> Error {
     match error {
         PoolError::Exhausted { attempts, last } => Error::EndpointsExhausted {
             attempts,
-            last: Box::new(last.unwrap_or(Error::NoEndpoints)),
+            last: Box::new(last.unwrap_or(Error::Unserved { what: "the client".to_string(), detail: "it names no RPC endpoint".to_string() })),
         },
         PoolError::Cooling { retry_after_ms } => Error::PoolCooling { retry_after_ms },
     }
@@ -1065,7 +1137,7 @@ impl Rpc {
     /// (anvil rejects bodies >= 2 MB with `-32600 Invalid request`; public
     /// endpoints answer 413) and no sub-batch exceeds `max_items`.
     pub async fn batch(&self, calls: &[Call]) -> Result<ChunkAnswers> {
-        self.batch_limited(calls, BATCH_MAX_ITEMS, 1 << 20).await
+        self.batch_limited(calls, usize::MAX, 1 << 20).await
     }
 
     pub async fn batch_limited(
@@ -1078,6 +1150,8 @@ impl Rpc {
             return Ok(Vec::new());
         }
         self.check_batch_log_ranges(calls)?;
+        // No body wider than the narrowest node that may answer it.
+        let max_items = max_items.min(self.pool.batch_cap(&Self::batch_capabilities(calls), Self::calls_state_read(calls)));
         // The chunks ride concurrently (bounded): each is an independent HTTP
         // body, and the join keeps the calls' order (chunk order, item
         // order). The sequential form made one wide window cost the sum of
@@ -1186,6 +1260,14 @@ impl Rpc {
         calls: &[Call],
         floor: Option<u64>,
     ) -> Result<(Vec<std::result::Result<Box<RawValue>, RpcError>>, bool)> {
+        let required = Self::batch_capabilities(calls);
+        // A node set that does not batch takes each call as its own request:
+        // never a one-item array (a batch body by its shape).
+        if let [one] = calls {
+            if floor.is_none() && self.pool.batch_cap(&required, Self::calls_state_read(calls)) == 1 {
+                return Ok((vec![self.lone_call(one, &required).await?], false));
+            }
+        }
         let (ids, body) = self.batch_request(calls)?;
         let witness = floor.and_then(|floor| {
             Some(HeadWitness {
@@ -1196,7 +1278,6 @@ impl Rpc {
         });
         // Admission is the union of the items' requirements: the whole body
         // lands on one endpoint, so it must serve every method in it.
-        let required = Self::batch_capabilities(calls);
         let (endpoint, responses) = self.post_batch(&body, &required, witness).await?;
         let mut by_id = Self::index_by_id(responses);
         let mut out = Vec::with_capacity(calls.len());
@@ -1235,7 +1316,7 @@ impl Rpc {
         method: &'static str,
         params: &[P],
     ) -> Result<Vec<Option<T>>> {
-        self.batch_typed_limited(method, params, BATCH_MAX_ITEMS)
+        self.batch_typed_limited(method, params, usize::MAX)
             .await
     }
 
@@ -1267,7 +1348,7 @@ impl Rpc {
     /// each item's decode — the batch may mix methods (the read plan's four
     /// key kinds ride one body).
     pub async fn batch_raw(&self, calls: &[Call]) -> Result<Vec<Option<Box<RawValue>>>> {
-        self.batch_raw_limited(calls, BATCH_MAX_ITEMS).await
+        self.batch_raw_limited(calls, usize::MAX).await
     }
 
     /// [`Self::batch_raw`] with the caller's own item cap: a local anvil
@@ -1313,6 +1394,30 @@ impl Rpc {
                 endpoint: self.url().into(),
                 method: method.to_string(),
                 payload,
+            }),
+        }
+    }
+
+    /// One call sent as its own request (a node set that does not batch):
+    /// its result, or its JSON-RPC error as a batch item carries it.
+    async fn lone_call(
+        &self,
+        call: &Call,
+        required: &[&'static str],
+    ) -> Result<std::result::Result<Box<RawValue>, RpcError>> {
+        let mut call = call.clone();
+        call.meta.id = Id::Number(self.id());
+        let method = call.meta.method.to_string();
+        let body = RequestPacket::Single(call.serialize().map_err(|source| Self::encode(self.url(), "call", source))?)
+            .serialize()
+            .map_err(|source| Self::encode(self.url(), "call", source))?;
+        let (endpoint, packet) = self.post_raw_throttled(&method, &body, required, None).await?;
+        match packet {
+            ResponsePacket::Single(response) => Ok(Self::response_result(response)),
+            ResponsePacket::Batch(_) => Err(Error::BatchDecode {
+                endpoint: endpoint.into(),
+                request: truncate(body.get(), 600).to_string(),
+                source: serde_json::Error::custom("a batch answer to a single call"),
             }),
         }
     }
@@ -1509,7 +1614,7 @@ impl Rpc {
             }
         }
         if verified == 0 {
-            return Err(last.unwrap_or(Error::NoEndpoints));
+            return Err(last.unwrap_or(Error::Unserved { what: "the client".to_string(), detail: "it names no RPC endpoint".to_string() }));
         }
         Ok(())
     }
@@ -1728,7 +1833,7 @@ impl Rpc {
     /// (measured live: a 300-block catch-up window ground for minutes). A
     /// null answer for a key is a fault, never a silent zero.
     pub async fn read_keys(&self, keys: &[Key], block: u64) -> Result<Vec<Value>> {
-        self.read_keys_limited(keys, block, BATCH_MAX_ITEMS).await
+        self.read_keys_limited(keys, block, usize::MAX).await
     }
 
     /// [`Self::read_keys`] with the caller's own item cap (the anvil
@@ -1762,9 +1867,29 @@ impl Rpc {
     /// when one node answers the whole body, which is what a JSON-RPC batch
     /// is on every node. A gateway that splits a batch across its own nodes
     /// cannot be told apart from here and does not belong in such a pool.
+    ///
+    /// A node set that cannot carry the two witnesses and a key in one body
+    /// (its narrowest `batch_max` under three: a provider that publishes no
+    /// batch cap) is read the archive way instead: the head `h` is read
+    /// first and must have reached `floor`, then every key at block `h` —
+    /// state at a named block, which the multiplexer sends only to a node
+    /// that serves it at that depth. The values are the state at a block at
+    /// or above the floor, the same contract.
     pub async fn read_keys_at_head(&self, keys: &[Key], floor: u64) -> Result<HeadRead> {
+        let cap = self.pool.batch_cap(&[], StateRead::Latest);
+        if cap < 3 {
+            let head = self.block_number().await?;
+            if head < floor {
+                return Err(Error::BlockMissing {
+                    endpoint: self.url().into(),
+                    n: floor,
+                });
+            }
+            let values = self.read_keys(keys, head).await?;
+            return Ok(HeadRead { values, head });
+        }
         let bodies: Vec<Vec<Key>> = keys
-            .chunks(BATCH_MAX_ITEMS - 2)
+            .chunks(cap - 2)
             .map(<[Key]>::to_vec)
             .collect();
         let answers = self
@@ -3217,11 +3342,8 @@ mod tests {
 
     fn rpc_with_log_cap(cap: u64) -> Rpc {
         let spec = crate::EndpointSpec {
-            url: "http://127.0.0.1:1".into(),
-            roles: Default::default(),
-            chain_id: None,
-            weight: 1,
             max_log_range: cap,
+            ..crate::EndpointSpec::url("http://127.0.0.1:1")
         };
         let pool = EndpointPool::from_specs([spec], Scheme::Http, PoolPolicy::default())
             .expect("a valid pool");
@@ -3278,37 +3400,97 @@ mod tests {
             .expect("only eth_getLogs is range-bounded");
     }
 
-    /// **A batch's admission requirement is the union of its items'** plus the
-    /// transport capability. Measured live 2026-11-12: the venue follow batched
-    /// four `eth_getSystemTxsByBlockNumber` items, the rotation admitted a pool
-    /// member that claimed `batch` but not `system_txs`, and every such pass
-    /// failed on the provider's `-32601`. One body carries one endpoint, so the
-    /// endpoint must serve every method in it — the batch transport capability
-    /// alone is never enough, and it is never skipped either (some providers
-    /// refuse batch bodies outright).
+    /// **A batch's admission requirement is the union of its items'.**
+    /// Measured live 2026-11-12: the venue follow batched four
+    /// `eth_getSystemTxsByBlockNumber` items, the rotation admitted a pool
+    /// member that did not serve `system_txs`, and every such pass failed on
+    /// the provider's `-32601`. One body carries one endpoint, so the endpoint
+    /// must serve every method in it. Whether a node takes a batch at all is
+    /// its typed `batch_max`, not a role.
     #[test]
     fn a_batch_requires_every_capability_its_items_require() {
         let gated = Rpc::batch_capabilities(&[
             call("eth_getSystemTxsByBlockNumber", (U64::from(7u64),)).unwrap(),
             call("eth_getSystemTxsByBlockNumber", (U64::from(8u64),)).unwrap(),
         ]);
-        assert_eq!(gated, vec!["batch", "system_txs"]);
+        assert_eq!(gated, vec!["system_txs"]);
 
         let mixed = Rpc::batch_capabilities(&[
             call("eth_chainId", NO_PARAMS).unwrap(),
             call("eth_getSystemTxsByBlockNumber", (U64::from(7u64),)).unwrap(),
         ]);
-        assert_eq!(
-            mixed,
-            vec!["batch", "system_txs"],
-            "one gated item gates the body"
-        );
+        assert_eq!(mixed, vec!["system_txs"], "one gated item gates the body");
 
         let plain = Rpc::batch_capabilities(&[call("eth_chainId", NO_PARAMS).unwrap()]);
-        assert_eq!(
-            plain,
-            vec!["batch"],
-            "an unqualified body still needs transport"
-        );
+        assert!(plain.is_empty(), "an unqualified body needs no role: {plain:?}");
+    }
+
+    /// A node answering every request it receives (each JSON-RPC call
+    /// answered `"0x1"`, a batch item by item) and recording the bodies.
+    fn recording_node() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            while let Some(mut stream) = accept_within(&listener) {
+                let body = read_request_body(&mut stream);
+                let answer = |call: &serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": "0x1"});
+                let parsed: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+                let reply = match &parsed {
+                    serde_json::Value::Array(calls) => serde_json::Value::Array(calls.iter().map(answer).collect()),
+                    call => answer(call),
+                }
+                .to_string();
+                record.lock().unwrap().push(body);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    /// Law: a node set that publishes no batch cap is sent one call per
+    /// request, a plain JSON-RPC object, never an array (a batch by its
+    /// shape); a node with a cap gets bodies no wider than it.
+    #[tokio::test]
+    async fn a_node_without_a_batch_cap_gets_one_call_per_request() {
+        let (url, seen) = recording_node();
+        let spec = crate::EndpointSpec { batch_max: 1, ..crate::EndpointSpec::url(&url) };
+        let rpc = Rpc::with_pool(EndpointPool::from_specs([spec], Scheme::Http, PoolPolicy::default()).unwrap(), Duration::from_secs(5)).unwrap();
+        let calls = vec![call("eth_chainId", NO_PARAMS).unwrap(), call("eth_chainId", NO_PARAMS).unwrap(), call("eth_chainId", NO_PARAMS).unwrap()];
+        assert_eq!(rpc.batch(&calls).await.unwrap().len(), 3);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert!(bodies.iter().all(|body| body.trim_start().starts_with('{')), "{bodies:?}");
+
+        let (url, seen) = recording_node();
+        let spec = crate::EndpointSpec { batch_max: 2, ..crate::EndpointSpec::url(&url) };
+        let rpc = Rpc::with_pool(EndpointPool::from_specs([spec], Scheme::Http, PoolPolicy::default()).unwrap(), Duration::from_secs(5)).unwrap();
+        assert_eq!(rpc.batch(&calls).await.unwrap().len(), 3);
+        let widths: Vec<usize> = seen.lock().unwrap().iter().map(|b| serde_json::from_str::<Vec<serde_json::Value>>(b).map_or(1, |v| v.len())).collect();
+        assert_eq!(widths.iter().sum::<usize>(), 3);
+        assert!(widths.iter().all(|w| *w <= 2), "{widths:?}");
+    }
+
+    /// Law: a logs range wider than the node's `max_log_range` is split into
+    /// queries no wider than it, never sent whole.
+    #[tokio::test]
+    async fn a_logs_range_over_the_nodes_max_is_split_never_sent() {
+        let (url, seen) = recording_node();
+        let spec = crate::EndpointSpec { max_log_range: 50, batch_max: 1, ..crate::EndpointSpec::url(&url) };
+        let rpc = Rpc::with_pool(EndpointPool::from_specs([spec], Scheme::Http, PoolPolicy::default()).unwrap(), Duration::from_secs(5)).unwrap();
+        // The recording node answers "0x1", which is no log list: the split
+        // is what is under test, so the decode error is expected.
+        let _ = rpc.logs_range(&Filter::new(), 1_000, 1_120).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert!(!bodies.is_empty());
+        for body in &bodies {
+            let call: serde_json::Value = serde_json::from_str(body).unwrap();
+            let filter = &call["params"][0];
+            let from = u64::from_str_radix(filter["fromBlock"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+            let to = u64::from_str_radix(filter["toBlock"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+            assert!(to - from < 50, "a query wider than the node's 50 blocks: {from}..{to}");
+        }
     }
 }
