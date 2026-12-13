@@ -13,8 +13,7 @@ default:
 build instance tag:
     @make build INSTANCE={{ instance }} TAG={{ tag }}
 
-# Build at `tag`, then apply: the new tag rolls the pods. SKIP_SNAPSHOT=1 skips
-# the snapshot step (a deployment whose chain state is already in place).
+# Build at `tag`, then apply: the new tag rolls the pods.
 up instance tag:
     @make up INSTANCE={{ instance }} TAG={{ tag }}
 

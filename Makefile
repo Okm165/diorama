@@ -16,7 +16,6 @@ INSTANCES    := diorama-mainnet diorama-venue diorama-cctp
 INSTANCE     ?= diorama-mainnet
 NS           := $(INSTANCE)
 OVERLAY      := k8s/overlays/$(INSTANCE)
-BOOTSTRAP    := k8s/bootstrap
 
 # Machine plumbing, overridable on another box (a fresh clone boots with the
 # defaults; only a differently-installed cluster needs these).
@@ -86,7 +85,7 @@ NS_MANIFEST := $(OVERLAY)/namespace.yaml
 
 .DEFAULT_GOAL := help
 
-# The deploy chain (spec present -> images -> secrets -> snapshot -> apply) is
+# The deploy chain (spec present -> images -> secrets -> apply) is
 # order-sensitive; never let a parallel make interleave it.
 .NOTPARALLEL:
 
@@ -117,17 +116,10 @@ harness-env:
 ##@ Deploy (any instance)
 
 # The one command from a fresh clone: host files (the operator's one
-# file) -> images (built + imported) -> secrets (the reth JWT) -> snapshot (a
-# mirror needs chain state; the first one takes hours) -> apply. `build` runs
+# file) -> images (built + imported) -> the namespace -> apply. `build` runs
 # `deps` itself, so the pinned third-party set is imported without a second
-# pull.
-#
-# SKIP_SNAPSHOT=1 drops the state-source step for a stack whose chain state was
-# COPIED from an earlier host (README, "Moving the stack"): `make snapshot`
-# would otherwise see reth down and re-download 165 GB over the datadir that
-# was just copied in. The step is the only thing `up` adds to
-# `build secrets apply`.
-up: spec-present build secrets $(if $(SKIP_SNAPSHOT),,snapshot-$(INSTANCE)) apply ## Build, create the JWT, source chain state (SKIP_SNAPSHOT=1 when it was copied), apply
+# pull. No chain state is imported: each anvil forks its source at the pin.
+up: spec-present build secrets apply ## Build, create the namespace, apply
 	@echo "== $(INSTANCE) applied"
 	@echo "   watch:      make status INSTANCE=$(INSTANCE)"
 	@echo "   host reach: make port-forward INSTANCE=$(INSTANCE)"
@@ -314,62 +306,14 @@ deploy-engine: build apply ## Build at the sources' commit, apply (the new tag r
 	@deadline=$$($(KUBECTL) -n $(NS) get deploy/engine -o jsonpath='{.spec.progressDeadlineSeconds}' 2>/dev/null); \
 	 $(KUBECTL_NS) rollout status deploy/engine --timeout="$${deadline:-600}s"
 
-##@ Secrets (a machine has no key: created here, never tracked)
+##@ Namespace
 
-# The only k8s-native credentials left: the reth<->lighthouse JWT (a random
-# shared secret between two of this repo's own pods, useless outside the
-# cluster) and the namespace itself. Every configuration value - keyed
+# No k8s-native credential is generated: every configuration value - keyed
 # endpoints, the relay wallet - lives in a unit's gitignored host file, which
-# is mounted into the pods as a file.
-secrets: ## Create the namespace + the reth JWT (idempotent; an existing JWT is never rotated)
+# is mounted into the pods as a file. This creates the namespace the unit
+# Secrets land in.
+secrets: ## Create the namespace (idempotent)
 	@$(KUBECTL) apply -f $(NS_MANIFEST) >/dev/null
-	@if [ "$(INSTANCE)" = "diorama-mainnet" ]; then \
-	  if $(KUBECTL) -n $(NS) get secret reth-jwt >/dev/null 2>&1; then \
-	    echo "secret reth-jwt already exists in $(NS) (left untouched)"; \
-	  else \
-	    $(KUBECTL) -n $(NS) create secret generic reth-jwt --from-literal=jwt.hex="$$(openssl rand -hex 32)" >/dev/null; \
-	    echo "created secret reth-jwt in $(NS)"; \
-	  fi; \
-	fi
-
-##@ Chain state (a machine has no state: a fresh chain starts at a pin)
-
-# A mirror's anvil re-forks from its source at the pin and needs no imported
-# state (the fork materializes it). The mainnet mirror's reth and lighthouse
-# do: they follow the real chain from a snapshot (reth) and a checkpoint sync
-# (lighthouse), and that download is the one part of a fresh deploy measured
-# in hours. The bridge needs no state at all.
-snapshot-diorama-mainnet: ## Download the reth snapshot into the reth PVC (scales reth down first; skipped while reth serves)
-	@if [ "$$($(KUBECTL) -n diorama-mainnet get deploy/reth -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = "1" ]; then \
-	  echo "diorama-mainnet: reth is up (state already sourced; a re-download is explicit: make snapshot-force INSTANCE=diorama-mainnet)"; \
-	else \
-	  $(MAKE) --no-print-directory snapshot-force INSTANCE=diorama-mainnet; \
-	fi
-
-snapshot-force: ## Force the snapshot (re)download: scales reth down first
-	$(KUBECTL) -n $(NS) apply -f $(NS_MANIFEST) >/dev/null 2>&1 || true
-	$(KUBECTL) -n $(NS) scale deploy/reth --replicas=0 2>/dev/null || true
-	$(KUBECTL) -n $(NS) delete job reth-snapshot --ignore-not-found
-	$(KUBECTL) -n $(NS) apply -f $(BOOTSTRAP)/snapshot-job.yaml
-	@# The wait bound is the Job's own spec.activeDeadlineSeconds, not a second
-	@# hardcoded number: the manifest already owns how long the download may run.
-	@deadline=$(KUBECTL) -n $(NS) get job reth-snapshot -o jsonpath='{.spec.activeDeadlineSeconds}'; \
-	 test -n "$$deadline" || { echo "reth-snapshot Job declares no activeDeadlineSeconds" >&2; exit 1; }; \
-	 echo "waiting for snapshot to finish (Job deadline $${deadline}s; resumable)..."; \
-	 $(KUBECTL) -n $(NS) wait --for=condition=complete job/reth-snapshot --timeout="$${deadline}s" || \
-		{ echo "not complete within the Job's own deadline ($${deadline}s) - check: make snapshot-status INSTANCE=$(INSTANCE)"; exit 1; }
-
-snapshot-diorama-venue: ## No import needed: anvil-v re-forks from its source at the pin
-	@echo "diorama-venue: no chain state to import (anvil-v forks from EVM_FORK_URL at the pin)"
-
-snapshot-diorama-cctp: ## No import needed: the bridge carries cursors only
-	@echo "diorama-cctp: no chain state to import (the bridge scans the live anvils)"
-
-snapshot: ## Source the selected instance's chain state (wrapper; hours on a fresh mainnet)
-	@$(MAKE) --no-print-directory snapshot-$(INSTANCE) INSTANCE=$(INSTANCE)
-
-snapshot-status: ## Show the reth snapshot job status + progress (mainnet)
-	@$(KUBECTL) -n $(NS) get job reth-snapshot 2>/dev/null || echo "no snapshot job"
 
 # The one reset. A chain rewrite on either chain is a full reset of the
 # harness: all three instances stop, every piece of the old epoch's state is
@@ -416,7 +360,7 @@ status: ## Pods, PVCs, engine status
 logs: ## Tail logs of all pods of the selected instance (follow)
 	$(KUBECTL_NS) logs -f -l app.kubernetes.io/part-of=$(NS) --max-log-requests=10 --prefix
 
-logs-%: ## Tail logs of one component, e.g. make logs-engine / logs-reth / logs-anvil-v
+logs-%: ## Tail logs of one component, e.g. make logs-engine / logs-anvil-v
 	$(KUBECTL_NS) logs -f deploy/$* --tail=100
 
 smoke: ## End-to-end smoke test of the selected mirror (mainnet, venue)
@@ -496,24 +440,6 @@ pin-show: ## Show the resolved fork pins of the instance's anvils
 		printf "%s pin: " $$c; $(KUBECTL_NS) exec deploy/$$c -- cat /state/pin 2>/dev/null || echo "(not resolved yet)"; \
 	done
 
-backfill: ## Show the CL backfill progress and the lighthouse datadir sizes (mainnet)
-	@$(KUBECTL) -n $(NS) logs deploy/lighthouse --tail=200 2>/dev/null \
-	  | jq -r 'select(.msg != null and (.msg|test("historical";"i"))) | "backfill: distance=\(.distance // "?") speed=\(.speed // "?") est=\(.est_time // "?")"' 2>/dev/null | tail -1
-	@$(SUDO) sh -c 'du -sh $(K3S_STORAGE)/pvc-*_$(NS)_lighthouse-data/beacon/* 2>/dev/null | sort -h | tail -4'
-
-prune-blobs: ## Reclaim backfilled blob storage (needs the CL stopped; safe for the mirror)
-	@echo "scaling lighthouse down (the prune needs the database lock)..."
-	$(KUBECTL) -n $(NS) scale deploy/lighthouse --replicas=0
-	$(KUBECTL) -n $(NS) wait --for=delete pod -l app.kubernetes.io/name=lighthouse --timeout=180s || true
-	$(KUBECTL) -n $(NS) delete job lighthouse-prune-blobs --ignore-not-found
-	$(KUBECTL) -n $(NS) apply -f $(BOOTSTRAP)/prune-blobs-job.yaml
-	$(KUBECTL) -n $(NS) wait --for=condition=complete job/lighthouse-prune-blobs --timeout=3600s || true
-	$(KUBECTL_NS) logs job/lighthouse-prune-blobs --tail=20 || true
-	$(KUBECTL) -n $(NS) delete job lighthouse-prune-blobs --ignore-not-found
-	$(KUBECTL) -n $(NS) scale deploy/lighthouse --replicas=1
-	$(KUBECTL) -n $(NS) rollout status deploy/lighthouse --timeout=300s
-	@$(MAKE) --no-print-directory backfill INSTANCE=$(NS)
-
 ##@ Develop
 
 test-engine: ## Run workspace unit tests on the host (cargo)
@@ -567,8 +493,7 @@ help: ## Show this help
 	@echo
 
 .PHONY: up spec-present tag-present harness-env apply diff delete bind-claims unbind-claims deps build import registry-push check-pins deploy-engine \
-	secrets snapshot snapshot-force snapshot-diorama-mainnet snapshot-diorama-venue snapshot-diorama-cctp \
-	snapshot-status epoch port-forward endpoints status logs logs-check smoke \
-	mirror-freshness substrate-attest pin-show backfill prune-blobs \
+	secrets epoch port-forward endpoints status logs logs-check smoke \
+	mirror-freshness substrate-attest pin-show \
 	price basis price-reset price-status feed-outage pool-hold \
 	test-engine config-check config-lint fitness ci lint design-assertions ast-scope help

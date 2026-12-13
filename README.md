@@ -3,8 +3,8 @@
 Two blockchain **mirrors** on one Kubernetes cluster, the shared crates they
 run on, and the CCTP bridge between them:
 
-- **diorama-mainnet** — an Ethereum mirror: reth + a local Lighthouse, a
-  fork-mode anvil (`anvil-t`), and the engine that follows the chain;
+- **diorama-mainnet** — an Ethereum mirror: a fork-mode anvil (`anvil-t`) and
+  the engine that follows the chain from our private Ethereum node;
 - **diorama-venue** — a HyperEVM mirror: a fork-mode anvil (`anvil-v`), the
   venue engine (follow + bridge + shadow registry), the venues - one pod per
   venue (`hyperliquid`, `lighter`), each the market/account plane the test
@@ -34,7 +34,7 @@ build from a tree clean at it; no command reads git.
 
 ```sh
 just up diorama-venue <tag>     # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
-just up diorama-mainnet <tag>   # the Ethereum mirror (reth, lighthouse, anvil-t, engine)
+just up diorama-mainnet <tag>   # the Ethereum mirror (anvil-t, engine, lighter)
 just up diorama-cctp <tag>      # the bridge (its relay key goes in config/units/cctp/host.toml first)
 just apply diorama-venue <tag>  # what the manifests hold, images at <tag>, applied (compiles nothing)
 just diff diorama-venue <tag>   # what `just apply` would change
@@ -44,10 +44,8 @@ just check-pins diorama-venue   # every image pinned by tag+digest and present
 `just up` requires exactly one deployment input per unit — its host file
 (it names the remedy if it is missing: copy the tracked `host.example.toml`,
 state this host's values) — then images (`build`: the repo's binaries are built fresh, the
-pinned third-party set imported) → secrets (the reth↔lighthouse JWT) → chain
-state (`snapshot`: the venue re-forks from its source; the mainnet's reth
-downloads its snapshot — the one step measured in hours, resumable) →
-`apply`. Prerequisites:
+pinned third-party set imported) → the namespace → `apply`. No chain state
+is imported: each anvil forks its source at the pin. Prerequisites:
 
 - a single-node **k3s** cluster reachable by `kubectl`
   (`KUBECTL`, `CTR`, `SUDO`, `RUNTIME`, `K3S_STORAGE` in the `Makefile`
@@ -183,10 +181,9 @@ curl -s -X POST localhost:18100/exchange -d '{
 
 A host file carries no `${VAR}` references — env indirection would make it
 specific to one cluster's wiring — and it is gitignored, which is what makes
-it a safe home for credentials (a keyed ZAN URL, the bridge's relay wallet):
+it a safe home for credentials (a keyed provider URL, the bridge's relay wallet):
 the values never enter git. The pods read it as a file (the unit's Secret,
-generated from the two files). `make secrets` generates only the
-reth↔lighthouse JWT.
+generated from the two files). `make secrets` creates only the namespace.
 
 ## The config layering
 
@@ -210,8 +207,7 @@ just config-lint       # the structural gates over the tracked tree
 
 `scripts/config-lint.sh` also gates the model: no `${VAR}` reference in any
 TOML layer, no config env or Secret in the manifests (configuration is the
-mounted files; the only Secrets are the generated `reth-jwt` and each unit's
-own), every overlay builds and fails loudly when a unit's host file is absent,
+mounted files; the only Secrets are each unit's own), every overlay builds and fails loudly when a unit's host file is absent,
 a host file carries host facts only, no machine literal survives in a tracked
 manifest, the audit (`scripts/cluster-config-audit.txt`) records every key the
 live pods resolve, the two facts a move changes are single-valued, and no code
@@ -266,32 +262,26 @@ Kubernetes objects, and both are create-time facts on an empty cluster:
   registry contacted. A registry host edits the four names and runs
   `make registry-push`, which tags and pushes exactly those refs.
 
-The lighthouse checkpoint-sync URL is the one remaining third-party literal in
-a manifest (a provider choice, not a cluster fact; the known-good alternative
-is in `OPERATIONS`, "sync stuck"). The Makefile's machine plumbing
+The Makefile's machine plumbing
 (`KUBECTL`, `CTR`, `SUDO`, `RUNTIME`, `K3S_STORAGE`, all documented at the top
 of the Makefile) overrides the k3s defaults. What a clone cannot carry, and
-where the Makefile owns it instead: images (`make build`), chain state
-(`make snapshot`), keys (`make secrets` — the JWT is generated; the relay
-wallet is the bridge unit's host file's).
+where the Makefile owns it instead: images (`make build`) and the namespace
+(`make secrets`; the relay wallet is the bridge unit's host file's).
 
 ## Moving the stack to another cluster
 
-This is the audited runbook (measured 2026-11-17: three instances, eight
-claims). The source host is a single-node k3s; the target may be anything. Two
+This is the audited runbook (measured 2026-11-17: three instances; the two
+public chain-data claims of the former local node have since been deleted). The source host is a single-node k3s; the target may be anything. Two
 facts decide everything: which volume content is irreproducible, and which
 cluster facts are create-time only.
 
-### The eight claims: re-derive or copy
+### The seven claims: re-derive or copy
 
 `request` is the manifest's claim size; `data` is what the live volume holds.
-The whole **must-copy set is ~300 MiB** — the two big claims are public chain
-data that any host can re-download.
+The whole **must-copy set is ~300 MiB**.
 
 | claim | request | data | written by | its content | move = |
 | --- | --- | --- | --- | --- | --- |
-| `diorama-mainnet/reth-data` | 400Gi | 293Gi | `reth` Deployment, `reth-snapshot` Job | public mainnet execution data, pruned to the mirror's window (`reth.toml`: 10k state, 20k bodies/receipts) | **re-derive**: `make snapshot INSTANCE=diorama-mainnet` — 165 GB compressed, `.part`-resumable, measured in hours |
-| `diorama-mainnet/lighthouse-data` | 1500Gi | 329Gi | `lighthouse` Deployment, `lighthouse-prune-blobs` Job | public consensus data: beacon DB, the 18-day column window, retained payloads | **re-derive**: checkpoint sync reaches head in minutes, the backfill takes hours and peaks ~900 Gi before the first prune. Copy 329Gi only to skip the backfill |
 | `diorama-mainnet/anvil-t-state` | 40Gi | 663Mi | `anvil-t` (init resolves the pin, anvil dumps `--state` as it stops) | `/state/pin`, `anvil-state.json` (27 Mi), `.foundry` fork cache (69 Mi), five pre-epoch backups | **copy** (~100 Mi w/o backups): the pin-epoch's deployed contracts + T's writes. Re-derive = a fresh pin + the full protocol re-deploy (proven path, today's bootstrap) |
 | `diorama-mainnet/engine-state` | 10Gi | 7.5Mi | mainnet engine | `cursor.json`, `journal/` (rewind), `shadow.json` (the COW record of T's writes), `drift.jsonl` | **copy** (7.5 Mi): exactness for ~0 cost. Re-derive = re-follow from the pin + re-scan T's own blocks into the shadow registry (the rewind window is lost) |
 | `diorama-venue/anvil-v-state` | 20Gi | 1.4Gi | `anvil-v` | `/state/pin` (51273700), `anvil-state.json` (257 Mi), fork cache, seven pre-epoch backups | **copy** (~260 Mi w/o backups): V's epoch state. Re-derive = a fresh pin; the venue's writes are gone |
@@ -300,12 +290,9 @@ data that any host can re-download.
 | `diorama-mainnet/lighter-state` | 5Gi | (new) | `lighter` | `lighter.json` (accounts, nonces, keys, orders, withdrawals, credited deposits), `lighter-sim.json` (the engine and the gateway's cursor), `lighter-feed.json` (held prices and their journal); until the split these lived on `venue-sim-state` | **copy** the three `lighter*` files from `venue-sim-state` (they are what the deposits on the fork credited). Without them the venue starts with no account |
 | `diorama-cctp/cctp-state` | 5Gi | 760Ki | `cctp-bridge` | `cctp.json` (watcher cursors + in-flight ledger), `retired/` | **copy** (760Ki). Re-derive = the watcher re-scans both chains; a burn in flight at the cut needs re-attesting |
 
-Total claimed: 1990 GiB. Total live data: ~624 GiB. `k3s`' local-path
-provisioner does not enforce claim sizes (the live lighthouse PV is 500Gi under
-a 1500Gi request, and the resize never happened) — on a CSI provisioner they
-are real reservations, so lower the two mirror claims to the disk you actually
-plan (400Gi + 400Gi is honest for a copy-only move; 1500Gi is the CL backfill
-peak).
+Total claimed: 95 GiB. Total live data: about 2 GiB. `k3s`' local-path
+provisioner does not enforce claim sizes; on a CSI provisioner they are real
+reservations.
 
 A deployment on top of the mirror (its contracts, its records, its own
 database) is not this environment's state and is not in the copy set: it is
@@ -315,13 +302,9 @@ carried or redeployed by its own procedure (step 9).
 
 0. **Preflight the target.** The pod requests sum to 18.9 GiB (~0.55 CPU),
    so ≥32 GiB allocatable covers the steady state — but the measured peaks are
-   higher (reth's 24 GiB limit, the venue anvil's 40 GiB fork-materialization
-   ceiling; the source host has 94 GiB), so a 64 GiB node keeps today's
-   headroom. ≥2 TB of volume space for the requested claims (or the lowered
-   sizes above), ports 9000/tcp and 9000/udp free (lighthouse's P2P
-   `hostPort` — a busy port keeps the pod from starting; the CL dials out, so
-   dropping the `hostPort` lines is a legitimate one-line edit on a busy host),
-   and the deploy host needs `kubectl`, `make`, `bash`, `jq`, `openssl`, a
+   higher (the venue anvil's 40 GiB fork-materialization ceiling; the source
+   host has 94 GiB), so a 64 GiB node keeps today's headroom. ≥100 GiB of
+   volume space for the requested claims, and the deploy host needs `kubectl`, `make`, `bash`, `jq`, `openssl`, a
    container runtime and the Rust toolchain (`make endpoints`/`config-check`
    run `cargo run`). Permissions: there is no RBAC object in this tree (no
    ServiceAccount, Role, ClusterRole or binding — every workload runs as the
@@ -364,8 +347,7 @@ carried or redeployed by its own procedure (step 9).
    datadir is how you get a half-written `anvil-state.json`.
 4. **Stage the copy set.** The source node's directories are
    `/var/lib/rancher/k3s/storage/<pvc-uid>_<namespace>_<claim>/`. The trailing
-   pair is frozen at creation and can predate a rename — the live reth and
-   lighthouse directories still say `mainnet-mirror` — so read the mapping from
+   pair is frozen at creation and can predate a rename, so read the mapping from
    the cluster, never from the name: `kubectl get pv -o
    custom-columns=PATH:.spec.hostPath.path` (or join it with
    `kubectl get pvc -o jsonpath` per claim). Example:
@@ -393,14 +375,9 @@ carried or redeployed by its own procedure (step 9).
    target volume is empty by construction). Any provisioner, no node access:
    stream through the binder pod, `tar -C <dir> -cf - . | kubectl -n <ns> exec
    -i claim-binder -- tar -C /mnt/<claim> -xf -` (rsync over `kubectl
-   exec` works the same way). Do **not** copy `reth-data`/`lighthouse-data`
-   this way unless the link beats the snapshot source: 622 GiB.
+   exec` works the same way).
 7. **Start each instance.** `make unbind-claims INSTANCE=…` releases the
-   claims, then: for a stack whose chain state was copied,
-   `SKIP_SNAPSHOT=1 make up INSTANCE=diorama-mainnet` — plain `make up` would
-   find reth down and re-download 165 GB over the datadir just copied;
-   `SKIP_SNAPSHOT=1` is exactly `build secrets apply`. Re-derived state needs
-   nothing special (`make up` sources it).
+   claims, then `make up INSTANCE=… TAG=<commit>`.
 8. **Gate the move.** Per instance: `make status` (every pod Ready, every
    claim Bound to a *new* PV), `make pin-show` (the pins are the ones copied),
    `make logs-check` (no new WARN/ERROR classes), `make smoke INSTANCE=…` (the
@@ -419,17 +396,7 @@ carried or redeployed by its own procedure (step 9).
 A fresh host creates its claims and binds its own volumes, so none of this
 applies there. It is the *source* host's cleanup if it keeps running:
 
-1. **The mainnet's two pre-bound claims** (`reth-data`, `lighthouse-data`).
-   Their `volumeName` left the tracked manifests long ago; the live claims were
-   created when it was still there, so a server-side apply tries to unset a
-   field the old manager owns and refuses an immutable change. Measured with
-   `kubectl apply -k k8s/overlays/diorama-mainnet --server-side
-   --dry-run=server`: the only two Invalid objects are those claims; the other
-   twelve apply, and the venue's three claims (never pre-bound) apply clean. A
-   host that has them reconciles once by rewriting the claims' stored
-   definitions (delete the claim objects — the PVs are `Retain` — and re-apply;
-   WaitForFirstConsumer rebinds the retained volumes).
-2. **The bridge's claim class** (`diorama-cctp/cctp-state`). It was created
+1. **The bridge's claim class** (`diorama-cctp/cctp-state`). It was created
    when the tree's class was still named `diorama-retain`; the mirrors were
    renamed to `mirror-retain` (162bd86) and the bridge's claim was left on the
    old name, which no tracked object creates any more — so a fresh host would
@@ -440,7 +407,7 @@ applies there. It is the *source* host's cleanup if it keeps running:
    scale the bridge to 0, delete the claim (760Ki of cursors; the volume stays
    `Retain`), re-apply — or leave it bound and accept one Invalid object on the
    next `make apply INSTANCE=diorama-cctp TAG=<commit>`.
-3. **NodePorts.** Each venue's API is the one intentional NodePort, from the
+2. **NodePorts.** Each venue's API is the one intentional NodePort, from the
    `venue` kind's template (`k8s/kinds/venue`; the unit names the port:
    `hyperliquid-nodeport` 31090, `lighter-nodeport` 31092): a trading surface
    has to be reachable without a port-forward. A venue's control API and the
@@ -688,6 +655,3 @@ the tree: `make apply TAG=<commit>` sets the tag in a stage kustomization
 (`scripts/staged.sh`, kustomize `images:`), so a new tag rolls the pods and
 `make diff TAG=<commit>` shows what it would change. What runs is the
 cluster's to say (`kubectl -n <instance> get deploy -o wide`).
-
-Snapshots and blob pruning for the optional local reth are the `snapshot` and
-`prune-blobs` targets in `make help`.

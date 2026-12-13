@@ -9,62 +9,40 @@
 # is also the re-probe for provider drift - a claim lives exactly as long as
 # the provider's behavior does.
 
-# The HyperEVM read pool — one nested declaration per endpoint, each carrying
-# the capabilities it is *measured* to serve (`scripts/probe-endpoint.sh` is
-# the acceptance test; run it 3× before claiming `historical`, the keyless
-# pools are load balancers whose composition moves). The pool admits by
-# capability, round-robins, cools failures down and fails over; `max_log_range`
-# and `weight` ride the entry, the group-level values are the fallback.
-# ENV override for the whole flat list remains `DIORAMA__ENDPOINTS__*`.
+# The HyperEVM read source: Hyperliquid's official JSON-RPC, the one allowed
+# provider of HyperEVM's head (its published limit: 100 JSON-RPC requests a
+# minute per IP, "Rate limits and user limits",
+# hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits,
+# read 2026-12-13). It claims only the capabilities measured on it.
 [endpoints.evm]
 chain_id = 999
-# The public HyperEVM source pool's measured free-plan cap: wider eth_getLogs
-# ranges stall or are refused. The client splits scans at this bound.
-max_log_range = 900
+# The provider's published eth_getLogs bound: "up to 50 blocks in query
+# range" (Hyperliquid docs, HyperEVM > JSON-RPC,
+# hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/json-rpc,
+# read 2026-12-13). The client splits scans at it. The same page: historical
+# state is not served ("only the latest block is supported"), IP rate limits
+# "the same as the API server" (100 JSON-RPC requests a minute), and no batch
+# cap is published, so this provider is not batched.
+max_log_range = 50
 
 [[endpoints.evm.entries]]
 url = "https://rpc.hyperliquid.xyz/evm"
 capabilities = ["system_txs", "batch"]
 
-[[endpoints.evm.entries]]
-url = "https://rpc.hypurrscan.io"
-capabilities = ["system_txs", "batch"]
-
-[[endpoints.evm.entries]]
-url = "https://hyperliquid-json-rpc.stakely.io"
-capabilities = ["system_txs", "batch"]
-
-[[endpoints.evm.entries]]
-url = "https://hyperliquid-rpc.publicnode.com"
-capabilities = ["system_txs", "batch"]
-
-[[endpoints.evm.entries]]
-url = "https://hyperliquid.rpc.blxrbdn.com"
-capabilities = ["system_txs", "batch"]
-
-[[endpoints.evm.entries]]
-url = "https://hyperliquid.api.pocket.network"
-capabilities = ["system_txs", "batch"]
-
-# The fork sources the fork reads through its `fork-source` forwarder, in
-# preference order: archive-deep, each serving pinned state (a read by block
-# hash far below its head returns that block's value; measure it with two
-# reads of a moving slot, by hash, at the pin and well below, before listing
-# one: a latest-only endpoint answers the same calls and poisons a fork
-# silently). The first is a keyless public archive; a keyed archive (e.g.
-# ZAN's .../node/v1/hyperliquid/mainnet/<KEY>/evm) is a host's own choice.
-# Ordered entries; one the read pool also lists carries the same capability
-# claims there (one URL, one set of attributes).
+# The HyperEVM fork archive: the one stated exception to the provider rule.
+# No published limits; kept as the HyperEVM fork archive, the owner's decision
+# of 13 Dec; delete when we run our own node. Evidence (2026-12-13, two runs,
+# by block number and by block hash): the WHYPE RedStone feed's
+# latestRoundData() at the pin 53780515 answers round updatedAt 1797151524,
+# before that block's timestamp 1797156044; 80,000 blocks earlier (53700515) it
+# answers an older round (updatedAt 1797066234 < block 1797077355); `latest`
+# answers a third (updatedAt 1797171654). An endpoint that served latest state
+# for every block (measured that day on two latest-only endpoints)
+# answers one round for all three and poisons a fork silently. In production
+# it served the V fork 10:19-14:50Z that day with no failed attempt. Not
+# batched: no published batch cap. Re-check with scripts/probe-endpoint.sh.
 [[endpoints.fork.entries]]
 url = "https://rpc.hyperlend.finance/archive"
-capabilities = []
-
-[[endpoints.fork.entries]]
-url = "https://hyperliquid-rpc.publicnode.com"
-capabilities = ["system_txs", "batch"]
-
-[[endpoints.fork.entries]]
-url = "https://rpc.sentio.xyz/hyperevm"
 capabilities = []
 
 # The explicit fork base — the epoch's identity. `make epoch` writes this line

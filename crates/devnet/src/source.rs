@@ -304,7 +304,7 @@ fn classify_probe<T>(answer: diorama_anvil::Result<T>) -> Probe {
 ///   pool's measured set and logged;
 /// - **absent** (`-32601`): the claim and the provider disagree — named
 ///   loudly, never credited (this is exactly how provider drift reaches the
-///   follow if it goes unnoticed: sentio dropped `system_txs` under a live
+///   follow if it goes unnoticed: a public endpoint dropped `system_txs` under a live
 ///   claim and cost four follow passes before the log was read);
 /// - **unverified** (transport, HTTP, decode, another code): unknown, never
 ///   credited, and the endpoint is cooled by the client's own bookkeeping.

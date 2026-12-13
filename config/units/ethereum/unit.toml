@@ -441,16 +441,4 @@ http = ["http://anvil-t:8545"]
 # No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
 # `[chains]` (the knob is its single home); the pool asserts it per endpoint.
 
-# The fully local topology (`k8s/components/local-reth`: this instance's own
-# reth + lighthouse) points `[endpoints.evm]` (the host file) at `http://reth:8545`
-# and adds the three sections below. They are commented out because their presence is
-# the switch: an `engine_api` endpoint plus a `jwt_path` starts the source
-# sync against a reth this deployment does not run.
-# [endpoints.engine_api]
-# http = ["http://reth:8551"]
-# [endpoints.beacon]
-# http = ["http://lighthouse:5052"]
-# [engine.source_sync]
-# jwt_path = "/secrets/jwt.hex"
-
 [client.env]

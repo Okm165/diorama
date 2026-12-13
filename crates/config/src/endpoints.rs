@@ -85,11 +85,7 @@ pub enum Capability {
     SystemTxs,
     /// Receipts for system transactions.
     SystemTxReceipts,
-    /// Accepts JSON-RPC **batch** bodies. Re-measured 2026-11-17: ZAN
-    /// accepts batch bodies too (the earlier "ZAN-class providers refuse
-    /// them" no longer holds); what still separates providers is pinned
-    /// reads — ZAN serves `latest`-block reads only, so the pinned-deployment
-    /// fork source stays off the read pool.
+    /// Accepts JSON-RPC **batch** bodies.
     Batch,
     /// Hyperliquid `/info` REST plane.
     MarketRest,

@@ -40,9 +40,8 @@ emergency_probe_ms = 1000
 # block range N"): the chain's endpoint guard refuses as it does, and a
 # client built from the row splits its scans under it.
 # - Ethereum: 2,000, the range the consumer's own chain config assumes its
-#   node answers in one log query; the public source the mirror follows
-#   (publicnode) sets no range cap of its own (2,001 blocks answered,
-#   2026-12-10).
+#   node answers in one log query (a public Ethereum source measured
+#   2026-12-10 answered 2,001 blocks, no cap of its own).
 # - HyperEVM: 1,000, what rpc.hyperliquid.xyz/evm enforces (2026-12-10: a
 #   range with `to - from` 1,001 refused "query exceeds max block range
 #   1000", 1,000 not refused). Its docs say "up to 50 blocks in query range"
@@ -246,7 +245,7 @@ finality_delay_secs = 0
 expiration_blocks = 0
 # `scan_chunk_blocks` is the watcher's endpoint contract and lives in the
 # CCTP instance file. The client further splits any chunk above the endpoint
-# group's `max_log_range` (the public HyperEVM source pins 900).
+# group's `max_log_range` (the HyperEVM source's row: 50, its published bound).
 # How long the attester's boot install waits for its setter after mining one
 # block on a chain whose head never moved (every other write waits by the
 # mirror's one write path).

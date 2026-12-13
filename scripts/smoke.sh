@@ -4,7 +4,7 @@
 #   ./scripts/smoke.sh --side venue
 #
 # The two mirrors have different facts (a fork pin vs a follow head, the
-# simulator's market plane vs reth/CL liveness, the bridge counters vs reth/T
+# simulator's market plane vs the source's liveness, the bridge counters vs the source/T
 # parity), so the checks are side-specific. The action is one generic smoke
 # runner; the side is the CLI specialization.
 set -euo pipefail
@@ -42,46 +42,11 @@ rpc() { # rpc <url> <method> [params-json]
 }
 
 if [[ "$SIDE" = "mainnet" ]]; then
-  echo "-- reth"
-  if head_hex=$(rpc http://reth:8545 eth_blockNumber | jq -r .result) && [ "$head_hex" != "null" ]; then
-    head=$((head_hex)); ok "reth head = $head"
-    syncing=$(rpc http://reth:8545 eth_syncing | jq -r '.result')
-    if [ "$syncing" = "false" ]; then
-      ok "reth synced (eth_syncing=false)"
-    else
-      # reth reports staged-sync progress even when it has caught up with its own
-      # known head: currentBlock == highestBlock means "no known target ahead".
-      cur=$(echo "$syncing" | jq -r '.currentBlock // empty'); high=$(echo "$syncing" | jq -r '.highestBlock // empty')
-      if [ -n "$cur" ] && [ "$cur" = "$high" ]; then
-        ok "reth at its known head (stages: $cur == $high)"
-      else
-        bad "reth still syncing: current=$cur highest=$high"
-      fi
-    fi
-    # Source liveness, checked locally (no external calls): reth's head vs the
-    # local CL's execution head, plus the engine's top-up gap metric.
-    cl_slot=$(run curl -sf -m 10 http://lighthouse:5052/eth/v1/beacon/headers/head 2>/dev/null | jq -r '.data.header.message.slot' 2>/dev/null || true)
-    if [ -n "$cl_slot" ] && [ "$cl_slot" != "null" ]; then
-      cl_head=$(run curl -sf -m 20 "http://lighthouse:5052/eth/v2/beacon/blocks/$cl_slot" 2>/dev/null | jq -r '.data.message.body.execution_payload.block_number // empty' 2>/dev/null || true)
-      gap=$(run curl -sf -m 10 localhost:8080/metrics 2>/dev/null | awk '/^diorama_source_sync_gap_blocks /{print $2}' || true)
-      if [ -n "$cl_head" ] && [ "$cl_head" != "null" ]; then
-        lag=$((cl_head - head))
-        if [ "$lag" -le 100 ]; then
-          ok "source liveness: reth is $lag blocks behind the local CL's head (top-up gap ${gap:-?})"
-        else
-          echo "  ! reth is $lag blocks behind the local CL's head (top-up gap ${gap:-?}) - the engine is catching up; see OPERATIONS -> Source liveness"
-        fi
-      fi
-    fi
-    bal=$(rpc http://reth:8545 eth_getBlockAccessList "[\"latest\"]" | jq -r '.result | length')
-    if [ "${bal:-0}" -gt 0 ] 2>/dev/null; then ok "eth_getBlockAccessList works ($bal accounts)"; else bad "eth_getBlockAccessList empty/failed"; fi
-  else
-    bad "reth unreachable"
-  fi
-
-  echo "-- lighthouse"
-  syncing=$(run curl -sf -m 20 http://lighthouse:5052/eth/v1/node/syncing | jq -c '.data | {head_slot, sync_distance, is_syncing}' || echo FAIL)
-  if [ "$syncing" != "FAIL" ]; then ok "beacon node: $syncing"; else bad "lighthouse unreachable"; fi
+  echo "-- source (the private Ethereum node, as the engine reads it)"
+  m=$(run curl -sf -m 10 localhost:8080/metrics 2>/dev/null || true)
+  src=$(echo "$m" | awk '/^diorama_source_head /{print $2}')
+  gap=$(echo "$m" | awk '/^diorama_source_sync_gap_blocks /{print $2}')
+  if [ -n "$src" ] && [ "$src" != "0" ]; then ok "source head = $src (sync gap ${gap:-?})"; else bad "the engine reads no source head"; fi
 
   echo "-- anvil T"
   h=$(rpc "http://anvil-t:8545" eth_blockNumber | jq -r .result)

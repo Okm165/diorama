@@ -11,9 +11,8 @@
 #
 #   1. no `${VAR}` reference survives in any TOML layer;
 #   2. no config-bearing env or Secret in the manifests: no `envFrom`, no
-#      `configMapKeyRef`, no `secretKeyRef`; the only Secret volumes are the
-#      generated `reth-jwt` and each unit's `<unit>-unit` (its host file
-#      carries keys);
+#      `configMapKeyRef`, no `secretKeyRef`; the only Secret volumes are each
+#      unit's `<unit>-unit` (its host file carries keys);
 #   3. every overlay builds from its units' files, and a build fails loudly
 #      when a unit's host.toml is absent (the no-silent-gap behavior);
 #   4. the units are one shape on disk (the same tracked files each), the two
@@ -66,8 +65,8 @@ if grep -rn "configMapKeyRef\|secretKeyRef" k8s/ --include="*.yaml" | grep -q .;
 fi
 while read -r ref; do
     [ -n "$ref" ] || continue
-    case "$ref" in *secretName:\ reth-jwt* | *secretName:\ *-unit) continue ;; esac
-    bad "a Secret volume other than the generated reth-jwt or a unit's <unit>-unit: $ref"
+    case "$ref" in *secretName:\ *-unit) continue ;; esac
+    bad "a Secret volume other than a unit's <unit>-unit: $ref"
 done < <(grep -rhoE 'secretName: [a-z0-9-]+' k8s/ --include="*.yaml" | sort -u)
 
 # 2b. Each chain unit's anvil start values (config/units/<chain>/anvil.env,
@@ -132,13 +131,13 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
     #     build never writes the tree.
     while read -r hit; do
         bad "a repo image carries a tag in a tracked manifest (the tag is set at apply: make apply TAG=<commit>): $hit"
-    done < <(grep -rnE 'image: localhost/[^ :]+:' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml")
-    for ref in $(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sed 's/:.*//' | sort -u); do
+    done < <(grep -rnE 'image: localhost/[^ :]+:' k8s/base k8s/kinds --include="*.yaml")
+    for ref in $(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds --include="*.yaml" | awk '{print $2}' | sed 's/:.*//' | sort -u); do
         grep -qE "^  - name: $ref\$" k8s/components/registry/kustomization.yaml \
             || bad "image $ref is used by a manifest but not mapped in k8s/components/registry/kustomization.yaml"
     done
     while read -r mapped; do
-        grep -rqE "image: $mapped(:|\$)" k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" \
+        grep -rqE "image: $mapped(:|\$)" k8s/base k8s/kinds --include="*.yaml" \
             || bad "k8s/components/registry maps $mapped but no manifest uses it"
     done < <(awk '/^  - name: /{print $3}' k8s/components/registry/kustomization.yaml)
     # 7d. The namespace is instance-parameterized: the overlay's transform
@@ -183,7 +182,7 @@ b=$(cd k8s/overlays/diorama-venue && ls -1 | sort)
 for f in kustomization.yaml pvcs.yaml limits.yaml; do
     [ -f "k8s/base/diorama-mainnet/$f" ] && [ -f "k8s/base/diorama-venue/$f" ] || bad "base $f exists in only one chain base"
 done
-for tgt in up apply diff delete secrets deps build snapshot status logs smoke port-forward endpoints; do
+for tgt in up apply diff delete secrets deps build status logs smoke port-forward endpoints; do
     grep -qE "^$tgt[^:]*:" Makefile || bad "Makefile has no instance-parameterized target: $tgt"
 done
 # 4b. `make apply` and `make diff` compile nothing (their recipes, as `make -n`
@@ -212,7 +211,7 @@ while read -r ref; do
         *@sha256:*) continue ;;
         *) bad "third-party image not pinned by digest: $ref" ;;
     esac
-done <<< "$(grep -rhoE 'image: [^ ]+' k8s/base k8s/kinds k8s/bootstrap --include="*.yaml" | awk '{print $2}' | sort -u)"
+done <<< "$(grep -rhoE 'image: [^ ]+' k8s/base k8s/kinds --include="*.yaml" | awk '{print $2}' | sort -u)"
 # 5b. Deployment data never enters the tree, by two laws that need no
 #     repository state. Everywhere: every host-data path is matched by an
 #     ignore rule. On CI's fresh checkout — which IS the tracked tree, so

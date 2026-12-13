@@ -3,9 +3,9 @@
 # set). The live `host.toml` beside this template is gitignored; a fresh clone
 # loads this template instead. No `${VAR}` reference.
 
-# Hyperliquid's market REST plane. A host with a keyed provider (e.g. ZAN)
-# lists the keyed URL first and the official API after it as failover; the key
-# never enters git.
+# Hyperliquid's market REST plane: its official API, the one provider of it
+# (its published limit, 1,200 weight a minute per IP, is the follower's meter,
+# crates/hyperliquid/src/feed/limits.rs).
 [endpoints.hyperliquid_rest]
 http = ["https://api.hyperliquid.xyz"]
 roles = ["market_rest"]

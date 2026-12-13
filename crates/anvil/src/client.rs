@@ -183,62 +183,6 @@ fn is_retryable(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// An endpoint's **plan/capability refusal** — not the method's answer.
-///
-/// Measured live 2026-10-29: drpc's free plan answers a batch of more than
-/// three requests with `code 31` / “Batch of more than 3 requests are not
-/// allowed on free plan”. The same batch is answered by the official RPC (20
-/// items) and the other endpoints, so the pool must fail over rather than
-/// surface one endpoint's plan limit as the call's result. A method-level
-/// refusal (`-32601`, a revert) is still the node's answer and is not failed
-/// over.
-///
-/// The message arms keep the failover working if an endpoint re-codes its
-/// plan limit; the code arm is drpc's measured code.
-fn endpoint_policy_refusal(text: &str) -> bool {
-    let policy = |code: i64, message: &str| {
-        code == 31
-            || message.contains("free plan")
-            || message.contains("Batch of more than")
-            || message.contains("batch limit")
-    };
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('[') {
-        // A batch: any item carrying a plan refusal means this endpoint cannot
-        // serve the body; another endpoint can.
-        return serde_json::from_str::<Vec<serde_json::Value>>(trimmed)
-            .map(|items| {
-                items.iter().any(|item| {
-                    let Some(error) = item.get("error") else {
-                        return false;
-                    };
-                    let code = error
-                        .get("code")
-                        .and_then(serde_json::Value::as_i64)
-                        .unwrap_or(0);
-                    let message = error.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                    policy(code, message)
-                })
-            })
-            .unwrap_or(false);
-    }
-    if !trimmed.starts_with('{') {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return false;
-    };
-    let Some(error) = value.get("error") else {
-        return false;
-    };
-    let code = error
-        .get("code")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0);
-    let message = error.get("message").and_then(|m| m.as_str()).unwrap_or("");
-    policy(code, message)
-}
-
 /// An endpoint's **capability refusal** — it cannot serve this request, but
 /// another provider may.
 ///
@@ -264,32 +208,11 @@ const CAPABILITY_REFUSALS: [&str; 9] = [
     "state is not available",
 ];
 
-/// The measured `-32602` spellings of "this endpoint will not serve that
-/// request" for a request another pool member serves: the endpoint's
-/// difference, not the call's answer, so the pool fails over and cools it.
-/// - `invalid block range` (2026-11-12, pocket.network): `eth_getLogs`
-///   ranges under the pool's declared 900, its per-request result cap; the
-///   same window composed via the official endpoint.
-/// - `missing required field 'address'` (2026-11-24, pocket.network): an
-///   address-less filter, the driver's whole-block `logs(n)`; 30 passes in
-///   30 minutes failed on it.
-/// - `block view, or use eth_getlogs` (2026-12-10, pocket.network, 6 venue
-///   passes an hour): a hashes-only `eth_getBlockByNumber` refused (`invalid
-///   argument 0: request a ... block view, or use eth_getLogs with an
-///   'address' filter`) that the next member serves and it answers itself on
-///   a retry; the read already asks the light view (hashes, `false`).
-const PARAM_REFUSALS: [&str; 3] = [
-    "invalid block range",
-    "missing required field 'address'",
-    "block view, or use eth_getlogs",
-];
-
 fn endpoint_capability_refusal(text: &str) -> bool {
     fn refusal(code: i64, message: &str) -> bool {
         let message = message.to_ascii_lowercase();
         let needle = |n: &str| message.contains(n);
-        (code == -32000 && CAPABILITY_REFUSALS.iter().any(|n| needle(n)))
-            || (code == -32602 && PARAM_REFUSALS.iter().any(|n| needle(n)))
+        code == -32000 && CAPABILITY_REFUSALS.iter().any(|n| needle(n))
     }
 
     let trimmed = text.trim_start();
@@ -353,7 +276,6 @@ fn endpoint_fault(status: reqwest::StatusCode, text: &str) -> bool {
     // (A valid JSON-RPC body is always an object or an array.)
     let not_json = status.is_success() && serde_json::from_str::<serde_json::Value>(text).is_err();
     is_retryable(text)
-        || endpoint_policy_refusal(text)
         || endpoint_capability_refusal(text)
         || endpoint_status
         || not_json
@@ -2804,24 +2726,6 @@ mod tests {
         second.join().expect("the live server exits");
     }
 
-    /// An endpoint's plan refusal is a fault (the next endpoint can answer
-    /// the same body), while a method-level error is the node's answer.
-    #[test]
-    fn a_plan_refusal_is_an_endpoint_fault_but_a_method_error_is_not() {
-        assert!(endpoint_policy_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":31,"message":"Batch of more than 3 requests are not allowed on free plan, to use this feature register paid account at drpc.org"}}"#
-        ));
-        assert!(endpoint_policy_refusal(
-            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":31,"message":"free plan"}}]"#
-        ));
-        assert!(!endpoint_policy_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#
-        ));
-        assert!(!endpoint_policy_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"result":"0x2a"}"#
-        ));
-    }
-
     /// A provider's archive/retention limit is a capability refusal, not the
     /// method's answer: another endpoint can serve the same block. A
     /// deterministic revert stays the node's answer.
@@ -2842,23 +2746,6 @@ mod tests {
         assert!(!endpoint_capability_refusal(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#
         ));
-        // Measured 2026-11-12: pocket.network refuses ranges the other pool
-        // members serve — the endpoint's difference, not the call's answer.
-        assert!(endpoint_capability_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid block range"}}"#
-        ));
-        assert!(endpoint_capability_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: missing required field 'address' for log filter"}}"#
-        ));
-        assert!(!endpoint_capability_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params: expected a string"}}"#
-        ));
-        // Measured 2026-12-10: pocket.network refuses a hashes-only block
-        // read the next pool member serves (6 venue passes an hour failed on
-        // it as the node's answer).
-        assert!(endpoint_capability_refusal(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: request a lighter block view, or use eth_getLogs with an 'address' filter"}}"#
-        ));
         assert!(endpoint_fault(
             reqwest::StatusCode::OK,
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"unsupported block number"}}"#
@@ -2867,27 +2754,6 @@ mod tests {
             reqwest::StatusCode::OK,
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}"#
         ));
-    }
-
-    /// A pool fails over past a batch plan refusal: the same body is answered
-    /// by the next endpoint (measured live: drpc's free plan refuses a batch
-    /// of more than three, the official RPC answers twenty).
-    #[tokio::test]
-    async fn a_pool_fails_over_past_a_batch_plan_refusal() {
-        let (limited, first) = serve_once(
-            r#"{"id":1,"jsonrpc":"2.0","error":{"code":31,"message":"Batch of more than 3 requests are not allowed on free plan"}}"#,
-        );
-        let (live, second) = serve_once(r#"{"id":1,"jsonrpc":"2.0","result":"0x2a"}"#);
-        let pool = Rpc::with_urls(&[limited, live], Duration::from_secs(2)).expect("a valid pool");
-        // The pool's order contains both endpoints, so whichever it starts
-        // with, the refusal is skipped and the live endpoint answers.
-        let value: U64 = pool
-            .call("eth_blockNumber", NO_PARAMS)
-            .await
-            .expect("the live endpoint answers");
-        assert_eq!(value.to::<u64>(), 42);
-        first.join().expect("the refusing server exits");
-        second.join().expect("the live server exits");
     }
 
     /// A capability claim is retired by the endpoint's own answer: a

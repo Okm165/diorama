@@ -241,8 +241,8 @@ impl VenueSection {
 }
 
 /// One venue's upstream, the same shape for every venue
-/// (`[venue.source]`). A provider whose key rides in its URL (ZAN's)
-/// keeps the URL in the host's file; no upstream takes an authorization
+/// (`[venue.source]`). A provider whose key rides in its URL keeps the
+/// URL in the host's file; no upstream takes an authorization
 /// header.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]

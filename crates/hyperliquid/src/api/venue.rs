@@ -151,7 +151,7 @@ fn refused(reason: String) -> diorama_market::Error {
 /// decision at scrape time; `failures` is the current exponential-backoff
 /// level; `last_ok_ms` is the last success (0 = never). The endpoint is
 /// labelled by scheme, host and port with its place in the pool: a keyed
-/// URL's path (measured 2026-12-13: the ZAN key in the label) never leaves
+/// URL's path (measured 2026-12-13: a provider's key in the label) never leaves
 /// the process.
 fn render_pool(out: &mut String, prefix: &str, pool: &diorama_anvil::EndpointPool) {
     let now = diorama_anvil::now_ms();
@@ -224,18 +224,18 @@ mod tests {
     }
 
     /// Law: the venue's metrics name a keyed endpoint by scheme and host
-    /// only (measured 2026-12-13: the ZAN key was a label value), and count
+    /// only (measured 2026-12-13: a provider's key was a label value), and count
     /// its requests in the upstream series.
     #[test]
     fn the_metrics_never_carry_an_endpoints_key() {
         use diorama_market::control::VenueControl;
-        let keyed = "https://api.zan.top/node/v1/hyperliquid/mainnet/0123secretkey";
+        let keyed = "https://rpc.example/node/v1/hyperliquid/mainnet/0123secretkey";
         let mut state = hype_with_a_book();
         state.api = crate::feed::rest::RestClient::new(&[keyed.to_string()]).unwrap();
         let out = state.metrics();
         assert!(!out.contains("secretkey"), "{out}");
-        assert!(out.contains(r#"venue_rest_endpoint_healthy{endpoint="https://api.zan.top",index="0"}"#), "{out}");
-        assert!(out.contains(r#"diorama_upstream_requests_total{upstream="venue_rest",endpoint="https://api.zan.top",index="0"} 0"#), "{out}");
+        assert!(out.contains(r#"venue_rest_endpoint_healthy{endpoint="https://rpc.example",index="0"}"#), "{out}");
+        assert!(out.contains(r#"diorama_upstream_requests_total{upstream="venue_rest",endpoint="https://rpc.example",index="0"} 0"#), "{out}");
     }
 
     /// A price move owns the whole perp market - mark, oracle and the book

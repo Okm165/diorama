@@ -11,17 +11,14 @@
 # the retained volume back); that is a host step, never a tracked literal.
 #
 # The sizes are the *host's disk plan*, not a measurement: k3s' local-path
-# provisioner does not enforce them (the live lighthouse PV is 500Gi under a
-# 1500Gi request), while a CSI provisioner makes them real reservations. Sizes
-# on the move: reth's snapshot+steady state ~300GiB (400Gi request), the CL's
-# 18-day column window + payloads + beacon DB ~330GiB today with a ~900GiB
-# backfill peak (1500Gi request).
+# provisioner does not enforce them, while a CSI provisioner makes them real
+# reservations.
 #
 # This file is the mainnet mirror's claims; the Venue Mirror's live in
 # diorama-venue/pvcs.yaml - one file per mirror, because a kustomize overlay
 # composes whole files and must not declare the other mirror's claims.
-# Chain 1 is read from the source host's reth over the LAN; this host holds no
-# reth/lighthouse claims.
+# Chain 1 is read from our private node over the LAN; this host holds no
+# node claims.
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

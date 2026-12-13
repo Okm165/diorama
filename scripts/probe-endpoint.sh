@@ -8,7 +8,7 @@
 # and tests the rest of the wire shape the mirror's follow needs.
 #
 # Usage:
-#   probe-endpoint.sh https://hyperliquid.drpc.org [https://.../info BASE_URL]
+#   probe-endpoint.sh https://rpc.hyperliquid.xyz/evm [https://api.hyperliquid.xyz]
 #
 #   arg 1 (required): the JSON-RPC URL.
 #   arg 2 (optional): a Hyperliquid /info BASE (the URL *without* /info —
@@ -82,7 +82,7 @@ if echo "$LG" | grep -q '"result"'; then ok "eth_getLogs 900-block range accepte
 # --- 3. eth_getSystemTxsByBlockNumber (read-pool gate) ----------------------
 # The oracle mirrors the engine's, not a substring: some providers answer an
 # unsupported method with BOTH `"result":null` and `"error"` in one body
-# (measured 2026-11-12 on rpc.sentio.xyz/hyperevm), so grepping for
+# (measured 2026-11-12 on a public endpoint), so grepping for
 # `"result"` reads a refusal as "served". A result must be present, not an
 # error, and not null (a null is not the list the client decodes).
 ST=$(rpc "$RPC" eth_getSystemTxsByBlockNumber "[\"0x$(printf '%x' "$((HEAD-1100))")\"]")
