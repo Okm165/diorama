@@ -3,7 +3,8 @@
 //!
 //! - **Live**: each instrument's quote (mark, oracle, published funding
 //!   rate) and its funding-rate step history, each book with the instant of
-//!   its last update, and the mids. A venue's live source (its `Follow`)
+//!   its last update, and the mids, by scope (see
+//!   [`PricePlane::put_scoped_mids`]). A venue's live source (its `Follow`)
 //!   writes these; while the plane is stalled (the staleness drill) the
 //!   source drops its writes ([`PricePlane::stalled`]).
 //!
@@ -144,8 +145,10 @@ struct Live {
     /// The instant of the book's last update: its served `time` and the
     /// stamp its freshness is judged from.
     book_at: BTreeMap<String, u64>,
-    mids: BTreeMap<String, Decimal>,
-    mids_at: Option<u64>,
+    /// The mids by scope (`""` = the venue's default answer), each scope
+    /// replaced only by its own next write and stamped on its own clock.
+    mids: BTreeMap<String, BTreeMap<String, Decimal>>,
+    mids_at: BTreeMap<String, u64>,
     /// The coins whose live mark is their mid (markets with no quote of
     /// their own: Hyperliquid's spot pairs).
     mid_priced: BTreeSet<String>,
@@ -270,7 +273,7 @@ impl PricePlane {
             LiveWrite::Book(book) => {
                 self.land_book(book, now_ms);
             }
-            LiveWrite::Mids(mids) => self.land_mids(mids, now_ms),
+            LiveWrite::Mids(scope, mids) => self.land_mids(&scope, mids, now_ms),
             LiveWrite::Evict(coin) => self.land_evict(&coin),
         }
     }
@@ -362,17 +365,30 @@ impl PricePlane {
         pruned
     }
 
-    /// The mids at `now_ms`.
+    /// The venue's default mids at `now_ms` (the scope `""`).
     pub fn put_mids(&self, mids: BTreeMap<String, Decimal>, now_ms: u64) {
-        if let Some(LiveWrite::Mids(mids)) = self.held_back(LiveWrite::Mids(mids), now_ms) {
-            self.land_mids(mids, now_ms);
+        self.put_scoped_mids("", mids, now_ms);
+    }
+
+    /// One scope's mids at `now_ms`: the whole answer of one mids read of
+    /// the venue's. **A scope is replaced only by its own next write**: a
+    /// venue that answers its mids per partition (Hyperliquid's `allMids`
+    /// per perp dex, the default dex's pushed on the socket and each builder
+    /// dex's only read) lands each answer in its own scope, so one
+    /// partition's refresh never erases another's. Each scope keeps its own
+    /// stamp ([`Self::scoped_mids_age_ms`]).
+    pub fn put_scoped_mids(&self, scope: &str, mids: BTreeMap<String, Decimal>, now_ms: u64) {
+        if let Some(LiveWrite::Mids(scope, mids)) =
+            self.held_back(LiveWrite::Mids(scope.to_string(), mids), now_ms)
+        {
+            self.land_mids(&scope, mids, now_ms);
         }
     }
 
-    fn land_mids(&self, mids: BTreeMap<String, Decimal>, now_ms: u64) {
+    fn land_mids(&self, scope: &str, mids: BTreeMap<String, Decimal>, now_ms: u64) {
         let mut live = self.live_mut();
-        live.mids = mids;
-        live.mids_at = Some(now_ms);
+        live.mids.insert(scope.to_string(), mids);
+        live.mids_at.insert(scope.to_string(), now_ms);
     }
 
     /// The coins whose live mark is their mid.
@@ -567,14 +583,15 @@ impl PricePlane {
     }
 
     /// The coin's **live** mark, whatever a scenario holds: its quote's, or
-    /// its mid for a mid-priced market.
+    /// its mid for a mid-priced market (from the default scope, the one
+    /// [`Self::mids_age_ms`] dates).
     pub fn live_mark(&self, coin: &str) -> Option<Decimal> {
         let live = self.live();
         if let Some(quote) = live.quotes.get(coin) {
             return Some(quote.mark);
         }
         if live.mid_priced.contains(coin) {
-            live.mids.get(coin).copied()
+            live.mids.get("").and_then(|mids| mids.get(coin)).copied()
         } else {
             None
         }
@@ -774,14 +791,28 @@ impl PricePlane {
         self.live().books.contains_key(coin)
     }
 
-    /// The live mids (no owned price applied).
+    /// The live mids of every scope in one map (no owned price applied).
     pub fn live_mids(&self) -> BTreeMap<String, Decimal> {
-        self.live().mids.clone()
+        let live = self.live();
+        live.mids
+            .values()
+            .flat_map(|mids| mids.iter().map(|(coin, mid)| (coin.clone(), *mid)))
+            .collect()
     }
 
-    /// Milliseconds since the last mids update (`None` before the first).
+    /// Milliseconds since the last default mids update (`None` before the
+    /// first).
     pub fn mids_age_ms(&self, now_ms: u64) -> Option<u64> {
-        self.live().mids_at.map(|at| now_ms.saturating_sub(at))
+        self.scoped_mids_age_ms("", now_ms)
+    }
+
+    /// Milliseconds since `scope`'s last mids update (`None` before its
+    /// first).
+    pub fn scoped_mids_age_ms(&self, scope: &str, now_ms: u64) -> Option<u64> {
+        self.live()
+            .mids_at
+            .get(scope)
+            .map(|at| now_ms.saturating_sub(*at))
     }
 
     /// The instant of the coin's last live quote.
@@ -1000,6 +1031,37 @@ mod tests {
         assert_eq!(plane.book("BTC", 1_001 + window).unwrap().time, 1_000, "served with its last update's instant, never now");
         plane.put_book(book("BTC"), 1_001 + window);
         assert_eq!(plane.book_age("BTC", 1_001 + window, window), BookAge::Fresh, "its own update renews it");
+    }
+
+    /// Law: a mids scope is replaced only by its own next write and dated on
+    /// its own clock, held or not: the default scope's refresh keeps a
+    /// builder scope's mids, and within one held second a scope's newer
+    /// write replaces only its own older one.
+    #[test]
+    fn a_mids_scope_is_replaced_only_by_its_own_write() {
+        let mid = |coin: &str, mid: i64| (coin.to_string(), Decimal::from(mid));
+        let mids = |coin: &str, m: i64| BTreeMap::from([mid(coin, m)]);
+        let plane = PricePlane::default();
+        plane.put_scoped_mids("xyz", mids("xyz:TSLA", 300), 1_000);
+        plane.put_mids(mids("BTC", 100), 2_000);
+        plane.put_mids(mids("BTC", 101), 3_000);
+        let both = BTreeMap::from([mid("BTC", 101), mid("xyz:TSLA", 300)]);
+        assert_eq!(plane.live_mids(), both);
+        assert_eq!(plane.mids_age_ms(5_000), Some(2_000));
+        assert_eq!(plane.scoped_mids_age_ms("xyz", 5_000), Some(4_000));
+        assert_eq!(plane.scoped_mids_age_ms("flx", 5_000), None);
+        plane.put_scoped_mids("xyz", mids("xyz:NVDA", 50), 4_000);
+        let whole = BTreeMap::from([mid("BTC", 101), mid("xyz:NVDA", 50)]);
+        assert_eq!(plane.live_mids(), whole, "a scope's answer is whole");
+
+        let held = PricePlane::default();
+        held.hold_live();
+        held.put_scoped_mids("xyz", mids("xyz:TSLA", 300), 7_100);
+        held.put_mids(mids("BTC", 100), 7_200);
+        held.put_mids(mids("BTC", 102), 7_300);
+        held.advance_moment(8_000, 9_000);
+        let landed = BTreeMap::from([mid("BTC", 102), mid("xyz:TSLA", 300)]);
+        assert_eq!(held.live_mids(), landed);
     }
 
     /// Law: at a boundary the venue's paid rate (read back) wins over the

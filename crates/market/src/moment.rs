@@ -53,8 +53,9 @@ pub enum LiveWrite {
     Quote(String, Quote),
     /// A live book.
     Book(Book),
-    /// The mids.
-    Mids(BTreeMap<String, Decimal>),
+    /// One scope's mids (`""` = the venue's default answer; see
+    /// [`crate::plane::PricePlane::put_scoped_mids`]).
+    Mids(String, BTreeMap<String, Decimal>),
     /// A coin's cached book is dropped.
     Evict(String),
 }
@@ -65,7 +66,7 @@ impl LiveWrite {
     fn touches(&self, other: &LiveWrite) -> bool {
         use LiveWrite::{Book, Evict, Mids, Quote};
         match (self, other) {
-            (Mids(_), Mids(_)) => true,
+            (Mids(a, _), Mids(b, _)) => a == b,
             (Quote(a, _), Quote(b, _)) => a == b,
             (Book(a), Book(b)) => a.coin == b.coin,
             (Book(a), Evict(c)) | (Evict(c), Book(a)) => &a.coin == c,
@@ -75,13 +76,14 @@ impl LiveWrite {
     }
 
     /// Whether `later`, in the same second, makes `self` unseen: a newer
-    /// value of the same kind for the same coin (or newer mids). Pure.
+    /// value of the same kind for the same coin (or newer mids of the same
+    /// scope). Pure.
     fn replaced_by(&self, later: &LiveWrite) -> bool {
         use LiveWrite::{Book, Mids, Quote};
         match (self, later) {
             (Quote(a, _), Quote(b, _)) => a == b,
             (Book(a), Book(b)) => a.coin == b.coin,
-            (Mids(_), Mids(_)) => true,
+            (Mids(a, _), Mids(b, _)) => a == b,
             _ => false,
         }
     }
