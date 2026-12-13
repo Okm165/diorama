@@ -53,6 +53,33 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
     .await?;
     let pin = reconcile(ctx).await?;
     probes_at_pin(ctx, pin).await?;
+    install_echo_fronts(ctx).await
+}
+
+/// Put the echo front (`diorama_devnet::echo`) at every oracle adapter the
+/// follow mirrors, so the follow can emit the adapter's source events at the
+/// adapter's address; reads keep running the adapter's own code. A one-time,
+/// idempotent step on the existing chain: the code moves to its side address,
+/// the storage stays. Both code words are marked devnet-owned: the adapter is
+/// watched, and the follow would otherwise write its source code back over
+/// the front (a re-fork restores both from the marks).
+async fn install_echo_fronts(ctx: &Ctx) -> Result<()> {
+    let adapters: std::collections::BTreeSet<alloy_primitives::Address> =
+        ctx.engine.oracle_words.iter().map(|word| word.adapter).collect();
+    for adapter in adapters {
+        let (owned, now) =
+            diorama_devnet::echo::install(&ctx.target_rpc, adapter, diorama_devnet::echo::SENDER).await?;
+        {
+            let mut shadow = ctx.plane.shadow.lock()?;
+            for write in &owned {
+                shadow.mark(write);
+            }
+        }
+        ctx.plane.save_shadow()?;
+        if now {
+            tracing::info!(%adapter, "the echo front is installed at the oracle adapter");
+        }
+    }
     Ok(())
 }
 

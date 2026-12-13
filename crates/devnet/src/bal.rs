@@ -118,6 +118,9 @@ pub struct ComposeStats {
     pub planned: usize,
     pub changed: usize,
     pub uncovered: Vec<Address>,
+    /// The window's logs, in block order: what the follow echoes for the
+    /// contracts whose events a mirror must emit (`crate::echo`).
+    pub logs: Vec<alloy_primitives::Log>,
 }
 
 impl ComposeStats {
@@ -127,6 +130,7 @@ impl ComposeStats {
         self.planned += other.planned;
         self.changed += other.changed;
         self.uncovered.extend(other.uncovered);
+        self.logs.extend(other.logs);
     }
 }
 
@@ -344,6 +348,7 @@ impl<'a> Composer<'a> {
             planned: plan.len(),
             changed: writes.len(),
             uncovered: uncovered_emitters(self.scope, &plan, &touched),
+            logs: touched.logs,
         };
         Ok((diorama_anvil::bal_from_writes(&writes), stats))
     }

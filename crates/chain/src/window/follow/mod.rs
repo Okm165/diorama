@@ -183,6 +183,7 @@ pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
     let plan = plan_window(ctx, followed, to).await?;
     pre_land_scan(ctx).await?;
     let applied = apply_window(ctx, &plan).await?;
+    echo_window(ctx, &plan.compose.logs).await?;
     let (sampled, sampled_ok) = parity::parity_step(ctx, &plan.bal).await?;
     advance_source_cursor(ctx, to).await?;
     let stats = outcome(&plan, applied, (sampled, sampled_ok), started);
@@ -407,6 +408,31 @@ async fn apply_window(ctx: &Ctx, plan: &diorama_devnet::bal::WindowPlan) -> Resu
         diorama_anvil::apply_writes(&ctx.target_rpc, &plan.writes, ctx.engine.loops.chunk_size)
             .await?,
     )
+}
+
+/// Emit on V, at their own addresses, the window's logs of the oracle
+/// adapters the mirror follows (`oracle_words`): the source's events byte for
+/// byte, in source order (`diorama_devnet::echo`). Production consumers
+/// subscribe to them (RedStone's `ValueUpdate`, measured 2026-12-13); the
+/// window's storage writes alone emit nothing. Sent after the window lands
+/// and before its cursor advances: a window composed again after a failure
+/// echoes again (at least once), never a window landed without its events.
+async fn echo_window(ctx: &Ctx, logs: &[alloy_primitives::Log]) -> Result<()> {
+    let adapters: std::collections::BTreeSet<alloy_primitives::Address> =
+        ctx.engine.oracle_words.iter().map(|word| word.adapter).collect();
+    let mut echoed = 0usize;
+    for log in logs.iter().filter(|log| adapters.contains(&log.address)) {
+        let echo = diorama_devnet::echo::Echo {
+            topics: log.data.topics().to_vec(),
+            data: log.data.data.clone(),
+        };
+        diorama_devnet::echo::emit(&ctx.target_rpc, log.address, diorama_devnet::echo::SENDER, &[echo]).await?;
+        echoed += 1;
+    }
+    if echoed > 0 {
+        tracing::debug!(echoed, "follow: the window's adapter logs echoed on V");
+    }
+    Ok(())
 }
 
 /// The poll's gauges: what the window's composition touched, planned and

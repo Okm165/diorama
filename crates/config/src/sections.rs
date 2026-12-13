@@ -537,10 +537,11 @@ pub struct FeedBridgeSection {
     pub feeds: Vec<FeedSection>,
 }
 
-/// One bridged feed: the parent chain's aggregator is the source; the target
-/// is the devnet address the bridge installs the mirror aggregator at (the
-/// canonical aggregator address, listed in `fixture_addresses` so the parent's
-/// diffs never write into it).
+/// One bridged feed: the source is the parent chain's proxy (what consumers
+/// read); the target is the aggregator behind it, where the bridge installs
+/// the mirror aggregator and emits the source aggregator's events (listed in
+/// `fixture_addresses` so the parent's diffs never write into it). The proxy
+/// itself is the source's, followed like any contract.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSection {

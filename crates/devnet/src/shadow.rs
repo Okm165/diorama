@@ -565,6 +565,16 @@ impl Shadow {
         self.account_values.remove(&address);
     }
 
+    /// Hand a whole account back to its source: its account fields and every
+    /// marked slot, the recorded values with them. For an address taken out
+    /// of `fixture_addresses`, whose recorded fixture code (and any marks) a
+    /// later re-fork would otherwise restore. Returns the slots released.
+    pub fn release(&mut self, address: Address) -> usize {
+        self.unmark_account_fields(address);
+        self.values.remove(&address);
+        self.slots.remove(&address).map_or(0, |slots| slots.len())
+    }
+
     /// Drop values whose keys are not marked. The maps hold only devnet
     /// writes, and a write is recorded together with its mark - so a value
     /// without a mark is an orphan from an older engine (which left values
@@ -937,6 +947,22 @@ mod tests {
     /// deploy writes through cheatcodes the scanner cannot see, so every
     /// write to those addresses must be skipped without a mark — and the
     /// list is runtime state, never persisted.
+    #[test]
+    fn a_released_account_is_the_sources_again_and_no_refork_restores_it() {
+        let mut s = Shadow::default();
+        let proxy = Address::repeat_byte(0x5f);
+        s.set_fixtures([proxy].into_iter().collect());
+        assert!(s.record_fixture_code(proxy, &[0x60, 0x00]));
+        s.mark(&Write::Storage { address: proxy, slot: U256::from(1), value: U256::from(7) });
+        s.set_fixtures(BTreeSet::new());
+        assert!(s.is_shadowed_key(&diorama_anvil::Key::Code(proxy)), "the recorded fixture code outlives the config");
+        assert_eq!(s.release(proxy), 1);
+        assert!(!s.is_shadowed_key(&diorama_anvil::Key::Code(proxy)));
+        assert!(!s.is_shadowed_key(&diorama_anvil::Key::Storage { address: proxy, slot: U256::from(1) }));
+        assert!(!s.has_recorded(), "nothing left to restore");
+        assert!(s.owned_addresses().is_empty());
+    }
+
     #[test]
     fn fixture_addresses_are_owned_whole() {
         let fixture = Address::repeat_byte(0xf1);

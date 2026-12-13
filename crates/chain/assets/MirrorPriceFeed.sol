@@ -8,9 +8,12 @@ pragma solidity 0.8.24;
 ///     make every cross-chain quote refuse at the real `OraclePriceGuard`.
 ///
 /// @dev This contract is **never deployed to production**. The bridge
-///     (`crates/chain/src/parent/feed/chainlink.rs`) copies its runtime code onto the
-///     canonical feed address with `anvil_setCode` and writes every round with
-///     `anvil_setStorageAt`; the contract has no write function.
+///     (`crates/chain/src/parent/feed/chainlink.rs`) copies its runtime code with
+///     `anvil_setCode` to the side address of the echo front it puts at the
+///     canonical aggregator address (`crates/devnet/src/echo.rs`): the front
+///     DELEGATECALLs this runtime, so it runs against the aggregator's storage,
+///     and the production proxy in front reads it. The bridge writes every round
+///     with `anvil_setStorageAt`; the contract has no write function.
 ///
 ///     **It keeps its rounds.** A guard that prices a proof at a named round
 ///     (`OraclePriceGuard`'s `Rounds` source) reads that round with

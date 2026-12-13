@@ -2,6 +2,12 @@
 //! mirror runtime the bridge installs and writes on the devnet side. One
 //! home, so the layout cannot drift between the install, the read and the
 //! write.
+//!
+//! The mirror runtime serves at the aggregator address behind the echo front
+//! (`diorama_devnet::echo`): the front is the aggregator's code, the runtime
+//! sits at the front's side address and runs against the aggregator's
+//! storage, so the proxy reads the runtime and the bridge's echo sender has
+//! the aggregator emit the source's logs.
 use crate::parent::error::{Error, Result};
 use alloy_primitives::{keccak256, Address, Bytes, U256};
 use alloy_sol_types::{sol, SolCall};
@@ -14,6 +20,15 @@ sol! {
         function latestRoundData() external view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
         function decimals() external view returns (uint8);
     }
+
+    /// Chainlink's proxy: the aggregator its current phase reads.
+    interface AggregatorProxy {
+        function aggregator() external view returns (address);
+    }
+
+    /// The aggregator's event naming each new round (its round id indexed,
+    /// aggregator-level).
+    event AnswerUpdated(int256 indexed current, uint256 indexed roundId, uint256 updatedAt);
 }
 
 /// The mirror aggregator's runtime code, compiled from
@@ -96,15 +111,32 @@ pub(crate) async fn read_round(
     Ok((Round { answer, updated_at }, round_id))
 }
 
-/// Whether `target` holds the mirror runtime with the source's decimals — the
-/// two facts an install establishes.
+/// The aggregator id of a proxy's round id (`phaseId << 64 |
+/// aggregatorRoundId`): what the mirror runtime at the aggregator serves, the
+/// proxy adding its phase back.
+pub(crate) fn aggregator_round_id(proxy_round_id: u128) -> u128 {
+    proxy_round_id & u128::from(u64::MAX)
+}
+
+/// The aggregator `proxy` reads now (on `rpc`'s latest state).
+pub(crate) async fn proxy_aggregator(rpc: &diorama_anvil::Rpc, proxy: Address) -> Result<Address> {
+    Ok(rpc
+        .call_decode(proxy, &AggregatorProxy::aggregatorCall {})
+        .await?)
+}
+
+/// Whether `target` holds the front over the mirror runtime with the
+/// source's decimals: the facts an install establishes.
 pub(crate) async fn is_installed(
     rpc: &diorama_anvil::Rpc,
     target: Address,
     decimals: u8,
 ) -> Result<bool> {
     let head = rpc.block_number().await?;
-    if rpc.code_at(target, head).await? != mirror_feed_code() {
+    let side = diorama_devnet::echo::side_address(target);
+    if rpc.code_at(target, head).await? != diorama_devnet::echo::front(diorama_devnet::echo::SENDER, side)
+        || rpc.code_at(side, head).await? != mirror_feed_code()
+    {
         return Ok(false);
     }
     let word = rpc
@@ -128,12 +160,13 @@ pub(crate) async fn read_target_round(
     }
 }
 
-/// Install the mirror runtime at `target`: the code and **every word of its
-/// layout**. The target is the canonical aggregator address, and on a fresh
-/// fork it still carries the real proxy's storage: the proxy's slot 0 is its
-/// owner's address, which the mirror runtime would serve as the answer
-/// (measured 2026-11-25 on the first epoch this bridge installed its own
-/// targets: every feed failed each pass on an answer that was an address).
+/// Install the mirror runtime at `target`: the front at the address, the
+/// runtime at its side address, and **every word of its layout**. The target
+/// is the canonical aggregator address, and it still carries the real
+/// aggregator's storage, whose low words the runtime would serve as a round
+/// (measured 2026-11-25 when the runtime sat at the proxies: the proxy's slot
+/// 0 is its owner's address, and every feed failed each pass on an answer
+/// that was an address).
 /// The round words start at zero; the first publish writes them. The history
 /// mapping is not cleared (a mapping cannot be enumerated): on a fresh fork it
 /// is empty; on a reinstall over a running feed, an entry the earlier install
@@ -147,12 +180,18 @@ pub(crate) async fn install(
     apply(rpc, &install_writes(target, decimals), chunk_size).await
 }
 
-/// The install's writes: the runtime, then slots 0 through 5 in order.
-fn install_writes(target: Address, decimals: u8) -> [Write; 7] {
+/// The install's writes: the runtime at the side address, the front at the
+/// target, then slots 0 through 5 in order.
+fn install_writes(target: Address, decimals: u8) -> [Write; 8] {
+    let side = diorama_devnet::echo::side_address(target);
     [
         Write::Code {
-            address: target,
+            address: side,
             value: mirror_feed_code(),
+        },
+        Write::Code {
+            address: target,
+            value: diorama_devnet::echo::front(diorama_devnet::echo::SENDER, side),
         },
         storage(target, SLOT_ANSWER, U256::ZERO),
         storage(target, SLOT_UPDATED_AT, U256::ZERO),
@@ -182,12 +221,13 @@ pub(crate) async fn write_round(
 
 /// The id a new round is served under: **one past the round it supersedes**,
 /// because the guard finds a round's successor at `id + 1` and the indexer
-/// orders a feed by id. The first round the target serves, and the first of a
-/// new source phase, take the source's own id, so the ids carry the source's
-/// `phaseId << 64 | aggregatorRoundId` shape (the indexer stores the high word
-/// as the phase). While nothing is missed and no scenario intervened, every id
-/// equals the source's; a source round the bridge never saw, or a scenario's
-/// round, leaves the ids one apart and counting on from the served one.
+/// orders a feed by id. The first round the target serves takes the source
+/// aggregator's own id ([`aggregator_round_id`]); the proxy in front adds its
+/// phase, so the proxy's ids carry the source's `phaseId << 64 |
+/// aggregatorRoundId` shape. While nothing is missed and no scenario
+/// intervened, every id equals the source's (and the echoed `AnswerUpdated`
+/// names it); a source round the bridge never saw, or a scenario's round,
+/// leaves the ids one apart and counting on from the served one.
 fn next_round_id(served: Option<(Round, u128)>, source_id: Option<u128>) -> u128 {
     let served_id = served
         .filter(|(round, _)| round.updated_at != 0)
@@ -195,7 +235,6 @@ fn next_round_id(served: Option<(Round, u128)>, source_id: Option<u128>) -> u128
     match (served_id, source_id) {
         (None, Some(source)) => source,
         (None, None) => 1,
-        (Some(served), Some(source)) if source >> 64 > served >> 64 => source,
         (Some(served), _) => served.saturating_add(1),
     }
 }
@@ -266,7 +305,7 @@ fn storage(address: Address, slot: u64, value: U256) -> Write {
 
 /// Every write must land: a partial round (the answer without its stamp) is
 /// a price the source never served.
-async fn apply(rpc: &diorama_anvil::Rpc, writes: &[Write], chunk_size: usize) -> Result<()> {
+pub(crate) async fn apply(rpc: &diorama_anvil::Rpc, writes: &[Write], chunk_size: usize) -> Result<()> {
     let applied = diorama_anvil::apply_writes(rpc, writes, chunk_size).await?;
     if applied != writes.len() {
         return Err(Error::FeedBridgeAbi {
@@ -283,15 +322,21 @@ mod tests {
     use alloy_primitives::address;
 
     /// The install leaves no word of the layout to whatever the address held
-    /// before: the runtime, then slots 0 through 5, each exactly once.
+    /// before: the runtime at the side address, the front at the target,
+    /// then slots 0 through 5, each exactly once.
     #[test]
     fn the_install_writes_every_word_of_the_layout() {
-        let target = address!("5f4eC3Df9cbd43714FE2740f5E3616155c5b8419");
+        let target = TARGET;
+        let side = diorama_devnet::echo::side_address(target);
         let writes = install_writes(target, 8);
         assert!(
-            matches!(&writes[0], Write::Code { address, value } if *address == target && !value.is_empty())
+            matches!(&writes[0], Write::Code { address, value } if *address == side && *value == mirror_feed_code())
         );
-        let words: Vec<(U256, U256)> = writes[1..]
+        assert!(
+            matches!(&writes[1], Write::Code { address, value } if *address == target
+                && *value == diorama_devnet::echo::front(diorama_devnet::echo::SENDER, side))
+        );
+        let words: Vec<(U256, U256)> = writes[2..]
             .iter()
             .map(|w| match w {
                 Write::Storage {
@@ -310,10 +355,23 @@ mod tests {
         assert_eq!(words, expected);
     }
 
-    const TARGET: Address = address!("5f4eC3Df9cbd43714FE2740f5E3616155c5b8419");
-    /// WETH/USD's source round at 13:58Z on 2026-11-25: phase 7, aggregator
-    /// round 36,364.
-    const SOURCE_ID: u128 = 129_127_208_515_966_897_676;
+    /// WETH/USD's aggregator behind proxy `0x5f4e…8419` (its `aggregator()`,
+    /// 2026-12-13).
+    const TARGET: Address = address!("7d4E742018fb52E48b08BE73d041C18B21de6Fb5");
+    /// WETH/USD's source round at 13:58Z on 2026-11-25 as the proxy names it:
+    /// phase 7, aggregator round 36,364.
+    const PROXY_ID: u128 = 129_127_208_515_966_897_676;
+    /// The same round as the aggregator names it.
+    const SOURCE_ID: u128 = 36_364;
+
+    /// The proxy's id is the phase over the aggregator's: the runtime at the
+    /// aggregator serves the low word.
+    #[test]
+    fn the_aggregator_id_is_the_proxy_ids_low_word() {
+        assert_eq!(PROXY_ID >> 64, 7);
+        assert_eq!(aggregator_round_id(PROXY_ID), SOURCE_ID);
+        assert_eq!(aggregator_round_id(SOURCE_ID), SOURCE_ID);
+    }
 
     fn round(answer: i128, updated_at: u64) -> Round {
         Round { answer, updated_at }
@@ -388,15 +446,76 @@ mod tests {
 
     /// The ids are consecutive, because the guard finds a successor at
     /// `id + 1`: a source round the bridge never saw, or a scenario's round,
-    /// still takes the served id plus one. Only a new source phase starts a
-    /// new id range, as Chainlink's proxy does.
+    /// still takes the served id plus one (the phase is the proxy's, never
+    /// the aggregator's).
     #[test]
-    fn ids_count_on_from_the_served_round_until_the_phase_changes() {
+    fn ids_count_on_from_the_served_round() {
         let served = Some((round(1, 10), SOURCE_ID));
         assert_eq!(next_round_id(served, Some(SOURCE_ID + 3)), SOURCE_ID + 1);
         assert_eq!(next_round_id(served, None), SOURCE_ID + 1);
-        let next_phase = (8_u128 << 64) | 1;
-        assert_eq!(next_round_id(served, Some(next_phase)), next_phase);
         assert_eq!(next_round_id(None, None), 1);
+    }
+
+    /// Law, end to end on a fork of the source (`DIORAMA_TEST_FORK_URL`, an
+    /// Ethereum node serving recent state; CI has neither it nor anvil): with
+    /// the runtime installed behind the front at WETH/USD's aggregator and a
+    /// round written, the production proxy's own code reads that round
+    /// through the front, the phase added to the aggregator's id; and the
+    /// recorded update's three logs, echoed at the aggregator, read back
+    /// byte for byte.
+    #[tokio::test]
+    #[ignore = "needs anvil and DIORAMA_TEST_FORK_URL; run with --ignored"]
+    async fn the_production_proxy_reads_the_runtime_through_the_front() {
+        use diorama_devnet::echo::{emit, Echo, SENDER};
+        let url = std::env::var("DIORAMA_TEST_FORK_URL").expect("DIORAMA_TEST_FORK_URL names a source node");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let mut node = std::process::Command::new(home.join(".foundry/bin/anvil"))
+            .args(["--port", "0", "--no-mining", "--fork-url", &url])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("anvil starts");
+        let port = {
+            use std::io::BufRead;
+            let mut lines = std::io::BufReader::new(node.stdout.take().unwrap()).lines();
+            let port = loop {
+                let line = lines.next().expect("anvil listened").unwrap();
+                if let Some(at) = line.strip_prefix("Listening on ") {
+                    break at.rsplit(':').next().unwrap().trim().to_string();
+                }
+            };
+            std::thread::spawn(move || lines.for_each(drop));
+            port
+        };
+        let rpc = diorama_anvil::Rpc::new(&format!("http://127.0.0.1:{port}"), std::time::Duration::from_secs(60)).unwrap();
+        let proxy = address!("5f4eC3Df9cbd43714FE2740f5E3616155c5b8419");
+        assert_eq!(proxy_aggregator(&rpc, proxy).await.unwrap(), TARGET);
+        let (_, proxy_id) = read_round(&rpc, proxy, None).await.unwrap();
+
+        install(&rpc, TARGET, 8, 16).await.unwrap();
+        assert!(is_installed(&rpc, TARGET, 8).await.unwrap());
+        let round = round(163_327_168_906, 1_795_613_519);
+        write_round(&rpc, TARGET, None, (round, Some(aggregator_round_id(proxy_id))), 16).await.unwrap();
+        let (through_proxy, id) = read_round(&rpc, proxy, None).await.unwrap();
+        assert_eq!(through_proxy, round, "the proxy's code reads the runtime at the aggregator");
+        assert_eq!(id, proxy_id, "the phase over the aggregator's id");
+
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../devnet/fixtures/recorded-logs.json")).unwrap();
+        let recorded: Vec<Echo> = file["chainlink"].as_array().unwrap()[..3]
+            .iter()
+            .map(|log| Echo {
+                topics: log["topics"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().parse().unwrap()).collect(),
+                data: alloy_primitives::hex::decode(log["data"].as_str().unwrap()).unwrap().into(),
+            })
+            .collect();
+        emit(&rpc, TARGET, SENDER, &recorded).await.unwrap();
+        rpc.anvil_mine(1).await.unwrap();
+        let head = rpc.block_number().await.unwrap();
+        let logs = rpc.logs_range(&alloy_rpc_types_eth::Filter::new().address(TARGET), head, head).await.unwrap();
+        let echoed: Vec<Echo> = logs.iter().map(|log| Echo::from(log.data())).collect();
+        assert_eq!(echoed, recorded);
+        let _ = node.kill();
+        let _ = node.wait();
     }
 }

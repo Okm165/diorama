@@ -3,11 +3,14 @@
 //!
 //! **The bridge is the single price writer** of every feed it is configured
 //! for, and it owns the target end to end: it installs the mirror runtime at
-//! the target address itself (the canonical aggregator address, so the
-//! consumer reads the address it reads in production) and writes each source
-//! round onto it. The value's source is the *parent chain's* aggregator for
-//! the same feed, read at the source block the applier last landed on T — the
-//! devnet serves the round mainnet served at that block, never a newer one.
+//! the target address itself (the aggregator behind the production proxy, so
+//! a consumer reads the proxy it reads in production and hears the
+//! aggregator's events where it hears them in production) and writes each
+//! source round onto it. The value's source is the *parent chain's* proxy
+//! for the same feed, read at the source block the applier last landed on T —
+//! the devnet serves the round mainnet served at that block, never a newer
+//! one. The proxy on T is the source's own ([`proxy`]), and every log the
+//! source aggregator emits is emitted at the target ([`events`]).
 //!
 //! Stamping carries the source: the target's `updatedAt` is the source
 //! round's own `updatedAt`. T's clock is aligned to the source's block
@@ -29,22 +32,26 @@
 //! detects it (the target no longer holds the round it last wrote) and
 //! pauses the feed instead of overwriting the value.
 pub(crate) mod chainlink;
+pub(crate) mod events;
 pub(crate) mod http;
 pub(crate) mod metrics;
 pub(crate) mod policy;
+pub(crate) mod proxy;
 
 use crate::parent::ctx::Ctx;
 use crate::parent::error::{Error, Result};
 use diorama_config::FeedSection;
 use diorama_devnet::facts::Fact;
 use diorama_devnet::named_feeds::{restate_due, FeedOwner, FeedStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub(crate) use http::admin_routes;
 
 use crate::parent::feed::chainlink::{
-    install, is_installed, read_decimals, read_round, read_target_round, write_round, Round,
+    aggregator_round_id, install, is_installed, proxy_aggregator, read_decimals, read_round,
+    read_target_round, write_round, Round,
 };
 pub(crate) use crate::parent::feed::metrics::FeedBridgeMetrics;
 use crate::parent::feed::policy::{step, Step};
@@ -84,6 +91,12 @@ struct FeedRuntime {
     last_error: Mutex<Option<String>>,
     /// The source's decimals (read at boot; the install writes the same).
     decimals: u8,
+    /// The proxy is the source's on T ([`proxy`]): checked once per process
+    /// and after every install.
+    proxy_restored: AtomicBool,
+    /// The source block the target's events are echoed through ([`events`];
+    /// `None`: first contact).
+    echoed_through: Mutex<Option<u64>>,
 }
 
 impl FeedRuntime {
@@ -101,6 +114,20 @@ impl FeedRuntime {
 
     fn set_hold(&self, hold: Hold) {
         *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = hold;
+    }
+
+    fn echoed_through(&self) -> Option<u64> {
+        *self
+            .echoed_through
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_echoed_through(&self, block: Option<u64>) {
+        *self
+            .echoed_through
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = block;
     }
 
     fn set_last_error(&self, error: Option<String>) {
@@ -151,6 +178,8 @@ impl FeedBridge {
                 hold: Mutex::new(Hold::Source),
                 last_error: Mutex::new(None),
                 decimals,
+                proxy_restored: AtomicBool::new(false),
+                echoed_through: Mutex::new(None),
             });
         }
         Ok(Self {
@@ -191,13 +220,22 @@ impl FeedBridge {
 
     /// One feed, one pass: a held feed is the scenario's (restated when it is
     /// scripted and due, left alone when it is paused); otherwise make sure
-    /// the target is the bridge's own runtime, read both sides, and apply the
-    /// policy's decision.
+    /// the target is the bridge's own runtime, read both sides, apply the
+    /// policy's decision, make sure the proxy is the source's, and echo the
+    /// source aggregator's logs. The proxy comes after the publish: on the
+    /// pass that installs the runtime, the proxy reads the target only once
+    /// it serves the source's round.
     async fn pass_one(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<()> {
         match feed.hold() {
             Hold::Source => {}
-            Hold::Paused => return Ok(()),
-            Hold::Scripted(answer) => return self.restate_if_due(ctx, feed, answer).await,
+            Hold::Paused => {
+                feed.set_echoed_through(None);
+                return Ok(());
+            }
+            Hold::Scripted(answer) => {
+                feed.set_echoed_through(None);
+                return self.restate_if_due(ctx, feed, answer).await;
+            }
         }
         // The source is read at the block T mirrors, not at the source's own
         // head: a round T's clock has not reached yet would carry a stamp in
@@ -209,6 +247,7 @@ impl FeedBridge {
         self.ensure_installed(ctx, feed).await?;
         let (source, source_id) =
             read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
+        let source_id = aggregator_round_id(source_id);
         let Some((target, served_round_id)) =
             read_target_round(&ctx.target_rpc, feed.section.target).await?
         else {
@@ -219,13 +258,57 @@ impl FeedBridge {
                 .await?;
             return Ok(());
         };
-        match step(feed.written(), target, source) {
-            Step::Held => feed.set_written(Some(source)),
+        let published = match step(feed.written(), target, source) {
+            Step::Held => {
+                feed.set_written(Some(source));
+                None
+            }
             Step::Publish => {
                 self.publish(ctx, feed, (source, source_id), (target, served_round_id))
                     .await?;
+                Some(source_id)
             }
-            Step::Pause { found } => self.pause_on(ctx, feed, found),
+            Step::Pause { found } => {
+                self.pause_on(ctx, feed, found);
+                return Ok(());
+            }
+        };
+        self.ensure_proxy(ctx, feed, at).await?;
+        let through =
+            events::echo_since(ctx, feed.section.target, feed.echoed_through(), at, published)
+                .await?;
+        feed.set_echoed_through(Some(through));
+        Ok(())
+    }
+
+    /// The feed's proxy on T is the source's: restored once per process
+    /// ([`proxy`]: its code and words from the source at `at`, its account
+    /// handed back to the follow), and reading the feed's target on every
+    /// pass. A proxy on another aggregator (a new phase on the source) fails
+    /// the pass by name.
+    async fn ensure_proxy(&self, ctx: &Ctx, feed: &FeedRuntime, at: u64) -> Result<()> {
+        let proxy = feed.section.source;
+        if !feed.proxy_restored.load(Ordering::Relaxed) {
+            let writes = proxy::restore_writes(&ctx.source_rpc, &ctx.target_rpc, proxy, at).await?;
+            if !writes.is_empty() {
+                chainlink::apply(&ctx.target_rpc, &writes, self.chunk_size).await?;
+            }
+            let released = ctx.plane.shadow.lock()?.release(proxy);
+            ctx.plane.save_shadow()?;
+            if !writes.is_empty() || released > 0 {
+                tracing::info!(feed = %feed.section.name, %proxy, restored = writes.len(), released, "the feed's proxy is the source's again: its code and words restored, its account handed back to the follow");
+            }
+            feed.proxy_restored.store(true, Ordering::Relaxed);
+        }
+        let reads = proxy_aggregator(&ctx.target_rpc, proxy).await?;
+        if reads != feed.section.target {
+            return Err(Error::FeedBridgeAbi {
+                what: "the proxy's aggregator",
+                detail: format!(
+                    "proxy {proxy} reads {reads}, not the feed's target {}: a new phase on the source; set the row's target (and its fixture_addresses entry) to the new aggregator",
+                    feed.section.target
+                ),
+            });
         }
         Ok(())
     }
@@ -355,6 +438,8 @@ impl FeedBridge {
         )
         .await?;
         feed.set_written(None);
+        feed.set_echoed_through(None);
+        feed.proxy_restored.store(false, Ordering::Relaxed);
         tracing::info!(
             feed = %feed.section.name,
             target = %feed.section.target,

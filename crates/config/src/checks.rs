@@ -787,6 +787,41 @@ fn check_engine(eng: &EngineSection, issues: &mut Vec<String>) {
     require_path(&eng.state_dir, "engine.state_dir", issues);
     require_path(&eng.journal.dir, "engine.journal.dir", issues);
     check_feed_bridge(&eng.feed_bridge, issues);
+    check_feed_ownership(&eng.feed_bridge, &eng.fixture_addresses, issues);
+}
+
+/// A bridged feed's target is the aggregator behind its source proxy, owned
+/// whole (`fixture_addresses`: the source's writes never land in it), and its
+/// proxy is the source's, never owned: the proxy follows the source and reads
+/// the target, as in production.
+fn check_feed_ownership(
+    fb: &FeedBridgeSection,
+    fixtures: &[Address],
+    issues: &mut Vec<String>,
+) {
+    for (i, feed) in fb.feeds.iter().enumerate() {
+        if feed.source == feed.target {
+            issues.push(format!(
+                "engine.feed_bridge.feeds[{i}] (`{}`): the target is the aggregator behind the \
+                 source proxy, not the proxy itself",
+                feed.name
+            ));
+        }
+        if !fixtures.contains(&feed.target) {
+            issues.push(format!(
+                "engine.feed_bridge.feeds[{i}] (`{}`): the target must be in \
+                 engine.fixture_addresses",
+                feed.name
+            ));
+        }
+        if fixtures.contains(&feed.source) {
+            issues.push(format!(
+                "engine.feed_bridge.feeds[{i}] (`{}`): the source proxy must not be in \
+                 engine.fixture_addresses (it follows the source)",
+                feed.name
+            ));
+        }
+    }
 }
 
 /// The feed bridge: a cadence, and unique feed names (an empty list is a

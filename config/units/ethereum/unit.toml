@@ -57,7 +57,7 @@ boot_timeout_secs = 900
 # 2026-10-22) are no longer here: on 2026-12-09 the fork carried their
 # mainnet code (same code hashes) and no deploy replaces them, so they follow
 # the source key by key like every watched contract.
-fixture_addresses = ["0x4575acc57E1FFA7CcccD5969898d1114c0792216", "0x5c4075FCC531b2227dd1E6Aef747BeEe3a0A7067", "0x6359978c0dF49aBf6A163E3F526c29b2602645fb", "0x8EdCC3340e082033D78F9C1ef177CA5c10963bcB", "0xCd171B437d9329C2654128645944fbC05C9AA2BF", "0x797945E6995c60933E635623A5dD7F3822DD2AF5", "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c", "0xCfE54B5cD566aB89272946F602D76Ea879CAb4a8", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6", "0x3E7d1EAB13ad0104d2750B8863b489D65364e32D", "0x2c1d072e956AFFC0D435Cb7AC38EF18d24d9127c", "0xAed0c38402a5d19df6E4c03F4E2DceD6e29c1ee9", "0xa569d910839Ae8865Da8F8e70FfFb0cBA869F961", "0x5424384B256154046E9667dDFaaa5e550145215e", "0xb41E773f507F7a7EA890b1afB7d2b660c30C8B0A"]
+fixture_addresses = ["0x4575acc57E1FFA7CcccD5969898d1114c0792216", "0x5c4075FCC531b2227dd1E6Aef747BeEe3a0A7067", "0x6359978c0dF49aBf6A163E3F526c29b2602645fb", "0x8EdCC3340e082033D78F9C1ef177CA5c10963bcB", "0xCd171B437d9329C2654128645944fbC05C9AA2BF", "0x797945E6995c60933E635623A5dD7F3822DD2AF5", "0x7d4E742018fb52E48b08BE73d041C18B21de6Fb5", "0x4a3411ac2948B33c69666B35cc6d055B27Ea84f1", "0x26f196806f43E88FD27798C9e3fb8fdF4618240f", "0x54bCC589d9743E521c64233706FC8cB36D275b07", "0x9c41663bB8d6800c8050E2Fbf98E86AD01c973e3", "0x96d6e33B411dc1f4E3F1e894A5A5d9CE0F96738D", "0x709783ab12b65fD6cd948214EEe6448f3BdD72A3", "0xcC16f670129f965b396f2e81312F6e339FFDB18e", "0x7c7FdFCa295a787ded12Bb5c1A49A8D2cC20E3F8", "0xdc715c751f1cc129A6b47fEDC87D9918a4580502"]
 # No word of a multi-feed adapter is named as a feed here: chain 1's feeds are
 # the bridged aggregators below.
 oracle_words = []
@@ -66,17 +66,24 @@ prints = []
 
 # The parent chain's Chainlink rounds → T's mirror aggregators.
 #
-# The engine's feed bridge is the single price writer of the feeds below. It
-# installs the mirror aggregator at each target itself (the canonical
-# aggregator address, so a consumer reads the address it reads in production)
-# and writes each source round onto it with the round's own `updatedAt`.
+# The engine's feed bridge is the single price writer of the feeds below.
+# Each row's `source` is the production proxy (what consumers read) and its
+# `target` the aggregator behind it, read from the proxy's `aggregator()` on
+# 2026-12-13 (our reth node). On T the proxy is the source's own code and
+# words, followed like any contract; the bridge installs the mirror
+# aggregator at the target, writes each source round onto it with the
+# round's own `updatedAt`, and emits there the logs the source aggregator
+# emitted (`NewTransmission`, `NewRound`, `AnswerUpdated`, ...), byte for
+# byte. A proxy whose `aggregator()` is not its row's target fails the pass
+# by name (a new phase on the source: re-read the proxy and update the row).
 # Nothing re-stamps a round: a feed that is quiet for its heartbeat is as old
 # on T as on mainnet (ETH/BTC 3,600 s, the stables 86,400 s), and a source
 # that stops publishing goes stale here too. A scenario that writes a target
 # pauses its feed until `POST /admin/feed/resume`.
 #
 # Every target is also listed in `fixture_addresses` above (whole-account
-# ownership: the parent's diffs never write into a mirror aggregator).
+# ownership: the parent's diffs never write into a mirror aggregator), and no
+# source proxy is (config-checked).
 # `poll_interval_ms` is the reconciliation net; the primary cadence is the
 # applied source block.
 [engine.feed_bridge]
@@ -87,23 +94,23 @@ feeds = [
   # STETH/USD answer by the on-chain `stEthPerToken()` rate. Writing the stETH
   # answer into a 1:1 wstETH mock misprices every wstETH book while the rate is
   # not exactly 1.0; the composed feed is the only correct source.
-  { name = "WETH/USD (guard)", source = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", target = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419" },
-  { name = "WBTC/USD (guard)", source = "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c", target = "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c" },
-  { name = "STETH/USD (guard)", source = "0xCfE54B5cD566aB89272946F602D76Ea879CAb4a8", target = "0xCfE54B5cD566aB89272946F602D76Ea879CAb4a8" },
-  { name = "USDC/USD (guard)", source = "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6", target = "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6" },
-  { name = "USDT/USD (guard)", source = "0x3E7d1EAB13ad0104d2750B8863b489D65364e32D", target = "0x3E7d1EAB13ad0104d2750B8863b489D65364e32D" },
+  { name = "WETH/USD (guard)", source = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", target = "0x7d4E742018fb52E48b08BE73d041C18B21de6Fb5" },
+  { name = "WBTC/USD (guard)", source = "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c", target = "0x4a3411ac2948B33c69666B35cc6d055B27Ea84f1" },
+  { name = "STETH/USD (guard)", source = "0xCfE54B5cD566aB89272946F602D76Ea879CAb4a8", target = "0x26f196806f43E88FD27798C9e3fb8fdF4618240f" },
+  { name = "USDC/USD (guard)", source = "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6", target = "0x54bCC589d9743E521c64233706FC8cB36D275b07" },
+  { name = "USDT/USD (guard)", source = "0x3E7d1EAB13ad0104d2750B8863b489D65364e32D", target = "0x9c41663bB8d6800c8050E2Fbf98E86AD01c973e3" },
   # The 2026-11-26 market expansion: the canonical Chainlink LINK/USD, DAI/USD
   # and USDe/USD aggregators, bridged at their own addresses like the five
   # above.
-  { name = "LINK/USD (guard)", source = "0x2c1d072e956AFFC0D435Cb7AC38EF18d24d9127c", target = "0x2c1d072e956AFFC0D435Cb7AC38EF18d24d9127c" },
-  { name = "DAI/USD (guard)", source = "0xAed0c38402a5d19df6E4c03F4E2DceD6e29c1ee9", target = "0xAed0c38402a5d19df6E4c03F4E2DceD6e29c1ee9" },
-  { name = "USDE/USD (guard)", source = "0xa569d910839Ae8865Da8F8e70FfFb0cBA869F961", target = "0xa569d910839Ae8865Da8F8e70FfFb0cBA869F961" },
+  { name = "LINK/USD (guard)", source = "0x2c1d072e956AFFC0D435Cb7AC38EF18d24d9127c", target = "0x96d6e33B411dc1f4E3F1e894A5A5d9CE0F96738D" },
+  { name = "DAI/USD (guard)", source = "0xAed0c38402a5d19df6E4c03F4E2DceD6e29c1ee9", target = "0x709783ab12b65fD6cd948214EEe6448f3BdD72A3" },
+  { name = "USDE/USD (guard)", source = "0xa569d910839Ae8865Da8F8e70FfFb0cBA869F961", target = "0xcC16f670129f965b396f2e81312F6e339FFDB18e" },
   # What Aave's oracle reads (AaveOracle.getSourceOfAsset, 2026-12-02): ETH/USD
   # for WETH, and the BTC/USD leg of its WBTC adapter. They are other aggregators
   # than the guards above, so without these two rows a scenario moved every plane
   # but the lender's price.
-  { name = "ETH/USD (Aave)", source = "0x5424384B256154046E9667dDFaaa5e550145215e", target = "0x5424384B256154046E9667dDFaaa5e550145215e" },
-  { name = "BTC/USD (Aave)", source = "0xb41E773f507F7a7EA890b1afB7d2b660c30C8B0A", target = "0xb41E773f507F7a7EA890b1afB7d2b660c30C8B0A" },
+  { name = "ETH/USD (Aave)", source = "0x5424384B256154046E9667dDFaaa5e550145215e", target = "0x7c7FdFCa295a787ded12Bb5c1A49A8D2cC20E3F8" },
+  { name = "BTC/USD (Aave)", source = "0xb41E773f507F7a7EA890b1afB7d2b660c30C8B0A", target = "0xdc715c751f1cc129A6b47fEDC87D9918a4580502" },
 ]
 
 # The follower's choices (`[engine.bundle]`, the same keys on every chain): the
@@ -199,7 +206,6 @@ lenders = [
 probes = [
   { name = "usdc_total_supply", to = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", data = "0x18160ddd" },
   { name = "weth_total_supply", to = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", data = "0x18160ddd" },
-  { name = "chainlink_weth_usd", to = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", data = "0xfeaf968c" },
   { name = "univ3_weth_usdc_slot0", to = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", data = "0x3850c7bd" },
   { name = "aave_aethusdc_scaled_total_supply", to = "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c", data = "0xb1bf962d" },
   { name = "aave_usdc_price", to = "0x54586bE62E3c3580375aE3723C145253060Ca0C2", data = "0xb3596f07000000000000000000000000A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" },
@@ -207,6 +213,11 @@ probes = [
   { name = "aave_wbtc_price", to = "0x54586bE62E3c3580375aE3723C145253060Ca0C2", data = "0xb3596f070000000000000000000000002260FAC5E5542a773Aa44fBCfeDf7C193bc2C599" },
   { name = "aave_wsteth_price", to = "0x54586bE62E3c3580375aE3723C145253060Ca0C2", data = "0xb3596f070000000000000000000000007f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0" },
 ]
+# No Chainlink proxy's `latestRoundData` (`chainlink_weth_usd` was one until
+# 2026-12-13): the proxy now reads the mirror aggregator, the bridge's own
+# surface, whose `startedAt` is its `updatedAt` (the source's OCR2 aggregator
+# answers its observation time) and which the bridge writes after the block
+# lands. The Aave price probes read through a proxy to it, answer only.
 # No time-dependent view (`getReserveNormalizedIncome` was one): T's blocks
 # are stamped with the wall clock, the parent's with its own, so such a view
 # differs by the follow's lag by design. The stored state it extrapolates
@@ -418,7 +429,7 @@ address = "0xb41e773f507f7a7ea890b1afb7d2b660c30c8b0a"
 note = "Aave WBTC source: BTC/USD proxy"
 
 [[watchlist]]
-address = "0xdc715c751f1cc129a6b47fedc87d9918a4580502"
+address = "0xdc715c751f1cc129A6b47fEDC87D9918a4580502"
 note = "Aave WBTC source: BTC/USD aggregator"
 
 [[watchlist]]
