@@ -1,10 +1,11 @@
 //! The REST lane of the market plane: typed `POST /info` calls gated by the
 //! rate budget meter.
 //!
-//! The poller refreshes the cache (`metaAndAssetCtxs`, one `l2Book` per
-//! configured market, `allMids`) every `poll_interval_ms`; a book or mids the WS
-//! client updated within one interval is skipped, so the REST lane is the gap
-//! reconciliation rather than a duplicate read. The same client serves the
+//! The poller follows every listed dex on one budgeted schedule (`plan`):
+//! every builder dex's `allMids` each `poll_interval_ms`, the heavy reads
+//! (registry, contexts, cap lists) in a rotation; a book, mids or a dex's
+//! contexts the WS client updated within one interval are not re-read, so
+//! the REST lane is the gap reconciliation rather than a duplicate read. The same client serves the
 //! passthrough reads (untouched accounts are the real venue's answers).
 //!
 //! Failover is the shared [`EndpointPool::execute`]: admission, cooldown,
@@ -16,6 +17,7 @@ use crate::feed::MarketFeed;
 use crate::wire::{InfoRequest, L2Book, MetaAndAssetCtxs};
 use diorama_anvil::{Attempt, AttemptOutcome, EndpointPool, PoolError, Scheme};
 use serde::de::DeserializeOwned;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -249,11 +251,99 @@ impl Attempt for RawAttempt<'_> {
     }
 }
 
+/// One heavy read (weight 20) of the follow schedule: the registry
+/// (`perpDexs`, `spotMeta`), and per perp dex (`""` = the default dex) its
+/// `metaAndAssetCtxs` and its `perpsAtOpenInterestCap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Heavy {
+    PerpDexs,
+    SpotMeta,
+    Ctxs(String),
+    Caps(String),
+}
+
+/// A heavy read's state at the start of a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    /// Never landed (the boot, a newly listed dex).
+    Cold,
+    /// A dex's contexts the socket left silent past one poll interval.
+    Gap,
+    /// Landed; refreshed by the rotation.
+    Warm,
+}
+
+/// The heavy reads a warm pass spends (see [`plan`]).
+const HEAVY_PER_PASS: usize = 2;
+
+/// The heavy reads of one pass, and the rotation's next cursor. Pure.
+///
+/// **The follow schedule.** Every listed dex is followed alike, configured
+/// or not; nothing is loaded once and then served as current:
+///
+/// - a pass reads **every** listed builder dex's `allMids` (weight 2 each;
+///   the socket pushes the default dex's and nothing for a named dex) and
+///   the books and default mids the socket left silent (2 each);
+/// - contexts stream on the socket for every live coin of every dex
+///   (`crate::feed::relay`); the REST `metaAndAssetCtxs` of a dex is the
+///   gap read when a live coin's context went silent past one interval
+///   ([`Due::Gap`], the first slot) and otherwise the rotation's refresh of
+///   the registry, the delisted coins' settlement contexts and new listings;
+/// - every never-landed read is read at once (the meter bounds the boot);
+///   then [`HEAVY_PER_PASS`] slots a pass: one gap, if any, then the
+///   rotation over the registry, each dex's contexts and each dex's cap
+///   list, so every heavy read is at most `ceil(n / 2)` passes old (n =
+///   2 + 2 × dexes, 22 with the default and 10 builder dexes: 11 passes,
+///   about 90 s at 8 s), and `n` passes while a gap holds the first slot.
+///
+/// Why not every heavy read every pass: at the venue's weights (20 each)
+/// that is 2 + 2 × 11 = 24 reads, 480 a pass, 3,600 a minute at 8 s against
+/// the 600 the unit reserves. Budget at the unit's cadence (8 s, 7.5 passes
+/// a minute) with 10 builder dexes: 10 × 2 (mids) + 2 × 20 (heavy) = 60 a
+/// pass, 450 a minute, leaving 150 a minute of the reserve for the silent
+/// books and default mids; the reserve carries up to 20 builder dexes
+/// (law `the_schedule_fits_the_units_reserve`). Falsifier: the follower's
+/// recorded weight a minute past the reserve in steady state.
+fn plan(items: &[(Heavy, Due)], cursor: usize) -> (Vec<Heavy>, usize) {
+    let n = items.len();
+    let mut out: Vec<Heavy> = items
+        .iter()
+        .filter(|(_, due)| *due == Due::Cold)
+        .map(|(read, _)| read.clone())
+        .collect();
+    if n == 0 {
+        return (out, 0);
+    }
+    let order = || (0..n).map(|i| (cursor + i) % n);
+    let mut slots = Vec::with_capacity(HEAVY_PER_PASS);
+    if let Some(i) = order().find(|&i| items[i].1 == Due::Gap) {
+        slots.push(items[i].0.clone());
+    }
+    let mut advanced = 0;
+    for i in order() {
+        if slots.len() >= HEAVY_PER_PASS {
+            break;
+        }
+        advanced += 1;
+        if !slots.contains(&items[i].0) {
+            slots.push(items[i].0.clone());
+        }
+    }
+    for read in slots {
+        if !out.contains(&read) {
+            out.push(read);
+        }
+    }
+    (out, (cursor + advanced) % n)
+}
+
 /// The REST poller: one pass every `interval`, each call budget-gated.
 pub struct Poller {
     feed: Arc<MarketFeed>,
     api: RestClient,
     interval: Duration,
+    /// The rotation's position in the heavy reads ([`plan`]).
+    cursor: AtomicUsize,
 }
 
 impl Poller {
@@ -262,6 +352,7 @@ impl Poller {
             feed,
             api,
             interval,
+            cursor: AtomicUsize::new(0),
         }
     }
 
@@ -273,19 +364,55 @@ impl Poller {
         }
     }
 
-    /// One pass: perpDexs, meta+ctxs, spot meta, the configured books,
-    /// allMids; failures are logged and counted, never fatal (the WS lane may
-    /// be carrying the data).
+    fn window_ms(&self) -> u64 {
+        u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// One pass ([`plan`]): the heavy reads due, the books and default mids
+    /// the socket left silent, every builder dex's mids. Failures are
+    /// logged and counted, never fatal (the socket may be carrying the data).
     async fn pass(&self) {
-        self.perp_dexs().await;
-        self.meta_and_ctxs().await;
-        self.spot_meta().await;
+        let (reads, next) = plan(&self.heavy_items(), self.cursor.load(Ordering::Relaxed));
+        self.cursor.store(next, Ordering::Relaxed);
+        for read in reads {
+            match read {
+                Heavy::PerpDexs => self.perp_dexs().await,
+                Heavy::SpotMeta => self.spot_meta().await,
+                Heavy::Ctxs(dex) => self.ctxs(&dex).await,
+                Heavy::Caps(dex) => self.oi_caps(&dex).await,
+            }
+        }
         self.books().await;
         self.mids().await;
         self.dex_mids().await;
-        self.oi_caps().await;
-        self.dex_oi_caps().await;
         self.feed.publish_metrics(crate::now_ms());
+    }
+
+    /// The heavy reads in rotation order, each with its state now: the
+    /// registry, then per dex (the default first, then every dex the
+    /// configured markets name or `perpDexs` lists) its contexts and caps.
+    fn heavy_items(&self) -> Vec<(Heavy, Due)> {
+        let now = crate::now_ms();
+        let warm = |known: bool| if known { Due::Warm } else { Due::Cold };
+        let mut items = vec![
+            (Heavy::PerpDexs, warm(self.feed.perp_dexs_known())),
+            (Heavy::SpotMeta, warm(self.feed.spot_meta_known())),
+        ];
+        let dexes = std::iter::once(String::new())
+            .chain(self.feed.dex_poll_targets().into_iter().map(|(dex, _)| dex));
+        for dex in dexes {
+            let ctxs = if self.feed.meta_of(&dex).is_none() {
+                Due::Cold
+            } else if self.feed.ctx_gap(&dex, now, self.window_ms()) {
+                Due::Gap
+            } else {
+                Due::Warm
+            };
+            let caps = warm(self.feed.oi_caps_known(&dex));
+            items.push((Heavy::Ctxs(dex.clone()), ctxs));
+            items.push((Heavy::Caps(dex), caps));
+        }
+        items
     }
 
     /// `perpDexs`: the venue's dex list in its own order (`[0]` is the
@@ -307,42 +434,23 @@ impl Poller {
         }
     }
 
-    /// `perpsAtOpenInterestCap`: the venue's cap list (light weight; the
-    /// lane refuses OI-increasing orders on a capped coin).
-    async fn oi_caps(&self) {
-        let req = InfoRequest::PerpsAtOpenInterestCap { dex: None };
+    /// `perpsAtOpenInterestCap` of one dex (`""` = the default dex): the
+    /// venue's at-cap list (the lane refuses OI-increasing orders on a capped
+    /// coin). The read takes one dex at a time (an unlisted dex and
+    /// `ALL_DEXS` answer 500). Every listed dex is read, configured or not: an
+    /// order on a market of an unconfigured dex must not be refused for
+    /// missing caps (measured 2026-11-21: `para:SMH` answered "open-interest
+    /// caps are not known yet" with its meta loaded and its book served).
+    async fn oi_caps(&self, dex: &str) {
+        let req = InfoRequest::PerpsAtOpenInterestCap {
+            dex: (!dex.is_empty()).then(|| dex.to_string()),
+        };
         if !self.gated(&req) {
             return;
         }
         match self.api.info::<Vec<String>>(&req).await {
-            Ok(caps) => self.feed.put_oi_caps(caps),
+            Ok(caps) => self.feed.put_oi_caps_of(dex, caps),
             Err(e) => self.rest_fault("perpsAtOpenInterestCap", &e),
-        }
-    }
-
-    /// The builder dexes' cap lists: the `perpsAtOpenInterestCap` read takes
-    /// one dex at a time (an unlisted dex and `ALL_DEXS` answer 500), so each
-    /// dex is asked its own question. The default dex is the poll above.
-    /// Configured dexes refresh every poll; every other advertised dex is
-    /// cold-loaded once (the same breadth rule as `dex_metas`: an order on a
-    /// market of an unconfigured dex must not be refused for missing caps —
-    /// measured 2026-11-21: `para:SMH` answered "open-interest caps are not
-    /// known yet" with its meta loaded and its book served).
-    async fn dex_oi_caps(&self) {
-        for (dex, configured) in self.feed.dex_poll_targets() {
-            if !configured && self.feed.oi_caps_known(&dex) {
-                continue;
-            }
-            let req = InfoRequest::PerpsAtOpenInterestCap {
-                dex: Some(dex.clone()),
-            };
-            if !self.gated(&req) {
-                return;
-            }
-            match self.api.info::<Vec<String>>(&req).await {
-                Ok(caps) => self.feed.put_oi_caps_of(&dex, caps),
-                Err(e) => self.rest_fault("perpsAtOpenInterestCap(dex)", &e),
-            }
         }
     }
 
@@ -357,77 +465,37 @@ impl Poller {
         }
     }
 
-    async fn meta_and_ctxs(&self) {
-        let req = InfoRequest::MetaAndAssetCtxs { dex: None };
+    /// `metaAndAssetCtxs` of one dex (`""` = the default dex): its universe
+    /// and every coin's context. The venue serves and trades the whole
+    /// advertised dex list; a coin of an unconfigured dex must resolve as
+    /// listed (its books then fetch on demand), never as the unknown-coin
+    /// shape.
+    async fn ctxs(&self, dex: &str) {
+        let req = InfoRequest::MetaAndAssetCtxs {
+            dex: (!dex.is_empty()).then(|| dex.to_string()),
+        };
         if !self.gated(&req) {
             return;
         }
         match self.api.info::<MetaAndAssetCtxs>(&req).await {
-            Ok(MetaAndAssetCtxs(meta, ctxs)) => {
+            Ok(MetaAndAssetCtxs(meta, ctxs)) if dex.is_empty() => {
                 let now = crate::now_ms();
                 // The ctxs array is positionally aligned with the universe.
                 for (asset, ctx) in meta.universe.iter().zip(ctxs) {
                     self.feed.put_ctx(asset.name.clone(), ctx, now);
                 }
-                // The account plane needs the dex's markets too: fold every
-                // configured HIP-3 dex in after the default one (the served
-                // `meta` response stays the default dex).
-                self.dex_metas(&meta).await;
                 self.feed.put_meta(meta, now);
+            }
+            Ok(MetaAndAssetCtxs(meta, ctxs)) => {
+                self.feed.put_dex_ctxs(dex, meta, ctxs, crate::now_ms());
             }
             Err(e) => self.rest_fault("metaAndAssetCtxs", &e),
         }
     }
 
-    /// One `metaAndAssetCtxs` per perp dex: the configured HIP-3 dexes (the
-    /// `xyz:*` markets, refreshed every poll) plus every other dex the
-    /// relayed `perpDexs` advertises, loaded once when its meta is missing.
-    /// The venue serves and trades the whole advertised dex list; a coin of
-    /// an unconfigured dex must resolve as listed (its books then fetch on
-    /// demand), never as the unknown-coin shape. Cold-only for the
-    /// unconfigured dexes: their metadata is static enough that a boot load
-    /// is honest, and nine extra heavy polls would starve the book lane.
-    async fn dex_metas(&self, core: &crate::wire::Meta) {
-        for (dex, configured) in self.feed.dex_poll_targets() {
-            if configured {
-                // A configured dex whose every configured market resolves in
-                // the default meta needs no call (the names are unambiguous).
-                let mut covered = true;
-                for coin in self
-                    .feed
-                    .markets
-                    .iter()
-                    .filter(|coin| dex_of(coin).is_some_and(|d| d == dex))
-                {
-                    if core.asset(coin).is_none() {
-                        covered = false;
-                        break;
-                    }
-                }
-                if covered {
-                    continue;
-                }
-            } else if self.feed.dex_meta(&dex).is_some() {
-                continue;
-            }
-            let req = InfoRequest::MetaAndAssetCtxs {
-                dex: Some(dex.clone()),
-            };
-            if !self.gated(&req) {
-                return;
-            }
-            match self.api.info::<MetaAndAssetCtxs>(&req).await {
-                Ok(MetaAndAssetCtxs(meta, ctxs)) => {
-                    self.feed.put_dex_ctxs(&dex, meta, ctxs, crate::now_ms());
-                }
-                Err(e) => self.rest_fault("metaAndAssetCtxs(dex)", &e),
-            }
-        }
-    }
-
     async fn books(&self) {
         let now = crate::now_ms();
-        let window = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
+        let window = self.window_ms();
         // The configured set is always served; the relay's wanted coins (a
         // held position, a resting order, a downstream subscription) join it
         // so a coin outside the config never idles stale while it is used.
@@ -464,8 +532,11 @@ impl Poller {
 
     async fn mids(&self) {
         let now = crate::now_ms();
-        let window = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
-        if self.feed.mids_age_ms(now).is_some_and(|age| age <= window) {
+        if self
+            .feed
+            .mids_age_ms(now)
+            .is_some_and(|age| age <= self.window_ms())
+        {
             return;
         }
         let req = InfoRequest::AllMids { dex: None };
@@ -478,18 +549,13 @@ impl Poller {
         }
     }
 
-    /// The builder dexes' `allMids`: the venue answers it per dex (`xyz:COIN`
-    /// keys; the default answer carries none) and pushes nothing for a named
-    /// dex on the socket (an acked, silent subscription), so this read is the
-    /// only source of a builder dex's mids. It walks the dex list and cadence
-    /// of `dex_metas`: a configured dex every pass, any other advertised dex
-    /// once per process, so a dex's mids are as old as its contexts. Weight 2
-    /// a dex (the default `allMids`'s).
+    /// Every listed builder dex's `allMids`, every pass ([`plan`]): the venue
+    /// answers it per dex (`xyz:COIN` keys; the default answer carries none)
+    /// and pushes nothing for a named dex on the socket (an acked, silent
+    /// subscription), so this read is the only source of a builder dex's
+    /// mids.
     async fn dex_mids(&self) {
-        for (dex, configured) in self.feed.dex_poll_targets() {
-            if !configured && self.feed.dex_mids_known(&dex) {
-                continue;
-            }
+        for (dex, _) in self.feed.dex_poll_targets() {
             let req = InfoRequest::AllMids {
                 dex: Some(dex.clone()),
             };
@@ -525,23 +591,201 @@ impl Poller {
     }
 }
 
-/// The dex a perp coin belongs to: `xyz:NVDA` → `xyz`, a core coin
-/// (`BTC`) → `None`. The prefix is the wire's own dex name (the
-/// `metaAndAssetCtxs` `dex` field), so no registry is needed.
-fn dex_of(coin: &str) -> Option<&str> {
-    coin.split_once(':')
-        .map(|(dex, _)| dex)
-        .filter(|dex| !dex.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::venue_method_refusal;
+    use super::{plan, venue_method_refusal, Due, Heavy, Poller, RestClient, HEAVY_PER_PASS};
+    use crate::feed::limits::weight::{HEAVY, LIGHT};
+    use crate::feed::MarketFeed;
     use reqwest::StatusCode;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    /// The configured market list names its dexes; the poller must fetch each
-    /// one's meta once, in first-seen order (a HIP-3 market's maintenance
-    /// tier is not in the default dex's meta).
+    fn items(dexes: &[&str], due: impl Fn(&Heavy) -> Due) -> Vec<(Heavy, Due)> {
+        let mut reads = vec![Heavy::PerpDexs, Heavy::SpotMeta];
+        for dex in dexes {
+            reads.push(Heavy::Ctxs((*dex).into()));
+            reads.push(Heavy::Caps((*dex).into()));
+        }
+        reads
+            .into_iter()
+            .map(|read| (read.clone(), due(&read)))
+            .collect()
+    }
+
+    /// Law: every never-landed heavy read is read at once; a warm pass reads
+    /// exactly two, a context gap first, and the rotation reaches every read
+    /// within ceil(n / 2) warm passes (n while a gap holds the first slot).
+    #[test]
+    fn the_schedule_reads_the_cold_at_once_and_rotates_the_rest() {
+        let dexes = ["", "xyz", "flx"];
+        let cold = items(&dexes, |read| match read {
+            Heavy::Ctxs(dex) if dex == "flx" => Due::Cold,
+            _ => Due::Warm,
+        });
+        let (reads, next) = plan(&cold, 0);
+        assert_eq!(
+            reads,
+            [Heavy::Ctxs("flx".into()), Heavy::PerpDexs, Heavy::SpotMeta]
+        );
+        assert_eq!(next, 2);
+
+        let warm = items(&dexes, |_| Due::Warm);
+        let (mut cursor, mut seen) = (0, Vec::new());
+        for _ in 0..warm.len().div_ceil(HEAVY_PER_PASS) {
+            let (reads, next) = plan(&warm, cursor);
+            assert_eq!(reads.len(), HEAVY_PER_PASS);
+            seen.extend(reads);
+            cursor = next;
+        }
+        assert!(
+            warm.iter().all(|(read, _)| seen.contains(read)),
+            "one rotation reads every read"
+        );
+
+        let gap = items(&dexes, |read| match read {
+            Heavy::Ctxs(dex) if dex == "xyz" => Due::Gap,
+            _ => Due::Warm,
+        });
+        let (reads, next) = plan(&gap, 0);
+        assert_eq!(reads, [Heavy::Ctxs("xyz".into()), Heavy::PerpDexs]);
+        assert_eq!(next, 1, "the rotation still advances");
+    }
+
+    /// Law: the schedule fits the unit's reserve at the unit's cadence: ten
+    /// builder dexes' mids (2 each) and two heavy reads (20 each) a pass,
+    /// 7.5 passes a minute at 8 s, is 450 of the 600 reserved; the reserve
+    /// carries up to 20 builder dexes.
+    #[test]
+    fn the_schedule_fits_the_units_reserve() {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/units/hyperliquid/unit.toml");
+        let source = diorama_config::Unit::inspect(&unit)
+            .unwrap()
+            .0
+            .venue
+            .unwrap()
+            .source;
+        let per_minute = |dexes: u64| {
+            (dexes * LIGHT + HEAVY_PER_PASS as u64 * HEAVY) * 60_000 / source.poll_interval_ms
+        };
+        assert_eq!(
+            (source.poll_interval_ms, source.reserve_per_minute),
+            (8_000, 600)
+        );
+        assert_eq!(
+            per_minute(10),
+            450,
+            "the 10 builder dexes perpDexs listed 2026-12-13"
+        );
+        assert!(per_minute(20) <= source.reserve_per_minute);
+        assert!(per_minute(21) > source.reserve_per_minute);
+    }
+
+    /// A venue stub recording every `/info` body: `allMids` answers `{}`,
+    /// every other read the venue's 422 (one attempt, no failover).
+    async fn stub_venue() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use axum::response::IntoResponse;
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let venue = axum::Router::new().route(
+            "/info",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let mids = body["type"] == "allMids";
+                    seen.lock().unwrap().push(body);
+                    if mids {
+                        axum::Json(serde_json::json!({})).into_response()
+                    } else {
+                        StatusCode::UNPROCESSABLE_ENTITY.into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, venue).await });
+        (url, bodies)
+    }
+
+    /// A feed with every heavy read landed and fresh: the default dex and two
+    /// builder dexes, none configured.
+    fn warm_feed() -> Arc<MarketFeed> {
+        let feed = Arc::new(MarketFeed::memory(Vec::new()));
+        let now = crate::now_ms();
+        let dex = |name: &str| crate::wire::PerpDex {
+            name: name.into(),
+            full_name: String::new(),
+            deployer: alloy_primitives::Address::ZERO,
+            oracle_updater: None,
+            fee_recipient: None,
+            asset_to_streaming_oi_cap: Vec::new(),
+            asset_to_funding_clamp: Vec::new(),
+            asset_to_funding_interest_rate: Vec::new(),
+            asset_to_funding_multiplier: Vec::new(),
+            sub_deployers: Vec::new(),
+        };
+        feed.put_perp_dexs(vec![None, Some(dex("xyz")), Some(dex("flx"))]);
+        feed.put_spot_meta(crate::wire::SpotMeta {
+            tokens: Vec::new(),
+            universe: Vec::new(),
+        });
+        feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), now);
+        feed.put_dex_meta("xyz".into(), crate::sim::meta_of(&[("xyz:A", 10)]), now);
+        feed.put_dex_meta("flx".into(), crate::sim::meta_of(&[("flx:B", 10)]), now);
+        for (coin, dex) in [("BTC", ""), ("xyz:A", "xyz"), ("flx:B", "flx")] {
+            feed.put_ctx(coin.into(), crate::wire::test_ctx("1", "1"), now);
+            feed.put_oi_caps_of(dex, Vec::new());
+        }
+        feed.put_mids(
+            [("BTC".to_string(), rust_decimal::Decimal::ONE)].into(),
+            now,
+        );
+        feed
+    }
+
+    /// Law: a warm pass reads every listed builder dex's `allMids`, configured
+    /// or not, and exactly two heavy reads, each charged its weight; the next
+    /// pass reads the next two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_warm_pass_reads_every_dexs_mids_and_two_heavy_reads() {
+        let (url, bodies) = stub_venue().await;
+        let feed = warm_feed();
+        let api = RestClient::new(&[url]).unwrap();
+        let poller = Poller::new(feed.clone(), api, Duration::from_secs(60));
+
+        poller.pass().await;
+        let first: Vec<serde_json::Value> = std::mem::take(&mut *bodies.lock().unwrap());
+        let kinds: Vec<(&str, &str)> = first
+            .iter()
+            .map(|b| (b["type"].as_str().unwrap(), b["dex"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("perpDexs", ""),
+                ("spotMeta", ""),
+                ("allMids", "xyz"),
+                ("allMids", "flx")
+            ]
+        );
+        assert_eq!(feed.meter.rest_used(crate::now_ms()), 2 * HEAVY + 2 * LIGHT);
+
+        poller.pass().await;
+        let second = std::mem::take(&mut *bodies.lock().unwrap());
+        let heavy: Vec<&str> = second
+            .iter()
+            .filter_map(|b| b["type"].as_str())
+            .filter(|t| *t != "allMids")
+            .collect();
+        assert_eq!(
+            heavy,
+            ["metaAndAssetCtxs", "perpsAtOpenInterestCap"],
+            "the default dex's, next in the rotation"
+        );
+        assert_eq!(second.len(), 4);
+    }
+
     /// A bad request is the venue's answer; an endpoint wall is a failover.
     /// This is the boundary the old `raw_info` collapsed: it retried every
     /// non-2xx and then returned the last body as `Ok`, so an outage could

@@ -148,10 +148,14 @@ curl -s -X POST localhost:18100/exchange -d '{
   with `perpDexIndex` the position in the upstream `perpDexs` list (`[0]` is
   `null`, so `xyz` is `1` → `110000` is `xyz` universe index 0). `meta?dex=xyz`
   returns that dex's universe. Every dex the upstream `perpDexs` names is
-  served: the configured ones (`[venue.source] markets`) refresh their meta,
-  contexts, cap list and `allMids` every poll, any other is loaded once per
-  process. A builder dex's `allMids` is the venue's own answer for that dex
-  (`xyz:COIN` keys); the default dex's carries none.
+  served and followed alike, configured or not: every live coin's context
+  streams on the socket, every builder dex's `allMids` is read every poll
+  (the venue's own answer for that dex, `xyz:COIN` keys; the default dex's
+  carries none), and the registry, each dex's meta and contexts and each
+  dex's cap list are read in a rotation of two heavy reads a poll (each at
+  most about 90 s old at 8 s polls), a dex whose context stream went silent
+  first. At the unit's 8 s cadence that is 450 of the 600 weight a minute
+  the follower reserves.
   Modeled per dex: one clearinghouse per (user, dex) in the dex's own
   collateral token, with its own funding stamp and its own liquidation;
   `sendAsset` between the spot wallet and a dex (the token must be the dex's

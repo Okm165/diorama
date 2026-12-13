@@ -475,11 +475,6 @@ impl MarketFeed {
         self.plane.mids_age_ms(now_ms)
     }
 
-    /// Whether a builder dex's `allMids` has landed at least once.
-    pub(crate) fn dex_mids_known(&self, dex: &str) -> bool {
-        self.plane.scoped_mids_age_ms(dex, 0).is_some()
-    }
-
     /// Attach the configured spot pairs (the service's config; fixtures stay
     /// perp-only).
     pub fn with_spot_markets(mut self, spot_markets: Vec<String>) -> Self {
@@ -607,6 +602,7 @@ impl MarketFeed {
 
     /// `perpsAtOpenInterestCap`: the coins at their cap (the venue's own
     /// list; the order lane refuses orders that would increase their OI).
+    #[cfg(test)]
     pub(crate) fn put_oi_caps(&self, caps: Vec<String>) {
         self.put_oi_caps_of("", caps);
     }
@@ -627,10 +623,38 @@ impl MarketFeed {
     pub(crate) fn oi_caps_known(&self, dex: &str) -> bool {
         self.read().oi_caps.contains_key(dex)
     }
-    /// The dexes a poll pass loads, as `(name, configured)`: the dexes the
-    /// configured markets name (refreshed every pass) plus every other dex
-    /// the relayed `perpDexs` advertises (cold-loaded once). Both per-dex
-    /// poll lanes — metas and OI caps — walk this same list.
+
+    /// Whether the venue's `perpDexs` has landed.
+    pub(crate) fn perp_dexs_known(&self) -> bool {
+        self.read().perp_dexs.is_some()
+    }
+
+    /// Whether the venue's `spotMeta` has landed.
+    pub(crate) fn spot_meta_known(&self) -> bool {
+        self.read().spot_meta.is_some()
+    }
+
+    /// Whether a live (not delisted) coin of `dex` (`""` = the default dex)
+    /// has no context younger than `window_ms`: the socket's
+    /// `activeAssetCtx` stream for it is silent, refused or not carried, so
+    /// its contexts need the REST read. A dex whose meta has not landed has
+    /// no gap: it is cold, which the poller reads first anyway.
+    pub(crate) fn ctx_gap(&self, dex: &str, now_ms: u64, window_ms: u64) -> bool {
+        let Some(meta) = self.meta_of(dex) else {
+            return false;
+        };
+        meta.universe
+            .iter()
+            .filter(|asset| !asset.is_delisted.unwrap_or(false))
+            .any(|asset| {
+                self.stale_ms(&asset.name, now_ms)
+                    .is_none_or(|age| age > window_ms)
+            })
+    }
+    /// The builder dexes the poller follows, as `(name, configured)`: the
+    /// dexes the configured markets name, then every other dex the relayed
+    /// `perpDexs` advertises. Every one is followed alike (`rest::plan`);
+    /// `configured` only records where the name came from.
     pub(crate) fn dex_poll_targets(&self) -> Vec<(String, bool)> {
         let mut targets: Vec<(String, bool)> = self
             .markets
@@ -2455,6 +2479,28 @@ mod tests {
         );
     }
 
+    /// Law: a dex's contexts have a gap while a live coin's context is older
+    /// than the window or never landed; a delisted coin's never makes one, and
+    /// a dex whose meta has not landed has none (it is cold).
+    #[test]
+    fn a_dexs_contexts_gap_on_a_silent_live_coin_only() {
+        let feed = MarketFeed::memory(vec![]);
+        assert!(!feed.ctx_gap("xyz", 0, 8_000), "no meta: cold, not a gap");
+        let mut meta = crate::sim::meta_of(&[("xyz:A", 10), ("xyz:OLD", 10)]);
+        meta.universe[1].is_delisted = Some(true);
+        feed.put_dex_meta("xyz".into(), meta, 1_000);
+        assert!(
+            feed.ctx_gap("xyz", 1_000, 8_000),
+            "a live coin with no context"
+        );
+        feed.put_ctx("xyz:A".into(), crate::wire::test_ctx("1", "1"), 1_000);
+        assert!(
+            !feed.ctx_gap("xyz", 9_000, 8_000),
+            "the delisted coin makes none"
+        );
+        assert!(feed.ctx_gap("xyz", 9_001, 8_000));
+    }
+
     /// Law: a builder dex's `allMids` is its own answer, relayed whole: its
     /// keys and values are the ones the poller landed for that dex, the
     /// default dex's push neither erases them nor carries a `dex:` key, and
@@ -2476,7 +2522,10 @@ mod tests {
         assert_eq!(feed.all_mids_of("flx").0.len(), 1);
         let default = feed.all_mids().0;
         assert_eq!(default.keys().collect::<Vec<_>>(), ["@107", "BTC"]);
-        assert!(feed.dex_mids_known("xyz") && !feed.dex_mids_known("km"));
+        assert!(
+            feed.all_mids_of("km").0.is_empty(),
+            "no answer landed, no mids"
+        );
         feed.put_dex_mids("xyz", mids(&[("xyz:AAPL", "341")]), 3);
         assert_eq!(feed.all_mids_of("xyz").0, mids(&[("xyz:AAPL", "341")]));
         assert_eq!(feed.all_mids().0, default, "the default dex is untouched");
