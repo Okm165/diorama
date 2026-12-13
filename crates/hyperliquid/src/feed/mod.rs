@@ -933,11 +933,18 @@ impl MarketFeed {
             return;
         };
         let fetch = |coin: String, from: u64| async move {
-            if !self.meter.try_rest(limits::weight::HEAVY, Class::Follow, crate::now_ms()) {
+            let req = InfoRequest::FundingHistory {
+                _coin: coin.clone(),
+                _start_time: from,
+                _end_time: None,
+            };
+            if !self
+                .meter
+                .try_rest(req.weight(), Class::Follow, crate::now_ms())
+            {
                 tracing::warn!(coin = %coin, "hyperliquid: the funding history read skipped at the meter");
                 return None;
             }
-            let req = InfoRequest::FundingHistory { _coin: coin.clone(), _start_time: from, _end_time: None };
             match rest.info::<Vec<PaidFunding>>(&req).await {
                 Ok(rows) => {
                     self.meter.record(limits::weight::extra("fundingHistory", rows.len()), Class::Follow, crate::now_ms());
@@ -986,14 +993,14 @@ impl MarketFeed {
             return self.book(coin, now);
         }
         let rest = self.rest.get()?;
-        if self.stalled() || !self.meter.try_rest(limits::weight::LIGHT, Class::Follow, now) {
-            return self.book(coin, now);
-        }
         let req = InfoRequest::L2Book {
             coin: coin.to_string(),
             n_sig_figs: None,
             mantissa: None,
         };
+        if self.stalled() || !self.meter.try_rest(req.weight(), Class::Follow, now) {
+            return self.book(coin, now);
+        }
         match tokio::time::timeout(Self::ENSURE_BOOK_TIMEOUT, rest.info::<L2Book>(&req)).await {
             Ok(Ok(book)) if book.coin == coin => {
                 let now = crate::now_ms();

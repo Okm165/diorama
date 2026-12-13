@@ -293,12 +293,13 @@ impl Poller {
     /// index's dex positions — the configured markets name their dex, but the
     /// index `a` encodes the upstream list position, not the config's order.
     async fn perp_dexs(&self) {
-        if !self.gated(crate::feed::limits::weight::LIGHT) {
+        let req = InfoRequest::PerpDexs;
+        if !self.gated(&req) {
             return;
         }
         match self
             .api
-            .info::<Vec<Option<crate::wire::PerpDex>>>(&InfoRequest::PerpDexs)
+            .info::<Vec<Option<crate::wire::PerpDex>>>(&req)
             .await
         {
             Ok(dexs) => self.feed.put_perp_dexs(dexs),
@@ -309,14 +310,11 @@ impl Poller {
     /// `perpsAtOpenInterestCap`: the venue's cap list (light weight; the
     /// lane refuses OI-increasing orders on a capped coin).
     async fn oi_caps(&self) {
-        if !self.gated(crate::feed::limits::weight::LIGHT) {
+        let req = InfoRequest::PerpsAtOpenInterestCap { dex: None };
+        if !self.gated(&req) {
             return;
         }
-        match self
-            .api
-            .info::<Vec<String>>(&InfoRequest::PerpsAtOpenInterestCap { dex: None })
-            .await
-        {
+        match self.api.info::<Vec<String>>(&req).await {
             Ok(caps) => self.feed.put_oi_caps(caps),
             Err(e) => self.rest_fault("perpsAtOpenInterestCap", &e),
         }
@@ -335,16 +333,13 @@ impl Poller {
             if !configured && self.feed.oi_caps_known(&dex) {
                 continue;
             }
-            if !self.gated(crate::feed::limits::weight::LIGHT) {
+            let req = InfoRequest::PerpsAtOpenInterestCap {
+                dex: Some(dex.clone()),
+            };
+            if !self.gated(&req) {
                 return;
             }
-            match self
-                .api
-                .info::<Vec<String>>(&InfoRequest::PerpsAtOpenInterestCap {
-                    dex: Some(dex.clone()),
-                })
-                .await
-            {
+            match self.api.info::<Vec<String>>(&req).await {
                 Ok(caps) => self.feed.put_oi_caps_of(&dex, caps),
                 Err(e) => self.rest_fault("perpsAtOpenInterestCap(dex)", &e),
             }
@@ -352,28 +347,22 @@ impl Poller {
     }
 
     async fn spot_meta(&self) {
-        if !self.gated(crate::feed::limits::weight::HEAVY) {
+        let req = InfoRequest::SpotMeta;
+        if !self.gated(&req) {
             return;
         }
-        match self
-            .api
-            .info::<crate::wire::SpotMeta>(&InfoRequest::SpotMeta)
-            .await
-        {
+        match self.api.info::<crate::wire::SpotMeta>(&req).await {
             Ok(spot) => self.feed.put_spot_meta(spot),
             Err(e) => self.rest_fault("spotMeta", &e),
         }
     }
 
     async fn meta_and_ctxs(&self) {
-        if !self.gated(crate::feed::limits::weight::HEAVY) {
+        let req = InfoRequest::MetaAndAssetCtxs { dex: None };
+        if !self.gated(&req) {
             return;
         }
-        match self
-            .api
-            .info::<MetaAndAssetCtxs>(&InfoRequest::MetaAndAssetCtxs { dex: None })
-            .await
-        {
+        match self.api.info::<MetaAndAssetCtxs>(&req).await {
             Ok(MetaAndAssetCtxs(meta, ctxs)) => {
                 let now = crate::now_ms();
                 // The ctxs array is positionally aligned with the universe.
@@ -421,16 +410,15 @@ impl Poller {
             } else if self.feed.dex_meta(&dex).is_some() {
                 continue;
             }
-            if !self.gated(crate::feed::limits::weight::HEAVY) {
-                return;
-            }
             let req = InfoRequest::MetaAndAssetCtxs {
                 dex: Some(dex.clone()),
             };
+            if !self.gated(&req) {
+                return;
+            }
             match self.api.info::<MetaAndAssetCtxs>(&req).await {
                 Ok(MetaAndAssetCtxs(meta, ctxs)) => {
-                    self.feed
-                        .put_dex_ctxs(&dex, meta, ctxs, crate::now_ms());
+                    self.feed.put_dex_ctxs(&dex, meta, ctxs, crate::now_ms());
                 }
                 Err(e) => self.rest_fault("metaAndAssetCtxs(dex)", &e),
             }
@@ -459,14 +447,14 @@ impl Poller {
             ) {
                 continue;
             }
-            if !self.gated(crate::feed::limits::weight::LIGHT) {
-                return;
-            }
             let req = InfoRequest::L2Book {
                 coin: coin.clone(),
                 n_sig_figs: None,
                 mantissa: None,
             };
+            if !self.gated(&req) {
+                return;
+            }
             match self.api.info::<L2Book>(&req).await {
                 Ok(book) => self.feed.put_book(book, crate::now_ms()),
                 Err(e) => self.rest_fault("l2Book", &e),
@@ -480,14 +468,11 @@ impl Poller {
         if self.feed.mids_age_ms(now).is_some_and(|age| age <= window) {
             return;
         }
-        if !self.gated(crate::feed::limits::weight::LIGHT) {
+        let req = InfoRequest::AllMids { dex: None };
+        if !self.gated(&req) {
             return;
         }
-        match self
-            .api
-            .info::<crate::wire::AllMids>(&InfoRequest::AllMids { dex: None })
-            .await
-        {
+        match self.api.info::<crate::wire::AllMids>(&req).await {
             Ok(mids) => self.feed.put_mids(mids.0, crate::now_ms()),
             Err(e) => self.rest_fault("allMids", &e),
         }
@@ -505,12 +490,12 @@ impl Poller {
             if !configured && self.feed.dex_mids_known(&dex) {
                 continue;
             }
-            if !self.gated(crate::feed::limits::weight::LIGHT) {
-                return;
-            }
             let req = InfoRequest::AllMids {
                 dex: Some(dex.clone()),
             };
+            if !self.gated(&req) {
+                return;
+            }
             match self.api.info::<Option<crate::wire::AllMids>>(&req).await {
                 Ok(Some(mids)) => self.feed.put_dex_mids(&dex, mids.0, crate::now_ms()),
                 // The venue's 200 `null`: it no longer lists the dex.
@@ -520,9 +505,14 @@ impl Poller {
         }
     }
 
-    /// Spend weight or skip (backpressure; counted).
-    fn gated(&self, weight: u64) -> bool {
-        if self.feed.meter.try_rest(weight, diorama_market::meter::Class::Follow, crate::now_ms()) {
+    /// Spend `req`'s weight in the venue's table ([`InfoRequest::weight`])
+    /// or skip (backpressure; counted).
+    fn gated(&self, req: &InfoRequest) -> bool {
+        if self.feed.meter.try_rest(
+            req.weight(),
+            diorama_market::meter::Class::Follow,
+            crate::now_ms(),
+        ) {
             return true;
         }
         self.feed.metrics.inc_budget_skips();

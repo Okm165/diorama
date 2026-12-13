@@ -287,9 +287,15 @@ fn dex_field<'de, D: serde::Deserializer<'de>>(
 }
 
 impl InfoRequest {
-    /// The request's `type` tag: the unit test pins the map against the wire
-    /// names (nothing in production needs the tags by name).
-    #[cfg(test)]
+    /// What the venue charges for this read: its `type`'s base weight in the
+    /// venue's table (`crate::feed::limits::weight::base`), the one
+    /// definition every metered read of the sim's own spends from.
+    pub(crate) fn weight(&self) -> u64 {
+        crate::feed::limits::weight::base(self.kind())
+    }
+
+    /// The request's `type` tag, as the wire names it (the unit test pins
+    /// the map against the wire names).
     fn kind(&self) -> &'static str {
         match self {
             InfoRequest::ClearinghouseState { .. } => "clearinghouseState",
@@ -1142,6 +1148,36 @@ mod tests {
             let r: InfoRequest = serde_json::from_str(body).unwrap();
             assert_eq!(r.kind(), kind);
         }
+    }
+
+    /// Law: a read the sim sends the venue is charged its `type`'s weight in
+    /// the venue's table: `perpDexs`, `metaAndAssetCtxs`, `spotMeta`,
+    /// `perpsAtOpenInterestCap` and `fundingHistory` 20 (no light list names
+    /// them), `allMids` and `l2Book` 2.
+    #[test]
+    fn a_read_is_charged_its_weight_in_the_venues_table() {
+        let dex = Some("xyz".to_string());
+        let heavy = [
+            InfoRequest::PerpDexs,
+            InfoRequest::MetaAndAssetCtxs { dex: dex.clone() },
+            InfoRequest::SpotMeta,
+            InfoRequest::PerpsAtOpenInterestCap { dex: dex.clone() },
+            InfoRequest::FundingHistory {
+                _coin: "BTC".into(),
+                _start_time: 0,
+                _end_time: None,
+            },
+        ];
+        for req in heavy {
+            assert_eq!(req.weight(), 20, "{}", req.kind());
+        }
+        let book = InfoRequest::L2Book {
+            coin: "BTC".into(),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+        assert_eq!(book.weight(), 2);
+        assert_eq!(InfoRequest::AllMids { dex }.weight(), 2);
     }
 
     /// An explicit `dex: null` is not "the default dex": the venue refuses it
