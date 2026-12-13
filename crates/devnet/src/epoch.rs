@@ -186,6 +186,7 @@ mod tests {
     use crate::state::StateFile;
     use alloy_primitives::{Address, U256};
     use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// A plane on a fresh temp dir (per test: they may run concurrently).
@@ -340,5 +341,72 @@ mod tests {
         assert!(!moved.journal.blocks_in(1, 1).unwrap().is_empty());
         reconcile(&moved, &rpc, 8, Some(100)).await.unwrap();
         assert!(moved.journal.blocks_in(1, 1).unwrap().is_empty());
+    }
+
+    /// A local node answering its chain id and accepting cheatcode writes,
+    /// recording every call it was sent (method and params).
+    async fn fake_node(chain_id: u64) -> (Rpc, Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
+        use serde_json::{json, Value};
+        let seen: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
+        let log = seen.clone();
+        let answer = move |call: &Value| {
+            let method = call["method"].as_str().unwrap_or_default().to_string();
+            log.lock().unwrap().push((method.clone(), call["params"].clone()));
+            let result = if method == "eth_chainId" { json!(format!("{chain_id:#x}")) } else { json!(true) };
+            json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
+        };
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let answer = answer.clone();
+                async move {
+                    axum::Json(match body {
+                        Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+                        call => answer(&call),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (Rpc::new(&url, Duration::from_secs(5)).unwrap(), seen)
+    }
+
+    /// Law: a pinned read is made only of the chain it names, and a restart
+    /// at the same pin restores the devnet's own state exactly. The node's
+    /// chain id is verified (another id is refused by name); the epoch pin
+    /// anchored before the restart is kept; the recorded storage word and
+    /// contract code are written back as recorded, and nothing else.
+    #[tokio::test]
+    async fn a_restart_at_the_same_pin_on_the_named_chain_restores_storage_and_code() {
+        let (rpc, seen) = fake_node(900_000_999).await;
+        rpc.verify_chain(900_000_999).await.unwrap();
+        let wrong = rpc.verify_chain(999).await.unwrap_err();
+        assert!(matches!(wrong, diorama_anvil::Error::WrongChain { got: 900_000_999, want: 999, .. }), "{wrong}");
+
+        let plane = test_plane("restart");
+        anchor(&plane, Some(100)).unwrap();
+        let (addr, code) = (Address::repeat_byte(0x11), alloy_primitives::Bytes::from_static(&[0x60, 0x00]));
+        plane.shadow.lock().unwrap().mark(&storage_write(addr, U256::from(3), U256::from(7)));
+        plane.shadow.lock().unwrap().mark(&diorama_anvil::Write::Code { address: addr, value: code });
+        seen.lock().unwrap().clear();
+        let epoch = reconcile(&plane, &rpc, 8, Some(100)).await.unwrap();
+        assert!(matches!(epoch, Epoch::Restored { restored: 2 }), "{epoch:?}");
+        assert_eq!(plane.state.epoch_pin().unwrap(), Some(100), "the same epoch");
+        let word = |n: u8| format!("0x{}", hex_word(n));
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [
+                ("anvil_setStorageAt".to_string(), serde_json::json!([format!("{addr:#x}"), word(3), word(7)])),
+                ("anvil_setCode".to_string(), serde_json::json!([format!("{addr:#x}"), "0x6000"])),
+            ]
+        );
+    }
+
+    /// A 32-byte word holding `n`, as hex without the prefix.
+    fn hex_word(n: u8) -> String {
+        format!("{:0>64}", format!("{n:x}"))
     }
 }

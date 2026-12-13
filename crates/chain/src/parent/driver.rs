@@ -254,7 +254,7 @@ async fn reorg_continuity(ctx: &Ctx, start: u64) -> Result<()> {
     };
     if start > 1 && start - 1 == last_block {
         if let Some(prev) = diorama_devnet::scan::block_hash(&ctx.source_rpc, start - 1).await? {
-            if prev != last_hash {
+            if diorama_devnet::state::reorged((last_block, last_hash), start, prev) {
                 ctx.follow_metrics
                     .inc(&ctx.follow_metrics.reorgs_detected);
                 tracing::warn!(

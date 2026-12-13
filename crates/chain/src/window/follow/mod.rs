@@ -352,7 +352,7 @@ fn continuity_check(ctx: &Ctx, followed: u64, next: Option<&Block>) -> Result<()
     let Some(next) = next else {
         return Ok(());
     };
-    if next.header.parent_hash != last_hash {
+    if diorama_devnet::state::reorged((followed, last_hash), followed + 1, next.header.parent_hash) {
         ctx.follow_metrics.inc(&ctx.follow_metrics.source_reorg_total);
         ctx.drift.append(&SourceReorgEntry {
             chain: ctx.mirror.label(),

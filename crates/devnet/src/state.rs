@@ -268,6 +268,19 @@ pub fn next_block(cursor: Option<&ChainCursor>, chain_head: u64) -> (u64, Start)
     }
 }
 
+/// Whether source block `next` breaks the follow anchor `(block, hash)` (the
+/// recorded `source_last_*` pair): `next` is the block right after the
+/// anchor, and its parent hash (`parent`) is not the anchor's hash. A block
+/// that does not directly follow the anchor makes no claim either way (a
+/// rebase, a gap the caller handles). Both drivers read it: the applier
+/// clears the anchor and carries on (its writes are absolute post-values),
+/// the window follow alarms and recomposes from latest; neither refuses,
+/// because the source's own branch is the truth followed. Pure.
+#[must_use]
+pub fn reorged((block, hash): (u64, B256), next: u64, parent: B256) -> bool {
+    block.checked_add(1) == Some(next) && parent != hash
+}
+
 /// Where a pass starts: the cursor's own next block (contiguous with what was
 /// applied), or a rebased start — a fresh or reset chain with no cursor,
 /// which replays from the pin + 1 (the warm-up) and carries the reth window's
@@ -314,6 +327,20 @@ mod tests {
         let old: Persisted = serde_json::from_str(r#"{"source_last_block": 5, "source_last_hash": null}"#).unwrap();
         let state = crate::shared::Shared::new("state", StateFile { path: PathBuf::from("unused"), data: old });
         assert_eq!(state.applied().unwrap(), None);
+    }
+
+    /// Law: a soft reorg is the next block's parent not being the anchor's
+    /// hash; the next block on the anchor's branch continues it; a block that
+    /// does not directly follow the anchor (a gap, a rebase, the last block a
+    /// `u64` holds) is no claim.
+    #[test]
+    fn a_soft_reorg_is_a_next_block_whose_parent_is_not_the_anchor() {
+        let anchor = (26_600_114, B256::with_last_byte(7));
+        assert!(!reorged(anchor, 26_600_115, B256::with_last_byte(7)), "the anchor's branch continues");
+        assert!(reorged(anchor, 26_600_115, B256::with_last_byte(8)), "another parent: a reorg");
+        assert!(!reorged(anchor, 26_600_116, B256::with_last_byte(8)), "not the next block: no claim");
+        assert!(!reorged(anchor, 26_600_114, B256::with_last_byte(8)), "the anchor itself: no claim");
+        assert!(!reorged((u64::MAX, B256::ZERO), 0, B256::with_last_byte(1)), "no block follows the last height");
     }
 
     #[test]
