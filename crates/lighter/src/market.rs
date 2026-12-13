@@ -505,4 +505,20 @@ mod tests {
         let previous = (listing.clone(), registry.clone());
         assert!(newly_left_out(Some(&previous), (&listing, &registry)).is_empty(), "named once");
     }
+
+    /// Law: a per-coin lookup tells warming from unknown through the shared
+    /// `Market` defaults: before the listing lands there is no registry
+    /// (warming); after it, an unlisted coin resolves to the venue's registry
+    /// without an instrument (unknown, never warming), and only a listed coin
+    /// has a registry that names it.
+    #[test]
+    fn a_lookup_tells_a_warming_registry_from_an_unknown_coin() {
+        let market = LighterMarket::memory(vec!["ETH".to_string()]);
+        assert!(market.registry_for_lookup("ETH").is_none(), "warming");
+        market.put_listing(crate::listing::tests::listing());
+        assert!(market.registry_for_lookup("ETH").and_then(|r| r.instrument("ETH").cloned()).is_some());
+        let unknown = market.registry_for_lookup("NOPE").expect("the registry has landed");
+        assert!(unknown.instrument("NOPE").is_none(), "unknown, not warming");
+        assert!(market.registry_for_coin("NOPE").is_none() && market.registry_for_coin("ETH").is_some());
+    }
 }

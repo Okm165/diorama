@@ -1469,7 +1469,12 @@ async fn simulated(
 /// spacing (60 s × its weight / the relays' share: 2 s at the unit's reserve)
 /// is one read of the venue, served again with its age; past the relays'
 /// share it is served stale with its age, or answered the 429; a venue that
-/// does not answer is a 502 (or the stale answer). A body that names an
+/// does not answer is a 502 (or the stale answer). The cache key is the body
+/// forwarded, byte for byte (a body here already parsed as an `InfoRequest`,
+/// so it is UTF-8 and the key loses nothing): two `candleSnapshot` windows or
+/// a `fundingHistory` over the same span are distinct reads, and equal
+/// bodies in flight at once are one read of the venue, charged its items
+/// once (a joined reader's answer is a hit, never `Fresh`). A body that names an
 /// address (but the neutral one) is never sent: it is refused here, by name
 /// (`super::fresh::names_an_address`); every route that reads an account
 /// answers it before this.
@@ -1534,7 +1539,7 @@ pub(crate) fn active_asset_data(
     // own, else the account's last setting, else the venue's default (measured
     // on real accounts with no position: cross at min(max, 20), isolated with
     // `rawUsd: "0.0"` on an isolated-only market).
-    let meta = state.feed.registry_for_lookup(coin);
+    let meta = diorama_market::market::Market::registry_for_lookup(state.feed.as_ref(), coin);
     let setting = state.sim.leverage_setting_for(user, coin, meta.as_ref())?;
     let raw_usd = (setting.mode == LeverageType::Isolated).then(|| {
         // The row's figure: the isolated equity less the signed position value.
@@ -1737,6 +1742,22 @@ mod tests {
         assert!(book_params_ok(None, Some(5)).is_err());
         assert!(book_params_ok(Some(4), Some(5)).is_err());
         assert!(book_params_ok(Some(5), Some(3)).is_err());
+    }
+
+    /// A valid empty book aggregates to an empty book with no spread; a
+    /// one-sided, truncated ladder aggregates to exactly the size it
+    /// observed (never depth beyond its levels) and states no spread.
+    #[test]
+    fn an_empty_or_truncated_book_aggregates_to_what_it_observed() {
+        let empty = crate::wire::L2Book { coin: "ETH".into(), time: 7, levels: [Vec::new(), Vec::new()], spread: None };
+        let aggregated = aggregate_book(empty, Some(2), 1);
+        assert!(aggregated.levels.iter().all(Vec::is_empty) && aggregated.spread.is_none() && aggregated.time == 7);
+        let level = |px: &str, sz: &str| crate::wire::Level { px: px.parse().unwrap(), sz: sz.parse().unwrap(), n: 1 };
+        let truncated = crate::wire::L2Book { coin: "ETH".into(), time: 7, levels: [vec![level("100.4", "1"), level("99.6", "2")], Vec::new()], spread: None };
+        let aggregated = aggregate_book(truncated, Some(2), 1);
+        let observed: Decimal = aggregated.levels[0].iter().map(|l| l.sz).sum();
+        assert_eq!(observed, Decimal::from(3), "the size the ladder carried, no more");
+        assert!(aggregated.levels[1].is_empty() && aggregated.spread.is_none(), "no ask: no spread");
     }
 
     /// The implicit default table's served body, pinned against the real

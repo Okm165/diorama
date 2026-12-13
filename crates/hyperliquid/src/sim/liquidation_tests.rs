@@ -9,6 +9,7 @@ use super::ledger::{LiquidationMethod, UserFill};
 use super::order::{Order, Tif};
 use super::{meta_of, Sim};
 use crate::feed::MarketFeed;
+use diorama_market::market::Market as _;
 use crate::wire::{ClearinghouseState, L2Book, Level, LeverageType, Meta, UserAbstraction};
 use alloy_primitives::Address;
 use rust_decimal::Decimal;

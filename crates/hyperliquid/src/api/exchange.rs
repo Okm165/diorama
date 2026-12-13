@@ -178,7 +178,7 @@ fn prevalidate(
                 "venue-sim: TP/SL orders must be reduce-only (docs: pre-validation)".into(),
             );
         }
-        let meta = state.feed.registry_for_coin(&order.coin);
+        let meta = diorama_market::market::Market::registry_for_coin(state.feed.as_ref(), &order.coin);
         let position_szi = account
             .as_ref()
             .and_then(|a| a.positions.get(&order.coin).map(|p| p.szi));
@@ -557,7 +557,7 @@ fn leverage_action(
     leverage: u32,
 ) -> Response {
     asset_action(state, asset, |coin| {
-        let meta = state.feed.registry_for_lookup(coin);
+        let meta = diorama_market::market::Market::registry_for_lookup(state.feed.as_ref(), coin);
         state
             .sim
             .set_leverage(

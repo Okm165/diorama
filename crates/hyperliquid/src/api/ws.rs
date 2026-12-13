@@ -842,6 +842,18 @@ fn fast_book_frame(mut book: L2Book) -> Option<String> {
 /// `None` = the coin has no ctx yet (the feed is warming; the tick retries) or
 /// the channel is one of the diffing ones (`pushes` owns those): a
 /// serialization fault on these plain shapes is a bug, named here.
+///
+/// A known fixture limitation of the aggregated books (`l2Book` here, `l2`
+/// in [`pushes`]): a subscription with `nSigFigs` aggregates only the levels
+/// the sim observed (its raw ladder, about twenty a side), where `/info`
+/// `l2Book` with the same parameters relays the venue's own aggregation of
+/// its whole depth (`info::l2_book`). For one coin at one instant the two can
+/// differ in level count and in the size of the outermost level; the WS side
+/// never adds depth beyond the observed levels. Why: the upstream socket
+/// carries one raw `l2Book` stream per coin; an aggregated stream per
+/// parameter set is not subscribed. Falsifier: the same aggregated read over
+/// REST and WS at one plane cut agreeing level for level on a coin deeper
+/// than its observed ladder.
 #[allow(clippy::too_many_lines)] // one match over the market channels
 fn push_frame(sub: &Subscription, state: &ApiState, now_ms: u64) -> Option<String> {
     let feed = &state.feed;
@@ -1331,6 +1343,34 @@ mod tests {
             mantissa: None,
             fast: false,
         }
+    }
+
+    /// Law (the fixture limitation at `push_frame`'s `l2Book` arm): an
+    /// aggregated WS book is the sim's observed levels aggregated, and only
+    /// those: three observed bids (98.4 × 1, 97.6 × 2, 96.2 × 3) at two
+    /// significant figures are 98 × 3 and 96 × 3, the total observed size and
+    /// no level beyond it, exactly what `info::aggregate_book` makes of the
+    /// same composed book.
+    #[test]
+    fn an_aggregated_ws_book_aggregates_only_the_observed_levels() {
+        let feed = Arc::new(MarketFeed::memory(vec!["BTC".into()]));
+        let level = |px: &str, sz: u32| Level { px: px.parse().unwrap(), sz: Decimal::from(sz), n: 1 };
+        let observed = L2Book { coin: "BTC".into(), time: 1, levels: [vec![level("98.4", 1), level("97.6", 2), level("96.2", 3)], vec![level("103.4", 1)]], spread: None };
+        feed.put_book(observed, 1_000);
+        let state = api_state(feed.clone());
+        let sub = Subscription::L2Book { coin: "BTC".into(), n_sig_figs: Some(2), mantissa: None, fast: false };
+        let frame: serde_json::Value = serde_json::from_str(&push_frame(&sub, &state, 2_000).unwrap()).unwrap();
+        let bids: Vec<(String, String)> = frame["data"]["levels"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["px"].as_str().unwrap().to_owned(), l["sz"].as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(bids, [("98.0".to_owned(), "3.0".to_owned()), ("96.0".to_owned(), "3.0".to_owned())], "as the wire writes them");
+        let mut composed = feed.book("BTC", 2_000).unwrap();
+        composed.time = super::super::info::wire_book_time(composed.time, 2_000);
+        let expected = serde_json::to_value(super::super::info::aggregate_book(composed, Some(2), 1)).unwrap();
+        assert_eq!(frame["data"], expected, "the REST aggregation of the same observed levels");
     }
 
     /// One two-sided book (the same shape `/info`'s `l2Book` serves).

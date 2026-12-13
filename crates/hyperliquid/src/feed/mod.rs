@@ -1008,24 +1008,6 @@ impl MarketFeed {
         self.read().registries.get(dex).cloned()
     }
 
-    /// The registry a per-coin lookup (margin tiers, leverage bounds, tick/lot,
-    /// delisting) resolves `coin` against: its dex's meta whether or not the
-    /// dex lists the coin (so an unknown coin of a known dex reads as
-    /// not-found, never as a warming plane), the default dex's meta when the
-    /// coin's dex is not cached (an unknown prefix is not-found there too).
-    /// `None` only while no meta has landed.
-    pub(crate) fn registry_for_lookup(&self, coin: &str) -> Option<Registry> {
-        self.registry_of(dex_of_coin(coin))
-            .or_else(|| self.registry_of(""))
-    }
-
-    /// The registry of `coin`'s dex when it lists the coin (see
-    /// [`Self::meta_for_coin`]).
-    pub(crate) fn registry_for_coin(&self, coin: &str) -> Option<Registry> {
-        self.registry_of(dex_of_coin(coin))
-            .filter(|registry| registry.instrument(coin).is_some())
-    }
-
     pub(crate) fn meta_of(&self, dex: &str) -> Option<Meta> {
         if dex.is_empty() {
             return self.meta();

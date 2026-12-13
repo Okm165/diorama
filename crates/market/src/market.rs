@@ -107,6 +107,12 @@ pub trait Market: Send + Sync {
         self.token_name(token).unwrap_or_else(|| token.to_string())
     }
 
+    // The reads below forward to the plane and stay provided: every
+    // implementation (both venues, the engine's fixture) answers them from
+    // its plane unchanged, and the engine, which holds only `&dyn Market`,
+    // reads them here; an implementation must not override one, because
+    // `Arc<M>` forwards only the required methods above.
+
     /// The coin's mark (an owned price wins).
     fn mark(&self, coin: &str) -> Option<Decimal> {
         self.plane().mark(coin)
