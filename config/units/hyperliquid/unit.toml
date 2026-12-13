@@ -23,22 +23,28 @@ gateway_poll_interval_ms = 1000
 verify_signatures = true
 
 # The upstream: the `/info` pool and the websocket (the host's endpoint
-# groups), the REST cadence and timeout, and the markets followed. The REST
-# poller backfills meta and books under the rate budget meter (1200 weight/min:
-# metaAndAssetCtxs = 20, spotMeta = 20, l2Book/allMids = 2); the 45-market set
-# spends 132 per pass, so 5 s passes were 1584/min, over the venue's own cap
-# (measured 2026-11-21: budget_skips_total 11768, pinned at cap). 8 s keeps the
-# full pass under the cap (~990/min) with headroom for passthrough reads.
+# groups), the REST cadence and timeout, and the markets followed. The socket
+# carries every live coin's context, the wanted books and the default dex's
+# allMids; the REST poller (`crates/hyperliquid/src/feed/rest.rs`, `plan`)
+# follows every listed dex on one schedule under the rate budget meter. The
+# weights are the venue's table (`feed/limits.rs`, `weight::base`: allMids and
+# l2Book 2, every other info type 20); the cadence is `poll_interval_ms`. A
+# pass reads every builder dex's allMids (10 listed 2026-12-13: 10 x 2 = 20)
+# and two heavy reads from the rotation (2 x 20 = 40): 60 a pass. At 8 s that
+# is 7.5 passes a minute, 450 of the 600 `reserve_per_minute` below, 150 left
+# for the books and default mids the socket left silent; the reserve carries
+# up to 20 builder dexes. The test `the_schedule_fits_the_units_reserve`
+# reads both keys from this file and asserts the spend fits the reserve.
 [venue.source]
 rest = "@hyperliquid_info"
 ws = "@hyperliquid_ws"
 poll_interval_ms = 8000
 timeout_secs = 10
 # The follower's reserved share of the upstream IP's REST minute: half of the
-# venue's 1,200 weight a minute (the poller measured 416 in steady state,
-# 2026-12-11 09:47Z, then `venue_sim_budget_weight_used`, now
-# `venue_follow_rest_used`); relays and pass-through
-# reads get the other 600.
+# venue's 1,200 weight a minute; relays and pass-through reads get the other
+# 600. The schedule above spends 450 of it. (The 416 measured in steady state
+# on 2026-12-11 09:47Z, `venue_follow_rest_used`, was charged before perpDexs
+# and the cap lists were charged their table weight of 20.)
 reserve_per_minute = 600
 # The market list the sim quotes and prices accounts from: the core perps plus
 # every HIP-3 builder-dex market the deployment needs. A `dex:coin` name makes
