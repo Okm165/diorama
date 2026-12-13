@@ -124,3 +124,47 @@ async fn a_history_read_is_charged_by_what_it_returns() {
     assert_eq!(status.as_u16(), 200);
     assert_eq!(feed.meter.rest_used(crate::now_ms()), 22, "20 up front, 2 for 120 candles");
 }
+
+/// Law: `candleSnapshot` and `fundingHistory` pass through keyed on the body
+/// forwarded, byte for byte: two candle windows of one coin are two reads of
+/// the venue with their own answers, a funding history over the same span is
+/// a third, and the first window asked again is a hit on its own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candle_and_funding_history_pass_through_keyed_on_the_body_forwarded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let upstream = axum::Router::new().route(
+        "/info",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let read: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                axum::Json(serde_json::json!([{"echo": read}]))
+            }
+        }),
+    );
+    let venue = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let venue_url = format!("http://{}", venue.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(venue, upstream).await });
+    let api = crate::feed::rest::RestClient::new(&[venue_url]).unwrap();
+    let feed = Arc::new(crate::feed::MarketFeed::memory(Vec::new()));
+    let state = Arc::new(ApiState::new(feed, Arc::new(crate::sim::memory()), api, None, Duration::from_secs(1)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/info", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, info_router(state)).await });
+    let client = reqwest::Client::new();
+    let candles = |start: u64| serde_json::json!({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1m", "startTime": start, "endTime": start + 60_000}});
+    let funding = serde_json::json!({"type": "fundingHistory", "coin": "BTC", "startTime": 1_800_000_000_000_u64, "endTime": 1_800_000_060_000_u64});
+    let mut seen = Vec::new();
+    for read in [candles(1_800_000_000_000), candles(1_800_000_060_000), funding, candles(1_800_000_000_000)] {
+        let resp = client.post(&url).json(&read).send().await.unwrap();
+        let hit = resp.headers()["x-cache"].to_str().unwrap().to_owned();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body[0]["echo"], read, "each read is answered for its own body");
+        seen.push(hit);
+    }
+    assert_eq!(seen, ["Miss from cloudfront", "Miss from cloudfront", "Miss from cloudfront", "Hit from cloudfront"]);
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+}
