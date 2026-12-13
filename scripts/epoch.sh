@@ -24,9 +24,11 @@
 #      pods to be gone;
 #   2. clears the epoch's persisted state (a Job per namespace, on the claims):
 #      both anvils' state dump, pin and boot marker; each engine's cursor,
-#      shadow registry, journal and drift log; the simulator's sim.json,
-#      feed.json and scenario-journal.json; the bridge's cctp.json. The fork
-#      RPC caches and any parked or backup file are left alone;
+#      shadow registry, journal and drift log; the Hyperliquid simulator's
+#      sim.json, feed.json and scenario-journal.json; the Lighter simulator's
+#      lighter.json, lighter-sim.json and lighter-feed.json; the bridge's
+#      cctp.json. No past state is kept. The fork RPC caches and any parked
+#      or backup file are left alone;
 #   3. writes the pins into the chains' host files (`fork_pin`);
 #   4. builds the images the manifests name (tagged with the commit of their
 #      sources, written back into the manifests);
@@ -201,6 +203,7 @@ for d in /mnt/*; do
     anvil-t-state|anvil-v-state) rm -f "$d/anvil-state.json" "$d/state.json" "$d/pin" "$d/.anvil-booted" "$d/.anvil-serving" ;;
     engine-state)                rm -f "$d/cursor.json" "$d/shadow.json" "$d"/drift.jsonl*; rm -rf "$d/journal" ;;
     hyperliquid-state)           rm -f "$d/sim.json" "$d/feed.json" "$d/scenario-journal.json" ;;
+    lighter-state)               rm -f "$d/lighter.json" "$d/lighter-sim.json" "$d/lighter-feed.json" ;;
     cctp-state)                  rm -f "$d/cctp.json" ;;
     *) echo "unexpected claim $d" >&2; exit 1 ;;
   esac
@@ -232,7 +235,7 @@ wipe() { # wipe <namespace> <claim>...
 }
 
 step "clear the old epoch's state"
-wipe "$T_NS" anvil-t-state engine-state
+wipe "$T_NS" anvil-t-state engine-state lighter-state
 wipe "$V_NS" anvil-v-state engine-state hyperliquid-state
 wipe "$C_NS" cctp-state
 

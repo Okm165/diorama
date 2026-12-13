@@ -279,7 +279,7 @@ data that any host can re-download.
 | `diorama-venue/anvil-v-state` | 20Gi | 1.4Gi | `anvil-v` | `/state/pin` (51273700), `anvil-state.json` (257 Mi), fork cache, seven pre-epoch backups | **copy** (~260 Mi w/o backups): V's epoch state. Re-derive = a fresh pin; the venue's writes are gone |
 | `diorama-venue/engine-state` | 10Gi | 5.8Mi | venue engine | `cursor.json`, `shadow.json` (5.8 Mi — the venue's write record), `drift.jsonl`; the journal is empty | **copy** (5.8 Mi): without it a same-pin re-fork cannot restore the venue's writes (ADR 0003) and the write-backs are only recoverable from a re-scan |
 | `diorama-venue/hyperliquid-state` (was `venue-sim-state`) | 5Gi | 120Ki | `hyperliquid` | `sim.json` (the market/account scenario), `feed.json` (held prices and their provenance), `scenario-journal.json` (every price hold and release), dated backups | **copy** (120Ki). Re-derive = `/control/reset` blanks the account plane and the sim re-seeds from its config |
-| `diorama-venue/lighter-state` | 5Gi | (new) | `lighter` | `lighter.json` (accounts, nonces, keys, orders, withdrawals, credited deposits), `lighter-sim.json` (the engine and the gateway's cursor), `lighter-feed.json` (held prices and their journal); until the split these lived on `venue-sim-state` | **copy** the three `lighter*` files from `venue-sim-state` (they are what the deposits on the fork credited). Without them the venue starts with no account |
+| `diorama-mainnet/lighter-state` | 5Gi | (new) | `lighter` | `lighter.json` (accounts, nonces, keys, orders, withdrawals, credited deposits), `lighter-sim.json` (the engine and the gateway's cursor), `lighter-feed.json` (held prices and their journal); until the split these lived on `venue-sim-state` | **copy** the three `lighter*` files from `venue-sim-state` (they are what the deposits on the fork credited). Without them the venue starts with no account |
 | `diorama-cctp/cctp-state` | 5Gi | 760Ki | `cctp-bridge` | `cctp.json` (watcher cursors + in-flight ledger), `retired/` | **copy** (760Ki). Re-derive = the watcher re-scans both chains; a burn in flight at the cut needs re-attesting |
 
 Total claimed: 1990 GiB. Total live data: ~624 GiB. `k3s`' local-path
@@ -638,7 +638,7 @@ make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
 A chain rewrite on either chain is a full reset of the harness, so there is no
 per-instance re-pin: `make epoch` stops all three instances, clears every piece
 of the old epoch's state (anvil dumps, pins and boot markers; engine cursors,
-shadow registries and journals; the simulator's and the bridge's state), writes
+shadow registries and journals; both simulators' and the bridge's state), writes
 the pins, builds the images at their sources' commit, applies, and ends with
 assertions and a five-minute soak. It exits 0 only when every assertion holds
 (`scripts/epoch.sh` lists them). `T_PIN` must be final on the source; without

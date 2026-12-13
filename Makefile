@@ -377,7 +377,7 @@ snapshot-status: ## Show the reth snapshot job status + progress (mainnet)
 # The one reset. A chain rewrite on either chain is a full reset of the
 # harness: all three instances stop, every piece of the old epoch's state is
 # cleared (anvil dumps, pins and boot markers; engine cursors, shadow registries
-# and journals; the simulator's and the bridge's state), both anvils fork again
+# and journals; both simulators' and the bridge's state), both anvils fork again
 # at the given pins, and the run ends with assertions - it exits 0 only when
 # they all hold. No prompt: the pins are the confirmation. See scripts/epoch.sh.
 epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
