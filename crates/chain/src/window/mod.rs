@@ -10,8 +10,9 @@
 //! the spine's seams make the two the same pipeline.
 //!
 //! This follower's own pieces: boot asserts, reset detection (the chain
-//! instance's canary), the epoch rule, probes at the pin, the steady-state
-//! scan, the source follow, the pool-drain miner and the named feeds (the
+//! instance's canary), the restart rule (a fork back from its own exit dump
+//! resumes where it proves it is), the epoch rule, probes at the pin, the
+//! steady-state scan, the source follow, the pool-drain miner and the named feeds (the
 //! mirrored oracle words and the prints). The venues on top of a chain are
 //! other units and reach it only through its `[chains]` row. Clocks: `block`
 //! = the fork's height; `pin` = the fork base (a block number, not a clock —
@@ -27,6 +28,7 @@ mod http;
 mod metrics;
 mod profile;
 mod reset;
+mod restore;
 mod selftest;
 pub(crate) mod service;
 mod source;

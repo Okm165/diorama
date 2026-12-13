@@ -19,6 +19,10 @@ diorama_devnet::registry! {
         counter epochs_total = "venue_epochs_total", "times V was found re-forked under the driver (epoch rule ran)";
         /// Writes re-applied by a same-pin restore.
         counter restore_writes_total = "venue_restore_writes_total", "writes re-applied by same-pin restores";
+        /// Times V came back from its own exit dump behind the engine's
+        /// records and the engine resumed where V proves it is
+        /// (`crate::window::restore`).
+        counter restores_total = "venue_restores_total", "times V came back from its own dump behind the engine's records and the engine resumed where V proves it is";
         /// V blocks the shadow scan walked (the harness mines one block per poll;
         /// empty blocks are skipped cheaply — this counter makes the cost visible).
         counter shadow_scanned_blocks = "venue_scanned_blocks_total", "V blocks the shadow scan walked";

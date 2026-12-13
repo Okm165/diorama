@@ -72,6 +72,57 @@ pub async fn write_canary(v: &Rpc, pin: u64) -> diorama_devnet::Result<()> {
     Ok(())
 }
 
+/// The follow stamp's slot, beside the canary word.
+pub(crate) const STAMP_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+
+/// What V itself carries of the engine's work on it: the last source block
+/// whose follow window landed, and the height V's own blocks were scanned to
+/// when it landed. Written after a window's last write and before the engine
+/// records the window ([`crate::window::restore`]), so a V that holds the
+/// stamp holds everything up to it, and a V that came back from an older
+/// dump says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    /// The last source block whose window V carries.
+    pub followed: u64,
+    /// The height V's own blocks were scanned to when that window landed.
+    pub scanned: u64,
+}
+
+/// Read the follow stamp: `None` for a V the engine has not stamped (a
+/// fresh fork, an instance reconciled before the stamp existed) and for a
+/// foreign word. IO: one storage read of V.
+pub(crate) async fn read_stamp(v: &Rpc) -> diorama_devnet::Result<Option<Stamp>> {
+    let word = v.storage_at_latest(CANARY_ADDRESS, STAMP_SLOT).await?;
+    Ok(decode_stamp(U256::from_be_bytes(word.0)))
+}
+
+/// Stamp V. IO: one storage write of V (a cheatcode write: no block, no
+/// journal entry, no mark).
+pub(crate) async fn write_stamp(v: &Rpc, stamp: Stamp) -> diorama_devnet::Result<()> {
+    v.anvil_set_storage_at(CANARY_ADDRESS, STAMP_SLOT, B256::from(encode_stamp(stamp)))
+        .await?;
+    Ok(())
+}
+
+/// The stamp's word: `followed + 1` in the low 64 bits (zero is "never
+/// stamped", the canary's rule) and `scanned` in the next 64. Pure.
+fn encode_stamp(stamp: Stamp) -> U256 {
+    U256::from_limbs([stamp.followed + 1, stamp.scanned, 0, 0])
+}
+
+/// Decode the stamp's word: `None` for a zero word and for a word with
+/// anything above its two fields. Pure.
+fn decode_stamp(value: U256) -> Option<Stamp> {
+    let [followed, scanned, 0, 0] = *value.as_limbs() else {
+        return None;
+    };
+    Some(Stamp {
+        followed: followed.checked_sub(1)?,
+        scanned,
+    })
+}
+
 /// The canary word's encoding: `pin + 1`. A raw zero would make a genesis pin
 /// (0 — a legitimate fork base) indistinguishable from "never stamped", so a
 /// chain forked at block 0 could never read its canary back (measured: the
@@ -88,8 +139,23 @@ fn decode_canary(value: U256) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_canary, encode_canary};
+    use super::{decode_canary, decode_stamp, encode_canary, encode_stamp, Stamp};
     use alloy_primitives::U256;
+
+    /// Law: the follow stamp round-trips both of its fields, a follow at
+    /// block 0 included, and a word the engine did not write is no stamp:
+    /// the zero word (never stamped) and a word with bits above the two
+    /// fields.
+    #[test]
+    fn the_follow_stamp_round_trips_and_a_foreign_word_is_none() {
+        for stamp in [Stamp { followed: 0, scanned: 0 }, Stamp { followed: 41_000_123, scanned: 41_000_456 }, Stamp { followed: 7, scanned: u64::MAX }] {
+            assert_eq!(decode_stamp(encode_stamp(stamp)), Some(stamp));
+        }
+        assert_eq!(decode_stamp(U256::ZERO), None, "never stamped");
+        assert_eq!(decode_stamp(U256::from_limbs([0, 9, 0, 0])), None, "no follow field");
+        assert_eq!(decode_stamp(U256::from_limbs([8, 9, 1, 0])), None, "a foreign word");
+        assert_eq!(decode_stamp(U256::MAX), None, "a foreign word");
+    }
 
     /// The encoding's whole point: a genesis pin round-trips (a raw word
     /// cannot — zero means unstamped), and unstamped/foreign words decode to

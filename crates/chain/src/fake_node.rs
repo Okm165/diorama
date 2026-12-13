@@ -1,8 +1,9 @@
 //! A local JSON-RPC node for the drivers' laws: a chain of numbered blocks,
-//! each with its hash and its `mixHash`, a head, and (a fork) its pin. It
-//! answers the reads a driver makes of its source or of its fork, accepts
-//! every write, and records the method of each call in order.
-use alloy_primitives::{Address, B256};
+//! each with its hash and its `mixHash`, a head, (a fork) its pin, and the
+//! storage words written to it. It answers the reads a driver makes of its
+//! source or of its fork, accepts every write but the one it is told to
+//! refuse, and records the method of each call in order.
+use alloy_primitives::{Address, B256, U256};
 use diorama_anvil::Rpc;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -26,6 +27,11 @@ pub(crate) struct Chain {
     /// The fork pin `anvil_nodeInfo` answers (`None`: not a fork).
     pub pin: Option<u64>,
     pub blocks: BTreeMap<u64, Marked>,
+    /// The storage words `anvil_setStorageAt` wrote (an unwritten word reads
+    /// zero).
+    pub storage: BTreeMap<(Address, U256), B256>,
+    /// A method the node answers with an error.
+    pub refused: Option<&'static str>,
     /// The method of every call, in order.
     pub calls: Vec<String>,
 }
@@ -48,7 +54,7 @@ impl Chain {
             finalized: None,
             pin: None,
             blocks: blocks.map(|n| (n, Marked { hash: word(tag, n), mix: mix(n) })).collect(),
-            calls: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -65,9 +71,28 @@ impl Chain {
             "mixHash": marked.mix, "nonce": "0x0000000000000000", "baseFeePerGas": "0x1", "uncles": [], "transactions": [], "size": "0x0"})
     }
 
+    /// The storage key a call names: its address and its slot, whichever of
+    /// the two spellings (a quantity, a 32-byte word) the method takes.
+    fn key(call: &Value) -> Option<(Address, U256)> {
+        let address = call["params"][0].as_str()?.parse().ok()?;
+        let slot = U256::from_str_radix(call["params"][1].as_str()?.trim_start_matches("0x"), 16).ok()?;
+        Some((address, slot))
+    }
+
     fn answer(&mut self, call: &Value) -> Value {
         let method = call["method"].as_str().unwrap_or_default().to_string();
+        if self.refused == Some(method.as_str()) {
+            self.calls.push(method);
+            return json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32000, "message": "refused"}});
+        }
         let result = match method.as_str() {
+            "eth_getStorageAt" => json!(Self::key(call).and_then(|key| self.storage.get(&key).copied()).unwrap_or_default()),
+            "anvil_setStorageAt" => {
+                if let (Some(key), Some(value)) = (Self::key(call), call["params"][2].as_str().and_then(|word| word.parse().ok())) {
+                    self.storage.insert(key, value);
+                }
+                Value::Null
+            }
             "eth_chainId" => json!("0x1"),
             "eth_blockNumber" => json!(format!("{:#x}", self.head)),
             "eth_getBlockByNumber" => match call["params"][0].as_str().unwrap_or_default() {

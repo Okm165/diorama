@@ -423,11 +423,18 @@ fn record_window_metrics(
 /// Advance the source cursor to `source_head` (recording the source's own
 /// block hash — the continuity check's anchor) and persist the state. The
 /// name says which cursor: the devnet cursor is the spine's `advance_cursor`.
+///
+/// V is stamped first ([`crate::window::restore::stamp`]): the window is
+/// recorded only once V carries the proof that it landed. A stop between the
+/// stamp and the save leaves V ahead of the record, and the window is
+/// composed again; the other order would read, after any restart, as a V
+/// that lost a window.
 async fn advance_source_cursor(ctx: &Ctx, source_head: u64) -> Result<()> {
     let head_block = ctx
         .source_rpc
         .block_by_number(source_head, diorama_anvil::Txs::Hashes)
         .await?;
+    crate::window::restore::stamp(ctx, source_head).await?;
     ctx.plane
         .state
         .set_source_last(source_head, head_block.header.hash, head_block.header.timestamp)?;
@@ -449,15 +456,34 @@ mod tests {
     /// a scratch directory named for the law. No node is read: the check is
     /// the state's and the block's.
     fn ctx(law: &str) -> (Ctx, std::path::PathBuf) {
-        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperevm/unit.toml");
-        let (mut cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
-        let dir = std::env::temp_dir().join(format!("diorama-chain-window-{law}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let engine = cfg.engine.as_mut().unwrap();
-        engine.state_dir = dir.clone();
-        engine.journal.dir = dir.join("journal");
-        let sources = diorama_config::Endpoints::parse(["http://127.0.0.1:1".to_string()]).unwrap();
-        (Ctx::new(cfg, &sources, "http://127.0.0.1:1").unwrap(), dir)
+        Ctx::for_law(law, "http://127.0.0.1:1", "http://127.0.0.1:1")
+    }
+
+    /// D25. Law: a window is recorded only once V carries its stamp. The
+    /// follow's advance to source block 5,100 stamps V with that block and
+    /// the height its own blocks were scanned to, then records the window
+    /// with the source's hash. When V refuses the stamp the advance fails
+    /// and the record stays at the last window V carries: the engine is
+    /// never ahead of the proof.
+    #[tokio::test]
+    async fn the_follow_stamps_v_before_it_records_a_window() {
+        const TO: u64 = FOLLOWED + 100;
+        const FOLLOWED: u64 = 5_000;
+        let source = FakeNode::start(Chain::of(0x50, FOLLOWED..=TO + 100, |n| word(0xaa, n))).await;
+        let fork = FakeNode::start(Chain::of(0x70, 1..=9_000, |n| word(0xbb, n))).await;
+        let (ctx, _) = Ctx::for_law("stamp-first", &source.url, &fork.url);
+        ctx.plane.state.set_source_last(FOLLOWED, word(0x50, FOLLOWED), 0).unwrap();
+        ctx.plane.shadow_scanned_upto.store(8_990, Ordering::Relaxed);
+
+        super::advance_source_cursor(&ctx, TO).await.unwrap();
+        let stamp = crate::window::reset::read_stamp(&fork.rpc()).await.unwrap();
+        assert_eq!(stamp, Some(crate::window::reset::Stamp { followed: TO, scanned: 8_990 }));
+        assert_eq!((ctx.plane.state.source_last_block().unwrap(), ctx.plane.state.source_last_hash().unwrap()), (Some(TO), Some(word(0x50, TO))));
+
+        fork.chain().refused = Some("anvil_setStorageAt");
+        assert!(super::advance_source_cursor(&ctx, TO + 50).await.is_err(), "V refused the stamp");
+        assert_eq!(ctx.plane.state.source_last_block().unwrap(), Some(TO), "the record stays at the window V carries");
+        assert_eq!(crate::window::reset::read_stamp(&fork.rpc()).await.unwrap(), stamp);
     }
 
     /// D11. Law: the window follow's reaction to a source reorg, soft or

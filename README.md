@@ -274,7 +274,7 @@ data that any host can re-download.
 | --- | --- | --- | --- | --- | --- |
 | `diorama-mainnet/reth-data` | 400Gi | 293Gi | `reth` Deployment, `reth-snapshot` Job | public mainnet execution data, pruned to the mirror's window (`reth.toml`: 10k state, 20k bodies/receipts) | **re-derive**: `make snapshot INSTANCE=diorama-mainnet` — 165 GB compressed, `.part`-resumable, measured in hours |
 | `diorama-mainnet/lighthouse-data` | 1500Gi | 329Gi | `lighthouse` Deployment, `lighthouse-prune-blobs` Job | public consensus data: beacon DB, the 18-day column window, retained payloads | **re-derive**: checkpoint sync reaches head in minutes, the backfill takes hours and peaks ~900 Gi before the first prune. Copy 329Gi only to skip the backfill |
-| `diorama-mainnet/anvil-t-state` | 40Gi | 663Mi | `anvil-t` (init resolves the pin, anvil dumps `--state` every 300 s) | `/state/pin`, `anvil-state.json` (27 Mi), `.foundry` fork cache (69 Mi), five pre-epoch backups | **copy** (~100 Mi w/o backups): the pin-epoch's deployed contracts + T's writes. Re-derive = a fresh pin + the full protocol re-deploy (proven path, today's bootstrap) |
+| `diorama-mainnet/anvil-t-state` | 40Gi | 663Mi | `anvil-t` (init resolves the pin, anvil dumps `--state` as it stops) | `/state/pin`, `anvil-state.json` (27 Mi), `.foundry` fork cache (69 Mi), five pre-epoch backups | **copy** (~100 Mi w/o backups): the pin-epoch's deployed contracts + T's writes. Re-derive = a fresh pin + the full protocol re-deploy (proven path, today's bootstrap) |
 | `diorama-mainnet/engine-state` | 10Gi | 7.5Mi | mainnet engine | `cursor.json`, `journal/` (rewind), `shadow.json` (the COW record of T's writes), `drift.jsonl` | **copy** (7.5 Mi): exactness for ~0 cost. Re-derive = re-follow from the pin + re-scan T's own blocks into the shadow registry (the rewind window is lost) |
 | `diorama-venue/anvil-v-state` | 20Gi | 1.4Gi | `anvil-v` | `/state/pin` (51273700), `anvil-state.json` (257 Mi), fork cache, seven pre-epoch backups | **copy** (~260 Mi w/o backups): V's epoch state. Re-derive = a fresh pin; the venue's writes are gone |
 | `diorama-venue/engine-state` | 10Gi | 5.8Mi | venue engine | `cursor.json`, `shadow.json` (5.8 Mi — the venue's write record), `drift.jsonl`; the journal is empty | **copy** (5.8 Mi): without it a same-pin re-fork cannot restore the venue's writes (ADR 0003) and the write-backs are only recoverable from a re-scan |
@@ -645,10 +645,24 @@ assertions and a five-minute soak. It exits 0 only when every assertion holds
 `V_PIN` the fork source's head minus 20 is resolved once, printed and written
 like an explicit pin. The consumer's own deployment is redeployed afterwards.
 
-Between epochs both anvils keep their chain in a state file on their volume
-(dumped periodically and on a clean stop), and refuse to boot from the pin
-once the volume has a history: a missing or torn state file is a hard failure
-to look at, never a silent rewind.
+Between epochs both anvils keep their chain in a state file on their volume,
+written as anvil stops (there is no periodic dump), and refuse to boot from
+the pin once the volume has a history, or from a dump older than their last
+run: a missing or torn state file is a hard failure to look at, never a silent
+rewind.
+
+anvil answers its RPC while it writes that dump, so a restarted fork can come
+back a little behind what its engine recorded: the last blocks it mined and
+the last source state put on it are not in the dump. Each engine resumes where
+the fork itself proves it is, and counts it. On chain 1 the proof is the slot
+the head block was mined in (it carries its parent block's `prevRandao`): the
+applier resumes at that slot, and nothing is replayed from the pin
+(`diorama_t_restores_total`). On chain 999 it is the follow stamp the engine
+leaves in the fork's own state after every window: the follow resumes after
+the last window the fork carries, and the heights mined again are scanned
+again (`venue_restores_total`). On both, the devnet's recorded writes of the
+lost blocks are applied again; their transactions and receipts are gone with
+the blocks.
 
 Images carry their sources' commit as the tag. `make build` writes the tag
 into the manifests, so `make diff` shows a built-but-unrolled change and

@@ -143,6 +143,25 @@ impl Ctx {
     }
 }
 
+#[cfg(test)]
+impl Ctx {
+    /// The follower's context for a law: the tracked HyperEVM unit over the
+    /// given source and fork, its state under a scratch directory named for
+    /// the law (returned beside it). IO: the unit file, the scratch
+    /// directory.
+    pub(crate) fn for_law(law: &str, source: &str, fork: &str) -> (Self, std::path::PathBuf) {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperevm/unit.toml");
+        let (mut cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
+        let dir = std::env::temp_dir().join(format!("diorama-chain-window-{law}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = cfg.engine.as_mut().unwrap();
+        engine.state_dir = dir.clone();
+        engine.journal.dir = dir.join("journal");
+        let sources = Endpoints::parse([source.to_string()]).unwrap();
+        (Self::new(cfg, &sources, fork).unwrap(), dir)
+    }
+}
+
 /// The shell's view of this context (`diorama_devnet::engine::Engine`): the
 /// facts that differ, in one place — the chain (V), the source URL, the
 /// journal semantics (the engine's own writes), the probes, the counters,

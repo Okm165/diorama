@@ -7,6 +7,9 @@
 //!   canary no longer matches the pin (a re-pin moved the base, an OOM restart
 //!   lost the word) — checked on every pass; V's cursor hashes cannot tell
 //!   (below the pin, heights resolve to the source's own blocks, ADR 0002);
+//! - **the restart rule** ([`crate::window::restore`]): the same instance
+//!   back from its own exit dump, behind the engine's records, is resumed
+//!   where its follow stamp proves it is;
 //! - **the epoch rule**: a fresh pin means the base moved (drop marks and
 //!   values: a new epoch); the same pin means the recorded writes are still
 //!   coherent (re-apply them and keep the marks);
@@ -226,6 +229,10 @@ async fn pass(ctx: &Ctx) -> Result<Pass> {
     ) {
         return Ok(Pass::Reset);
     }
+    // The same instance, but is it where the engine left it? A V back from
+    // its own exit dump is re-anchored at what it carries before anything
+    // reads the cursors (`crate::window::restore`).
+    crate::window::restore::check(ctx, head).await?;
 
     let cursor = ctx.plane.state.cursor()?;
     record_cursor_metrics(&ctx.follow_metrics, cursor.as_ref(), head);
@@ -450,6 +457,9 @@ async fn anchor_cursor(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
         .store(watermark, Ordering::Relaxed);
     ctx.plane.save_state()?;
     if let Some(p) = pin {
+        // V carries the follow's start before it carries the canary: an
+        // instance that reads as reconciled always has its stamp.
+        crate::window::restore::stamp(ctx, p).await?;
         write_canary(&ctx.target_rpc, p).await?;
     }
     Ok(())
@@ -553,6 +563,31 @@ async fn count_probes(
 
 #[cfg(test)]
 mod tests {
+    use crate::fake_node::{word, Chain, FakeNode};
+    use crate::window::ctx::Ctx;
+    use crate::window::reset::{read_canary, read_stamp, Stamp};
+    use std::sync::atomic::Ordering;
+
+    /// D25. Law: a reconciled V carries the follow's start. The anchor at
+    /// the pin sets the scan cursor, the follow cursor and the watermark to
+    /// the pin and leaves V with both words: the stamp of the pin (nothing
+    /// above it has landed, nothing above it was scanned) and the canary, so
+    /// an instance that reads as reconciled is never unstamped.
+    #[tokio::test]
+    async fn the_anchor_at_the_pin_stamps_v_with_the_follows_start() {
+        const PIN: u64 = 41_000_000;
+        let source = FakeNode::start(Chain::of(0x50, PIN..=PIN + 50, |n| word(0xaa, n))).await;
+        let mut chain = Chain::of(0x70, PIN..=PIN, |n| word(0xbb, n));
+        chain.pin = Some(PIN);
+        let fork = FakeNode::start(chain).await;
+        let (ctx, _) = Ctx::for_law("anchor", &source.url, &fork.url);
+
+        super::anchor_cursor(&ctx, Some(PIN)).await.unwrap();
+        assert_eq!(read_stamp(&fork.rpc()).await.unwrap(), Some(Stamp { followed: PIN, scanned: PIN }));
+        assert_eq!(read_canary(&fork.rpc()).await.unwrap(), Some(PIN));
+        assert_eq!((ctx.plane.state.source_last_block().unwrap(), ctx.plane.shadow_scanned_upto.load(Ordering::Relaxed)), (Some(PIN), PIN));
+    }
+
     /// Law: V's next block takes the source head's base fee once one was
     /// read, never anvil's own decayed figure, and nothing before a read.
     #[test]
