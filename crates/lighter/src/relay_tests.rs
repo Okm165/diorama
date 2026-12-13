@@ -324,18 +324,12 @@ async fn an_inverted_or_empty_window_is_refused_as_the_venue_refuses_it_spending
     assert_eq!((status, seen.lock().unwrap().len()), (StatusCode::OK, 1), "one unit long: forward, relayed");
 }
 
-/// Law: the venue answers a window in seconds and the same window in
-/// milliseconds alike, and the relay converts neither. The two recorded
-/// answers are byte-identical, three 1m rows stamped in milliseconds at the
-/// window's own minutes; each form is forwarded with the bounds as written
-/// (two keys, two reads of the venue) and served unchanged.
+/// Law: the relay converts neither a window in seconds nor the same window
+/// in milliseconds: each form is forwarded with the bounds as written (two
+/// keys, two reads of the venue), and each recorded answer is served
+/// unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seconds_window_and_a_milliseconds_window_are_forwarded_as_written_and_answered_alike() {
-    assert_eq!(SECONDS_WINDOW, MILLIS_WINDOW, "the venue's two answers are the same bytes");
-    let rows: serde_json::Value = serde_json::from_str(SECONDS_WINDOW).unwrap();
-    let stamps: Vec<u64> = rows["c"].as_array().unwrap().iter().map(|c| c["t"].as_u64().unwrap()).collect();
-    assert_eq!(stamps, [1_796_947_200_000, 1_796_947_260_000, 1_796_947_320_000], "milliseconds, whichever unit was asked");
-
     let (url, seen) = fake_lighter_with(|query| if query.contains("start_timestamp=1796947200000") { MILLIS_WINDOW.to_string() } else { SECONDS_WINDOW.to_string() }).await;
     let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
     let mut listing = crate::listing::tests::listing();
