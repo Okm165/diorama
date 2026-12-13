@@ -147,9 +147,21 @@ curl -s -X POST localhost:18100/exchange -d '{
   `a >= 100000` is `100000 + perpDexIndex * 10000 + indexInThatDexUniverse`,
   with `perpDexIndex` the position in the upstream `perpDexs` list (`[0]` is
   `null`, so `xyz` is `1` → `110000` is `xyz` universe index 0). `meta?dex=xyz`
-  returns that dex's universe; the account plane validates and margins every
-  configured `dex:coin` by name. Per-dex balances, per-dex fees/OI caps and a
-  multi-dex `sendAsset` are still unmodeled.
+  returns that dex's universe. Every dex the upstream `perpDexs` names is
+  served: the configured ones (`[venue.source] markets`) refresh their meta,
+  contexts and cap list every poll, any other is loaded once per process.
+  Modeled per dex: one clearinghouse per (user, dex) in the dex's own
+  collateral token, with its own funding stamp and its own liquidation;
+  `sendAsset` between the spot wallet and a dex (the token must be the dex's
+  collateral); the deployer's fee scale and growth mode; the margin mode
+  (`strictIsolated`, `noCross`, `onlyIsolated`) and the dex's margin tables;
+  the venue's at-cap list (an order that would increase open interest on a
+  listed coin is refused in the venue's words); a delisted coin's settlement
+  at the served oracle. Relayed in `perpDexs` and not applied: the funding
+  multiplier, clamp and interest rate (the venue's published rate is taken as
+  final) and the numeric open-interest caps. Not modeled: a deployer's halt
+  and resume, a settlement at any price but the served oracle, and a perp
+  dex's `sendAsset` to a system address (refused).
 - The simulator models `order`, `cancel`, `cancelByCloid`, `modify`,
   `batchModify`, `updateLeverage`, `updateIsolatedMargin`, `scheduleCancel`
   and `noop`. An unmodeled tag is refused by name in the venue's own error
