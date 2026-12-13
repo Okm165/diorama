@@ -147,7 +147,9 @@ fn text(value: Decimal, places: u32) -> serde_json::Value {
 
 /// The served book (a scenario's included), one resting order per level: a
 /// read keeps the market's book wanted, and a book its stream has not
-/// delivered is read once from the venue first.
+/// delivered is read once from the venue first. Each order states the
+/// millisecond it expires at, [`RESTING_FOR_MS`] past the venue's clock, as
+/// the venue's own resting orders do.
 async fn order_book_orders(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<OrderBookOrders>> {
     let id: u16 = parsed(&params, "market_id")?;
     let limit: usize = parsed(&params, "limit")?;
@@ -157,6 +159,7 @@ async fn order_book_orders(State(venue): State<Arc<Venue>>, Query(params): Param
         .ensure_book(&detail.symbol)
         .await
         .ok_or_else(|| Error::rejected(crate::error::INACTIVE_ORDER_BOOK))?;
+    let expiry = i64::try_from(crate::now_ms()).unwrap_or(i64::MAX).saturating_add(RESTING_FOR_MS);
     let side = |levels: &[diorama_market::book::Level], offset: i64| -> Vec<SimpleOrder> {
         levels
             .iter()
@@ -169,7 +172,7 @@ async fn order_book_orders(State(venue): State<Arc<Venue>>, Query(params): Param
                 initial_base_amount: format!("{:.*}", usize::from(detail.size_decimals), level.sz),
                 remaining_base_amount: format!("{:.*}", usize::from(detail.size_decimals), level.sz),
                 price: format!("{:.*}", usize::from(detail.price_decimals), level.px),
-                order_expiry: 0,
+                order_expiry: expiry,
                 transaction_time: 0,
             })
             .collect()
@@ -183,6 +186,15 @@ async fn order_book_orders(State(venue): State<Arc<Venue>>, Query(params): Param
         bids,
     }))
 }
+
+/// How long a served resting order lasts: Lighter's own resting orders
+/// expire about 28 days after they rest (all 40 orders of the venue's
+/// `orderBookOrders?market_id=0&limit=20`, read 13 Dec 2026, expired 27.9 to
+/// 28 days ahead). A served order that stated `0` read as one that lapsed at
+/// the epoch, and a consumer that reads only resting orders (DALOC's Lighter
+/// codec) saw an empty book and no flow. Wrong if the venue's resting orders
+/// stop stating a future expiry.
+const RESTING_FOR_MS: i64 = 28 * 86_400 * 1_000;
 
 /// A listed market by id, or Lighter's refusal.
 fn market_by_id(venue: &Venue, id: u16) -> Result<MarketDetail> {

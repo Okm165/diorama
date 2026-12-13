@@ -314,6 +314,23 @@ async fn the_served_listing_carries_a_held_price() {
     assert_eq!(book["bids"][0]["price"], "79.92", "the book moved with the price");
 }
 
+/// Every served resting order states an expiry in the future, about 28 days
+/// past the venue's clock, as the venue's own do: a consumer that reads only
+/// resting orders sees the book, never an order that lapsed at the epoch.
+/// Mutation: `order_expiry: 0`.
+#[tokio::test]
+async fn a_served_resting_order_expires_in_the_future() {
+    let venue = funded();
+    let before = i64::try_from(crate::now_ms()).unwrap();
+    let (_, book) = get(&venue, "/api/v1/orderBookOrders?market_id=0&limit=5").await;
+    let orders: Vec<&Value> = ["bids", "asks"].iter().flat_map(|side| book[side].as_array().unwrap()).collect();
+    assert!(!orders.is_empty(), "{book}");
+    for order in orders {
+        let expiry = order["order_expiry"].as_i64().unwrap();
+        assert!(expiry >= before + 27 * 86_400_000 && expiry <= before + 29 * 86_400_000, "{order}");
+    }
+}
+
 /// A pre-liquidated account (its value between the initial and maintenance
 /// requirements) may only trade so that no position grows and its value to
 /// maintenance ratio does not fall. 10 USDC, 1 ETH bought at 100.1, the mark
