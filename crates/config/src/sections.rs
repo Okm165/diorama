@@ -29,9 +29,8 @@ pub struct CctpSection {
     pub state_dir: PathBuf,
     /// One entry per chain the bridge speaks to, each a row of `[chains]`.
     pub chains: Vec<CctpChain>,
-    /// The directed lanes. One watcher per lane; the relayer serves all of
-    /// them. Empty with two chains means both directions.
-    #[serde(default)]
+    /// The directed lanes, always stated (no direction is inferred). One
+    /// watcher per lane; the relayer serves all of them.
     pub lanes: Vec<CctpLane>,
     /// The client-facing Iris API (8095) and the fast-burn allowance it serves.
     #[serde(flatten)]

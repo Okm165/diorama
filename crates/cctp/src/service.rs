@@ -421,56 +421,42 @@ fn build_chains(
         .collect()
 }
 
-/// The directed lanes: explicit when configured, otherwise the legacy
-/// two-chain pair in both directions (the old per-chain watcher behaviour).
-fn build_lanes(section: &CctpSection, chains: &[Chain]) -> crate::Result<Vec<Lane>> {
-    if !section.lanes.is_empty() {
-        return section
-            .lanes
-            .iter()
-            .map(|lane| {
-                let source = section
-                    .chains
-                    .iter()
-                    .find(|chain| chain.chain == lane.source)
-                    .ok_or_else(|| crate::Error::UnknownChain {
-                        id: lane.source.clone(),
-                    })?;
-                let destination = section
-                    .chains
-                    .iter()
-                    .find(|chain| chain.chain == lane.destination)
-                    .ok_or_else(|| crate::Error::UnknownChain {
-                        id: lane.destination.clone(),
-                    })?;
-                Ok(Lane {
-                    source: Domain(source.domain),
-                    destination: Domain(destination.domain),
-                    fees: lane.fees.clone(),
-                })
+/// The directed lanes, as configured (always stated: the config check
+/// refuses a unit without them, and this refuses a section built without).
+fn build_lanes(section: &CctpSection, _chains: &[Chain]) -> crate::Result<Vec<Lane>> {
+    if section.lanes.is_empty() {
+        return Err(crate::Error::Wiring {
+            chain: "cctp",
+            what: "lanes",
+            got: "absent".into(),
+            want: "at least one [[bridge.lanes]] entry".into(),
+        });
+    }
+    section
+        .lanes
+        .iter()
+        .map(|lane| {
+            let source = section
+                .chains
+                .iter()
+                .find(|chain| chain.chain == lane.source)
+                .ok_or_else(|| crate::Error::UnknownChain {
+                    id: lane.source.clone(),
+                })?;
+            let destination = section
+                .chains
+                .iter()
+                .find(|chain| chain.chain == lane.destination)
+                .ok_or_else(|| crate::Error::UnknownChain {
+                    id: lane.destination.clone(),
+                })?;
+            Ok(Lane {
+                source: Domain(source.domain),
+                destination: Domain(destination.domain),
+                fees: lane.fees.clone(),
             })
-            .collect();
-    }
-    if chains.len() == 2 {
-        return Ok(vec![
-            Lane {
-                source: chains[0].domain,
-                destination: chains[1].domain,
-                fees: Vec::new(),
-            },
-            Lane {
-                source: chains[1].domain,
-                destination: chains[0].domain,
-                fees: Vec::new(),
-            },
-        ]);
-    }
-    Err(crate::Error::Wiring {
-        chain: "cctp",
-        what: "lanes",
-        got: "absent".into(),
-        want: "at least one [[bridge.lanes]] entry for a multi-chain topology".into(),
-    })
+        })
+        .collect()
 }
 
 /// A transient RPC refusal at boot is a **wait**, not a crash.

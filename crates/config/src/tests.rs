@@ -397,6 +397,11 @@ fn the_bridges_chains_are_rows() {
     let err = bridge.check().unwrap_err().to_string();
     assert!(err.contains("bridge.chains[1].chain `solana`"), "{err}");
 
+    let mut no_lanes = unit.clone();
+    no_lanes.bridge.as_mut().unwrap().lanes.clear();
+    let err = no_lanes.check().unwrap_err().to_string();
+    assert!(err.contains("bridge.lanes must state the directed lanes"), "two chains with no lanes: {err}");
+
     let mut single = unit;
     single.bridge.as_mut().unwrap().chains.truncate(1);
     single.bridge.as_mut().unwrap().lanes.clear();

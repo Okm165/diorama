@@ -406,7 +406,7 @@ mod tests {
         assert!(public.starts_with("0x04"));
     }
 
-    /// Mining is the dead-producer fallback (see `wait_or_mine`); the guard is
+    /// Mining is the dead-producer fallback (see `mine_if_frozen`); the guard is
     /// that the head did not move at all. One block from any producer forbids it.
     #[test]
     fn mining_requires_a_head_that_never_moved() {

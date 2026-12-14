@@ -391,9 +391,8 @@ impl Unit {
 }
 
 /// The composable CCTP topology: unique chain ids/domains, concrete
-/// addresses, and lanes that name declared chains. A two-chain topology may
-/// omit lanes (the legacy pair is the single lane); three or more chains must
-/// state their lanes so the direction is never guessed.
+/// addresses, and lanes that name declared chains. Every topology states its
+/// lanes, so the direction is never guessed.
 fn check_cctp_chains(unit: &Unit, cctp: &CctpSection, issues: &mut Vec<String>) {
     let ids = check_cctp_chain_list(unit, cctp, issues);
     // A bridge needs two ends. A one-chain topology parses and passes a naive
@@ -406,12 +405,8 @@ fn check_cctp_chains(unit: &Unit, cctp: &CctpSection, issues: &mut Vec<String>) 
                 .into(),
         );
     }
-    if cctp.chains.len() > 2 && cctp.lanes.is_empty() {
-        issues.push(
-            "bridge.lanes must state the directed lanes when more than two chains are \
-             configured"
-                .into(),
-        );
+    if cctp.lanes.is_empty() {
+        issues.push("bridge.lanes must state the directed lanes (at least one [[bridge.lanes]])".into());
     }
     check_cctp_lanes(cctp, &ids, issues);
 }

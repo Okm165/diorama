@@ -422,9 +422,8 @@ pub(crate) mod fixtures {
     /// HyperEVM's CCTP domain (`MT.localDomain()` = 19 on V, measured).
     pub(crate) const DOMAIN_HYPER_EVM: Domain = Domain(19);
     /// T forks Ethereum mainnet (chain 1) and answers the mirror id 900000001 on
-    /// the wire (the mirror rule, `diorama_config::mirror_chain_id`): the id the
-    /// legacy pair's boot assert pins. The official `ChainId` wraps it at the
-    /// struct boundary.
+    /// the wire (the mirror rule, `diorama_config::mirror_chain_id`). The
+    /// official `ChainId` wraps it at the struct boundary.
     pub(crate) const CHAIN_ID_ETHEREUM: u64 =
         diorama_config::mirror_chain_id(1);
     /// V forks HyperEVM (chain 999) and answers the mirror id 900000999.
@@ -451,7 +450,7 @@ pub(crate) mod fixtures {
 
 
     impl Chain {
-    /// T — Ethereum, domain 0 (the legacy two-chain spelling).
+    /// The test fixture for T: Ethereum, domain 0.
     pub(crate) fn ethereum(url: &str, timeout: Duration, policy: PoolPolicy) -> Result<Self> {
         Ok(Self {
             name: "ethereum",
@@ -470,7 +469,7 @@ pub(crate) mod fixtures {
         })
     }
 
-    /// V — HyperEVM, domain 19 (the legacy two-chain spelling).
+    /// The test fixture for V: HyperEVM, domain 19.
     pub(crate) fn hyper_evm(url: &str, timeout: Duration, policy: PoolPolicy) -> Result<Self> {
         Ok(Self {
             name: "hyper_evm",
