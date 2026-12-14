@@ -54,9 +54,6 @@ sol! {
 
 /// How often the loop looks for a scripted round that is due.
 const RESTATE_POLL: Duration = Duration::from_secs(5);
-/// The adapter's USD feeds answer in 8 decimals; the aggregator's own
-/// `decimals()` is read for the list and this is only the fallback.
-const WORD_DECIMALS: u8 = 8;
 
 /// One served round: the answer and the stamp it carries on V.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,19 +497,20 @@ async fn served_round(ctx: &Ctx, kind: Kind) -> Result<Option<Round>> {
     }
 }
 
-async fn decimals(ctx: &Ctx, kind: Kind) -> u8 {
+/// The feed's decimals as its contract states them (`None`: the read failed,
+/// or a print is not seeded). Never a guessed scale.
+async fn decimals(ctx: &Ctx, kind: Kind) -> Option<u8> {
     match kind {
         Kind::Word { feed, .. } => ctx
             .target_rpc
             .call_decode(feed, &Aggregator::decimalsCall {})
             .await
-            .unwrap_or(WORD_DECIMALS),
+            .ok(),
         Kind::Print { aggregator } => {
             diorama_devnet::feeds::read_feed_decimals(&ctx.target_rpc, aggregator)
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or(0)
         }
     }
 }

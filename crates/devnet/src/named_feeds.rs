@@ -61,7 +61,9 @@ pub struct FeedStatus {
     /// The last fault, when one is active: the list must show a stuck feed,
     /// not a stale success.
     pub last_error: Option<String>,
-    pub decimals: u8,
+    /// The feed's own decimals as read from its contract (`null` when the
+    /// read failed or a print is not seeded: the scale is never guessed).
+    pub decimals: Option<u8>,
 }
 
 /// The body of `pause` and `resume`.
