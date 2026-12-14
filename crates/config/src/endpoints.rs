@@ -67,15 +67,13 @@ fn is_ref(value: &str) -> bool {
 ///
 /// Config files, the pool's endpoint specs and the boot capability audit all
 /// speak this language. The names match `diorama_devnet::source::Capability`
-/// one-to-one (which maps from these), plus the two market-plane roles and
-/// `batch` — the three provider differences that measurement keeps surfacing
-/// (see `scripts/probe-endpoint.sh`, the acceptance test that fills these in).
+/// one-to-one (which maps from these), plus the two market-plane roles (see
+/// `scripts/probe-endpoint.sh`, the acceptance test that fills these in). A
+/// node's batch cap is the typed `batch_max`, not a capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     /// Serves state at historical blocks (pinned `eth_call` past the fork age).
-    /// The legacy config spelling `archive` aliases into this.
-    #[serde(alias = "archive")]
     Historical,
     /// `debug_*`/`trace_*` namespace.
     Traces,
@@ -93,10 +91,6 @@ pub enum Capability {
     /// nonce, value, gas and position; only the hash differs (the signature
     /// placeholder is r = 1, s = the sender).
     SystemTxsInBlocks,
-    /// Legacy claim, superseded by the typed `batch_max` (the multiplexer
-    /// cuts bodies to the eligible nodes' narrowest cap); parsed so an old
-    /// host file still loads, routed on nothing.
-    Batch,
     /// Hyperliquid `/info` REST plane.
     MarketRest,
     /// Hyperliquid subscription-protocol WebSocket plane.
@@ -113,23 +107,21 @@ impl Capability {
             Self::SystemTxs => "system_txs",
             Self::SystemTxReceipts => "system_tx_receipts",
             Self::SystemTxsInBlocks => "system_txs_in_blocks",
-            Self::Batch => "batch",
             Self::MarketRest => "market_rest",
             Self::MarketWs => "market_ws",
         }
     }
 
-    /// Parse a config spelling. Accepts the historical aliases (`archive`,
-    /// `trace`) the older flat `roles` lists used.
+    /// Parse a config spelling: the canonical names only (an old spelling is
+    /// an unknown capability, refused where the config is read).
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
-            "archive" | "historical" => Self::Historical,
-            "trace" | "traces" => Self::Traces,
+            "historical" => Self::Historical,
+            "traces" => Self::Traces,
             "bal" => Self::Bal,
             "system_txs" => Self::SystemTxs,
             "system_tx_receipts" => Self::SystemTxReceipts,
             "system_txs_in_blocks" => Self::SystemTxsInBlocks,
-            "batch" => Self::Batch,
             "market_rest" => Self::MarketRest,
             "market_ws" => Self::MarketWs,
             _ => return None,
@@ -168,7 +160,7 @@ impl Sources {
 /// ```toml
 /// [[endpoints.hyperevm.entries]]
 /// url = "https://rpc.hyperliquid.xyz/evm"
-/// capabilities = ["system_txs", "batch"]
+/// capabilities = ["system_txs"]
 /// max_log_range = 900
 /// ```
 ///
@@ -936,7 +928,7 @@ mod tests {
             [[entries]]
             url = "https://entry.example/evm"
             ws = "wss://entry.example/ws"
-            capabilities = ["system_txs", "batch", "historical"]
+            capabilities = ["system_txs", "historical"]
             weight = 2
             max_log_range = 10_000
 
@@ -959,11 +951,7 @@ mod tests {
         let entry_caps = group.capabilities_for("https://entry.example/evm").unwrap();
         assert_eq!(
             entry_caps,
-            vec![
-                Capability::SystemTxs,
-                Capability::Batch,
-                Capability::Historical
-            ]
+            vec![Capability::SystemTxs, Capability::Historical]
         );
         let flat_caps = group.capabilities_for("https://flat.example/evm").unwrap();
         assert_eq!(flat_caps, vec![Capability::SystemTxs]);
@@ -976,18 +964,18 @@ mod tests {
     }
 
     #[test]
-    fn capability_vocabulary_parses_and_aliases_the_legacy_spellings() {
+    fn capability_vocabulary_parses_the_canonical_spellings_only() {
         assert_eq!(Capability::parse("system_txs"), Some(Capability::SystemTxs));
-        assert_eq!(Capability::parse("batch"), Some(Capability::Batch));
-        // The legacy flat-roles spellings alias into the typed vocabulary.
-        assert_eq!(Capability::parse("archive"), Some(Capability::Historical));
-        assert_eq!(Capability::parse("trace"), Some(Capability::Traces));
         assert_eq!(Capability::parse("bal"), Some(Capability::Bal));
+        // The old flat-roles spellings are unknown, not aliases.
+        for old in ["archive", "trace", "batch"] {
+            assert_eq!(Capability::parse(old), None, "{old}");
+        }
         // Round-trip: the canonical spelling is stable.
         for cap in [
             Capability::SystemTxs,
             Capability::MarketRest,
-            Capability::Batch,
+            Capability::Historical,
         ] {
             assert_eq!(Capability::parse(cap.as_str()), Some(cap));
         }
@@ -1013,7 +1001,7 @@ mod tests {
             r#"
             [[entries]]
             url = "https://only.example/evm"
-            capabilities = ["batch"]
+            capabilities = ["historical"]
             "#,
         )
         .unwrap();

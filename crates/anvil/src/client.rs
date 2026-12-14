@@ -2964,7 +2964,6 @@ mod tests {
         );
         for spec in &mut specs {
             spec.roles.insert("system_txs".into());
-            spec.roles.insert("batch".into());
         }
         let pool = EndpointPool::from_specs(specs, Scheme::Http, PoolPolicy::default())
             .expect("a valid pool");
@@ -3289,11 +3288,7 @@ mod tests {
     async fn a_head_read_is_answered_at_or_past_its_floor() {
         let (behind, first) = serve_once(BEHIND);
         let (current, second) = serve_once(CURRENT);
-        let members = [behind, current].map(|url| {
-            let mut member = crate::pool::EndpointSpec::url(url);
-            member.roles.insert("batch".into());
-            member
-        });
+        let members = [behind, current].map(crate::pool::EndpointSpec::url);
         let pool = EndpointPool::from_specs(members, Scheme::Http, PoolPolicy::default())
             .expect("a valid pool");
         let pool = Rpc::with_pool(pool, Duration::from_secs(2)).expect("a valid client");

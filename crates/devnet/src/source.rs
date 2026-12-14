@@ -57,7 +57,7 @@ impl Capability {
 
     /// Bridge from the config vocabulary ([`diorama_config::Capability`]] —
     /// the single place the two spellings meet. Config-only capabilities
-    /// (`batch`, the market planes) have no source-level meaning and map to
+    /// (the market planes) have no source-level meaning and map to
     /// `None`: they gate admission, not the composer.
     pub fn from_config(cap: diorama_config::Capability) -> Option<Self> {
         Some(match cap {
@@ -67,8 +67,7 @@ impl Capability {
             diorama_config::Capability::SystemTxs => Self::SystemTxs,
             diorama_config::Capability::SystemTxReceipts => Self::SystemTxReceipts,
             diorama_config::Capability::SystemTxsInBlocks => Self::SystemTxsInBlocks,
-            diorama_config::Capability::Batch
-            | diorama_config::Capability::MarketRest
+            diorama_config::Capability::MarketRest
             | diorama_config::Capability::MarketWs => return None,
         })
     }

@@ -272,8 +272,8 @@ impl EndpointSpec {
     fn serves(&self, required: &[&str]) -> bool {
         // An empty `roles` means "no declared restrictions": the endpoint is
         // admitted for every unqualified call, but never claims a capability
-        // it did not declare. This keeps a legacy URL-only pool working while
-        // making an `archive`/`trace`/`market_ws` requirement opt-in.
+        // it did not declare: a `historical`/`traces`/`market_ws` requirement
+        // is opt-in.
         required.iter().all(|role| self.roles.contains(*role))
     }
 }
@@ -1472,7 +1472,7 @@ mod tests {
     #[test]
     fn roles_filter_admission_and_emergency_probes() {
         let mut archive = EndpointSpec::url("http://archive");
-        archive.roles.insert("archive".into());
+        archive.roles.insert("historical".into());
         archive.chain_id = Some(1);
         let pool = EndpointPool::from_specs(
             [archive, EndpointSpec::url("http://latest")],
@@ -1480,10 +1480,10 @@ mod tests {
             PoolPolicy::default(),
         )
         .unwrap();
-        let admission = pool.admit(0, &["archive"]);
+        let admission = pool.admit(0, &["historical"]);
         assert_eq!(admission.indices, vec![0]);
         assert_eq!(pool.chain_id(0), Some(1));
-        assert_eq!(pool.snapshot()[0].roles, vec!["archive".to_string()]);
+        assert_eq!(pool.snapshot()[0].roles, vec!["historical".to_string()]);
     }
 
     /// A declared capability is only as good as the last answer. An endpoint
@@ -1494,7 +1494,7 @@ mod tests {
     fn a_refused_capability_is_retired_from_admission() {
         let mut liar = EndpointSpec::url("http://liar");
         liar.roles.insert("system_txs".into());
-        liar.roles.insert("batch".into());
+        liar.roles.insert("bal".into());
         let mut honest = EndpointSpec::url("http://honest");
         honest.roles.insert("system_txs".into());
         let pool =
@@ -1521,7 +1521,7 @@ mod tests {
             "the gated method moves to the member that answers it"
         );
         assert_eq!(
-            pool.admit(0, &["batch"]).indices,
+            pool.admit(0, &["bal"]).indices,
             vec![0],
             "an unrelated capability of the same endpoint is untouched"
         );
@@ -1568,8 +1568,8 @@ mod tests {
             .build()
             .unwrap();
         let error = runtime
-            .block_on(pool.execute(&probe, &["archive"]))
-            .expect_err("no endpoint declares archive");
+            .block_on(pool.execute(&probe, &["historical"]))
+            .expect_err("no endpoint declares historical");
         assert!(
             matches!(error, PoolError::Exhausted { attempts: 0, .. }),
             "{error}"
