@@ -1330,37 +1330,43 @@ fn round_to_sig_figs(px: Decimal, n: u8, mantissa: u8) -> Decimal {
     (px / step).round().saturating_mul(step)
 }
 
-/// The venue's implicit default table (id 1): the metadata never lists it,
-/// but the real API serves it (measured live 2026-10-25:
-/// `{"description":"","marginTiers":[{"lowerBound":"0.0","maxLeverage":1}]}`),
-/// so the simulator must too.
-pub(crate) fn default_margin_table() -> crate::wire::MarginTable {
-    crate::wire::MarginTable {
+/// The venue's implicit table: `maxLeverage = id`, one tier from zero, for
+/// every id in `1..=50`. The metadata never lists these (measured live
+/// 2026-12-14: ids 2, 10, 20, 25, 30 and 49 all answer the same shape as the
+/// old id-1 default), but the real API serves them, so the simulator must
+/// too. Ids above 50 are only served when a dex's meta declares them.
+pub(crate) fn implicit_margin_table(id: u32) -> Option<crate::wire::MarginTable> {
+    (1..=50).contains(&id).then(|| crate::wire::MarginTable {
         description: String::new(),
         margin_tiers: vec![crate::wire::MarginTier {
             lower_bound: Decimal::new(0, 1),
-            max_leverage: 1,
+            max_leverage: id,
         }],
-    }
+    })
 }
 
 /// `marginTable`: one table by id, resolved across every dex's tables (the
 /// ids are the dexes' own: a builder dex's table 30 sits in its meta), with
-/// the venue's implicit default served for id 1. An id no dex lists is the
-/// venue's 500 `null`.
+/// the venue's implicit table served for every id in `1..=50`. An id no dex
+/// lists and no implicit table covers is the venue's 500 `null`.
 fn margin_table(id: u32, state: &ApiState) -> Result<Response> {
-    if id == 1 {
-        return Ok(Json(default_margin_table()).into_response());
-    }
     let metas = state.feed.metas();
-    if metas.is_empty() {
-        return Err(Error::Warming);
-    }
-    Ok(metas
+    // An explicit table wins: a dex may declare a tiered id the implicit
+    // table would otherwise flatten.
+    if let Some((_, table)) = metas
         .iter()
         .flat_map(|meta| meta.margin_tables.iter())
         .find(|(tid, _)| *tid == id)
-        .map_or_else(unknown_dex, |(_, table)| Json(table).into_response()))
+    {
+        return Ok(Json(table).into_response());
+    }
+    if let Some(table) = implicit_margin_table(id) {
+        return Ok(Json(table).into_response());
+    }
+    if metas.is_empty() {
+        return Err(Error::Warming);
+    }
+    Ok(unknown_dex())
 }
 
 /// `exchangeStatus`: the served clock.
@@ -1851,7 +1857,7 @@ mod tests {
     /// `marginTable` id 1 although the metadata never lists id 1.
     #[test]
     fn the_default_margin_table_matches_the_venue() {
-        let body = serde_json::to_value(default_margin_table()).unwrap();
+        let body = serde_json::to_value(implicit_margin_table(1).unwrap()).unwrap();
         assert_eq!(
             body,
             serde_json::json!({
@@ -1860,6 +1866,48 @@ mod tests {
                 "marginTiers": [{"lowerBound": "0.0", "maxLeverage": 1}]
             })
         );
+    }
+
+    /// The venue's implicit tables are every id in `1..=50`, not just id 1
+    /// (measured live 2026-12-14: 2, 10, 20, 25, 30 and 49 answer
+    /// `maxLeverage = id`). Above 50 only a dex's own table exists. The xyz
+    /// cross markets use 10, 20, 25, 30 and 50, so serving only id 1 left
+    /// four of their margin tables as the venue's 500 `null`.
+    #[test]
+    fn every_implicit_margin_table_up_to_fifty_is_served() {
+        for id in [1, 2, 10, 20, 25, 30, 49, 50] {
+            let body = serde_json::to_value(implicit_margin_table(id).unwrap()).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "description": "",
+                    "marginTiers": [{"lowerBound": "0.0", "maxLeverage": id}]
+                }),
+                "id {id}"
+            );
+        }
+        assert!(implicit_margin_table(0).is_none());
+        assert!(implicit_margin_table(51).is_none());
+        assert!(implicit_margin_table(99).is_none());
+    }
+
+    /// `marginTable` prefers a dex's declared table over the implicit one and
+    /// answers the venue's 500 `null` for an id neither covers.
+    #[tokio::test]
+    async fn a_declared_margin_table_wins_over_the_implicit_one() {
+        let feed = crate::feed::MarketFeed::memory(vec!["ETH".into()]);
+        let mut meta = crate::sim::meta_with_table("xyz:ETH", 30);
+        meta.margin_tables[0].0 = 30;
+        meta.margin_tables[0].1.margin_tiers[0].max_leverage = 99;
+        feed.put_dex_meta("xyz".into(), meta, crate::now_ms());
+        let state = state_with(feed);
+        let declared = response_json(margin_table(30, &state).unwrap()).await;
+        assert_eq!(declared["marginTiers"][0]["maxLeverage"], 99);
+        let implicit = response_json(margin_table(20, &state).unwrap()).await;
+        assert_eq!(implicit["marginTiers"][0]["maxLeverage"], 20);
+        let absent = margin_table(51, &state).unwrap();
+        assert_eq!(absent.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response_json(absent).await, serde_json::Value::Null);
     }
 
     /// `activeAssetData` for an account the sim never saw is refused by name:

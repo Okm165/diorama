@@ -405,6 +405,206 @@ fn info_cases(user: Address) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The live `metaAndAssetCtxs?dex=xyz` capture (2026-12-14): 156 markets,
+/// exactly 22 with no isolation restriction. Kept whole so the positional
+/// answers (asset index, context slot, margin table) are the venue's own.
+const XYZ_CAPTURE: &str = include_str!("../../fixtures/xyz_meta_and_ctxs.json");
+
+/// The 22 cross-margin xyz markets at their live universe indices.
+const XYZ_CROSS: [(&str, usize); 22] = [
+    ("xyz:XYZ100", 0),
+    ("xyz:TSLA", 1),
+    ("xyz:NVDA", 2),
+    ("xyz:GOLD", 3),
+    ("xyz:INTC", 5),
+    ("xyz:META", 8),
+    ("xyz:AAPL", 9),
+    ("xyz:MSFT", 10),
+    ("xyz:GOOGL", 12),
+    ("xyz:AMZN", 13),
+    ("xyz:MU", 15),
+    ("xyz:SNDK", 16),
+    ("xyz:CRCL", 18),
+    ("xyz:SKHX", 22),
+    ("xyz:SILVER", 26),
+    ("xyz:CL", 29),
+    ("xyz:BRENTOIL", 49),
+    ("xyz:SP500", 52),
+    ("xyz:DRAM", 65),
+    ("xyz:SPCX", 76),
+    ("xyz:SKHY", 99),
+    ("xyz:ANT", 138),
+];
+
+fn xyz_capture() -> crate::wire::MetaAndAssetCtxs {
+    serde_json::from_str(XYZ_CAPTURE).expect("the xyz capture")
+}
+
+/// A feed carrying the xyz dex at its live `perpDexs` position (1) with the
+/// captured meta and contexts.
+fn xyz_state() -> (Arc<ApiState>, crate::wire::MetaAndAssetCtxs) {
+    let capture = xyz_capture();
+    let crate::wire::MetaAndAssetCtxs(meta, ctxs) = capture.clone();
+    let now = crate::now_ms();
+    let feed = Arc::new(MarketFeed::memory(vec!["BTC".into()]));
+    feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), now);
+    feed.put_perp_dexs(vec![None, Some(perp_dex("xyz"))]);
+    feed.put_dex_ctxs("xyz", meta, ctxs, now);
+    let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
+    let state = Arc::new(ApiState::new(
+        feed,
+        Arc::new(crate::sim::memory()),
+        api,
+        None,
+        Duration::from_secs(1),
+    ));
+    (state, capture)
+}
+
+/// Law: the info API serves `metaAndAssetCtxs?dex=xyz` positionally — all 156
+/// of the dex's markets, the 22 cross-margin ones at their live indices, each
+/// with its own slot's mark and oracle and its `marginTableId` resolvable.
+/// Serving only the cross prefix (or shifting a context onto a neighbour)
+/// would misprice a builder market.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one capture: indices, contexts, margin tables
+async fn xyz_cross_markets_keep_their_indices_contexts_and_margin_tables() {
+    let (state, capture) = xyz_state();
+    let crate::wire::MetaAndAssetCtxs(meta, ctxs) = &capture;
+    assert_eq!(meta.universe.len(), 156);
+    assert_eq!(ctxs.len(), 156);
+
+    let registry = crate::instruments::registry(meta);
+    let cross: Vec<(&str, usize)> = meta
+        .universe
+        .iter()
+        .enumerate()
+        .filter_map(|(index, asset)| {
+            let instrument = registry.instrument(&asset.name)?;
+            (!instrument.isolation.isolated_only()).then_some((asset.name.as_str(), index))
+        })
+        .collect();
+    assert_eq!(cross, XYZ_CROSS.to_vec(), "the live dex's cross set");
+
+    let served = info_json(
+        &state,
+        serde_json::json!({"type": "metaAndAssetCtxs", "dex": "xyz"}),
+    )
+    .await;
+    let universe = served[0]["universe"].as_array().unwrap();
+    let served_ctxs = served[1].as_array().unwrap();
+    assert_eq!(universe.len(), 156, "the whole dex meta");
+    assert_eq!(served_ctxs.len(), 156, "one context per universe slot");
+
+    let decimal = |value: &Value| value.as_str().unwrap().parse::<Decimal>().unwrap();
+    for (name, index) in XYZ_CROSS {
+        assert_eq!(universe[index]["name"], name, "index {index}");
+        assert_ne!(universe[index]["onlyIsolated"], true, "{name}");
+        assert!(
+            universe[index].get("marginMode").is_none()
+                || universe[index]["marginMode"] == "cross",
+            "{name}: {:?}",
+            universe[index].get("marginMode")
+        );
+        let id = universe[index]["marginTableId"].as_u64().unwrap() as u32;
+        let mark = decimal(&served_ctxs[index]["markPx"]);
+        let oracle = decimal(&served_ctxs[index]["oraclePx"]);
+        assert_eq!(mark, ctxs[index].mark_px, "{name} mark");
+        assert_eq!(oracle, ctxs[index].oracle_px, "{name} oracle");
+        assert!(
+            mark > Decimal::ZERO && oracle > Decimal::ZERO,
+            "{name}: mark {mark}, oracle {oracle}"
+        );
+        assert!(
+            (mark / oracle - Decimal::ONE).abs() < Decimal::new(1, 2),
+            "{name}: mark {mark} and oracle {oracle} are not one market"
+        );
+        let table = info_json(&state, serde_json::json!({"type": "marginTable", "id": id})).await;
+        assert_eq!(
+            table["marginTiers"][0]["maxLeverage"], id,
+            "{name}: margin table {id}"
+        );
+    }
+}
+
+/// Law: an xyz cross market's book is served with the requested `nSigFigs`
+/// and `mantissa` on `/info` and on the `l2Book` channel, both aggregating
+/// the mirror's one observed cut the same way; `activeAssetCtx` serves that
+/// market's own context (its mark and oracle, not a neighbour's).
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one capture: book, parameters, both transports
+async fn an_xyz_cross_book_honors_sig_figs_and_mantissa_on_info_and_ws() {
+    let (state, capture) = xyz_state();
+    let crate::wire::MetaAndAssetCtxs(meta, ctxs) = &capture;
+    let index = meta
+        .universe
+        .iter()
+        .position(|asset| asset.name == "xyz:AAPL")
+        .unwrap();
+    let mid = ctxs[index].mark_px;
+    let level = |px: Decimal, sz: &str, n: u64| Level {
+        px,
+        sz: sz.parse().unwrap(),
+        n,
+    };
+    let raw = L2Book {
+        coin: "xyz:AAPL".into(),
+        time: crate::now_ms(),
+        levels: [
+            vec![
+                level(mid - Decimal::new(1, 2), "1", 2),
+                level(mid - Decimal::new(2, 2), "2", 3),
+                level(mid - Decimal::new(5, 2), "3", 1),
+            ],
+            vec![
+                level(mid + Decimal::new(1, 2), "1", 1),
+                level(mid + Decimal::new(3, 2), "2", 2),
+            ],
+        ],
+        spread: None,
+    };
+    state.feed.own_book(&raw).unwrap();
+    let observed = state.feed.book("xyz:AAPL", crate::now_ms()).unwrap();
+    let expected = serde_json::to_value(info::aggregate_book(observed, Some(5), 2)).unwrap();
+    let info_body = info_json(
+        &state,
+        serde_json::json!({"type": "l2Book", "coin": "xyz:AAPL", "nSigFigs": 5, "mantissa": 2}),
+    )
+    .await;
+    assert_eq!(info_body["coin"], "xyz:AAPL");
+    assert_eq!(info_body["levels"], expected["levels"]);
+    assert_eq!(info_body["spread"], expected["spread"]);
+
+    let (ack, frames, _) = subscribe(
+        &state,
+        &serde_json::json!({"type": "l2Book", "coin": "xyz:AAPL", "nSigFigs": 5, "mantissa": 2}),
+    );
+    assert_eq!(
+        (
+            ack["data"]["subscription"]["nSigFigs"].as_u64(),
+            ack["data"]["subscription"]["mantissa"].as_u64()
+        ),
+        (Some(5), Some(2))
+    );
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["data"]["levels"], expected["levels"]);
+
+    let (_, frames, _) = subscribe(
+        &state,
+        &serde_json::json!({"type": "activeAssetCtx", "coin": "xyz:AAPL"}),
+    );
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["data"]["coin"], "xyz:AAPL");
+    assert_eq!(
+        frames[0]["data"]["ctx"]["markPx"].as_str().unwrap().parse::<Decimal>().unwrap(),
+        ctxs[index].mark_px
+    );
+    assert_eq!(
+        frames[0]["data"]["ctx"]["oraclePx"].as_str().unwrap().parse::<Decimal>().unwrap(),
+        ctxs[index].oracle_px
+    );
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one table of info requests against the captured responses
 async fn info_responses_have_the_venues_shapes() {

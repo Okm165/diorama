@@ -288,6 +288,58 @@ mod tests {
         }
     }
 
+    /// Law: the unit simulates exactly the xyz dex's cross-margin markets —
+    /// every one of them (the 22 in the live capture) and no isolated-only
+    /// one. The other dexes' configured markets are untouched.
+    #[test]
+    fn the_unit_lists_exactly_the_xyz_cross_margin_markets() {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/units/hyperliquid/unit.toml");
+        let (cfg, _) = Unit::inspect(&unit).unwrap();
+        let markets = cfg.venue.unwrap().source.markets;
+        let capture: crate::wire::MetaAndAssetCtxs =
+            serde_json::from_str(include_str!("../fixtures/xyz_meta_and_ctxs.json"))
+                .expect("the xyz capture");
+        let registry = crate::instruments::registry(&capture.0);
+        let cross: Vec<&str> = capture
+            .0
+            .universe
+            .iter()
+            .filter(|asset| {
+                registry
+                    .instrument(&asset.name)
+                    .is_some_and(|instrument| !instrument.isolation.isolated_only())
+            })
+            .map(|asset| asset.name.as_str())
+            .collect();
+        assert_eq!(cross.len(), 22, "the live xyz cross set");
+        let configured: Vec<&str> = markets
+            .iter()
+            .filter(|market| market.starts_with("xyz:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(configured.len(), cross.len(), "no isolated-only xyz market");
+        for name in &cross {
+            assert!(configured.contains(name), "missing cross market `{name}`");
+        }
+        for name in &configured {
+            assert!(cross.contains(name), "isolated-only market `{name}` listed");
+        }
+        for name in [
+            "BTC",
+            "ETH",
+            "HYPE",
+            "para:TREAD",
+            "para:TOTAL2",
+            "para:OTHERS",
+            "para:BTCD",
+            "io:OAI",
+            "io:SKHX",
+        ] {
+            assert!(markets.iter().any(|market| market == name), "lost `{name}`");
+        }
+    }
+
     /// D21. Law: a follower reserve past Hyperliquid's minute is refused at
     /// the venue's start, naming the reserve and the venue's limit, before
     /// any state is opened: the tracked unit with one unit of weight more
