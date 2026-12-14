@@ -327,13 +327,27 @@ impl Gateway {
             std::mem::take(&mut *guard)
         };
         // The mocks are checked once a pass (a reset or a re-install is a
-        // pass-scale event), not once per block.
-        if !*mock_ready && self.target_rpc.code_at(precompiles::SPOT_BALANCE, head).await? != code {
+        // pass-scale event), not once per block. Every address is checked, not
+        // one of them: a fork's state dump can carry one mock from an earlier
+        // epoch while another was never written, and a single-address check
+        // would then leave the missing precompile absent for the whole epoch.
+        if !*mock_ready {
+            let mut missing = Vec::new();
             for address in precompiles::MIRRORED {
-                self.set_code(address, code.clone()).await?;
+                if self.target_rpc.code_at(address, head).await? != code {
+                    missing.push(address);
+                }
             }
-            mirrored.clear();
-            tracing::info!("venue bridge: L1 read precompile mocks installed");
+            if !missing.is_empty() {
+                for address in precompiles::MIRRORED {
+                    self.set_code(address, code.clone()).await?;
+                }
+                mirrored.clear();
+                tracing::info!(
+                    missing = missing.len(),
+                    "venue bridge: L1 read precompile mocks installed"
+                );
+            }
         }
         *mock_ready = true;
         let mut wanted = std::collections::HashMap::new();
