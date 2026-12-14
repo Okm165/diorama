@@ -82,48 +82,25 @@ oracle_words = [
 # The prints this chain names: `MirrorPriceFeed` aggregators the pool keeper
 # keeps at the venue market of the same name (`[pools.print_sync]` of the
 # venues unit), written through this engine's `/admin/feed` and listed and held
-# there by name.
+# there by name. Only a market with a deployed feed is named: the xyz cross
+# markets without one (SNDK, CRCL, SKHX, DRAM, SPCX, SKHY) are priced from the
+# dex's own oracle (`metaAndAssetCtxs.oraclePx`), not from a mirror print.
 prints = [
   { name = "xyz:AAPL", feed = "0x00000000000000000000000000000000000e210a" },
-  { name = "xyz:AMD", feed = "0x00000000000000000000000000000000000e2110" },
   { name = "xyz:AMZN", feed = "0x00000000000000000000000000000000000e210f" },
   { name = "xyz:ANT", feed = "0x00000000000000000000000000000000000e2129" },
-  { name = "xyz:ARM", feed = "0x00000000000000000000000000000000000e211c" },
-  { name = "xyz:ASML", feed = "0x00000000000000000000000000000000000e211d" },
-  { name = "xyz:BABA", feed = "0x00000000000000000000000000000000000e2120" },
   { name = "xyz:BRENTOIL", feed = "0x00000000000000000000000000000000000e2107" },
   { name = "xyz:CL", feed = "0x00000000000000000000000000000000000e2108" },
-  { name = "xyz:COIN", feed = "0x00000000000000000000000000000000000e2112" },
-  { name = "xyz:COPPER", feed = "0x00000000000000000000000000000000000e2106" },
-  { name = "xyz:COST", feed = "0x00000000000000000000000000000000000e2118" },
-  { name = "xyz:EUR", feed = "0x00000000000000000000000000000000000e2113" },
-  { name = "xyz:GME", feed = "0x00000000000000000000000000000000000e2121" },
   { name = "xyz:GOLD", feed = "0x00000000000000000000000000000000000e2101" },
   { name = "xyz:GOOGL", feed = "0x00000000000000000000000000000000000e210c" },
-  { name = "xyz:HOOD", feed = "0x00000000000000000000000000000000000e211e" },
   { name = "xyz:INTC", feed = "0x00000000000000000000000000000000000e211b" },
-  { name = "xyz:JPY", feed = "0x00000000000000000000000000000000000e2127" },
-  { name = "xyz:KR200", feed = "0x00000000000000000000000000000000000e2128" },
-  { name = "xyz:LLY", feed = "0x00000000000000000000000000000000000e2119" },
   { name = "xyz:META", feed = "0x00000000000000000000000000000000000e210d" },
   { name = "xyz:MSFT", feed = "0x00000000000000000000000000000000000e210e" },
-  { name = "xyz:MSTR", feed = "0x00000000000000000000000000000000000e211f" },
   { name = "xyz:MU", feed = "0x00000000000000000000000000000000000e2111" },
-  { name = "xyz:NATGAS", feed = "0x00000000000000000000000000000000000e2109" },
-  { name = "xyz:NFLX", feed = "0x00000000000000000000000000000000000e2117" },
   { name = "xyz:NVDA", feed = "0x00000000000000000000000000000000000e2103" },
-  { name = "xyz:ORCL", feed = "0x00000000000000000000000000000000000e2116" },
-  { name = "xyz:PALLADIUM", feed = "0x00000000000000000000000000000000000e2123" },
-  { name = "xyz:PLATINUM", feed = "0x00000000000000000000000000000000000e2122" },
-  { name = "xyz:PLTR", feed = "0x00000000000000000000000000000000000e2115" },
   { name = "xyz:SILVER", feed = "0x00000000000000000000000000000000000e2102" },
-  { name = "xyz:SOXL", feed = "0x00000000000000000000000000000000000e2114" },
   { name = "xyz:SP500", feed = "0x00000000000000000000000000000000000e2104" },
-  { name = "xyz:TLT", feed = "0x00000000000000000000000000000000000e2126" },
   { name = "xyz:TSLA", feed = "0x00000000000000000000000000000000000e210b" },
-  { name = "xyz:TSM", feed = "0x00000000000000000000000000000000000e211a" },
-  { name = "xyz:URNM", feed = "0x00000000000000000000000000000000000e2124" },
-  { name = "xyz:XLE", feed = "0x00000000000000000000000000000000000e2125" },
   { name = "xyz:XYZ100", feed = "0x00000000000000000000000000000000000e2105" },
 ]
 
