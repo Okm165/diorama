@@ -29,49 +29,78 @@ max_log_range = 50
 url = "https://rpc.hyperliquid.xyz/evm"
 capabilities = ["system_txs"]
 state = "latest"
-batch_max = 1
+batch_max = 20
 rate_per_minute = 100
 max_log_range = 50
 [endpoints.evm.entries.sources]
 state = "Hyperliquid docs, HyperEVM > JSON-RPC (hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/json-rpc), read 2026-12-13: \"only the latest block is supported\"; historical state \"not supported at this time on the default RPC implementation\""
-batch_max = "unpublished: the same page states no batch cap, so one call per request"
+batch_max = "unpublished; measured 2026-12-14: a body of twenty eth_getBlockByNumber calls and one of twenty eth_getSystemTxsByBlockNumber calls both answer with no error"
 rate_per_minute = "Hyperliquid docs, Rate limits and user limits (hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits), read 2026-12-13: \"Maximum of 100 EVM JSON-RPC requests per minute for rpc.hyperliquid.xyz/evm\""
 max_log_range = "Hyperliquid docs, HyperEVM > JSON-RPC, read 2026-12-13: eth_getLogs \"up to 50 blocks in query range\""
 
-# The HyperEVM fork archive, in the same set: the one stated exception to
-# the provider rule. The multiplexer sends it the reads that need state at a
-# block (the fork's, at its pin) and, being unrated, every read it serves
-# before the official node's scarce minute. It has no
-# eth_getSystemTxsByBlockNumber (-32601), but its full blocks list the
-# system transactions at gas price 0 (`system_txs_in_blocks`; measured
-# 2026-12-13 over eleven blocks against the official node's
-# eth_getSystemTxsByBlockNumber: the same sender, recipient, input, nonce,
-# value, gas and position for every one, only the hash differs), so the
-# follow needs the official node for nothing.
-# No published limits; kept as the HyperEVM fork archive, the owner's decision
-# of 13 Dec; delete when we run our own node. Evidence (2026-12-13, two runs,
-# by block number and by block hash): the WHYPE RedStone feed's
-# latestRoundData() at the pin 53780515 answers round updatedAt 1797151524,
-# before that block's timestamp 1797156044; 80,000 blocks earlier (53700515) it
-# answers an older round (updatedAt 1797066234 < block 1797077355); `latest`
-# answers a third (updatedAt 1797171654). An endpoint that served latest state
-# for every block (measured that day on two latest-only endpoints)
-# answers one round for all three and poisons a fork silently. In production
-# it served the V fork 10:19-14:50Z that day with no failed attempt. Not
-# batched: no published batch cap. Re-check with scripts/probe-endpoint.sh.
+# The public dRPC archive: the fork's archive reads while
+# rpc.hyperlend.finance/archive is down. Measured 2026-12-14: WHYPE's
+# totalSupply() differs at block 50,000,000 and at 53,805,056, so it serves
+# historical state (the official endpoint and thirdweb answer the latest value
+# for both); full blocks answer, `eth_getSystemTxsByBlockNumber` is -32601.
+# Its full blocks list no system transactions (measured 2026-12-14, block
+# 53,908,422: the official method answers one tx at gas price 0, dRPC's full
+# block carries two ordinary txs and no gas-price-0 tx), so it declares no
+# system-tx capability: the official node's method is the one source.
+# dRPC's free plan refuses a batch of more than three requests (HTTP 400,
+# measured 2026-12-14: "Batch of more than 3 requests are not allowed on free
+# plan"); three-item bodies answer, so the pool batches key reads at three.
 [[endpoints.evm.entries]]
-url = "https://rpc.hyperlend.finance/archive"
-capabilities = ["system_txs_in_blocks"]
+url = "https://hyperliquid.drpc.org"
+capabilities = ["historical"]
 state = "archive"
-batch_max = 1
+batch_max = 3
+rate_per_minute = 1500
+max_log_range = 50
 [endpoints.evm.entries.sources]
-state = "the owner's stated exception (13 Dec 2026): kept as the HyperEVM fork archive, delete when we run our own node. Evidence 2026-12-13, two runs, by block number and by hash: the WHYPE RedStone feed's latestRoundData() at the pin 53780515 answers a round updated at 1797151524, before that block's timestamp 1797156044; 80,000 blocks earlier an older round; latest a third"
-batch_max = "unpublished: no batch cap published, so one call per request"
-rate_per_minute = "none stated: the provider publishes no rate limit for rpc.hyperlend.finance/archive, and the owner's exception (13 Dec 2026) states none; so no rate_per_minute row (unrated), and the multiplexer sends it every read it serves before a rated node's minute"
+state = "measured 2026-12-14: eth_call totalSupply() on WHYPE at 50,000,000 and 53,805,056 answers different values; the official and thirdweb endpoints answer latest for both"
+batch_max = "measured 2026-12-14: a body of more than three requests is refused on the free plan (HTTP 400, \"Batch of more than 3 requests are not allowed on free plan\"); three answer"
+rate_per_minute = "dRPC's published free tier: 25 requests a second per IP (dwellir.com's 2026 comparison; dRPC's plans page, read 2026-12-14), 1,500 a minute"
+max_log_range = "the chain's public bound, 50 blocks; no larger cap published for the public dRPC endpoint"
 
-# The explicit fork base — the epoch's identity. `make epoch` writes this line
-# (`V_PIN=<block>`, or the fork source's head minus a small offset resolved
-# once and recorded); it is not edited by hand. It needs an archive-deep fork
-# source above — the official endpoint serves `latest` only.
+# RETIRED 2026-12-14: rpc.hyperlend.finance/archive answers HTTP 503 (measured from this host and from the cluster);
+# dRPC is the archive until it recovers. The entry and its evidence are kept below, commented, so the
+# owner can restore it without re-deriving what was measured.
+# # The HyperEVM fork archive, in the same set: the one stated exception to
+# # the provider rule. The multiplexer sends it the reads that need state at a
+# # block (the fork's, at its pin) and, being unrated, every read it serves
+# # before the official node's scarce minute. It has no
+# # eth_getSystemTxsByBlockNumber (-32601), but its full blocks list the
+# # system transactions at gas price 0 (`system_txs_in_blocks`; measured
+# # 2026-12-13 over eleven blocks against the official node's
+# # eth_getSystemTxsByBlockNumber: the same sender, recipient, input, nonce,
+# # value, gas and position for every one, only the hash differs), so the
+# # follow needs the official node for nothing.
+# # No published limits; kept as the HyperEVM fork archive, the owner's decision
+# # of 13 Dec; delete when we run our own node. Evidence (2026-12-13, two runs,
+# # by block number and by block hash): the WHYPE RedStone feed's
+# # latestRoundData() at the pin 53780515 answers round updatedAt 1797151524,
+# # before that block's timestamp 1797156044; 80,000 blocks earlier (53700515) it
+# # answers an older round (updatedAt 1797066234 < block 1797077355); `latest`
+# # answers a third (updatedAt 1797171654). An endpoint that served latest state
+# # for every block (measured that day on two latest-only endpoints)
+# # answers one round for all three and poisons a fork silently. In production
+# # it served the V fork 10:19-14:50Z that day with no failed attempt. Not
+# # batched: no published batch cap. Re-check with scripts/probe-endpoint.sh.
+# [[endpoints.evm.entries]]
+# url = "https://rpc.hyperlend.finance/archive"
+# capabilities = ["system_txs_in_blocks"]
+# state = "archive"
+# batch_max = 1
+# [endpoints.evm.entries.sources]
+# state = "the owner's stated exception (13 Dec 2026): kept as the HyperEVM fork archive, delete when we run our own node. Evidence 2026-12-13, two runs, by block number and by hash: the WHYPE RedStone feed's latestRoundData() at the pin 53780515 answers a round updated at 1797151524, before that block's timestamp 1797156044; 80,000 blocks earlier an older round; latest a third"
+# batch_max = "unpublished: no batch cap published, so one call per request"
+# rate_per_minute = "none stated: the provider publishes no rate limit for rpc.hyperlend.finance/archive, and the owner's exception (13 Dec 2026) states none; so no rate_per_minute row (unrated), and the multiplexer sends it every read it serves before a rated node's minute"
+#
+# # The explicit fork base — the epoch's identity. `make epoch` writes this line
+# # (`V_PIN=<block>`, or the fork source's head minus a small offset resolved
+# # once and recorded); it is not edited by hand. It needs an archive-deep fork
+# # source above — the official endpoint serves `latest` only.
+
 [chain]
 # fork_pin = 51273700
