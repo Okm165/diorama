@@ -746,18 +746,24 @@ fn check_oracle_words(eng: &EngineSection, issues: &mut Vec<String>) {
 
 /// The engine's section: the anvil shape, the beacon list, the source-sync
 /// boundary, the state dirs, and the feed bridge.
+/// `[engine.loops]`: every cadence, size and bound is positive.
+fn check_engine_loops(loops: &crate::sections::LoopsSection, issues: &mut Vec<String>) {
+    for (name, value) in [
+        ("poll_interval_ms", loops.poll_interval_ms),
+        ("chunk_size", loops.chunk_size as u64),
+        ("ready_max_age_secs", loops.ready_max_age_secs),
+        ("status_log_interval_ms", loops.status_log_interval_ms),
+    ] {
+        if value == 0 {
+            issues.push(format!("engine.loops.{name} must be > 0"));
+        }
+    }
+}
+
 fn check_engine(eng: &EngineSection, issues: &mut Vec<String>) {
     check_engine_anvil(&eng.anvil, issues);
     check_engine_bounds(eng, issues);
-    if eng.loops.poll_interval_ms == 0 {
-        issues.push("engine.loops.poll_interval_ms must be > 0".into());
-    }
-    if eng.loops.chunk_size == 0 {
-        issues.push("engine.loops.chunk_size must be > 0".into());
-    }
-    if eng.loops.status_log_interval_ms == 0 {
-        issues.push("engine.loops.status_log_interval_ms must be > 0".into());
-    }
+    check_engine_loops(&eng.loops, issues);
     if eng.source_sync.interval_ms == 0 {
         issues.push("engine.source_sync.interval_ms must be > 0".into());
     }

@@ -143,7 +143,7 @@ pub(crate) async fn follow_loop(ctx: Arc<Ctx>) {
     let poll = ctx.engine.loops.poll();
     let status_interval = ctx.engine.loops.status_log_interval_ms;
     let mut last_status = 0u64;
-    let via = diorama_devnet::engine::source_host(ctx.source_rpc.url());
+    let via = diorama_devnet::engine::source_set(&ctx.source_rpc.urls());
     // The pass's own backoff: a failed pass — the public source throttling,
     // a transient transport fault — doubles the pause up to the endpoint
     // policy's own cooldown cap, and a pass that serves resets it. The fixed
@@ -157,7 +157,7 @@ pub(crate) async fn follow_loop(ctx: Arc<Ctx>) {
         // both mirrors): the steady DEBUG line only speaks for an idle chain,
         // and the live source is never at the followed height.
         diorama_devnet::engine::FollowStatus {
-            via,
+            via: &via,
             source_head: ctx
                 .follow_metrics
                 .source_head
@@ -170,7 +170,7 @@ pub(crate) async fn follow_loop(ctx: Arc<Ctx>) {
                 .follow_metrics
                 .follow_windows_total
                 .load(std::sync::atomic::Ordering::Relaxed),
-            guard: diorama_devnet::engine::GapGuard::of(
+            guard: diorama_devnet::engine::GapGuard::catching_up(
                 ctx.plane
                     .gap_paused
                     .load(std::sync::atomic::Ordering::Relaxed),

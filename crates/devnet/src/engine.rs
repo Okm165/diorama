@@ -52,6 +52,14 @@ pub trait Engine: Send + Sync + Sized + 'static {
     /// [`EngineCore`]) — the one data hook the accessors below read.
     fn core(&self) -> EngineCore<'_>;
 
+    /// What the plane's gap latch means on this mirror, as the follow view
+    /// and the heartbeat name it: T's applier stops until a fresh epoch
+    /// (`paused`); V's follow keeps composing bounded windows until it
+    /// reaches the head (it overrides with `catching_up`).
+    fn gap_latch(&self) -> &'static str {
+        "paused"
+    }
+
     /// The shared plane: registry, journal, cursor state, admin gauges.
     fn plane(&self) -> &Plane {
         self.core().plane
@@ -285,6 +293,13 @@ pub fn source_host(url: &str) -> &str {
     diorama_anvil::endpoint_host(url)
 }
 
+/// The source set's short identity: every node's host, joined by `+` (the
+/// heartbeat's `via`; naming only the first misled a reader into thinking
+/// one node served every read, measured 2026-12-13).
+pub fn source_set(urls: &[String]) -> String {
+    urls.iter().map(|url| source_host(url)).collect::<Vec<_>>().join("+")
+}
+
 pub struct FollowStatus<'a> {
     /// The source's short identity (see [`source_host`]).
     pub via: &'a str,
@@ -299,8 +314,12 @@ pub struct FollowStatus<'a> {
 /// The gap guard's state for the heartbeat: the plane's own latch, named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapGuard {
-    /// The guard is holding: the source ran past the policy's window.
+    /// The guard is holding: the source ran past the policy's window (T:
+    /// the applier stops until a fresh epoch).
     Paused,
+    /// The latch on a follow that keeps composing bounded windows until it
+    /// reaches the head (V): it is applying, not paused.
+    CatchingUp,
     /// The guard is clear: the follow composes (or idles) normally.
     Clear,
 }
@@ -310,6 +329,15 @@ impl GapGuard {
     pub fn of(paused: bool) -> Self {
         if paused {
             GapGuard::Paused
+        } else {
+            GapGuard::Clear
+        }
+    }
+
+    /// V's latch, converted once at the boundary: catching up, not paused.
+    pub fn catching_up(latched: bool) -> Self {
+        if latched {
+            GapGuard::CatchingUp
         } else {
             GapGuard::Clear
         }
@@ -362,6 +390,7 @@ impl<'a> FollowStatus<'a> {
 pub fn follow_state(guard: GapGuard, source_head: u64, followed: u64) -> &'static str {
     match guard {
         GapGuard::Paused => "paused",
+        GapGuard::CatchingUp => "catching_up",
         GapGuard::Clear if source_head < followed => "source-behind",
         GapGuard::Clear if source_head == followed => "idle",
         GapGuard::Clear => "following",
@@ -609,14 +638,85 @@ pub struct SharedStatus {
     /// What the follow source declares it can serve (the audited capability
     /// matrix).
     pub capabilities: crate::source::Capabilities,
+    /// The follow as an operator and a consumer's health read it
+    /// ([`FollowView`], the same view `/readyz` judges).
+    pub follow: FollowView,
+}
+
+/// The follow as an operator, the unit's readiness and a consumer's health
+/// read it: the source block the mirror last applied, that block's own
+/// time and the mirrored state's age, the source head and the lag, the
+/// guard, and the verdict. Measured 2026-12-13 on the live HyperEVM engine:
+/// its follow stopped applying for 2.5 h while the chain's head stayed
+/// fresh, so every head-based health stayed green; the age is what moved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FollowView {
+    pub applied_block: Option<u64>,
+    /// The applied source block's own timestamp (seconds).
+    pub applied_time: Option<u64>,
+    /// Now minus `applied_time`, seconds: how old the mirrored state is.
+    pub age_secs: Option<u64>,
+    pub source_head: Option<u64>,
+    pub lag_blocks: Option<u64>,
+    /// `following`; the mirror's gap latch word ([`Engine::gap_latch`]:
+    /// `paused` on T, `catching_up` on V); or `halted` (`/admin/pause`).
+    pub guard: &'static str,
+    /// The unit's bound (`[engine.loops] ready_max_age_secs`).
+    pub max_age_secs: u64,
+    pub ready: bool,
+    /// Why not ready, or empty.
+    pub reason: String,
+}
+
+impl FollowView {
+    /// The plane's follow at `now_secs`, judged against `max_age_secs`.
+    ///
+    /// # Errors
+    /// A poisoned state read.
+    pub fn of(plane: &Plane, gap_latch: &'static str, max_age_secs: u64, now_secs: u64) -> crate::Result<Self> {
+        let source_head = Some(plane.source_head.load(std::sync::atomic::Ordering::Relaxed)).filter(|head| *head > 0);
+        let latch = plane.is_gap_paused().then_some(gap_latch);
+        Ok(Self::judge(plane.state.applied()?, source_head, (plane.is_halted(), latch), max_age_secs, now_secs))
+    }
+
+    /// The verdict. Ready only while the mirrored state is at most
+    /// `max_age_secs` old: nothing applied yet, or older, is not ready, and
+    /// the reason names the figures. A halt or a catch-up is named in the
+    /// guard; it fails readiness through the age it lets grow. Pure.
+    #[must_use]
+    pub fn judge(applied: Option<(u64, u64)>, source_head: Option<u64>, (halted, latch): (bool, Option<&'static str>), max_age_secs: u64, now_secs: u64) -> Self {
+        let guard = if halted { "halted" } else { latch.unwrap_or("following") };
+        let age_secs = applied.map(|(_, time)| now_secs.saturating_sub(time));
+        let lag_blocks = applied.zip(source_head).map(|((block, _), head)| head.saturating_sub(block));
+        let reason = match (applied, age_secs) {
+            (None, _) | (_, None) => "nothing applied yet".to_string(),
+            (Some((block, _)), Some(age)) if age > max_age_secs => format!(
+                "the mirrored state is {age} s old (applied source block {block}; lag {} blocks; {guard}), over the bound of {max_age_secs} s",
+                lag_blocks.map_or_else(|| "unknown".to_string(), |lag| lag.to_string())
+            ),
+            _ => String::new(),
+        };
+        Self {
+            applied_block: applied.map(|(block, _)| block),
+            applied_time: applied.map(|(_, time)| time),
+            age_secs,
+            source_head,
+            lag_blocks,
+            guard,
+            max_age_secs,
+            ready: reason.is_empty(),
+            reason,
+        }
+    }
 }
 
 impl SharedStatus {
     /// Gather the shared fields: a head read that fails is `None` (a
     /// diagnostic must not fail, and must not claim height 0 either); the
     /// registry read is typed.
-    pub async fn gather(target: &Rpc, plane: &Plane, mirror: &dyn Mirror) -> crate::Result<Self> {
+    pub async fn gather(target: &Rpc, plane: &Plane, mirror: &dyn Mirror, (gap_latch, max_age_secs): (&'static str, u64)) -> crate::Result<Self> {
         let head = target.block_number().await.ok();
+        let follow = FollowView::of(plane, gap_latch, max_age_secs, crate::engine::now_secs())?;
         let cursor = plane.state.cursor()?;
         let shadow = plane.shadow.lock()?;
         Ok(Self {
@@ -628,8 +728,15 @@ impl SharedStatus {
             shadowed: shadow.shadowed_addresses(),
             ownership: shadow.ownership_counts(),
             capabilities: mirror.follow_source().capabilities(),
+            follow,
         })
     }
+}
+
+/// The wall clock in seconds (the follow view's "now").
+#[must_use]
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Wait for the chain, assert its identity, and take block production: the
@@ -857,5 +964,39 @@ mod follow_state_tests {
             follow_state(GapGuard::Paused, 26_560_467, 26_560_500),
             "paused"
         );
+    }
+}
+
+#[cfg(test)]
+mod follow_view_tests {
+    use super::FollowView;
+
+    const NOW: u64 = 1_797_200_000;
+
+    /// Law (the live HyperEVM engine, 2026-12-13: applying stopped at
+    /// 20:04Z, the head stayed fresh, every health stayed green for 2.5 h):
+    /// readiness is the mirrored state's age. Within the bound the follow is
+    /// ready; past it, not ready, the reason naming the age, the applied
+    /// block, the lag and the guard; before anything is applied, not ready.
+    #[test]
+    fn a_stale_follow_is_not_ready_whatever_the_head() {
+        let live = FollowView::judge(Some((53_817_288, NOW - 20)), Some(53_817_300), (false, None), 120, NOW);
+        assert!(live.ready && live.reason.is_empty());
+        assert_eq!((live.age_secs, live.lag_blocks, live.guard), (Some(20), Some(12), "following"));
+        let stalled = FollowView::judge(Some((53_817_288, NOW - 9_000)), Some(53_826_350), (false, Some("catching_up")), 120, NOW);
+        assert!(!stalled.ready);
+        assert_eq!(stalled.guard, "catching_up");
+        assert_eq!(
+            stalled.reason,
+            "the mirrored state is 9000 s old (applied source block 53817288; lag 9062 blocks; catching_up), over the bound of 120 s"
+        );
+        let fresh_boot = FollowView::judge(None, Some(53_826_350), (false, None), 120, NOW);
+        assert!(!fresh_boot.ready && fresh_boot.reason == "nothing applied yet");
+        let halted = FollowView::judge(Some((1, NOW - 121)), None, (true, None), 120, NOW);
+        assert!(!halted.ready && halted.guard == "halted" && halted.reason.contains("lag unknown blocks"));
+        assert!(FollowView::judge(Some((1, NOW - 120)), None, (false, None), 120, NOW).ready, "the bound itself is ready");
+        let t_paused = FollowView::judge(Some((1, NOW - 10)), None, (false, Some("paused")), 120, NOW);
+        assert_eq!(t_paused.guard, "paused", "each mirror names its own latch");
+        assert_eq!(super::source_set(&["https://rpc.hyperliquid.xyz/evm".into(), "https://rpc.hyperlend.finance/archive".into()]), "rpc.hyperliquid.xyz+rpc.hyperlend.finance");
     }
 }

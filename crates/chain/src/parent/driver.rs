@@ -174,11 +174,13 @@ async fn next_block(ctx: &Ctx) -> Result<Next> {
 async fn observe_source_head(ctx: &Ctx, follow_head: u64) {
     if ctx.follow_tag() == "latest" {
         ctx.follow_metrics.set(&ctx.follow_metrics.source_head, follow_head);
+        ctx.plane.source_head.store(follow_head, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     if let Ok(source_head) = ctx.source_rpc.block_number().await {
         ctx.follow_metrics
             .set(&ctx.follow_metrics.source_head, source_head);
+        ctx.plane.source_head.store(source_head, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -462,13 +464,13 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
     let poll = ctx.engine.loops.poll();
     let status_interval = ctx.engine.loops.status_log_interval_ms;
     let mut last_status = 0u64;
-    let via = diorama_devnet::engine::source_host(ctx.source_rpc.url());
+    let via = diorama_devnet::engine::source_set(&ctx.source_rpc.urls());
     let mut adoption = None;
     loop {
         // The follow's heartbeat (the configured cadence, the same shape on
         // both mirrors): the steady DEBUG line only speaks for an idle chain.
         diorama_devnet::engine::FollowStatus {
-            via,
+            via: &via,
             source_head: ctx
                 .follow_metrics
                 .source_head

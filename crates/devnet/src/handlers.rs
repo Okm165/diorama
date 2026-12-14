@@ -83,6 +83,7 @@ pub fn shared_routes<E: Engine>() -> Router<Arc<E>> {
         .route(HEALTHZ, get(healthz::<E>))
         .route(METRICS, get(metrics::<E>))
         .route("/livez", get(livez))
+        .route("/readyz", get(readyz::<E>))
         .route("/status", get(status::<E>))
         .route("/applied", get(applied::<E>))
         .route("/events", get(admin_events::<E>))
@@ -120,6 +121,23 @@ async fn healthz<E: Engine>(State(ctx): State<Arc<E>>) -> impl IntoResponse {
 /// says a paused engine keeps serving reads and writes.
 async fn livez() -> &'static str {
     "ok"
+}
+
+/// `/readyz` — the follow's readiness: 200 while the mirrored state is no
+/// older than the unit's bound, 503 otherwise, the body the
+/// [`crate::engine::FollowView`] either way (age, applied block, lag, guard,
+/// the reason). The unit's readiness probe and a consumer's health read it;
+/// the engine's Service keeps routing its admin calls to an unready pod
+/// (`publishNotReadyAddresses`), so a catch-up never starves them.
+async fn readyz<E: Engine>(State(ctx): State<Arc<E>>) -> axum::response::Response {
+    let max_age = ctx.core().engine.loops.ready_max_age_secs;
+    match crate::engine::FollowView::of(ctx.plane(), ctx.gap_latch(), max_age, crate::engine::now_secs()) {
+        Ok(view) => {
+            let status = if view.ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+            (status, Json(view)).into_response()
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
 }
 
 /// `/status` — the mirror's diagnostic report (its typed document, gathered

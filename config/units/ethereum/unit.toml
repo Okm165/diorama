@@ -133,6 +133,13 @@ probes = "per_block"
 journal = "parent_before_values"
 
 [engine.loops]
+# How old the mirrored state may be (now minus the applied source block's
+# own time) before the engine is not ready (`/readyz`, the readiness probe):
+# two minutes. Normal ages, measured 2026-12-13: T 24-40 s (two blocks of
+# margin at 12 s, then the apply); V under ~22 s (lag 8-22 blocks at one a
+# second). The live V's follow stalled 2.5 h behind a fresh head that day
+# with every health green; the age is what showed it.
+ready_max_age_secs = 120
 poll_interval_ms = 1000
 # Chain-1 catch-up: the live gap is ~3.3k blocks; 10k stays below the
 # 10,064-block rebase bound and leaves margin for source advance.

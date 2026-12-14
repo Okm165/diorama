@@ -154,6 +154,13 @@ journal = "own_writes"
 # `eth_getLogs` chunk on a response-size refusal, so the wider window still
 # respects the endpoint's request budget.
 [engine.loops]
+# How old the mirrored state may be (now minus the applied source block's
+# own time) before the engine is not ready (`/readyz`, the readiness probe):
+# two minutes. Normal ages, measured 2026-12-13: T 24-40 s (two blocks of
+# margin at 12 s, then the apply); V under ~22 s (lag 8-22 blocks at one a
+# second). The live V's follow stalled 2.5 h behind a fresh head that day
+# with every health green; the age is what showed it.
+ready_max_age_secs = 120
 poll_interval_ms = 2000
 max_gap_blocks = 900
 # No prepend rounds: mining drains the pool every pass.

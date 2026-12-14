@@ -66,21 +66,22 @@ spec:
             periodSeconds: 10
             failureThreshold: 150
           readinessProbe:
-            # `/livez`, not `/healthz`: a gap-paused engine is still serving
-            # reads/writes (it is catching up, not dead), so it must stay in
-            # the Service. `/healthz` is the diagnostic state report (200 ok,
-            # 503 halted/gap-paused); probing it here took the engine out of
-            # rotation for the whole catch-up and starved its admin consumers.
+            # `/readyz`: the follow's readiness, the mirrored state's age
+            # against the unit's `[engine.loops] ready_max_age_secs`
+            # (`diorama_devnet::engine::FollowView`). Measured 2026-12-13: the
+            # live HyperEVM follow stopped applying for 2.5 h while the chain's
+            # head stayed fresh and this probe (then `/livez`) stayed green, so
+            # nothing told anyone. A stalled or far-behind follow is now an
+            # unready pod (0/1 in `kubectl get pods`, the readiness a rollback
+            # criterion reads).
             #
-            # Readiness asks "does it answer promptly now". `/livez` returns a
-            # constant and waits on nothing. Measured 2026-11-26 under build
-            # load (load average 28-58 on 64 cores, io pressure `full` up to
-            # 15 %): a process that keeps its disk writes off the runtime's
-            # workers answered every one of 16,800 requests within 27 ms (the
-            # fork sources and the fixed save path), so the kubelet's smallest
-            # timeout, 1 s, is 37 times the worst case. Three misses in a row
-            # (30 s) take the pod out of its Service.
-            httpGet: { path: /livez, port: 8080 }
+            # It does not starve the engine's admin consumers (why this probe
+            # was once `/livez`: a gap-paused engine taken out of rotation
+            # starved them for a whole catch-up): the Service below publishes
+            # not-ready addresses, so admin calls still reach a catching-up
+            # engine. `/readyz` reads in-memory state only and answers within
+            # the kubelet's 1 s timeout as `/livez` did.
+            httpGet: { path: /readyz, port: 8080 }
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 1
@@ -131,5 +132,9 @@ metadata:
   labels: { app.kubernetes.io/name: engine }
 spec:
   selector: { app.kubernetes.io/name: engine }
+  # The engine's admin API serves while its follow is not ready (catching
+  # up, halted): readiness reports the follow, it does not gate the admin
+  # traffic (the venues' clock, the prints, the price runs).
+  publishNotReadyAddresses: true
   ports:
     - { name: http, port: 8080, targetPort: 8080 }

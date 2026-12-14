@@ -46,6 +46,9 @@ pub struct Plane {
     /// (measured: a 760-block gap re-logged every pass), the resume line on
     /// the edge out.
     pub gap_paused: AtomicBool,
+    /// The source head the follow last read (0 before the first read): the
+    /// follow view's lag (`crate::engine::FollowView`).
+    pub source_head: AtomicU64,
     /// Seconds the devnet's clock runs ahead of the parent block
     /// (`/admin/time`). The mainnet profile's applier aligns to
     /// `parent + offset` and clamps for monotonicity, so a jump sticks while
@@ -135,6 +138,7 @@ impl Plane {
             facts: crate::facts::FactBus::default(),
             halted: AtomicBool::new(false),
             gap_paused: AtomicBool::new(false),
+            source_head: AtomicU64::new(0),
             time_offset: AtomicU64::new(offset),
             shadow_scanned_upto: AtomicU64::new(0),
             reapply_from: Shared::new("reapply range", None),

@@ -167,6 +167,11 @@ impl Engine for Ctx {
     type Error = Error;
     type Status = crate::window::http::StatusResponse;
 
+    /// V's gap latch bounds the windows; the follow keeps applying.
+    fn gap_latch(&self) -> &'static str {
+        "catching_up"
+    }
+
     fn core(&self) -> EngineCore<'_> {
         EngineCore {
             plane: &self.plane,

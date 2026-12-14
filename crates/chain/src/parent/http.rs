@@ -78,7 +78,7 @@ fn guard_state(lag: Option<u64>, gap_limit: Option<u64>) -> &'static str {
 /// plausible zero: `/status` is a diagnostic, not a fact source.
 pub(crate) async fn status_doc(ctx: &Ctx) -> Result<StatusResponse> {
     let shared =
-        SharedStatus::gather(ctx.target_rpc.as_ref(), &ctx.plane, ctx.mirror.as_ref()).await?;
+        SharedStatus::gather(ctx.target_rpc.as_ref(), &ctx.plane, ctx.mirror.as_ref(), (diorama_devnet::engine::Engine::gap_latch(ctx), ctx.engine.loops.ready_max_age_secs)).await?;
     let source_head = ctx.source_rpc.block_number().await.ok();
     let follow = ctx.follow_head().await.ok().flatten();
     let lag = lag_between(follow, shared.cursor);

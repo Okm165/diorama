@@ -88,6 +88,7 @@ journal = "parent_before_values"
 [engine.loops]
 poll_interval_ms = 1000
 max_gap_blocks = 300
+ready_max_age_secs = 120
 prepend_rounds = 3
 
 [engine.closures]

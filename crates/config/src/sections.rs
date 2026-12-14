@@ -581,6 +581,12 @@ pub struct LoopsSection {
     pub prepend_rounds: u8,
     /// Follow-status log cadence (the mirror's heartbeat).
     pub status_log_interval_ms: u64,
+    /// How old the mirrored state may be (now minus the applied source
+    /// block's own timestamp) before the engine says it is not ready
+    /// (`/readyz`, `diorama_devnet::engine::FollowView`): a stalled or
+    /// far-behind follow fails the unit's readiness instead of hiding behind
+    /// a fresh head.
+    pub ready_max_age_secs: u64,
 }
 
 impl LoopsSection {

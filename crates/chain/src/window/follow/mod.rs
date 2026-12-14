@@ -151,6 +151,7 @@ pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
     let source_head = ctx.source_rpc.block_number().await?;
     ctx.follow_metrics
         .set(&ctx.follow_metrics.source_head, source_head);
+    ctx.plane.source_head.store(source_head, std::sync::atomic::Ordering::Relaxed);
     ctx.follow_metrics
         .set(&ctx.follow_metrics.source_followed, followed);
     if source_head <= followed {
