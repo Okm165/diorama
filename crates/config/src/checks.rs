@@ -57,6 +57,12 @@ fn check_endpoint_entry(
     if let Err(why) = group.capabilities_for(&entry.url) {
         issues.push(format!("{key}: {why}"));
     }
+    if entry.capabilities.is_empty() {
+        issues.push(format!(
+            "{key}: entry {} declares no capabilities (state what it serves)",
+            diorama_anvil::endpoint_label(&entry.url)
+        ));
+    }
     let entry_attributes = (
         entry.capabilities.iter().cloned().collect(),
         entry.chain_id,
@@ -212,6 +218,20 @@ impl Unit {
             }
             if group.max_log_range == Some(0) {
                 issues.push(format!("{key}.max_log_range must be > 0"));
+            }
+            // Every endpoint states what it serves: a flat URL list rides the
+            // group's roles, which must be non-empty and in the vocabulary
+            // (the resolver would otherwise drop an unknown name silently).
+            let flat = group.http.iter().chain(group.ws.iter()).any(|url| !url.trim().is_empty());
+            if flat && group.roles.is_empty() {
+                issues.push(format!(
+                    "{key}.roles must declare what its URLs serve (at least one capability)"
+                ));
+            }
+            for role in &group.roles {
+                if crate::endpoints::Capability::parse(role).is_none() {
+                    issues.push(format!("{key}.roles: unknown capability {role:?}"));
+                }
             }
             let attributes = (
                 group.roles.iter().cloned().collect(),

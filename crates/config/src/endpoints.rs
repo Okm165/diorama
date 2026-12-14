@@ -91,10 +91,16 @@ pub enum Capability {
     /// nonce, value, gas and position; only the hash differs (the signature
     /// placeholder is r = 1, s = the sender).
     SystemTxsInBlocks,
-    /// Hyperliquid `/info` REST plane.
+    /// A venue's REST market-data plane (Hyperliquid's `/info`, Lighter's
+    /// public REST).
     MarketRest,
-    /// Hyperliquid subscription-protocol WebSocket plane.
+    /// A venue's websocket market-data plane (Hyperliquid's subscription
+    /// protocol, Lighter's stream).
     MarketWs,
+    /// The mirror's own anvil node: the target a unit writes to (its
+    /// `anvil_*`/`evm_*` namespace over the state the mirror builds), never
+    /// an upstream.
+    Anvil,
 }
 
 impl Capability {
@@ -109,6 +115,7 @@ impl Capability {
             Self::SystemTxsInBlocks => "system_txs_in_blocks",
             Self::MarketRest => "market_rest",
             Self::MarketWs => "market_ws",
+            Self::Anvil => "anvil",
         }
     }
 
@@ -124,6 +131,7 @@ impl Capability {
             "system_txs_in_blocks" => Self::SystemTxsInBlocks,
             "market_rest" => Self::MarketRest,
             "market_ws" => Self::MarketWs,
+            "anvil" => Self::Anvil,
             _ => return None,
         })
     }

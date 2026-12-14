@@ -44,6 +44,7 @@ namespace = "t"
 
 [endpoints.reth]
 http = ["http://reth:8545"]
+roles = ["historical"]
 state = "archive"
 batch_max = 500
 [endpoints.reth.sources]
@@ -105,6 +106,7 @@ lenders = []
 
 [endpoints.anvil]
 http = ["http://anvil-t:8545"]
+roles = ["anvil"]
 "#;
 
 /// A venue unit of each protocol: the same keys, each its own `adapter`.
@@ -323,6 +325,22 @@ fn the_forks_endpoint_group_takes_its_chain_id_from_the_row() {
 
     let err = load(&format!("{CHAIN}chain_id = 1\n"), None).unwrap_err().to_string();
     assert!(err.contains("endpoints.anvil.chain_id 1"), "{err}");
+}
+
+/// Every endpoint states what it serves: a URL list with no capability, or
+/// an unknown name in a flat `roles` list, is refused at check time.
+#[test]
+fn every_endpoint_declares_what_it_serves() {
+    let unit = tracked_with_template("hyperevm");
+    let mut silent = unit.clone();
+    silent.endpoints.get_mut("anvil").unwrap().roles.clear();
+    let err = silent.check().unwrap_err().to_string();
+    assert!(err.contains("endpoints.anvil.roles must declare"), "{err}");
+
+    let mut typo = unit;
+    typo.endpoints.get_mut("anvil").unwrap().roles = vec!["anvill".into()];
+    let err = typo.check().unwrap_err().to_string();
+    assert!(err.contains("unknown capability \"anvill\""), "{err}");
 }
 
 /// The exports are derived from rows: a chain's keys from its real id, a

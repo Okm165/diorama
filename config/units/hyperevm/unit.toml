@@ -290,6 +290,7 @@ note = "RedStone adapter of the ETH/USD feed: its price word (see its fixed clos
 # The fork the engine drives (in-namespace service DNS).
 [endpoints.anvil]
 http = ["http://anvil-v:8545"]
+roles = ["anvil"]
 # No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
 # `[chains]` (the knob is its single home); the pool asserts it per endpoint.
 

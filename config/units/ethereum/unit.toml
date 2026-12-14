@@ -461,6 +461,7 @@ note = "Aave oracle source: wstETH/USD"
 # engine is what advances it).
 [endpoints.anvil]
 http = ["http://anvil-t:8545"]
+roles = ["anvil"]
 # No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
 # `[chains]` (the knob is its single home); the pool asserts it per endpoint.
 
