@@ -45,8 +45,8 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The two wire schemes a pool may serve. JSON-RPC and REST pools are HTTP;
@@ -134,8 +134,9 @@ impl PoolPolicy {
     }
 }
 
-/// A node's rate window: `rate_per_minute` counts the bodies of the last
-/// minute.
+/// A node's rate window: `rate_per_minute` counts the calls of the last minute,
+/// a batch body as the calls it carries (a provider's published "requests" is a
+/// JSON-RPC call; five twenty-call bodies are a hundred of them, not five).
 const RATE_WINDOW_MS: u64 = 60_000;
 
 /// The client-side `eth_getLogs` range cap when an endpoint does not declare
@@ -401,7 +402,10 @@ impl<E: fmt::Display> fmt::Display for PoolError<E> {
                 Some(last) => write!(f, "{attempts} endpoint attempt(s) failed; last: {last}"),
                 None => write!(f, "{attempts} endpoint attempt(s) failed"),
             },
-            PoolError::Cooling { retry_after_ms, cause } => write!(f, "{cause} in {retry_after_ms} ms"),
+            PoolError::Cooling {
+                retry_after_ms,
+                cause,
+            } => write!(f, "{cause} in {retry_after_ms} ms"),
         }
     }
 }
@@ -502,7 +506,10 @@ impl EndpointPool {
             }
         }
         if endpoints.is_empty() {
-            return Err(Error::Unserved { what: "the client".to_string(), detail: "it names no RPC endpoint".to_string() });
+            return Err(Error::Unserved {
+                what: "the client".to_string(),
+                detail: "it names no RPC endpoint".to_string(),
+            });
         }
         let health: Vec<Health> = endpoints.iter().map(|_| Health::new()).collect();
         Ok(Self {
@@ -731,10 +738,17 @@ impl EndpointPool {
             }
         }
         rated.sort_by_key(|a| std::cmp::Reverse(a.1));
-        let healthy: Vec<usize> = unrated.into_iter().chain(rated.into_iter().map(|(index, _)| index)).collect();
+        let healthy: Vec<usize> = unrated
+            .into_iter()
+            .chain(rated.into_iter().map(|(index, _)| index))
+            .collect();
         if healthy.is_empty() {
             let cooled = self.retry_after_ms(now_ms, &cooling);
-            let spent = if spent_until == u64::MAX { 0 } else { spent_until.saturating_sub(now_ms).max(1) };
+            let spent = if spent_until == u64::MAX {
+                0
+            } else {
+                spent_until.saturating_sub(now_ms).max(1)
+            };
             let retry_after_ms = match (cooled, spent) {
                 (0, wait) | (wait, 0) => wait,
                 (a, b) => a.min(b),
@@ -764,7 +778,12 @@ impl EndpointPool {
 
     /// [`Self::emergency_probe`] for a request reading `read`: only a node
     /// that serves it, and never one whose rate window is spent.
-    pub fn emergency_probe_for(&self, now_ms: u64, roles: &[&str], read: StateRead) -> Option<usize> {
+    pub fn emergency_probe_for(
+        &self,
+        now_ms: u64,
+        roles: &[&str],
+        read: StateRead,
+    ) -> Option<usize> {
         if !self.policy.emergency_probe {
             return None;
         }
@@ -858,7 +877,10 @@ impl EndpointPool {
     pub fn record_attempt(&self, index: usize) {
         self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
         if self.endpoints[index].rate_per_minute.is_some() {
-            let mut sent = self.health[index].sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sent = self.health[index]
+                .sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sent.push_back(now_ms());
         }
     }
@@ -869,12 +891,20 @@ impl EndpointPool {
         let Some(rate) = self.endpoints[index].rate_per_minute else {
             return (None, 0);
         };
-        let mut sent = self.health[index].sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while sent.front().is_some_and(|at| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS) {
+        let mut sent = self.health[index]
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while sent
+            .front()
+            .is_some_and(|at| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS)
+        {
             sent.pop_front();
         }
         let used = u32::try_from(sent.len()).unwrap_or(u32::MAX);
-        let free_at = sent.front().map_or(now_ms, |at| at.saturating_add(RATE_WINDOW_MS));
+        let free_at = sent
+            .front()
+            .map_or(now_ms, |at| at.saturating_add(RATE_WINDOW_MS));
         (Some(rate.saturating_sub(used)), free_at)
     }
 
@@ -921,7 +951,12 @@ impl EndpointPool {
                 "roles {roles:?}, state read {read:?}; declared: {}",
                 self.endpoints
                     .iter()
-                    .map(|spec| format!("{} {:?} roles {:?}", crate::endpoint_label(&spec.url), spec.state, spec.roles))
+                    .map(|spec| format!(
+                        "{} {:?} roles {:?}",
+                        crate::endpoint_label(&spec.url),
+                        spec.state,
+                        spec.roles
+                    ))
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
@@ -931,7 +966,10 @@ impl EndpointPool {
     /// Record the calls one body sent to `url` carried (a batch's items; one
     /// for a REST read): counted on the endpoint whose URL is the longest
     /// prefix of `url` (a REST read's URL is its endpoint's plus a path). A
-    /// URL outside the pool records nothing.
+    /// URL outside the pool records nothing. A rated endpoint's minute counts
+    /// these calls, not the bodies: the `record_attempt` that admitted the
+    /// body already spent one, and the rest spend the minute here, before the
+    /// request goes out.
     pub fn record_items(&self, url: &str, items: u64) {
         let owner = self
             .endpoints
@@ -941,6 +979,17 @@ impl EndpointPool {
             .max_by_key(|(_, endpoint)| endpoint.url.len());
         if let Some((index, _)) = owner {
             self.health[index].items.fetch_add(items, Ordering::Relaxed);
+            let extra = items.saturating_sub(1);
+            if extra > 0 && self.endpoints[index].rate_per_minute.is_some() {
+                let mut sent = self.health[index]
+                    .sent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let at = now_ms();
+                for _ in 0..extra {
+                    sent.push_back(at);
+                }
+            }
         }
     }
 
@@ -1074,7 +1123,10 @@ impl EndpointPool {
         let now = now_ms();
         let (next, cause) = self.next_ready(now, roles);
         if next > now {
-            PoolError::Cooling { retry_after_ms: next - now, cause }
+            PoolError::Cooling {
+                retry_after_ms: next - now,
+                cause,
+            }
         } else {
             PoolError::Exhausted { attempts, last }
         }
@@ -1234,7 +1286,6 @@ fn weighted_order(indices: &mut [usize], endpoints: &[EndpointSpec], seed: u64) 
     });
 }
 
-
 /// A request every serving node of which has spent its minute (none
 /// cooling) waits for the window without spending a retry round, up to one
 /// window in all (`paced_ms`), so a burst becomes a paced stream instead of
@@ -1243,7 +1294,9 @@ async fn paced(admission: &Admission, paced_ms: &mut u64) -> bool {
     if !admission.rate_spent || *paced_ms >= RATE_WINDOW_MS {
         return false;
     }
-    let wait = admission.retry_after_ms.clamp(1, RATE_WINDOW_MS - *paced_ms);
+    let wait = admission
+        .retry_after_ms
+        .clamp(1, RATE_WINDOW_MS - *paced_ms);
     tokio::time::sleep(Duration::from_millis(wait)).await;
     *paced_ms += wait;
     true
@@ -1290,24 +1343,30 @@ mod tests {
         assert_eq!(pool.urls(), ["http://a:8545", "https://b:443"]);
         assert_eq!(pool.primary(), "http://a:8545");
         assert!(EndpointPool::new(&[], Scheme::Http, PoolPolicy::default()).is_err());
-        assert!(EndpointPool::new(
-            &["ftp://a".to_string()],
-            Scheme::Http,
-            PoolPolicy::default()
-        )
-        .is_err());
-        assert!(EndpointPool::new(
-            &["wss://a/ws".to_string()],
-            Scheme::Http,
-            PoolPolicy::default()
-        )
-        .is_err());
-        assert!(EndpointPool::new(
-            &["wss://a/ws".to_string()],
-            Scheme::Ws,
-            PoolPolicy::default()
-        )
-        .is_ok());
+        assert!(
+            EndpointPool::new(
+                &["ftp://a".to_string()],
+                Scheme::Http,
+                PoolPolicy::default()
+            )
+            .is_err()
+        );
+        assert!(
+            EndpointPool::new(
+                &["wss://a/ws".to_string()],
+                Scheme::Http,
+                PoolPolicy::default()
+            )
+            .is_err()
+        );
+        assert!(
+            EndpointPool::new(
+                &["wss://a/ws".to_string()],
+                Scheme::Ws,
+                PoolPolicy::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1739,13 +1798,41 @@ mod tests {
         let mut both = pool.admit_for(0, &[], StateRead::Latest).indices;
         both.sort_unstable();
         assert_eq!(both, [0, 1], "latest state and plain reads go to either");
-        let pruned = node("https://reth.example", StateDepth::ArchiveFrom(26_450_000), 2_000, None);
-        assert!(pruned.state.serves(StateRead::At(26_450_000)) && !pruned.state.serves(StateRead::At(26_449_999)));
+        let pruned = node(
+            "https://reth.example",
+            StateDepth::ArchiveFrom(26_450_000),
+            2_000,
+            None,
+        );
+        assert!(
+            pruned.state.serves(StateRead::At(26_450_000))
+                && !pruned.state.serves(StateRead::At(26_449_999))
+        );
 
-        let latest_only = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(100))], Scheme::Http, PoolPolicy::default()).unwrap();
-        let refused = latest_only.require("the fork", &[], StateRead::At(1)).unwrap_err().to_string();
-        assert!(refused.contains("the fork") && refused.contains("no node"), "{refused}");
-        assert!(latest_only.require("the follow", &[], StateRead::Latest).is_ok());
+        let latest_only = EndpointPool::from_specs(
+            [node(
+                "https://official.example",
+                StateDepth::Latest,
+                1,
+                Some(100),
+            )],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap();
+        let refused = latest_only
+            .require("the fork", &[], StateRead::At(1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the fork") && refused.contains("no node"),
+            "{refused}"
+        );
+        assert!(
+            latest_only
+                .require("the follow", &[], StateRead::Latest)
+                .is_ok()
+        );
     }
 
     /// Law: a node is sent no more than its own rate a minute, and a rated
@@ -1756,24 +1843,60 @@ mod tests {
     #[test]
     fn a_node_takes_no_more_than_its_rate() {
         let pool = EndpointPool::from_specs(
-            [node("https://official.example", StateDepth::Latest, 1, Some(2)), node("https://archive.example", StateDepth::Archive, 1, None)],
+            [
+                node("https://official.example", StateDepth::Latest, 1, Some(2)),
+                node("https://archive.example", StateDepth::Archive, 1, None),
+            ],
             Scheme::Http,
             PoolPolicy::default(),
         )
         .unwrap();
         let now = now_ms();
-        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [1, 0], "the unrated node first, the scarce minute last");
+        assert_eq!(
+            pool.admit_for(now, &[], StateRead::None).indices,
+            [1, 0],
+            "the unrated node first, the scarce minute last"
+        );
         pool.record_attempt(0);
         pool.record_attempt(0);
-        assert_eq!(pool.admit_for(now, &[], StateRead::None).indices, [1], "spent: only the other node");
+        assert_eq!(
+            pool.admit_for(now, &[], StateRead::None).indices,
+            [1],
+            "spent: only the other node"
+        );
         let after = now_ms();
-        assert!(pool.spent_for(0, after).is_some_and(|wait| wait <= RATE_WINDOW_MS));
-        let alone = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(1))], Scheme::Http, PoolPolicy::default()).unwrap();
+        assert!(
+            pool.spent_for(0, after)
+                .is_some_and(|wait| wait <= RATE_WINDOW_MS)
+        );
+        let alone = EndpointPool::from_specs(
+            [node(
+                "https://official.example",
+                StateDepth::Latest,
+                1,
+                Some(1),
+            )],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap();
         alone.record_attempt(0);
         let waiting = alone.admit_for(now_ms(), &[], StateRead::None);
-        assert!(waiting.indices.is_empty() && waiting.retry_after_ms > 0 && waiting.retry_after_ms <= RATE_WINDOW_MS);
-        assert!(waiting.rate_spent, "only rate-spent: the request waits for the window instead of failing");
-        assert!(pool.admit_for(after + RATE_WINDOW_MS + 1, &[], StateRead::None).indices.contains(&0), "the window frees it");
+        assert!(
+            waiting.indices.is_empty()
+                && waiting.retry_after_ms > 0
+                && waiting.retry_after_ms <= RATE_WINDOW_MS
+        );
+        assert!(
+            waiting.rate_spent,
+            "only rate-spent: the request waits for the window instead of failing"
+        );
+        assert!(
+            pool.admit_for(after + RATE_WINDOW_MS + 1, &[], StateRead::None)
+                .indices
+                .contains(&0),
+            "the window frees it"
+        );
     }
 
     /// Law (the master's finding, 2026-12-13: a spent minute was reported
@@ -1782,21 +1905,85 @@ mod tests {
     /// next free instant; a cooling one as cooling; "not served" only when no
     /// node declares the need, saying nothing was sent.
     #[test]
+    fn a_batch_spends_its_calls_of_the_minute_not_one_body() {
+        // a hundred-call minute, twenty-call bodies: five bodies are the minute
+        let pool = EndpointPool::from_specs(
+            [node(
+                "https://one.example",
+                StateDepth::Archive,
+                20,
+                Some(100),
+            )],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .expect("one endpoint");
+        let url = "https://one.example";
+        for body in 0..5 {
+            pool.record_attempt(0);
+            pool.record_items(url, 20);
+            if body < 4 {
+                assert_eq!(
+                    pool.spent_for(0, now_ms()),
+                    None,
+                    "body {body} is within the minute"
+                );
+            }
+        }
+        assert!(
+            pool.spent_for(0, now_ms()).is_some(),
+            "five twenty-call bodies spend a hundred-call minute"
+        );
+    }
+
+    #[test]
     fn a_spent_window_is_a_wait_never_not_served() {
-        let alone = EndpointPool::from_specs([node("https://official.example", StateDepth::Latest, 1, Some(1))], Scheme::Http, PoolPolicy::default()).unwrap();
+        let alone = EndpointPool::from_specs(
+            [node(
+                "https://official.example",
+                StateDepth::Latest,
+                1,
+                Some(1),
+            )],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap();
         let now = now_ms();
-        assert_eq!(alone.next_ready(now, &[]), (now, Wait::Cooldown), "ready now: nothing to wait for");
+        assert_eq!(
+            alone.next_ready(now, &[]),
+            (now, Wait::Cooldown),
+            "ready now: nothing to wait for"
+        );
         alone.record_attempt(0);
         let (at, cause) = alone.next_ready(now_ms(), &[]);
         assert_eq!(cause, Wait::RateWindow);
         assert!(at > now && at <= now + RATE_WINDOW_MS + 1_000);
-        let spent = crate::Error::PoolCooling { retry_after_ms: 1_500, cause: Wait::RateWindow };
-        assert_eq!(spent.to_string(), "every node serving it has spent its rate window; next free in 1500 ms");
-        let cooling = crate::Error::PoolCooling { retry_after_ms: 1_500, cause: Wait::Cooldown };
-        assert_eq!(cooling.to_string(), "every endpoint is cooling; retry in 1500 ms");
-        let cooled: PoolError<crate::Error> = PoolError::Cooling { retry_after_ms: 1_500, cause: Wait::RateWindow };
+        let spent = crate::Error::PoolCooling {
+            retry_after_ms: 1_500,
+            cause: Wait::RateWindow,
+        };
+        assert_eq!(
+            spent.to_string(),
+            "every node serving it has spent its rate window; next free in 1500 ms"
+        );
+        let cooling = crate::Error::PoolCooling {
+            retry_after_ms: 1_500,
+            cause: Wait::Cooldown,
+        };
+        assert_eq!(
+            cooling.to_string(),
+            "every endpoint is cooling; retry in 1500 ms"
+        );
+        let cooled: PoolError<crate::Error> = PoolError::Cooling {
+            retry_after_ms: 1_500,
+            cause: Wait::RateWindow,
+        };
         assert_eq!(cooled.to_string(), spent.to_string());
-        assert!(!spent.to_string().contains("serves it:"), "a wait is never worded as not served");
+        assert!(
+            !spent.to_string().contains("serves it:"),
+            "a wait is never worded as not served"
+        );
     }
 
     /// Law: a body is cut to the narrowest cap of the nodes that may answer
@@ -1805,7 +1992,10 @@ mod tests {
     #[test]
     fn a_body_fits_every_node_that_may_answer_it() {
         let pool = EndpointPool::from_specs(
-            [node("https://official.example", StateDepth::Latest, 1, Some(100)), node("https://reth.example", StateDepth::Archive, 2_000, None)],
+            [
+                node("https://official.example", StateDepth::Latest, 1, Some(100)),
+                node("https://reth.example", StateDepth::Archive, 2_000, None),
+            ],
             Scheme::Http,
             PoolPolicy::default(),
         )
