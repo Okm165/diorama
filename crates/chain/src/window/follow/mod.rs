@@ -44,6 +44,10 @@ pub(crate) struct FollowOutcome {
     pub(crate) skipped_shadowed: usize,
     pub(crate) sampled: usize,
     pub(crate) sampled_ok: usize,
+    /// `true` while the source still has blocks beyond this pass's bounded window: the
+    /// next pass composes the next window at once, with no idle sleep between
+    /// catch-up windows.
+    pub(crate) more: bool,
     pub(crate) duration_ms: u64,
 }
 
@@ -187,7 +191,7 @@ pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
     echo_window(ctx, &plan.compose.logs).await?;
     let (sampled, sampled_ok) = parity::parity_step(ctx, &plan.bal).await?;
     advance_source_cursor(ctx, to).await?;
-    let stats = outcome(&plan, applied, (sampled, sampled_ok), started);
+    let stats = outcome(&plan, applied, (sampled, sampled_ok), started, to < source_head);
     report_applied(ctx, followed, to, source_head, &stats);
     Ok(Some(stats))
 }
@@ -199,6 +203,7 @@ fn outcome(
     applied: usize,
     sampled: (usize, usize),
     started: Instant,
+    more: bool,
 ) -> FollowOutcome {
     FollowOutcome {
         source: plan.kind.as_str(),
@@ -208,6 +213,7 @@ fn outcome(
         skipped_shadowed: plan.filter.skipped_shadowed,
         sampled: sampled.0,
         sampled_ok: sampled.1,
+        more,
         duration_ms: started.elapsed().as_millis() as u64,
     }
 }

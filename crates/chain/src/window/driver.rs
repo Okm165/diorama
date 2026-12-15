@@ -180,33 +180,56 @@ pub(crate) async fn follow_loop(ctx: Arc<Ctx>) {
         if diorama_devnet::engine::halt_gate(&*ctx, poll).await {
             continue;
         }
-        let progress = pass_progress(&ctx).await;
+        let (progress, more) = pass_progress(&ctx).await;
         backoff.record(progress);
-        // A pass that served sleeps the plain cadence; a failed one sleeps
-        // the grown delay.
-        let pause = match progress {
-            diorama_anvil::Progress::Progressed => poll,
-            diorama_anvil::Progress::Stalled => poll.max(backoff.delay()),
-        };
-        tokio::time::sleep(pause).await;
+        // A pass that served sleeps the plain cadence; a failed one sleeps the
+        // grown delay; a bounded catch-up window with more blocks to follow
+        // yields at once instead of waiting the idle cadence between windows.
+        let pause = pause_after(progress, more, poll, backoff.delay());
+        if pause.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(pause).await;
+        }
     }
 }
 
-/// One pass's progress, with the source-lag wait split from a real failure.
-async fn pass_progress(ctx: &Ctx) -> diorama_anvil::Progress {
+/// How long the venue follow sleeps after a pass: no sleep when a bounded window left more
+/// of the source to catch up on; otherwise the configured cadence, or the grown backoff after
+/// a stall. Pure.
+fn pause_after(
+    progress: diorama_anvil::Progress,
+    more: bool,
+    poll: Duration,
+    stalled: Duration,
+) -> Duration {
+    if more {
+        if let diorama_anvil::Progress::Progressed = progress {
+            return Duration::ZERO;
+        }
+    }
+    match progress {
+        diorama_anvil::Progress::Progressed => poll,
+        diorama_anvil::Progress::Stalled => poll.max(stalled),
+    }
+}
+
+/// One pass's progress and whether another bounded window is already pending, with the
+/// source-lag wait split from a real failure.
+async fn pass_progress(ctx: &Ctx) -> (diorama_anvil::Progress, bool) {
     match pass(ctx).await {
-        Ok(Pass::Steady) => diorama_anvil::Progress::Progressed,
+        Ok(Pass::Steady { more }) => (diorama_anvil::Progress::Progressed, more),
         Ok(Pass::Reset) => {
             recover_from_reset(ctx).await;
-            diorama_anvil::Progress::Progressed
+            (diorama_anvil::Progress::Progressed, false)
         }
         Err(e) if crate::window::follow::is_source_lag(&e) => {
             tracing::debug!(error = %e, "venue driver waiting for the source head");
-            diorama_anvil::Progress::Stalled
+            (diorama_anvil::Progress::Stalled, false)
         }
         Err(e) => {
             tracing::warn!(error = %e, "venue driver pass failed; will retry");
-            diorama_anvil::Progress::Stalled
+            (diorama_anvil::Progress::Stalled, false)
         }
     }
 }
@@ -240,7 +263,7 @@ async fn recover_from_reset(ctx: &Ctx) {
 /// One steady-state pass. Returns [`Pass::Reset`] when V's chain-instance
 /// canary no longer matches the pin (the epoch rule must run).
 enum Pass {
-    Steady,
+    Steady { more: bool },
     Reset,
 }
 
@@ -282,15 +305,15 @@ async fn pass(ctx: &Ctx) -> Result<Pass> {
     // Follow the source: compose the window since the last composed source
     // block and land the changed keys on V (COW). After the scan, so the
     // devnet's own writes are marked before the filter reads them. The
-    // window's stats are the fact's and the selftest's to read; the steady
-    // state ignores them.
-    let _ = crate::window::follow::step(ctx).await?;
+    // window's stats are the fact's and the selftest's to read; the driver
+    // reads whether more bounded windows remain for catch-up.
+    let more = crate::window::follow::step(ctx).await?.is_some_and(|stats| stats.more);
 
     let reapply = *ctx.plane.reapply_from.lock()?;
     if let Some(range) = ctx.plane.clear_reapply_from(head, reapply)? {
         tracing::info!(block = head, until = range.upto, "rewound range passed");
     }
-    Ok(Pass::Steady)
+    Ok(Pass::Steady { more })
 }
 
 /// V's block production (T's is the applier's), best-effort: the pool is
@@ -594,6 +617,7 @@ mod tests {
     use crate::window::ctx::Ctx;
     use crate::window::reset::{read_canary, read_stamp, Stamp};
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     /// D25. Law: a reconciled V carries the follow's start. The anchor at
     /// the pin sets the scan cursor, the follow cursor and the watermark to
@@ -621,5 +645,20 @@ mod tests {
     fn the_next_block_takes_the_sources_base_fee() {
         assert_eq!(super::next_base_fee(101_000_000), Some(101_000_000));
         assert_eq!(super::next_base_fee(0), None);
+    }
+
+    /// Law: a bounded catch-up window with more blocks pending sleeps not at all, so the
+    /// source's advance does not idle behind the steady cadence between windows; a caught-up
+    /// pass sleeps the configured cadence, and a stall sleeps the longer backoff. Mutation:
+    /// sleeping `poll` after every pass serialises catch-up at one idle interval per window.
+    #[test]
+    fn a_pending_catch_up_window_does_not_sleep_the_idle_cadence() {
+        let (poll, stalled) = (Duration::from_secs(8), Duration::from_secs(30));
+        let progressed = diorama_anvil::Progress::Progressed;
+        let stopped = diorama_anvil::Progress::Stalled;
+        assert_eq!(super::pause_after(progressed, true, poll, stalled), Duration::ZERO);
+        assert_eq!(super::pause_after(progressed, false, poll, stalled), poll);
+        assert_eq!(super::pause_after(stopped, false, poll, stalled), stalled);
+        assert_eq!(super::pause_after(stopped, true, poll, stalled), stalled, "a stall waits out its backoff");
     }
 }
