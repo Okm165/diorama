@@ -1217,11 +1217,15 @@ impl EndpointPool {
         let mut backoff =
             crate::backoff::Backoff::new(policy.cooldown_base(), policy.cooldown_max());
         let mut round = 0u32;
-        let mut paced_ms = 0u64;
         while round < policy.rounds && trial.attempts < budget {
             let now = now_ms();
             let admission = self.admit_for_weighted(now, roles, read, trial.weight);
-            if paced(&admission, &mut paced_ms).await {
+            if admission.rate_spent {
+                // Every serving node's rolling window is spent: this is a
+                // paced stream, not a failed rotation. Wait for the earliest
+                // body-sized opening and re-admit without spending a round.
+                let wait = admission.retry_after_ms.clamp(1, RATE_WINDOW_MS);
+                tokio::time::sleep(Duration::from_millis(wait)).await;
                 continue;
             }
             let indices = if admission.indices.is_empty() {
@@ -1234,7 +1238,8 @@ impl EndpointPool {
                 } else {
                     let wait = admission.retry_after_ms.min(policy.cooldown_max_ms.max(1));
                     tokio::time::sleep(Duration::from_millis(wait)).await;
-                    round += 1;
+                    // Waiting for a cooldown sends no request: it is not one
+                    // of the rounds (`rounds` bounds failed attempt rotations).
                     continue;
                 }
             } else {
@@ -1441,21 +1446,6 @@ fn weighted_order(indices: &mut [usize], endpoints: &[EndpointSpec], seed: u64) 
     });
 }
 
-/// A request every serving node of which has spent its minute (none
-/// cooling) waits for the window without spending a retry round, up to one
-/// window in all (`paced_ms`), so a burst becomes a paced stream instead of
-/// refusals. Returns whether it waited.
-async fn paced(admission: &Admission, paced_ms: &mut u64) -> bool {
-    if !admission.rate_spent || *paced_ms >= RATE_WINDOW_MS {
-        return false;
-    }
-    let wait = admission
-        .retry_after_ms
-        .clamp(1, RATE_WINDOW_MS - *paced_ms);
-    tokio::time::sleep(Duration::from_millis(wait)).await;
-    *paced_ms += wait;
-    true
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1681,6 +1671,80 @@ mod tests {
             PoolError::Cooling { .. } | PoolError::Exhausted { .. }
         ));
         assert_eq!(probe.attempts.load(Ordering::Relaxed), 2);
+    }
+
+    /// Law: waiting for a cooldown sends no request, so it spends no rotation
+    /// round: with one round, the node that serves after the cooldown succeeds.
+    #[test]
+    fn a_cooling_wait_spends_no_round() {
+        let policy = PoolPolicy {
+            rounds: 1,
+            max_attempts: 4,
+            cooldown_base_ms: 1,
+            cooldown_max_ms: 1,
+            jitter_ms: 0,
+            emergency_probe: false,
+            ..PoolPolicy::default()
+        };
+        let pool = EndpointPool::from_specs(
+            [
+                node("https://spent.example", StateDepth::Archive, 1, Some(1)),
+                node("https://cooling.example", StateDepth::Archive, 1, None),
+            ],
+            Scheme::Http,
+            policy,
+        )
+        .expect("a valid pool");
+        let now = now_ms();
+        assert!(pool.reserve_attempt(0, 1, now), "spend the minute-rated node");
+        pool.record_failure(1, now);
+        let probe = Probe {
+            attempts: AtomicU32::new(0),
+            fail_until: 0,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let served = runtime
+            .block_on(pool.execute(&probe, &[]))
+            .expect("the waited-for node serves");
+        assert_eq!(served.index, 1);
+        assert_eq!(probe.attempts.load(Ordering::Relaxed), 1);
+    }
+
+    /// Law: a paced endpoint's rolling window is a wait, not a failed round;
+    /// the follow's system-tx batch waits out the official node's minute and
+    /// still serves on its single round.
+    #[test]
+    fn a_rate_spent_wait_spends_no_round() {
+        let policy = PoolPolicy {
+            rounds: 1,
+            max_attempts: 4,
+            ..PoolPolicy::default()
+        };
+        let mut paced = node("https://paced.example", StateDepth::Archive, 1, None);
+        paced.rate_per_second = Some(1_000);
+        let pool = EndpointPool::from_specs([paced], Scheme::Http, policy).expect("a valid pool");
+        let now = now_ms();
+        assert!(pool.reserve_attempt(0, 1, now), "take the next second slot");
+        assert!(
+            pool.admit_for(now, &[], StateRead::None).rate_spent,
+            "the only node is rate-spent, not unserved"
+        );
+        let probe = Probe {
+            attempts: AtomicU32::new(0),
+            fail_until: 0,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let served = runtime
+            .block_on(pool.execute(&probe, &[]))
+            .expect("the paced wait ends in an attempt");
+        assert_eq!(served.value, 1);
+        assert_eq!(probe.attempts.load(Ordering::Relaxed), 1);
     }
 
     #[test]
