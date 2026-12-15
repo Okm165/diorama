@@ -152,6 +152,8 @@ pub struct Sources {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_per_minute: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_second: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_log_range: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws: Option<String>,
@@ -211,6 +213,10 @@ pub struct EndpointEntry {
     /// The requests the node takes a minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_per_minute: Option<u32>,
+    /// The requests the node takes a second, where its provider states one:
+    /// the multiplexer spaces calls evenly at this rate inside the minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_second: Option<u32>,
     /// Where each stated limit comes from.
     #[serde(default, skip_serializing_if = "Sources::is_empty")]
     pub sources: Sources,
@@ -228,6 +234,7 @@ impl fmt::Debug for EndpointEntry {
             .field("state", &self.state)
             .field("batch_max", &self.batch_max)
             .field("rate_per_minute", &self.rate_per_minute)
+            .field("rate_per_second", &self.rate_per_second)
             .field("sources", &self.sources)
             .finish()
     }
@@ -282,6 +289,8 @@ pub struct EndpointGroup {
     pub batch_max: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_second: Option<u32>,
     #[serde(default, skip_serializing_if = "Sources::is_empty")]
     pub sources: Sources,
     /// The nested per-endpoint declarations (capabilities, weights, log
@@ -302,6 +311,7 @@ impl fmt::Debug for EndpointGroup {
             .field("state", &self.state)
             .field("batch_max", &self.batch_max)
             .field("rate_per_minute", &self.rate_per_minute)
+            .field("rate_per_second", &self.rate_per_second)
             .field("sources", &self.sources)
             .field("entries", &self.entries)
             .finish()
@@ -827,6 +837,7 @@ mod tests {
                 state: None,
                 batch_max: None,
                 rate_per_minute: None,
+                rate_per_second: None,
                 sources: Sources::default(),
             }],
             ..EndpointGroup::default()

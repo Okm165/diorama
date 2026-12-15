@@ -504,6 +504,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, source).await });
         let spec = diorama_anvil::EndpointSpec {
             rate_per_minute: Some(600),
+            rate_per_second: Some(10),
             ..diorama_anvil::EndpointSpec::url(url)
         };
         let policy = diorama_anvil::PoolPolicy {

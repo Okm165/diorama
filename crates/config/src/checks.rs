@@ -262,11 +262,12 @@ impl Unit {
     /// at runtime.
     fn check_node_rows(&self, issues: &mut Vec<String>) {
         use crate::endpoints::Sources;
-        let orphans = |key: &str, (state, batch, rate): (bool, bool, bool), sources: &Sources, issues: &mut Vec<String>| {
+        let orphans = |key: &str, (state, batch, rate, per_second): (bool, bool, bool, bool), sources: &Sources, issues: &mut Vec<String>| {
             for (stated, source, field) in [
                 (state, &sources.state, "state"),
                 (batch, &sources.batch_max, "batch_max"),
                 (rate, &sources.rate_per_minute, "rate_per_minute"),
+                (per_second, &sources.rate_per_second, "rate_per_second"),
             ] {
                 if stated && source.is_none() {
                     issues.push(format!("{key}: `{field}` is stated without `sources.{field}`"));
@@ -275,15 +276,15 @@ impl Unit {
         };
         for (name, group) in &self.endpoints {
             let key = format!("endpoints.{name}");
-            orphans(&key, (group.state.is_some(), group.batch_max.is_some(), group.rate_per_minute.is_some()), &group.sources, issues);
-            if group.batch_max == Some(0) || group.rate_per_minute == Some(0) {
-                issues.push(format!("{key}: batch_max and rate_per_minute must be >= 1"));
+            orphans(&key, (group.state.is_some(), group.batch_max.is_some(), group.rate_per_minute.is_some(), group.rate_per_second.is_some()), &group.sources, issues);
+            if group.batch_max == Some(0) || group.rate_per_minute == Some(0) || group.rate_per_second == Some(0) {
+                issues.push(format!("{key}: batch_max, rate_per_minute and rate_per_second must be >= 1"));
             }
             for entry in &group.entries {
                 let key = format!("{key} entry {}", diorama_anvil::endpoint_label(&entry.url));
-                orphans(&key, (entry.state.is_some(), entry.batch_max.is_some(), entry.rate_per_minute.is_some()), &entry.sources, issues);
-                if entry.batch_max == Some(0) || entry.rate_per_minute == Some(0) {
-                    issues.push(format!("{key}: batch_max and rate_per_minute must be >= 1"));
+                orphans(&key, (entry.state.is_some(), entry.batch_max.is_some(), entry.rate_per_minute.is_some(), entry.rate_per_second.is_some()), &entry.sources, issues);
+                if entry.batch_max == Some(0) || entry.rate_per_minute == Some(0) || entry.rate_per_second == Some(0) {
+                    issues.push(format!("{key}: batch_max, rate_per_minute and rate_per_second must be >= 1"));
                 }
             }
         }

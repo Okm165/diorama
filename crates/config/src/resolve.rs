@@ -102,6 +102,7 @@ impl Unit {
                             state: entry.and_then(|e| e.state).or(group.state).unwrap_or(own.state),
                             batch_max: entry.and_then(|e| e.batch_max).or(group.batch_max).unwrap_or(own.batch_max),
                             rate_per_minute: entry.and_then(|e| e.rate_per_minute).or(group.rate_per_minute),
+                            rate_per_second: entry.and_then(|e| e.rate_per_second).or(group.rate_per_second),
                         }
                     }
                     None => diorama_anvil::EndpointSpec::url(url.clone()),

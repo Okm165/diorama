@@ -56,11 +56,13 @@ capabilities = ["historical"]
 state = "archive"
 batch_max = 3
 rate_per_minute = 1500
+rate_per_second = 25
 max_log_range = 50
 [endpoints.evm.entries.sources]
 state = "measured 2026-12-14: eth_call totalSupply() on WHYPE at 50,000,000 and 53,805,056 answers different values; the official and thirdweb endpoints answer latest for both"
 batch_max = "measured 2026-12-14: a body of more than three requests is refused on the free plan (HTTP 400, \"Batch of more than 3 requests are not allowed on free plan\"); three answer"
 rate_per_minute = "dRPC's published free tier: 25 requests a second per IP (dwellir.com's 2026 comparison; dRPC's plans page, read 2026-12-14), 1,500 a minute"
+rate_per_second = "dRPC's published free tier: 25 requests a second per IP (dwellir.com's 2026 comparison; dRPC's plans page, read 2026-12-14), 25 a second"
 max_log_range = "the chain's public bound, 50 blocks; no larger cap published for the public dRPC endpoint"
 
 # RETIRED 2026-12-14: rpc.hyperlend.finance/archive answers HTTP 503 (measured from this host and from the cluster);
