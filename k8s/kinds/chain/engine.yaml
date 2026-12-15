@@ -15,6 +15,11 @@ metadata:
     app.kubernetes.io/name: engine
 spec:
   replicas: 1
+  # A fresh pin is resolved before the image build, and the follow's only
+  # system-tx source publishes a hundred calls a minute: the first ready after
+  # a ~1,000-block cold window measured 1,352 s. The 600 s default would mark
+  # that healthy catch-up a failed rollout and abort `make epoch`.
+  progressDeadlineSeconds: 2400
   strategy:
     type: Recreate
   selector:

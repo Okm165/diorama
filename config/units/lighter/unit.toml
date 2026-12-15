@@ -55,7 +55,12 @@ timeout_secs = 10
 # they leave unused. While the stream is down the kept books' resync wants
 # more than the minute holds, and is served as the meter allows.
 reserve_per_minute = 30
-markets = ["BTC", "ETH", "LIT", "HYPE", "ZEC", "SOL", "NEAR", "AAVE", "BNB", "XRP", "XMR", "VVV", "ENA", "PUMP", "PAXG", "ZRO", "ADA", "WLD", "LINK", "GRAM", "STRK", "GRASS", "DOGE", "AVAX", "WLFI", "UNI", "LDO", "SUI", "MON", "CRV"]
+markets = [
+  "BTC", "ETH", "LIT", "HYPE", "ZEC", "SOL", "NEAR", "AAVE",
+  "BNB", "XRP", "XMR", "VVV", "ENA", "PUMP", "PAXG", "ZRO",
+  "ADA", "WLD", "LINK", "GRAM", "STRK", "GRASS", "DOGE", "AVAX",
+  "WLFI", "UNI", "LDO", "SUI", "MON", "CRV",
+]
 spot_markets = []
 
 [venue.adapter]

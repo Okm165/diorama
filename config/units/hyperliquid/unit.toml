@@ -69,8 +69,34 @@ reserve_per_minute = 600
 # are the other builder dexes' simulated cross markets. The dexes flx, vntl,
 # hyna, km, abcd and cash list only delisted markets; mkts's one live market
 # is strict-isolated.
-spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150", "@719"]
-markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "LIT", "LTC", "NEAR", "PUMP", "SOL", "SUI", "TAO", "UNI", "VVV", "XMR", "XRP", "ZEC", "ZRO", "para:TREAD", "xyz:AAPL", "xyz:AMZN", "xyz:ANT", "xyz:BRENTOIL", "xyz:CL", "xyz:CRCL", "xyz:DRAM", "xyz:GOLD", "xyz:GOOGL", "xyz:INTC", "xyz:META", "xyz:MSFT", "xyz:MU", "xyz:NVDA", "xyz:SILVER", "xyz:SKHX", "xyz:SKHY", "xyz:SNDK", "xyz:SP500", "xyz:SPCX", "xyz:TSLA", "xyz:XYZ100", "0G", "2Z", "ACE", "AIXBT", "ALGO", "ALT", "ANIME", "APEX", "AR", "ASTER", "ATOM", "AVAX", "AVNT", "AXS", "AZTEC", "BABY", "BANANA", "BERA", "BIGTIME", "BLUR", "BRETT", "BSV", "CAKE", "CASHCAT", "CC", "CELO", "CHIP", "CRV", "DASH", "DOT", "DYDX", "DYM", "EIGEN", "ETC", "FARTCOIN", "FET", "FIL", "FOGO", "GAS", "GMT", "GOAT", "GRASS", "HBAR", "HEMI", "HMSTR", "HYPER", "ICP", "IMX", "INIT", "INJ", "IO", "IOTA", "KAITO", "KAS", "kBONK", "kNEIRO", "kPEPE", "LAYER", "LDO", "LINEA", "MANTA", "ME", "MEGA", "MEME", "MET", "MINA", "MON", "MOODENG", "MOVE", "NOT", "NXPC", "ONDO", "OP", "ORDI", "PAXG", "PENDLE", "PENGU", "PEOPLE", "PNUT", "POL", "POLYX", "PONS", "POPCAT", "PROVE", "PURR", "PYTH", "RESOLV", "REZ", "SAGA", "SAND", "SKR", "SKY", "SOPH", "STABLE", "STBL", "STRK", "SUPER", "SUSHI", "SYRUP", "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS", "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM", "XPL", "XTEN", "YGG", "ZETA", "ZK", "ZORA", "para:TOTAL2", "para:OTHERS", "para:BTCD", "io:OAI", "io:ANTH", "io:SNDK", "io:NBIS", "io:DRAM", "io:NVDA", "io:SKHX"]
+spot_markets = [
+  "PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188",
+  "@182", "@150", "@719",
+]
+markets = [
+  "AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE",
+  "LINK", "LIT", "LTC", "NEAR", "PUMP", "SOL", "SUI", "TAO",
+  "UNI", "VVV", "XMR", "XRP", "ZEC", "ZRO", "para:TREAD", "xyz:AAPL",
+  "xyz:AMZN", "xyz:ANT", "xyz:BRENTOIL", "xyz:CL", "xyz:CRCL", "xyz:DRAM", "xyz:GOLD", "xyz:GOOGL",
+  "xyz:INTC", "xyz:META", "xyz:MSFT", "xyz:MU", "xyz:NVDA", "xyz:SILVER", "xyz:SKHX", "xyz:SKHY",
+  "xyz:SNDK", "xyz:SP500", "xyz:SPCX", "xyz:TSLA", "xyz:XYZ100", "0G", "2Z", "ACE",
+  "AIXBT", "ALGO", "ALT", "ANIME", "APEX", "AR", "ASTER", "ATOM",
+  "AVAX", "AVNT", "AXS", "AZTEC", "BABY", "BANANA", "BERA", "BIGTIME",
+  "BLUR", "BRETT", "BSV", "CAKE", "CASHCAT", "CC", "CELO", "CHIP",
+  "CRV", "DASH", "DOT", "DYDX", "DYM", "EIGEN", "ETC", "FARTCOIN",
+  "FET", "FIL", "FOGO", "GAS", "GMT", "GOAT", "GRASS", "HBAR",
+  "HEMI", "HMSTR", "HYPER", "ICP", "IMX", "INIT", "INJ", "IO",
+  "IOTA", "KAITO", "KAS", "kBONK", "kNEIRO", "kPEPE", "LAYER", "LDO",
+  "LINEA", "MANTA", "ME", "MEGA", "MEME", "MET", "MINA", "MON",
+  "MOODENG", "MOVE", "NOT", "NXPC", "ONDO", "OP", "ORDI", "PAXG",
+  "PENDLE", "PENGU", "PEOPLE", "PNUT", "POL", "POLYX", "PONS", "POPCAT",
+  "PROVE", "PURR", "PYTH", "RESOLV", "REZ", "SAGA", "SAND", "SKR",
+  "SKY", "SOPH", "STABLE", "STBL", "STRK", "SUPER", "SUSHI", "SYRUP",
+  "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS",
+  "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM",
+  "XPL", "XTEN", "YGG", "ZETA", "ZK", "ZORA", "para:TOTAL2", "para:OTHERS",
+  "para:BTCD", "io:OAI", "io:ANTH", "io:SNDK", "io:NBIS", "io:DRAM", "io:NVDA", "io:SKHX",
+]
 
 [venue.adapter]
 # The devnet gas stipend written to the Core<->EVM system address when it has

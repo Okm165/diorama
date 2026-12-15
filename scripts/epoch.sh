@@ -20,8 +20,9 @@
 #               -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}' \
 #               <[endpoints.evm] http> | jq -r '.result.number' | xargs printf '%d\n'
 #   V_PIN   the chain-999 fork block. Absent: the fork source's head minus
-#           V_PIN_OFFSET, resolved once here, printed and written like an
-#           explicit pin (re-run with V_PIN=<that block> to reproduce it).
+#           V_PIN_OFFSET, resolved again after the image build (the head moves
+#           while the images build) and written like an explicit pin (re-run
+#           with V_PIN=<that block> to reproduce it).
 #
 # What it does, in order
 #   1. scales every workload of the three instances to zero and waits for the
@@ -142,29 +143,36 @@ T_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
   || die "T_PIN $T_PIN is $((T_HEAD - T_PIN)) blocks behind the source head $T_HEAD; the engine replays at most $T_PIN_MAX_AGE"
 
 [ "$(rpc "$V_SOURCE" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source does not answer chain id 999"
-V_HEAD=$(dec "$(rpc "$V_SOURCE" eth_blockNumber '[]')")
-if [ -z "$V_PIN" ]; then
-  V_PIN=$((V_HEAD - V_PIN_OFFSET))
-  V_PIN_HOW="resolved once: fork source head $V_HEAD - $V_PIN_OFFSET"
-else
-  V_PIN_HOW="given"
-fi
-V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
-  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$V_SOURCE" | jq -r '.result.hash // empty')
-[ -n "$V_PIN_HASH" ] || die "the chain-999 fork source does not serve block $V_PIN"
-[ "$V_PIN" -le "$V_HEAD" ] || die "V_PIN $V_PIN is above the fork source's head $V_HEAD"
-
+V_PIN_GIVEN=0
+[ -z "$V_PIN" ] || V_PIN_GIVEN=1
+resolve_v_pin() {
+  V_HEAD=$(dec "$(rpc "$V_SOURCE" eth_blockNumber '[]')")
+  if [ "$V_PIN_GIVEN" = 1 ]; then
+    V_PIN_HOW="given"
+  else
+    V_PIN=$((V_HEAD - V_PIN_OFFSET))
+    V_PIN_HOW="resolved after the image build: fork source head $V_HEAD - $V_PIN_OFFSET"
+  fi
+  V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$V_SOURCE" | jq -r '.result.hash // empty')
+  [ -n "$V_PIN_HASH" ] || die "the chain-999 fork source does not serve block $V_PIN"
+  [ "$V_PIN" -le "$V_HEAD" ] || die "V_PIN $V_PIN is above the fork source's head $V_HEAD"
+}
 # Every fork source the venue names beside the primary must be there too: a
 # fallback that is gone is found here, not on the day the primary fails.
-V_FALLBACKS=$(cfg_get hyperevm chain.fork | tail -n +2)
-for url in $V_FALLBACKS; do
-  host=$(echo "$url" | sed -E 's#^https?://([^/?\#]*@)?([^/?\#]+).*#\2#')
-  [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
-  hash=$(curl -s -m 20 -H 'content-type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$url" | jq -r '.result.hash // empty')
-  [ "$hash" = "$V_PIN_HASH" ] || die "the chain-999 fork source $host serves block $V_PIN as ${hash:-nothing}, not $V_PIN_HASH"
-  echo "chain 999  fork source $host answers and agrees on the pin block"
-done
+check_v_fallbacks() {
+  V_FALLBACKS=$(cfg_get hyperevm chain.fork | tail -n +2)
+  for url in $V_FALLBACKS; do
+    host=$(echo "$url" | sed -E 's#^https?://([^/?\#]*@)?([^/?\#]+).*#\2#')
+    [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
+    hash=$(curl -s -m 20 -H 'content-type: application/json' \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$url" | jq -r '.result.hash // empty')
+    [ "$hash" = "$V_PIN_HASH" ] || die "the chain-999 fork source $host serves block $V_PIN as ${hash:-nothing}, not $V_PIN_HASH"
+    echo "chain 999  fork source $host answers and agrees on the pin block"
+  done
+}
+resolve_v_pin
+check_v_fallbacks
 
 echo "chain 1    pin $T_PIN  hash $T_PIN_HASH  (source head $T_HEAD, finalized $T_FINAL, pin is $((T_HEAD - T_PIN)) behind head)"
 echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
@@ -256,12 +264,10 @@ write_pin() { # write_pin <file> <section> <pin> <note>
   cat "$tmp" > "$file" && rm -f "$tmp"
 }
 
-step "write the pins"
+step "write the mainnet pin"
 STAMP=$(now)
 write_pin "$T_SPEC" chain "$T_PIN" "chain-1 pin written $STAMP, hash $T_PIN_HASH (given; the source's finalized block was $T_FINAL)"
-write_pin "$V_SPEC" chain "$V_PIN" "chain-999 pin written $STAMP, hash $V_PIN_HASH ($V_PIN_HOW)"
 echo "$T_SPEC: fork_pin = $(spec_pin "$T_SPEC")"
-echo "$V_SPEC: fork_pin = $(spec_pin "$V_SPEC")"
 
 # ---- 4. images -----------------------------------------------------------------
 
@@ -271,6 +277,18 @@ for i in "$T_NS" "$V_NS" "$C_NS"; do
 done
 IMAGES=$(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds --include='*.yaml' | awk -v tag="$TAG" '{print $2 ":" tag}' | sort -u | tr '\n' ' ')
 echo "images: $IMAGES"
+
+# The venue pin is resolved again here: the image build takes minutes and the fork source's head moves. A pin
+# resolved before it is born ~1,000 blocks behind, and the follow pays for that replay at the provider's minute.
+if [ "$V_PIN_GIVEN" = 0 ]; then
+  resolve_v_pin
+  check_v_fallbacks
+fi
+step "write the venue pin"
+STAMP=$(now)
+write_pin "$V_SPEC" chain "$V_PIN" "chain-999 pin written $STAMP, hash $V_PIN_HASH ($V_PIN_HOW)"
+echo "$V_SPEC: fork_pin = $(spec_pin "$V_SPEC")"
+echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
 
 # ---- 5. apply ------------------------------------------------------------------
 
@@ -293,7 +311,9 @@ $KUBECTL -n "$T_NS" rollout status deploy/engine --timeout=960s
 # reads as the whole source height).
 LAG_FIRST=$($KUBECTL -n "$T_NS" exec deploy/engine -- curl -s -m 10 localhost:8080/metrics | awk '$1 == "diorama_lag_blocks" { print $2 }')
 LAG_FIRST_AT=$(now)
-$KUBECTL -n "$V_NS" rollout status deploy/engine --timeout=1560s
+# The venue's first ready after a cold pin and the official endpoint's 100 calls a minute measured 1,352 s; the
+# Deployment's own progressDeadlineSeconds is 2,400, so this wait must not be shorter.
+$KUBECTL -n "$V_NS" rollout status deploy/engine --timeout=2400s
 $KUBECTL -n "$V_NS" rollout status deploy/hyperliquid --timeout=600s
 $KUBECTL -n "$T_NS" rollout status deploy/lighter --timeout=600s
 $KUBECTL -n "$C_NS" rollout status deploy/cctp-bridge --timeout=960s
