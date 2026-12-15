@@ -1177,6 +1177,19 @@ impl Rpc {
         max_items: usize,
         max_bytes: usize,
     ) -> Result<ChunkAnswers> {
+        self.batch_limited_requiring(calls, max_items, max_bytes, &[]).await
+    }
+
+    /// [`Self::batch_limited`] with extra capability roles the answering
+    /// endpoint must declare (a role defined by the caller, not by the
+    /// method name: `eth_getBlockByNumber` carrying system transactions).
+    async fn batch_limited_requiring(
+        &self,
+        calls: &[Call],
+        max_items: usize,
+        max_bytes: usize,
+        extra_required: &[&'static str],
+    ) -> Result<ChunkAnswers> {
         if calls.is_empty() {
             return Ok(Vec::new());
         }
@@ -1199,9 +1212,11 @@ impl Rpc {
             .into_iter()
             .map(|range| calls[range].to_vec())
             .collect();
+        let extra: Vec<&'static str> = extra_required.to_vec();
         let answers = self
-            .in_flight(chunks, |me, chunk| async move {
-                me.batch_once(&chunk, None).await
+            .in_flight(chunks, move |me, chunk| {
+                let extra = extra.clone();
+                async move { me.batch_once(&chunk, None, &extra).await }
             })
             .await?;
         Ok(answers.into_iter().flatten().collect())
@@ -1273,10 +1288,11 @@ impl Rpc {
         &self,
         calls: &[Call],
         floor: Option<u64>,
+        extra_required: &[&'static str],
     ) -> Result<Vec<std::result::Result<Box<RawValue>, RpcError>>> {
         let mut left = self.pool.len();
         loop {
-            let (answers, retired) = self.batch_attempt(calls, floor).await?;
+            let (answers, retired) = self.batch_attempt(calls, floor, extra_required).await?;
             left = left.saturating_sub(1);
             if !retired || left == 0 {
                 return Ok(answers);
@@ -1290,8 +1306,14 @@ impl Rpc {
         &self,
         calls: &[Call],
         floor: Option<u64>,
+        extra_required: &[&'static str],
     ) -> Result<(Vec<std::result::Result<Box<RawValue>, RpcError>>, bool)> {
-        let required = Self::batch_capabilities(calls);
+        let mut required = Self::batch_capabilities(calls);
+        for role in extra_required {
+            if !required.contains(role) {
+                required.push(*role);
+            }
+        }
         // A node set that does not batch takes each call as its own request:
         // never a one-item array (a batch body by its shape).
         if let [one] = calls {
@@ -1349,6 +1371,29 @@ impl Rpc {
     ) -> Result<Vec<Option<T>>> {
         self.batch_typed_limited(method, params, usize::MAX)
             .await
+    }
+
+    /// [`Self::batch_typed`] for a method whose answer only a node declaring
+    /// an extra capability role serves (`system_txs_in_blocks` on a full
+    /// block read): the whole body is admitted only to such a node.
+    pub async fn batch_typed_requiring<T: DeserializeOwned, P: Serialize>(
+        &self,
+        method: &'static str,
+        params: &[P],
+        extra_required: &[&'static str],
+    ) -> Result<Vec<Option<T>>> {
+        let calls: Vec<Call> = params
+            .iter()
+            .map(|p| call(method, p))
+            .collect::<Result<Vec<_>>>()?;
+        let items = self
+            .batch_limited_requiring(&calls, usize::MAX, 1 << 20, extra_required)
+            .await?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(self.decode_batch_item::<T>(method, item)?);
+        }
+        Ok(out)
     }
 
     /// [`Self::batch_typed`] with an explicit sub-batch item cap: receipt-
@@ -1949,7 +1994,7 @@ impl Rpc {
         let mut calls = vec![call(BLOCK_NUMBER, NO_PARAMS)?];
         calls.extend(Self::key_calls_at(keys, BlockNumberOrTag::Latest)?);
         calls.push(call(BLOCK_NUMBER, NO_PARAMS)?);
-        let mut answers = self.batch_once(&calls, Some(floor)).await?.into_iter();
+        let mut answers = self.batch_once(&calls, Some(floor), &[]).await?.into_iter();
         let mut head = floor;
         for witness in [answers.next(), answers.next_back()].into_iter().flatten() {
             let quantity: Option<U64> = self.decode_batch_item(BLOCK_NUMBER, witness)?;

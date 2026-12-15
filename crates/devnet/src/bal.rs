@@ -427,7 +427,7 @@ pub fn changes_in(acct: &AccountChanges) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemTxs {
     /// Fold them in, read from the node that lists them in its full blocks
-    /// (`system_txs_in_blocks`: one `eth_getBlockByNumber` a block, the
+    /// (`system_txs_in_blocks`: batched `eth_getBlockByNumber` full blocks, the
     /// gas-price-0 transactions; [`system_txs_in_block`]).
     FromBlocks,
     /// Fold them in, read with `eth_getSystemTxsByBlockNumber` (the source
@@ -532,20 +532,27 @@ pub async fn envelope_touches(
 ) -> diorama_anvil::Result<TouchedSet> {
     let mut touched = fetch_logs(rpc, from, to).await?;
     if system_txs == SystemTxs::FromBlocks {
-        for n in (from + 1)..=to {
+        // One body for the window's full blocks, admitted only to endpoints
+        // declaring `system_txs_in_blocks`: the serial per-block loop spent
+        // one round-trip a block, slower than the source's block cadence.
+        let ns: Vec<(alloy_primitives::U64, bool)> = ((from + 1)..=to)
+            .map(|n| (alloy_primitives::U64::from(n), true))
+            .collect();
+        let blocks = rpc
+            .batch_typed_requiring::<alloy_rpc_types_eth::Block<Transaction>, _>(
+                "eth_getBlockByNumber",
+                &ns,
+                &["system_txs_in_blocks"],
+            )
+            .await?;
+        for (offset, block) in blocks.into_iter().enumerate() {
+            let n = from + 1 + offset as u64;
             // The block must be there: a missing one would silently drop
             // its Core-EVM effects.
-            let block = rpc
-                .call_requiring::<Option<alloy_rpc_types_eth::Block<Transaction>>>(
-                    "eth_getBlockByNumber",
-                    (alloy_primitives::U64::from(n), true),
-                    &["system_txs_in_blocks"],
-                )
-                .await?
-                .ok_or_else(|| diorama_anvil::Error::Corrupt {
-                    what: "a block whose system transactions the follow reads",
-                    detail: format!("block {n} answered null"),
-                })?;
+            let block = block.ok_or_else(|| diorama_anvil::Error::Corrupt {
+                what: "a block whose system transactions the follow reads",
+                detail: format!("block {n} answered null"),
+            })?;
             let txs = block.transactions.into_transactions().collect();
             absorb_system_txs(&mut touched, &system_txs_in_block(txs));
         }
