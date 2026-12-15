@@ -184,10 +184,9 @@ impl Watcher {
     /// One HTTP reconciliation pass: scan, move the HTTP watermark, sign what
     /// is due, persist if anything moved.
     async fn reconcile(&self, dedup: &mut LogDedup, health: &WatcherHealth) -> Result<usize> {
-        let seen = self.scan_with(dedup).await?;
+        let (seen, head) = self.scan_with(dedup).await?;
         health.record_http_scan(self.scanned_upto.load(Ordering::Relaxed), crate::now_ms());
-        let head = self.chain.rpc.block_number().await.ok();
-        let signed = self.sign_due(head)?;
+        let signed = self.sign_due(Some(head))?;
         if seen > 0 || signed > 0 {
             self.store.save()?;
         }
@@ -233,9 +232,9 @@ impl Watcher {
     /// One pass: absorb new logs, sign everything due, persist if anything
     /// moved.
     pub async fn tick(&self) -> Result<usize> {
-        let seen = self.scan().await?;
-        let head = self.chain.rpc.block_number().await.ok();
-        let signed = self.sign_due(head)?;
+        let mut dedup = LogDedup::new();
+        let (seen, head) = self.scan_with(&mut dedup).await?;
+        let signed = self.sign_due(Some(head))?;
         if seen > 0 || signed > 0 {
             self.store.save()?;
         }
@@ -259,23 +258,23 @@ impl Watcher {
     /// uses [`Self::scan_with`] so the WSS and HTTP lanes share one set.
     pub async fn scan(&self) -> Result<usize> {
         let mut dedup = LogDedup::new();
-        self.scan_with(&mut dedup).await
+        self.scan_with(&mut dedup).await.map(|(seen, _)| seen)
     }
 
     /// The HTTP reconciliation scan, sharing the caller's cross-lane dedupe
     /// set. This is the only arm that advances `scanned_upto`.
-    async fn scan_with(&self, dedup: &mut LogDedup) -> Result<usize> {
+    async fn scan_with(&self, dedup: &mut LogDedup) -> Result<(usize, u64)> {
         let head = self.chain.rpc.block_number().await?;
         let pin = self.chain.rpc.fork_block().await?;
         let last = self.scanned_upto.load(Ordering::Relaxed);
         let mut from = self.resume_from(last, head, pin).await?;
         let mut seen = 0usize;
+        // The expiration window's anchor (the destination's block coordinate,
+        // §15.1) is one destination head read per pass, not one per chunk.
+        let expiration = if from <= head { self.expiration_block().await? } else { U256::ZERO };
         while from <= head {
             let to = from.saturating_add(self.chunk_blocks - 1).min(head);
             let logs = self.message_logs(from, to).await?;
-            // One head read per chunk: the expiration window's anchor (the
-            // destination's block coordinate, §15.1).
-            let expiration = self.expiration_block().await?;
             for log in &logs {
                 seen += self.absorb_once(log, expiration, dedup)?;
             }
@@ -286,7 +285,7 @@ impl Watcher {
         // so it never skips a block. Only this HTTP arm writes it.
         self.scanned_upto.store(head, Ordering::Relaxed);
         self.metrics.last_scan_block.store(head, Ordering::Relaxed);
-        Ok(seen)
+        Ok((seen, head))
     }
 
     /// Where this scan resumes: the in-run cursor + 1 (the configured start on

@@ -186,16 +186,30 @@ impl Follow {
     pub async fn pass(&self) -> Result<()> {
         let listing = self.source.listing().await?;
         self.land(listing, crate::now_ms());
+        let mut failure = None;
         for symbol in self.stale_books(crate::now_ms()) {
             let Some(listed) = self.market.listing().and_then(|l| l.by_symbol(&symbol).cloned()) else {
                 continue;
             };
-            let book = self.source.book(&listed.detail).await?;
-            if !self.market.plane().stalled(crate::now_ms()) {
-                self.market.plane().put_book(book, crate::now_ms());
+            match self.source.book(&listed.detail).await {
+                Ok(book) => {
+                    if !self.market.plane().stalled(crate::now_ms()) {
+                        self.market.plane().put_book(book, crate::now_ms());
+                    }
+                }
+                // One market's read refusal must not starve every later
+                // market in this pass; the first fault is still reported.
+                Err(Error::Metered { .. }) => break,
+                Err(error) => {
+                    tracing::warn!(%symbol, %error, "lighter follow: book read failed; continuing the pass");
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// The poll interval in milliseconds: the age past which a datum is
