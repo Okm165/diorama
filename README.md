@@ -660,6 +660,50 @@ assertions and a five-minute soak. It exits 0 only when every assertion holds
 `V_PIN` the fork source's head minus 20 is resolved once, printed and written
 like an explicit pin. The consumer's own deployment is redeployed afterwards.
 
+### A consumer deployment on a mirror that re-pins
+
+An epoch is a chain, not a version of one. A re-pin replaces the chain under
+every address: the contracts a consumer deployed, their balances and their
+books are gone from the live chain, and the old state survives only in the old
+anvil volume (and in whatever that consumer kept off chain). The mirror
+provides no migration of a consumer's books from one epoch to another; a
+consumer that must carry them across writes and proves that migration itself.
+What the mirror provides is the wind-down below, and the same-pin restore for
+a chain that lost its state file.
+
+**Wind down before the new epoch, never after:**
+
+1. Stop the consumer's writers (its gate, keeper and liquidators) so no batch
+   is signed for the old chain; let every batch already in a block settle.
+2. Have owners take their value out: repay, pull collateral and margin home,
+   close the books. `Closed` is terminal; a book left open is abandoned with
+   the epoch.
+3. Archive the epoch, not just the volumes the re-pin clears: each anvil's
+   `pin` and `anvil-state.json`, each engine's `cursor.json`, `journal/` and
+   `shadow.json`, and the consumer's own store (for DALOC, a Postgres dump).
+   Name them by the pins `make epoch` is about to replace; without the pins
+   the archive is not reproducible.
+4. Re-pin with `make epoch TAG=<commit> T_PIN=<block> [V_PIN=<block>]` and let
+   its own assertions and soak pass.
+5. Deploy the consumer onto the new epoch as a fresh deployment: new contracts
+   (or the same named addresses if it deploys at fixed ones), a fresh store,
+   new portfolio salts. An old portfolio id names a book on the old chain; it
+   is not reopened on the new one.
+
+**A chain that lost its state file is not a re-pin.** The anvils dump only as
+they stop. If the file is missing but the volume has booted before, the anvil
+refuses the pin on purpose. With the pin held equal to the epoch's, the engine
+re-applies the devnet's recorded writes from its shadow registry, so the
+consumer's storage (contracts, balances, books) comes back at the pin; the
+parent blocks above it are then mirrored again, one by one (measured: about
+1.5 h for 5,000 blocks on Ethereum). Transactions and receipts of the lost
+blocks are gone with the blocks, so an off-chain store that quotes them is
+ahead of the chain until the replay reaches it. Boot that recovery only with
+`ALLOW_PIN_FALLBACK=1` while the recorded pin is the epoch's, and remove the
+variable once the replay has caught up: a fallback left set turns the next
+crash into a silent rewind. Deleting the state volume is the same disaster
+with no restore.
+
 Between epochs both anvils keep their chain in a state file on their volume,
 written as anvil stops (there is no periodic dump), and refuse to boot from
 the pin once the volume has a history, or from a dump older than their last
