@@ -141,25 +141,67 @@ impl Forwarder {
         }
     }
 
+    /// Wait, inside one attempt's budget, for a node serving the fork's state to admit and reserve `calls`,
+    /// then return its index and URL. A cooling or paced node is waited for rather than turned into an
+    /// immediate 503, so a single 429 cools the endpoint for its cooldown and the retry succeeds. The bool
+    /// of the error is whether another attempt is worth making (the budget ran out) or no node serves the
+    /// read at all.
+    async fn reserve_within(&self, calls: u64, budget: Duration) -> Result<(usize, String), (String, bool)> {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            let admission = self.pool.admit_for_weighted(diorama_anvil::now_ms(), &[], self.read, calls);
+            if admission.indices.is_empty() {
+                if admission.retry_after_ms == 0 {
+                    return Err(("no node serving the fork's state is admitted".to_owned(), false));
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err((format!("no node serving the fork's state was admitted within {} ms", budget.as_millis()), true));
+                }
+                let wait = admission.retry_after_ms.min(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)).max(1);
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                continue;
+            }
+            let mut next_wait: Option<u64> = None;
+            for &index in &admission.indices {
+                if self.pool.reserve_attempt(index, calls, diorama_anvil::now_ms()) {
+                    return Ok((index, self.pool.url(index).to_owned()));
+                }
+                if let Some(wait) = self.pool.spent_for_items(index, diorama_anvil::now_ms(), calls) {
+                    next_wait = Some(next_wait.map_or(wait, |current: u64| current.min(wait)));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err((format!("no node serving the fork's state had room for {calls} calls"), true));
+            }
+            let wait = next_wait.unwrap_or(1).min(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)).max(1);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+    }
+
     async fn forward(&self, body: Bytes) -> Response {
         let mut last = String::from("no attempt was made");
         let (method, calls) = asked(&body);
+        let calls = calls.max(1);
         for (attempt, budget_ms) in budgets(&self.section, &body).iter().enumerate() {
-            let calls = calls.max(1);
-            let admission = self.pool.admit_for_weighted(diorama_anvil::now_ms(), &[], self.read, calls);
-            let Some(&index) = admission.indices.get(attempt % admission.indices.len().max(1)) else {
-                last = format!("no node serving the fork's state is admitted (retry in {} ms)", admission.retry_after_ms);
-                break;
-            };
-            let url = self.pool.url(index).to_owned();
-            let host = diorama_anvil::endpoint_host(&url).to_owned();
             let budget = Duration::from_millis(*budget_ms);
+            let attempt_started = std::time::Instant::now();
+            let (index, url) = match self.reserve_within(calls, budget).await {
+                Ok(found) => found,
+                Err((fault, retry)) => {
+                    last = fault;
+                    tracing::warn!(attempt = attempt + 1, budget_ms, fault = %last, "fork source: an attempt failed");
+                    if retry {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let host = diorama_anvil::endpoint_host(&url).to_owned();
+            let remaining = budget.saturating_sub(attempt_started.elapsed()).max(Duration::from_millis(1));
             let started = std::time::Instant::now();
-            if !self.pool.reserve_attempt(index, calls, diorama_anvil::now_ms()) {
-                last = format!("no node serving the fork's state has room for {calls} calls");
-                continue;
-            }
-            let fetched = self.attempt(&url, body.clone(), budget).await;
+            let fetched = self.attempt(&url, body.clone(), remaining).await;
             self.timed(&method, &host, started.elapsed(), &fetched);
             match fetched {
                 Ok((status, bytes)) if !try_elsewhere(status) => {
@@ -436,6 +478,51 @@ mod tests {
         assert_eq!(archive_hits.load(std::sync::atomic::Ordering::Relaxed), 5);
         let alone = EndpointPool::from_specs([latest], diorama_anvil::Scheme::Http, diorama_anvil::PoolPolicy::default()).unwrap();
         assert!(alone.require("the fork source", &[], StateRead::At(53_780_515)).is_err());
+    }
+
+    /// Law: a 429 cools a rated fork source for its cooldown and the forwarder
+    /// waits out both the cooldown and the node's paced slot inside the attempt's
+    /// budget, then retries and returns the source's answer; one load refusal
+    /// never becomes an immediate 503 to anvil.
+    #[tokio::test]
+    async fn a_load_refusal_is_waited_out_not_turned_into_an_immediate_503() {
+        let _logs = debug_sink();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        let source = Router::new().route("/", post(move || {
+            let counter = std::sync::Arc::clone(&counter);
+            async move {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    (StatusCode::TOO_MANY_REQUESTS, "slow down")
+                } else {
+                    (StatusCode::OK, r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#)
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, source).await });
+        let spec = diorama_anvil::EndpointSpec {
+            rate_per_minute: Some(600),
+            ..diorama_anvil::EndpointSpec::url(url)
+        };
+        let policy = diorama_anvil::PoolPolicy {
+            cooldown_base_ms: 50,
+            cooldown_max_ms: 100,
+            ..diorama_anvil::PoolPolicy::default()
+        };
+        let forwarder = Forwarder {
+            pool: EndpointPool::from_specs([spec], diorama_anvil::Scheme::Http, policy).unwrap(),
+            read: StateRead::At(100),
+            section: section(),
+            client: client().unwrap(),
+        };
+        let read = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00","latest"]}"#);
+        let started = std::time::Instant::now();
+        let response = forwarder.forward(read).await;
+        assert_eq!(response.status(), StatusCode::OK, "the retry answers after the wait");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(started.elapsed() >= Duration::from_millis(90), "the cooldown and paced slot were waited out: {:?}", started.elapsed());
     }
 
     /// A source answering every read and counting them.

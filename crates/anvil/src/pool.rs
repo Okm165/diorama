@@ -139,6 +139,19 @@ impl PoolPolicy {
 /// JSON-RPC call; five twenty-call bodies are a hundred of them, not five).
 const RATE_WINDOW_MS: u64 = 60_000;
 
+/// The even spacing between the calls of a rated endpoint's minute: ceiling of
+/// `RATE_WINDOW_MS / rate_per_minute` ms, never zero. Spreading a published
+/// per-minute budget evenly turns it into its per-second rate (1,500 a minute is
+/// 25 a second, one slot every 40 ms; 100 a minute is one slot every 600 ms)
+/// instead of allowing the whole minute to burst in one instant.
+fn rate_gap_ms(rate_per_minute: u64) -> u64 {
+    RATE_WINDOW_MS
+        .saturating_add(rate_per_minute.max(1) - 1)
+        .checked_div(rate_per_minute.max(1))
+        .unwrap_or(RATE_WINDOW_MS)
+        .max(1)
+}
+
 /// The client-side `eth_getLogs` range cap when an endpoint does not declare
 /// one. It is the public HyperEVM RPC's measured free-plan cap (a larger range
 /// is refused or stalls the provider); a deployment whose endpoint allows
@@ -299,6 +312,11 @@ struct Health {
     /// When the bodies of the last minute were sent (ms), for the node's
     /// `rate_per_minute`.
     sent: std::sync::Mutex<VecDeque<u64>>,
+    /// The earliest instant (ms) the next body may be sent under the node's
+    /// stated rate, spaced evenly across the minute so a published per-second
+    /// limit is never met with a burst. Guarded by `sent`'s lock for atomic
+    /// admission and reservation.
+    next_at_ms: AtomicU64,
 }
 
 impl Health {
@@ -312,6 +330,7 @@ impl Health {
             last_ok_ms: AtomicU64::new(0),
             retired: AtomicU64::new(0),
             sent: std::sync::Mutex::new(VecDeque::new()),
+            next_at_ms: AtomicU64::new(0),
         }
     }
 }
@@ -357,6 +376,15 @@ pub struct Admission {
 pub enum AttemptOutcome<T, E> {
     Served(T),
     Fault(E),
+}
+
+/// One logical call's mutable budget while its rounds run: the body's call weight, attempts spent, whether
+/// a round sent anything, and the last endpoint fault.
+struct Trial<F> {
+    weight: u64,
+    attempts: u32,
+    sent: bool,
+    last: Option<F>,
 }
 
 /// The endpoint that served a logical call, plus its value.
@@ -722,9 +750,8 @@ impl EndpointPool {
     /// [`Self::admit_for`] for a body carrying `items` provider calls: only endpoints with room for every item
     /// are admitted, and the wait names when enough of the rolling minute has expired.
     pub fn admit_for_weighted(&self, now_ms: u64, roles: &[&str], read: StateRead, items: u64) -> Admission {
-        let want = items.max(1);
-        let len = self.endpoints.len();
-        let mut indices: Vec<usize> = (0..len)
+        let body_calls = items.max(1);
+        let mut indices: Vec<usize> = (0..self.endpoints.len())
             .filter(|index| self.serves_need(*index, roles, read))
             .collect();
         weighted_order(
@@ -741,9 +768,9 @@ impl EndpointPool {
                 cooling.push(index);
                 continue;
             }
-            match self.budget_weighted(index, now_ms, want) {
+            match self.budget_weighted(index, now_ms, body_calls) {
                 (None, _) => unrated.push(index),
-                (Some(left), free_at) if u64::from(left) < want => {
+                (Some(left), free_at) if u64::from(left) < body_calls || free_at > now_ms => {
                     spent_until = spent_until.min(free_at);
                 }
                 (Some(left), _) => {
@@ -758,30 +785,35 @@ impl EndpointPool {
             .into_iter()
             .chain(rated.into_iter().map(|(index, _)| index))
             .collect();
-        if healthy.is_empty() {
-            let cooled = self.retry_after_ms(now_ms, &cooling);
-            let spent = if spent_until == u64::MAX {
-                0
-            } else {
-                spent_until.saturating_sub(now_ms).max(1)
-            };
-            let retry_after_ms = match (cooled, spent) {
-                (0, wait) | (wait, 0) => wait,
-                (a, b) => a.min(b),
-            };
-            Admission {
-                indices: Vec::new(),
-                degraded: true,
-                retry_after_ms,
-                rate_spent: cooling.is_empty() && spent_until != u64::MAX,
-            }
-        } else {
-            Admission {
+        self.admission(now_ms, healthy, &cooling, spent_until)
+    }
+
+    /// The admission result once every endpoint's health, depth and budget are classified: the ordered healthy
+    /// set, or the earliest instant a cooldown or a rate window frees one.
+    fn admission(&self, now_ms: u64, healthy: Vec<usize>, cooling: &[usize], spent_until: u64) -> Admission {
+        if !healthy.is_empty() {
+            return Admission {
                 indices: healthy,
                 degraded: false,
                 retry_after_ms: 0,
                 rate_spent: false,
-            }
+            };
+        }
+        let cooled = self.retry_after_ms(now_ms, cooling);
+        let spent = if spent_until == u64::MAX {
+            0
+        } else {
+            spent_until.saturating_sub(now_ms).max(1)
+        };
+        let retry_after_ms = match (cooled, spent) {
+            (0, pause) | (pause, 0) => pause,
+            (a, b) => a.min(b),
+        };
+        Admission {
+            indices: Vec::new(),
+            degraded: true,
+            retry_after_ms,
+            rate_spent: cooling.is_empty() && spent_until != u64::MAX,
         }
     }
 
@@ -890,8 +922,10 @@ impl EndpointPool {
         }
     }
 
-    /// Atomically reserve `items` calls of `index`'s rolling minute before a request is sent. Returns false,
-    /// changing no counter or timestamp, when a rated endpoint lacks room for all items.
+    /// Atomically reserve `items` calls of `index`'s rolling minute before a request is sent. A rated
+    /// endpoint is also spaced evenly at its stated rate (`rate_per_minute` calls across the minute, so a
+    /// per-second provider limit is never met with a burst). Returns false, changing no counter or
+    /// timestamp, when a rated endpoint lacks room for all items or its next slot is still in the future.
     pub fn reserve_attempt(&self, index: usize, items: u64, now_ms: u64) -> bool {
         let items = items.max(1);
         let Some(rate) = self.endpoints[index].rate_per_minute else {
@@ -900,6 +934,7 @@ impl EndpointPool {
             return true;
         };
         let rate = u64::from(rate);
+        let gap = rate_gap_ms(rate);
         let mut sent = self.health[index]
             .sent
             .lock()
@@ -913,9 +948,15 @@ impl EndpointPool {
         if sent.len() as u64 + items > rate {
             return false;
         }
+        if now_ms < self.health[index].next_at_ms.load(Ordering::Relaxed) {
+            return false;
+        }
         for _ in 0..items {
             sent.push_back(now_ms);
         }
+        self.health[index]
+            .next_at_ms
+            .store(now_ms.saturating_add(gap.saturating_mul(items)), Ordering::Relaxed);
         drop(sent);
         self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
         self.health[index].items.fetch_add(items, Ordering::Relaxed);
@@ -923,8 +964,8 @@ impl EndpointPool {
     }
 
     /// The remaining budget of `index` and the earliest instant `items` calls fit in its rolling minute:
-    /// `None` for an unrated node; `u64::MAX` when the rate is below `items` (never fits). Prunes expired
-    /// entries and inspects the window under one lock.
+    /// `None` for an unrated node; `u64::MAX` when the rate is below `items` (never fits). Composes the
+    /// rolling-minute allocation with the evenly-spaced next slot under the same lock.
     fn budget_weighted(&self, index: usize, now_ms: u64, items: u64) -> (Option<u32>, u64) {
         let Some(rate) = self.endpoints[index].rate_per_minute else {
             return (None, 0);
@@ -942,7 +983,7 @@ impl EndpointPool {
         }
         let used = sent.len() as u64;
         let left = u32::try_from(rate.saturating_sub(used)).unwrap_or(u32::MAX);
-        let free_at = if items > rate {
+        let window_free_at = if items > rate {
             u64::MAX
         } else if used.saturating_add(items) <= rate {
             now_ms
@@ -951,7 +992,8 @@ impl EndpointPool {
             sent.get(need.saturating_sub(1))
                 .map_or(now_ms, |at| at.saturating_add(RATE_WINDOW_MS))
         };
-        (Some(left), free_at)
+        let next_at = self.health[index].next_at_ms.load(Ordering::Relaxed);
+        (Some(left), window_free_at.max(next_at))
     }
 
     /// When `items` calls of `index`'s rate window are free, if not now: a wait in ms. `None` when they fit
@@ -964,7 +1006,8 @@ impl EndpointPool {
     }
 
     /// The bodies `index` may still take in the minute ending at `now_ms`
-    /// (`None`: no stated rate), and when its oldest send leaves the window.
+    /// (`None`: no stated rate), and the earliest instant its rolling window or
+    /// its evenly-spaced next slot admits another body.
     fn budget(&self, index: usize, now_ms: u64) -> (Option<u32>, u64) {
         let Some(rate) = self.endpoints[index].rate_per_minute else {
             return (None, 0);
@@ -980,18 +1023,22 @@ impl EndpointPool {
             sent.pop_front();
         }
         let used = u32::try_from(sent.len()).unwrap_or(u32::MAX);
-        let free_at = sent
-            .front()
-            .map_or(now_ms, |at| at.saturating_add(RATE_WINDOW_MS));
-        (Some(rate.saturating_sub(used)), free_at)
+        let window_free_at = if rate.saturating_sub(used) == 0 {
+            sent.front()
+                .map_or(now_ms, |at| at.saturating_add(RATE_WINDOW_MS))
+        } else {
+            now_ms
+        };
+        let next_at = self.health[index].next_at_ms.load(Ordering::Relaxed);
+        (Some(rate.saturating_sub(used)), window_free_at.max(next_at))
     }
 
-    /// When `index`'s rate window frees a body, if it is spent now (`None`:
-    /// it has budget, or no stated rate): a wait in ms.
+    /// When `index`'s rate window or pacing slot frees a body, if it is spent
+    /// now (`None`: it has budget and a slot, or no stated rate): a wait in ms.
     #[must_use]
     pub fn spent_for(&self, index: usize, now_ms: u64) -> Option<u64> {
         match self.budget(index, now_ms) {
-            (Some(0), free_at) => Some(free_at.saturating_sub(now_ms).max(1)),
+            (Some(_), free_at) if free_at > now_ms => Some(free_at.saturating_sub(now_ms).max(1)),
             _ => None,
         }
     }
@@ -1119,16 +1166,19 @@ impl EndpointPool {
     ) -> std::result::Result<Served<A::Output>, PoolError<A::Fault>> {
         let policy = self.policy;
         let budget = policy.attempts_budget();
-        let weight = attempt.calls().max(1);
-        let mut attempts = 0u32;
-        let mut last: Option<A::Fault> = None;
+        let mut trial = Trial {
+            weight: attempt.calls().max(1),
+            attempts: 0,
+            sent: false,
+            last: None,
+        };
         let mut backoff =
             crate::backoff::Backoff::new(policy.cooldown_base(), policy.cooldown_max());
         let mut round = 0u32;
         let mut paced_ms = 0u64;
-        while round < policy.rounds && attempts < budget {
+        while round < policy.rounds && trial.attempts < budget {
             let now = now_ms();
-            let admission = self.admit_for_weighted(now, roles, read, weight);
+            let admission = self.admit_for_weighted(now, roles, read, trial.weight);
             if paced(&admission, &mut paced_ms).await {
                 continue;
             }
@@ -1138,7 +1188,7 @@ impl EndpointPool {
                 } else if admission.retry_after_ms == 0 {
                     // No endpoint serves the requested roles (or the pool has
                     // no matching endpoint at all): waiting cannot change that.
-                    return Err(PoolError::Exhausted { attempts, last });
+                    return Err(PoolError::Exhausted { attempts: trial.attempts, last: trial.last });
                 } else {
                     let wait = admission.retry_after_ms.min(policy.cooldown_max_ms.max(1));
                     tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -1148,35 +1198,34 @@ impl EndpointPool {
             } else {
                 admission.indices
             };
-            let mut sent = false;
-            if let Some(served) = self
-                .try_round_weighted(attempt, weight, &indices, &mut attempts, &mut sent, &mut last)
-                .await
-            {
+            if let Some(served) = self.try_round_weighted(attempt, &indices, &mut trial).await {
                 return Ok(served);
             }
-            if !sent && attempts < budget {
-                // Another caller took the room between admission and reservation: wait for the earliest
-                // admitted endpoint's window to free enough room, without burning a retry round. A direct
-                // re-admission would spin hot when concurrent callers keep taking the last units.
-                let wait = indices
-                    .iter()
-                    .filter_map(|&index| self.spent_for_items(index, now_ms(), weight))
-                    .min()
-                    .unwrap_or(1)
-                    .clamp(1, RATE_WINDOW_MS);
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+            if !trial.sent && trial.attempts < budget {
+                self.wait_for_room(&indices, trial.weight).await;
                 continue;
             }
             round += 1;
-            if round < policy.rounds && attempts < budget {
+            if round < policy.rounds && trial.attempts < budget {
                 let delay = backoff.delay();
                 let jitter = self.jitter(now_ms(), 0);
                 tokio::time::sleep(delay + Duration::from_millis(jitter)).await;
                 backoff.record(crate::backoff::Progress::Stalled);
             }
         }
-        Err(self.out_of_rounds(roles, attempts, last))
+        Err(self.out_of_rounds(roles, trial.attempts, trial.last))
+    }
+
+    /// Another caller took the admitted room before this call could reserve it: wait for the earliest
+    /// admitted endpoint's rate slot or window instead of spinning or burning a retry round.
+    async fn wait_for_room(&self, indices: &[usize], weight: u64) {
+        let wait = indices
+            .iter()
+            .filter_map(|&index| self.spent_for_items(index, now_ms(), weight))
+            .min()
+            .unwrap_or(1)
+            .clamp(1, RATE_WINDOW_MS);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
     }
 
     /// The executor's answer once its rounds are spent: a wait (a cooldown
@@ -1201,24 +1250,21 @@ impl EndpointPool {
     async fn try_round_weighted<A: Attempt>(
         &self,
         attempt: &A,
-        weight: u64,
         indices: &[usize],
-        attempts: &mut u32,
-        sent: &mut bool,
-        last: &mut Option<A::Fault>,
+        trial: &mut Trial<A::Fault>,
     ) -> Option<Served<A::Output>> {
         let budget = self.policy.attempts_budget();
         for &index in indices {
-            if *attempts >= budget {
+            if trial.attempts >= budget {
                 break;
             }
             // Reserve the body's whole call weight atomically: losing the race against a concurrent caller
             // skips this endpoint without counting an attempt.
-            if !self.reserve_attempt(index, weight, now_ms()) {
+            if !self.reserve_attempt(index, trial.weight, now_ms()) {
                 continue;
             }
-            *attempts += 1;
-            *sent = true;
+            trial.attempts += 1;
+            trial.sent = true;
             match attempt.attempt(index).await {
                 AttemptOutcome::Served(value) => {
                     self.record_success(index, now_ms());
@@ -1230,7 +1276,7 @@ impl EndpointPool {
                         endpoint = %crate::endpoint_label(self.url(index)),
                         "endpoint fault; cooling it down and trying the next endpoint"
                     );
-                    *last = Some(fault);
+                    trial.last = Some(fault);
                 }
             }
         }
@@ -1919,30 +1965,34 @@ mod tests {
         )
         .unwrap();
         let now = now_ms();
+        let gap = rate_gap_ms(2);
         assert_eq!(
             pool.admit_for(now, &[], StateRead::None).indices,
             [1, 0],
             "the unrated node first, the scarce minute last"
         );
         assert!(pool.reserve_attempt(0, 1, now));
-        assert!(pool.reserve_attempt(0, 1, now));
+        assert!(!pool.reserve_attempt(0, 1, now), "a second call waits its evenly-spaced slot");
+        assert!(pool.reserve_attempt(0, 1, now + gap));
         assert_eq!(
-            pool.admit_for(now, &[], StateRead::None).indices,
+            pool.admit_for(now + gap, &[], StateRead::None).indices,
             [1],
             "spent: only the other node"
         );
-        let after = now_ms();
+        assert!(pool.spent_for(0, now + gap).is_some_and(|wait| wait <= RATE_WINDOW_MS));
         assert!(
-            pool.spent_for(0, after)
-                .is_some_and(|wait| wait <= RATE_WINDOW_MS)
+            pool.admit_for(now + RATE_WINDOW_MS + 1, &[], StateRead::None)
+                .indices
+                .contains(&0),
+            "the window frees it"
         );
+    }
+
+    /// Law: a node whose rate window is spent is waited for as a rate wait, never reported as not served.
+    #[test]
+    fn a_spent_rated_node_is_waited_for() {
         let alone = EndpointPool::from_specs(
-            [node(
-                "https://official.example",
-                StateDepth::Latest,
-                1,
-                Some(1),
-            )],
+            [node("https://official.example", StateDepth::Latest, 1, Some(1))],
             Scheme::Http,
             PoolPolicy::default(),
         )
@@ -1958,12 +2008,6 @@ mod tests {
             waiting.rate_spent,
             "only rate-spent: the request waits for the window instead of failing"
         );
-        assert!(
-            pool.admit_for(after + RATE_WINDOW_MS + 1, &[], StateRead::None)
-                .indices
-                .contains(&0),
-            "the window frees it"
-        );
     }
 
     /// Law (the master's finding, 2026-12-13: a spent minute was reported
@@ -1971,32 +2015,43 @@ mod tests {
     /// node whose rate window is spent is waited for, named as such with its
     /// next free instant; a cooling one as cooling; "not served" only when no
     /// node declares the need, saying nothing was sent.
+    /// Law: a rated node's calls are spaced evenly at its published rate (a
+    /// hundred-call minute is one call every 600 ms; a three-call body takes
+    /// three slots), so its minute cannot be spent as a burst, and its calls
+    /// of a batch count against the rolling minute.
     #[test]
     fn a_batch_spends_its_calls_of_the_minute_not_one_body() {
-        // a hundred-call minute, twenty-call bodies: five bodies are the minute
         let pool = EndpointPool::from_specs(
             [node(
                 "https://one.example",
                 StateDepth::Archive,
                 20,
-                Some(100),
+                Some(10),
             )],
             Scheme::Http,
             PoolPolicy::default(),
         )
         .expect("one endpoint");
         let now = now_ms();
-        for body in 0..5 {
-            assert!(pool.reserve_attempt(0, 20, now), "body {body} is within the minute");
-            if body < 4 {
-                assert_eq!(pool.spent_for(0, now), None, "body {body} leaves room");
-            }
-        }
-        assert!(!pool.reserve_attempt(0, 1, now), "a sixth body has no room");
-        assert!(
-            pool.spent_for(0, now).is_some(),
-            "five twenty-call bodies spend a hundred-call minute"
+        let gap = rate_gap_ms(10);
+        assert!(pool.reserve_attempt(0, 5, now), "a five-call body fits");
+        assert_eq!(
+            pool.spent_for_items(0, now, 1),
+            Some(5 * gap),
+            "the body takes five evenly-spaced call slots"
         );
+        assert!(!pool.reserve_attempt(0, 1, now), "no burst inside the body's slots");
+        let second = now + 5 * gap;
+        assert!(pool.reserve_attempt(0, 5, second), "the next body starts at its slot");
+        assert!(!pool.reserve_attempt(0, 1, second + 5 * gap - 1));
+        assert!(
+            pool.spent_for_items(0, second, 1).is_some_and(|wait| wait > 0),
+            "the minute's calls are spent"
+        );
+        let before = now + RATE_WINDOW_MS - 1;
+        assert!(!pool.reserve_attempt(0, 1, before), "still inside the minute");
+        let after = now + RATE_WINDOW_MS;
+        assert!(pool.reserve_attempt(0, 5, after), "the oldest five calls leave the minute and free five");
     }
 
     #[test]
@@ -2069,7 +2124,8 @@ mod tests {
     }
 
     /// Admission and reservation together spend a rated node no further than its rate even when several
-    /// callers race for the same last units; a failed reservation changes nothing.
+    /// callers race for the same last units; a failed reservation changes nothing. Pacing and the rolling
+    /// window are both claimed under the same lock.
     #[test]
     fn rate_reservation_is_atomic_and_charges_every_batch_item() {
         let pool = EndpointPool::from_specs(
@@ -2079,32 +2135,36 @@ mod tests {
         )
         .expect("one endpoint");
         let now = now_ms();
-        std::thread::scope(|s| {
+        let gap = rate_gap_ms(5);
+        assert!(pool.reserve_attempt(0, 4, now));
+        let at = now + 4 * gap;
+        let won = std::thread::scope(|s| {
             let handles: Vec<_> = (0..16)
                 .map(|_| {
                     let pool = &pool;
-                    s.spawn(move || pool.reserve_attempt(0, 1, now))
+                    s.spawn(move || pool.reserve_attempt(0, 1, at))
                 })
                 .collect();
-            let won = handles
+            handles
                 .into_iter()
                 .map(|h| h.join().expect("thread"))
                 .filter(|x| *x)
-                .count();
-            assert_eq!(won, 5, "exactly the five free units are reserved");
+                .count()
         });
+        assert_eq!(won, 1, "the last free unit is claimed by exactly one racing caller");
         let snap = pool.snapshot();
-        assert_eq!(snap[0].attempts, 5, "five racing callers reserve the five units: {snap:?}");
+        assert_eq!(snap[0].attempts, 2, "one four-call body and one one-call race winner: {snap:?}");
         assert_eq!(snap[0].items, 5);
-        // A three-item body cannot fit the spent minute; after the window it can.
-        assert!(!pool.reserve_attempt(0, 3, now));
-        assert_eq!(pool.snapshot()[0].attempts, 5, "a lost reservation counts nothing");
-        assert!(pool.reserve_attempt(0, 5, now + RATE_WINDOW_MS + 1));
+        // The minute is spent and the next slot is a full five-call gap away.
+        assert!(!pool.reserve_attempt(0, 3, at));
+        assert_eq!(pool.snapshot()[0].attempts, 2, "a lost reservation counts nothing");
+        assert_eq!(pool.spent_for_items(0, at, 3), Some(RATE_WINDOW_MS - 4 * gap));
+        assert!(pool.reserve_attempt(0, 5, at + RATE_WINDOW_MS + 1));
         assert_eq!(pool.snapshot()[0].items, 10);
     }
 
-    /// A weighted batch is admitted only where all its calls fit, and free_at_for names when enough of the
-    /// oldest calls expire to make room for the whole batch.
+    /// A weighted batch is admitted only where all its calls fit, and spent_for_items names when enough
+    /// of the oldest calls expire to make room for the whole batch.
     #[test]
     fn a_weighted_admission_waits_for_all_the_batchs_calls() {
         let pool = EndpointPool::from_specs(
@@ -2114,16 +2174,23 @@ mod tests {
         )
         .expect("one endpoint");
         let now = now_ms();
+        let gap = rate_gap_ms(10);
         assert!(pool.reserve_attempt(0, 6, now));
-        assert!(pool.reserve_attempt(0, 2, now));
-        // Two free: a two-call body fits, a three-call body does not.
-        assert!(pool.admit_for_weighted(now, &[], StateRead::None, 3).indices.is_empty());
-        assert!(!pool.admit_for_weighted(now, &[], StateRead::None, 2).indices.is_empty());
-        assert!(!pool.reserve_attempt(0, 3, now));
-        // Room for three requires the oldest entry to expire; all eight entries entered at `now`.
-        let wait = pool.spent_for_items(0, now, 3).expect("a wait");
-        assert!(wait >= RATE_WINDOW_MS - 1 && wait <= RATE_WINDOW_MS, "wait {wait}");
-        assert!(pool.reserve_attempt(0, 3, now + wait + 1));
+        let second = now + 6 * gap;
+        assert!(pool.reserve_attempt(0, 2, second));
+        let at = second + 2 * gap;
+        // At the next slot two calls of the minute are free: a two-call body fits, a three-call body does not.
+        assert!(
+            pool.admit_for_weighted(at, &[], StateRead::None, 3).indices.is_empty(),
+            "a three-call body cannot fit two free calls"
+        );
+        assert!(!pool.admit_for_weighted(at, &[], StateRead::None, 2).indices.is_empty());
+        assert!(!pool.reserve_attempt(0, 3, at));
+        // Room for three requires the six calls of `now` to expire.
+        let wait = pool.spent_for_items(0, at, 3).expect("a wait");
+        assert_eq!(wait, RATE_WINDOW_MS - 8 * gap);
+        let fits = at + wait;
+        assert!(pool.reserve_attempt(0, 3, fits));
         assert_eq!(pool.snapshot()[0].items, 11);
     }
 
