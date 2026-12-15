@@ -278,9 +278,6 @@ impl BeaconClient {
 
     /// GET a URL; a non-2xx is a named status fault.
     async fn get_text(&self, url: &str) -> Result<String, BeaconError> {
-        if let Some(pool) = &self.pool {
-            pool.record_items(url, 1);
-        }
         let resp = self
             .http
             .get(url)

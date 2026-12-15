@@ -594,7 +594,6 @@ impl Rpc {
         method: &str,
         body: &RawValue,
     ) -> Result<(reqwest::StatusCode, String)> {
-        self.pool.record_items(endpoint, body_items(body));
         let resp = self
             .http
             .post(endpoint)
@@ -735,10 +734,12 @@ impl Rpc {
                 detail: format!("{} serves {:?} state, not {read:?}", crate::endpoint_label(endpoint), self.pool.specs()[0].state),
             });
         }
-        if let Some(retry_after_ms) = self.pool.spent_for(0, now_ms()) {
+        let items = body_items(body).max(1);
+        let now = now_ms();
+        if !self.pool.reserve_attempt(0, items, now) {
+            let retry_after_ms = self.pool.spent_for_items(0, now_ms(), items).unwrap_or(1);
             return Err(Error::PoolCooling { retry_after_ms, cause: crate::pool::Wait::RateWindow });
         }
-        self.pool.record_attempt(0);
         let classified = self.attempt_admitted(0, method, body, witness).await;
         match &classified {
             Ok(_) => self.pool.record_success(0, now_ms()),
@@ -897,6 +898,10 @@ struct RpcAttempt<'a> {
 impl Attempt for RpcAttempt<'_> {
     type Output = ResponsePacket;
     type Fault = Error;
+
+    fn calls(&self) -> u64 {
+        body_items(self.body).max(1)
+    }
 
     async fn attempt(&self, index: usize) -> AttemptOutcome<Self::Output, Self::Fault> {
         match self
@@ -1575,7 +1580,11 @@ impl Rpc {
     ) -> Result<T> {
         let endpoint = self.pool.url(index);
         let request = self.request(endpoint, method, params)?;
-        self.pool.record_attempt(index);
+        let now = now_ms();
+        if !self.pool.reserve_attempt(index, 1, now) {
+            let retry_after_ms = self.pool.spent_for_items(index, now_ms(), 1).unwrap_or(1);
+            return Err(Error::PoolCooling { retry_after_ms, cause: crate::pool::Wait::RateWindow });
+        }
         let (status, text) = match self
             .post_raw_at(endpoint, method, &request.take_request())
             .await

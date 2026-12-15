@@ -60,10 +60,9 @@ mod tests {
     fn the_upstream_series_count_bodies_and_calls_and_hide_the_key() {
         let urls = ["https://rpc.example/v2/0123secretkey".to_string(), "http://anvil:8545".to_string()];
         let pool = EndpointPool::new(&urls, Scheme::Http, PoolPolicy::default()).unwrap();
-        pool.record_attempt(0);
-        pool.record_items(&urls[0], 20);
-        pool.record_attempt(0);
-        pool.record_items(&urls[0], 1);
+        let now = crate::now_ms();
+        assert!(pool.reserve_attempt(0, 20, now));
+        assert!(pool.reserve_attempt(0, 1, now));
         let mut out = String::new();
         render_upstream_headers(&mut out);
         render_upstream(&mut out, "source", &pool);

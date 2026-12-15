@@ -145,7 +145,8 @@ impl Forwarder {
         let mut last = String::from("no attempt was made");
         let (method, calls) = asked(&body);
         for (attempt, budget_ms) in budgets(&self.section, &body).iter().enumerate() {
-            let admission = self.pool.admit_for(diorama_anvil::now_ms(), &[], self.read);
+            let calls = calls.max(1);
+            let admission = self.pool.admit_for_weighted(diorama_anvil::now_ms(), &[], self.read, calls);
             let Some(&index) = admission.indices.get(attempt % admission.indices.len().max(1)) else {
                 last = format!("no node serving the fork's state is admitted (retry in {} ms)", admission.retry_after_ms);
                 break;
@@ -154,8 +155,10 @@ impl Forwarder {
             let host = diorama_anvil::endpoint_host(&url).to_owned();
             let budget = Duration::from_millis(*budget_ms);
             let started = std::time::Instant::now();
-            self.pool.record_attempt(index);
-            self.pool.record_items(&url, calls);
+            if !self.pool.reserve_attempt(index, calls, diorama_anvil::now_ms()) {
+                last = format!("no node serving the fork's state has room for {calls} calls");
+                continue;
+            }
             let fetched = self.attempt(&url, body.clone(), budget).await;
             self.timed(&method, &host, started.elapsed(), &fetched);
             match fetched {
