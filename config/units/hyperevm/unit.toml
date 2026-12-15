@@ -124,12 +124,13 @@ mine = "pool_drain"
 probes = "live_parity"
 journal = "own_writes"
 
-# The follow's cadence and window against the public source. The window is
-# the catch-up width: a 100-block window advances slower than the source's
-# ~60 blocks/min, so a 35k-block gap never closes. 900 blocks per pass is the
-# live catch-up width that closed the measured 35k gap; the composer halves an
-# `eth_getLogs` chunk on a response-size refusal, so the wider window still
-# respects the endpoint's request budget.
+# The follow's cadence and window against the public source. The window bounds
+# one catch-up pass; the composer halves an `eth_getLogs` chunk on a
+# response-size refusal, so the wider window still respects the endpoint's
+# request budget. Catch-up speed is bounded by the official node's
+# `eth_getSystemTxsByBlockNumber` minute (100 calls; a batch counts its calls),
+# so a steady pass is about 60 blocks and a backlog drains at the spare quota.
+# A node declaring `system_txs_in_blocks` is preferred when available.
 [engine.loops]
 # How old the mirrored state may be (now minus the applied source block's
 # own time) before the engine is not ready (`/readyz`, the readiness probe):

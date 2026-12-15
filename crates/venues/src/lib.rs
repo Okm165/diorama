@@ -53,22 +53,24 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
         http,
         runs: diorama_devnet::runs::RunBook::open(Some(venue.state_dir.join("runs.jsonl")))?,
     });
-    tokio::spawn(control::runs::deadlines(control.clone()));
+    let mut tasks = vec![tokio::spawn(control::runs::deadlines(control.clone()))];
     if !venue.clock.is_empty() {
         let chains = venue
             .clock
             .iter()
             .map(|chain| Ok((chain.clone(), cfg.chain_row(chain)?.admin.clone())))
             .collect::<Result<Vec<_>>>()?;
-        tokio::spawn(clock::run(started.control.clone(), chains, control.http.clone(), Duration::from_secs(1)));
+        tasks.push(tokio::spawn(clock::run(started.control.clone(), chains, control.http.clone(), Duration::from_secs(1))));
     }
     let router = control::router(control, cfg.unit.controls).merge(started.routes.clone());
     let addr = format!("{}:{}", venue.control.addr, venue.control.port);
-    let listener = tokio::spawn(diorama_devnet::engine::serve_router::<Error>("venue control api", diorama_config::served::Requests::Control, addr, router));
+    tasks.push(tokio::spawn(async move {
+        if let Err(error) = diorama_devnet::engine::serve_router::<Error>("venue control api", diorama_config::served::Requests::Control, addr, router).await {
+            tracing::error!(error = %error, "venue control api exited");
+        }
+    }));
     tracing::info!(venue = %name, protocol = ?venue.protocol, gateway = %venue.gateway, "venue running");
-    boot::shutdown_signal().await;
-    tracing::info!("shutdown signal received");
-    listener.abort();
+    diorama_devnet::engine::supervise(tasks).await;
     started.stop(&name).await
 }
 

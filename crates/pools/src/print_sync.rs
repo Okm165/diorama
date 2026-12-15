@@ -89,7 +89,7 @@ pub(crate) fn spawn(
     rpc_timeout: Duration,
     prices: &Arc<Prices>,
     http: reqwest::Client,
-) {
+) -> tokio::task::JoinHandle<()> {
     let url = format!("{}/admin/feed", chain.admin.trim_end_matches('/'));
     let rpc_url = chain.rpc.clone();
     let interval = Duration::from_millis(sync.interval_ms);
@@ -140,7 +140,7 @@ pub(crate) fn spawn(
                 tokio::time::sleep(interval - elapsed).await;
             }
         }
-    });
+    })
 }
 
 /// One row of the chain engine's `GET /admin/feed`, as far as this loop

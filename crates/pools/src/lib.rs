@@ -50,26 +50,28 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
         venues = %pools.venues.keys().cloned().collect::<Vec<_>>().join(" "),
         "pools: keeping the scenario table's pools on every chain at the venues' reference prices (inside each pool's own fee band)"
     );
-    arbitrageurs.spawn();
-    tokio::spawn(api::deadlines(arbitrageurs.clone()));
+    let mut tasks = arbitrageurs.spawn();
+    tasks.push(tokio::spawn(api::deadlines(arbitrageurs.clone())));
     let chain = cfg.chain_row(&pools.print_sync.chain)?;
-    print_sync::spawn(
+    tasks.push(print_sync::spawn(
         &pools.print_sync,
         chain,
         Duration::from_secs(pools.rpc_timeout_secs),
         &prices,
         http,
-    );
-    let addr = format!("{}:{}", pools.control.addr, pools.control.port);
-    let control = tokio::spawn(diorama_devnet::engine::serve_router::<Error>(
-        "pool keeper control api",
-        diorama_config::served::Requests::Control,
-        addr,
-        api::router(arbitrageurs),
     ));
-    boot::shutdown_signal().await;
-    tracing::info!("shutdown signal received");
-    control.abort();
+    let addr = format!("{}:{}", pools.control.addr, pools.control.port);
+    tasks.push(tokio::spawn(async move {
+        if let Err(error) = diorama_devnet::engine::serve_router::<Error>(
+            "pool keeper control api",
+            diorama_config::served::Requests::Control,
+            addr,
+            api::router(arbitrageurs),
+        ).await {
+            tracing::error!(error = %error, "pool keeper control api exited");
+        }
+    }));
+    diorama_devnet::engine::supervise(tasks).await;
     Ok(())
 }
 

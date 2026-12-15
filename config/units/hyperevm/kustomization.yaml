@@ -7,9 +7,6 @@
 #
 # The unit's engine and fork-source are the `chain` kind's template
 # (k8s/kinds/chain), mounting this unit's Secret.
-#
-# The unit's engine and fork-source are the `chain` kind's template
-# (k8s/kinds/chain), mounting this unit's Secret.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

@@ -258,3 +258,16 @@ async fn a_forwarder_serves_until_its_shutdown_signal_then_ends() {
     assert!(matches!(ended, Ok(Ok(Ok(())))), "it did not end on its signal: {ended:?}");
     assert!(reqwest::get(&livez).await.is_err(), "its port still answers");
 }
+
+/// Law: when a guard has to split a mixed batch (refused ranges handled locally, the rest forwarded), an upstream
+/// failure is a 502, never a silently shortened batch array: a client must not mistake a lost call for an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_batch_keeps_an_upstream_failure_visible() {
+    let broken = listen(Router::new().route("/", axum::routing::post(|| async {
+        (StatusCode::INTERNAL_SERVER_ERROR, "upstream unavailable")
+    }))).await;
+    let guard = listen(router(Arc::new(Guard::new(&broken, CAP).unwrap()))).await;
+    let batch = json!([logs(1, "0x0", &format!("{:#x}", CAP + 1)), logs(2, "0x64", "0x65")]);
+    let answer = reqwest::Client::new().post(&guard).json(&batch).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+}

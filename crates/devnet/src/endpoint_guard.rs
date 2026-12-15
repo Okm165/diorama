@@ -39,7 +39,15 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message as NodeMessage;
+
+/// Bound on the guard's outbox to a WebSocket client: a slow reader applies backpressure to the node's frames
+/// instead of growing memory without limit.
+const WS_OUTBOX: usize = 256;
+/// A forwarded HTTP request's upper bound; the forwarder keeps nothing, so a hung node must not pin a caller.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// One bound of a log filter's range: a block number, or a tag the node
 /// resolves.
@@ -126,7 +134,11 @@ impl Guard {
             upstream: upstream.to_owned(),
             upstream_ws: upstream.replacen("http", "ws", 1),
             cap,
-            client: reqwest::Client::builder().build()?,
+            client: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(UPSTREAM_TIMEOUT)
+                .http1_only()
+                .build()?,
         })
     }
 
@@ -189,7 +201,16 @@ impl Guard {
         } else {
             let sent = self.client.post(&self.upstream).json(&rest).send().await;
             match sent {
-                Ok(answer) => answer.json::<Vec<Value>>().await.unwrap_or_default(),
+                Ok(answer) => {
+                    let status = answer.status();
+                    if !status.is_success() {
+                        return (StatusCode::BAD_GATEWAY, format!("endpoint guard: the node answered HTTP {}", status.as_u16())).into_response();
+                    }
+                    match answer.json::<Vec<Value>>().await {
+                        Ok(answers) => answers,
+                        Err(error) => return unreachable_node(&error),
+                    }
+                }
                 Err(error) => return unreachable_node(&error),
             }
         };
@@ -220,12 +241,12 @@ impl Guard {
         };
         let (mut node_tx, mut node_rx) = node.split();
         let (mut client_tx, mut client_rx) = client.split();
-        let (to_client, mut outbox) = tokio::sync::mpsc::unbounded_channel::<ClientMessage>();
+        let (to_client, mut outbox) = tokio::sync::mpsc::channel::<ClientMessage>(WS_OUTBOX);
         let answers = to_client.clone();
         let from_node = async move {
             while let Some(Ok(frame)) = node_rx.next().await {
                 let Some(frame) = to_client_frame(frame) else { continue };
-                if to_client.send(frame).is_err() {
+                if to_client.send(frame).await.is_err() {
                     break;
                 }
             }
@@ -235,7 +256,9 @@ impl Guard {
                 let frame = match &frame {
                     ClientMessage::Text(text) => match self.refused_frame(text.as_str()).await {
                         Some((refusals, rest)) => {
-                            let _ = answers.send(ClientMessage::Text(refusals.into()));
+                            if answers.send(ClientMessage::Text(refusals.into())).await.is_err() {
+                                break;
+                            }
                             match rest {
                                 Some(rest) => ClientMessage::Text(rest.into()),
                                 None => continue,

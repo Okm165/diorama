@@ -287,7 +287,17 @@ def flat(d, p=""):
     out = {}
     for k, v in d.items():
         key = f"{p}.{k}" if p else k
-        out.update(flat(v, key) if isinstance(v, dict) else {key: v})
+        if isinstance(v, dict):
+            out.update(flat(v, key))
+        elif isinstance(v, list):
+            # Array items are leaves, but one level of tables inside an array of tables (host
+            # `[[endpoints.evm.entries]]`) still states host facts by dotted path.
+            out[key] = v
+            for i, item in enumerate(v):
+                if isinstance(item, dict):
+                    out.update(flat(item, f"{key}[{i}]"))
+        else:
+            out[key] = v
     return out
 
 def lookup(merged, path):

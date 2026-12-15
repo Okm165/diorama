@@ -16,7 +16,7 @@ spec:
       default: { memory: 256Mi }
       defaultRequest: { memory: 32Mi }
 ---
-# The ceiling over every pod's limit (14Gi since anvil-t's 10Gi, 2026-12-08): anvil-t 10Gi + engine 1Gi + fork-source 64Mi + lighter 512Mi, with room for one Recreate's new pod beside the others and a claim-copy helper.
+# The ceiling over every pod's limit (14Gi since anvil-t's 10Gi, 2026-12-08): anvil-t 10Gi + engine 1Gi + fork-source 64Mi + endpoint-guard 256Mi + lighter 512Mi, with room for rolling replacements and a claim-copy helper.
 apiVersion: v1
 kind: ResourceQuota
 metadata:

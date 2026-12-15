@@ -552,7 +552,7 @@ pub async fn run_engine<S: EngineService>(config: std::path::PathBuf) -> Result<
     S::boot(&ctx).await?;
     S::log_start(&ctx);
     let tasks = S::spawn_loops(&ctx).await?;
-    shutdown(tasks).await;
+    supervise(tasks).await;
     Ok(())
 }
 
@@ -848,14 +848,47 @@ pub fn spawn_http<E: Engine>(ctx: &Arc<E>, router: axum::Router) -> tokio::task:
     })
 }
 
-/// The service's shutdown tail: wait for the signal, abort the loops. Every
-/// mutation persists as it happens, so there is nothing to drain.
+/// Stop every task and wait (bounded) for it to end: an aborted task releases its resources at its next await,
+/// and the process must not exit while a final save is still running.
+async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+    }
+}
+
+/// Supervise the service: wait for the signal or for any loop to end on its own. A loop that ends before the
+/// signal is a fault (a panic or an early return); it stops the rest instead of leaving a half-dead process.
+pub async fn supervise(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    let signal = diorama_config::boot::shutdown_signal();
+    tokio::pin!(signal);
+    let mut tasks = tasks;
+    let ended = tokio::select! {
+        () = &mut signal => {
+            tracing::info!("shutdown signal received");
+            None
+        }
+        (result, index, _) = futures_util::future::select_all(tasks.iter_mut()) => {
+            tracing::error!(task = index, ?result, "a service task ended before shutdown; stopping the service");
+            Some(index)
+        }
+    };
+    if let Some(index) = ended {
+        // The completed handle was polled to its end by select_all; awaiting it again is a panic. Drop it and
+        // stop and join every loop still running.
+        drop(tasks.remove(index));
+    }
+    stop_tasks(tasks).await;
+}
+
+/// The service's shutdown tail: wait for the signal, abort the loops and join them. Every mutation persists as it
+/// happens, so there is nothing to drain.
 pub async fn shutdown(tasks: Vec<tokio::task::JoinHandle<()>>) {
     diorama_config::boot::shutdown_signal().await;
     tracing::info!("shutdown signal received");
-    for t in tasks {
-        t.abort();
-    }
+    stop_tasks(tasks).await;
 }
 
 #[cfg(test)]
@@ -998,5 +1031,34 @@ mod follow_view_tests {
         let t_paused = FollowView::judge(Some((1, NOW - 10)), None, (false, Some("paused")), 120, NOW);
         assert_eq!(t_paused.guard, "paused", "each mirror names its own latch");
         assert_eq!(super::source_set(&["https://rpc.hyperliquid.xyz/evm".into(), "https://rpc.hyperlend.finance/archive".into()]), "rpc.hyperliquid.xyz+rpc.hyperlend.finance");
+    }
+}
+
+#[cfg(test)]
+mod supervise_tests {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    use super::supervise;
+
+    struct Marked(Arc<AtomicBool>);
+
+    impl Drop for Marked {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Law: a loop that ends before the shutdown signal is a service fault. Supervision stops and joins the
+    /// remaining loops instead of leaving a half-dead process running.
+    #[tokio::test]
+    async fn an_early_task_end_stops_and_joins_the_other_loops() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mark = Arc::clone(&stopped);
+        let background = tokio::spawn(async move {
+            let _held = Marked(mark);
+            futures_util::future::pending::<()>().await;
+        });
+        supervise(vec![tokio::spawn(async {}), background]).await;
+        assert!(stopped.load(Ordering::SeqCst), "the background loop was stopped and joined");
     }
 }

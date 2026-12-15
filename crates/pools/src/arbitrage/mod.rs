@@ -997,11 +997,9 @@ impl Arbitrageurs {
         self.lanes.iter().flat_map(|lane| lane.unready()).collect()
     }
 
-    /// Every chain's loop.
-    pub(crate) fn spawn(&self) {
-        for lane in &self.lanes {
-            tokio::spawn(lane.clone().run());
-        }
+    /// Every chain's loop, the handles returned so the process supervises and joins them.
+    pub(crate) fn spawn(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.lanes.iter().map(|lane| tokio::spawn(lane.clone().run())).collect()
     }
 
     /// One pass on every chain, now: what a price step runs so every pool of
