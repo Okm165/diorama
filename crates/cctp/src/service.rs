@@ -97,14 +97,22 @@ pub async fn main_entry(args: Vec<String>) -> crate::Result<()> {
             }
             let (bridge, min_fees) = boot_bridge(section, policy, rows).await?;
 
-            bridge.spawn_watchers()?;
-            let relayer = bridge.spawn_relayer();
+            let watchers = bridge.spawn_watchers()?;
+            let (relayer, relayer_task) = bridge.spawn_relayer();
             let (iris, control) = bridge.spawn_apis(min_fees, relayer, controls);
 
             boot::shutdown_signal().await;
             tracing::info!("shutdown signal received");
             iris.abort();
             control.abort();
+            for watcher in watchers {
+                watcher.abort();
+                let _ = watcher.await;
+            }
+            relayer_task.abort();
+            let _ = relayer_task.await;
+            let _ = iris.await;
+            let _ = control.await;
             bridge.store.save()?;
             Ok(())
         }
@@ -281,7 +289,8 @@ impl Bridge {
     /// One watcher per chain; each serves only its peer's domain. The boot
     /// wiring asserts both chains — a missing peer here is a refusal, never a
     /// panic (data paths refuse or degrade).
-    fn spawn_watchers(&self) -> crate::Result<()> {
+    fn spawn_watchers(&self) -> crate::Result<Vec<tokio::task::JoinHandle<()>>> {
+        let mut watchers = Vec::with_capacity(self.lanes.len());
         for lane in &self.lanes {
             let Some(source) = self
                 .chains
@@ -319,14 +328,14 @@ impl Bridge {
                 clamp_warned: std::sync::atomic::AtomicU64::new(0),
                 metrics: self.metrics.clone(),
             };
-            tokio::spawn(watcher.run(self.poll));
+            watchers.push(tokio::spawn(watcher.run(self.poll)));
         }
-        Ok(())
+        Ok(watchers)
     }
 
     /// The one relayer, shared with the control API: manual mode's trigger
     /// and the auto tick drive the same instance.
-    fn spawn_relayer(&self) -> Arc<crate::relayer::Relayer> {
+    fn spawn_relayer(&self) -> (Arc<crate::relayer::Relayer>, tokio::task::JoinHandle<()>) {
         let relayer = Arc::new(crate::relayer::Relayer {
             chains: self.chains.clone(),
             store: self.store.clone(),
@@ -343,8 +352,8 @@ impl Bridge {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
         });
-        tokio::spawn(relayer.clone().run(self.poll));
-        relayer
+        let task = tokio::spawn(relayer.clone().run(self.poll));
+        (relayer, task)
     }
 
     /// Two listeners: the Iris API the consumer relay reads (8095), the control

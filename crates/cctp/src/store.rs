@@ -230,6 +230,11 @@ impl Counts {
 pub struct Store {
     path: PathBuf,
     state: Mutex<CctpState>,
+    /// Serialises snapshot-and-write: two saves can run concurrently (watcher, relayer,
+    /// control API); a snapshot taken under `state` and written outside it could otherwise
+    /// land after a newer snapshot and replace it on disk with older bytes. The lock covers
+    /// the snapshot, not only the rename, so the last save to finish writes the latest state.
+    saving: Mutex<()>,
 }
 
 impl std::fmt::Debug for Store {
@@ -274,6 +279,7 @@ impl Store {
         Ok(Self {
             path,
             state: Mutex::new(state),
+            saving: Mutex::new(()),
         })
     }
 
@@ -352,8 +358,15 @@ impl Store {
     }
 
     /// Save atomically (temp + rename); missing parent directories are
-    /// created. The snapshot is taken under the lock, the write outside it.
+    /// created. Snapshot and write are serialised, so a snapshot can never
+    /// replace a newer one on disk (the state lock is taken inside the save
+    /// lock, never across it). The write itself runs in `off_worker` through
+    /// `write_atomic`.
     pub fn save(&self) -> Result<()> {
+        let _saving = self
+            .saving
+            .lock()
+            .map_err(|_| Error::Poisoned { what: ARTIFACT })?;
         let snapshot = self.with(|state| Ok(state.clone()))?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| Error::Io {
@@ -443,6 +456,40 @@ mod tests {
         std::fs::write(&path, b"{not json").unwrap();
         let err = Store::load(path.clone()).unwrap_err();
         assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Law: concurrent saves serialise their snapshot and write, so no older
+    /// snapshot can replace a newer one on disk; the file holds every message
+    /// committed before the last save started. Mutation: snapshotting before a
+    /// single-flight save lets two writers finish out of order and lose a record.
+    #[test]
+    fn concurrent_saves_keep_the_latest_snapshot() {
+        let dir = crate::test_dir("store-concurrent");
+        let path = dir.join("cctp.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(Store::load(path.clone()).expect("absent loads empty"));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let store = std::sync::Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        store
+                            .with(|state| {
+                                state.messages.push(sample_record());
+                                Ok(())
+                            })
+                            .unwrap();
+                        store.save().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let reloaded = Store::load(path).expect("saved state reloads");
+        assert_eq!(reloaded.counts().unwrap().pending, 40, "every committed message kept on disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
