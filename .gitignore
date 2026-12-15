@@ -26,3 +26,7 @@ k8s/**/secret-*.yaml
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Foundry build artifacts of the CCTP impersonation fallback
+crates/cctp/impersonation/out/
+crates/cctp/impersonation/cache/
