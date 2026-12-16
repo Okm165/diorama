@@ -476,6 +476,7 @@ amount = 1000000
     /// row names the canonical underlying; its reference market is
     /// Hyperliquid's `dex:COIN` spelling.
     #[test]
+    #[allow(clippy::too_many_lines)] // the table of 24 mirrored rows is the law's data
     fn the_tracked_table_names_every_hip3_mirror_asset() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
         let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");

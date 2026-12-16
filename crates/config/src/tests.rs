@@ -293,10 +293,24 @@ fn a_venue_is_checked_by_its_protocol_and_its_gateway() {
     unit.check().unwrap();
     let params: adapters::LighterParams = unit.venue.as_ref().unwrap().adapter("beta").unwrap();
     assert_eq!(params.chain_id, 304);
+    let tracked_unit: adapters::LighterParams =
+        tracked_with_template("lighter").venue.as_ref().unwrap().adapter("lighter").unwrap();
+    assert_eq!(tracked_unit.aliases.get("GOLD").map(String::as_str), Some("XAU"));
+    tracked_unit.check_aliases().expect("the tracked Lighter aliases");
 
     let unknown = ALPHA.replace("system_gas_stipend_wei = \"1\"", "system_gas_stipend_wei = \"1\"\nbook_depth = 5");
     let err = load(&unknown, None).unwrap().check().unwrap_err().to_string();
     assert!(err.contains("venue `alpha` adapter") && err.contains("book_depth"), "{err}");
+    for (alias, why) in [
+        ("GOLD = \"XAU\", XAU = \"GOLD\"", "targets another alias"),
+        ("GOLD = \"GOLD\"", "maps to itself"),
+        ("\"xyz:GOLD\" = \"XAU\"", "dex prefix"),
+        ("GOLD = \"\"", "empty name"),
+    ] {
+        let bad = BETA.replace("llp_collateral_usd = 1", &format!("llp_collateral_usd = 1\naliases = {{ {alias} }}"));
+        let err = load(&bad, None).unwrap().check().unwrap_err().to_string();
+        assert!(err.contains("venue `beta` adapter") && err.contains(why), "{alias}: {err}");
+    }
 
     let gateway = BETA.replace("gateway = \"ethereum\"", "gateway = \"solana\"");
     let err = load(&gateway, None).unwrap().check().unwrap_err().to_string();

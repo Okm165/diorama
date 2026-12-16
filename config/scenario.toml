@@ -26,9 +26,10 @@
 #              to every venue (each holds the asset where it lists it). A
 #              venue resolves the canonical symbol or a builder-dex `dex:COIN`
 #              to its own listing where the venues name one underlying
-#              differently (Lighter's `XAU` is Hyperliquid's `xyz:GOLD`,
-#              `US100` is `xyz:XYZ100`, `SKHYNIXUSD` is `xyz:SKHX`, `OPENAI`
-#              is `io:OAI`), keeping its own book's symbol in its control
+#              differently (the Lighter unit's `[venue.adapter] aliases` rows:
+#              Lighter's `XAU` is Hyperliquid's `xyz:GOLD`, `US100` is
+#              `xyz:XYZ100`, `SKHYNIXUSD` is `xyz:SKHX`, `OPENAI` is
+#              `io:OAI`), keeping the venue's own book's symbol in its control
 #              response; a venue that does not list the asset answers 404.
 #   feed_1     the feed's name on the mainnet engine's GET /admin/feed; several
 #              are separated by commas (ETH and BTC are each priced by two

@@ -23,7 +23,10 @@ impl Protocol {
     pub(crate) fn check(self, row: &crate::VenueSection, name: &str) -> Result<(), String> {
         match self {
             Protocol::Hyperliquid => row.adapter::<HyperliquidParams>(name).map(drop),
-            Protocol::Lighter => row.adapter::<LighterParams>(name).map(drop),
+            Protocol::Lighter => {
+                let params: LighterParams = row.adapter(name)?;
+                params.check_aliases().map_err(|why| format!("venue `{name}` adapter (\"lighter\"): {why}"))
+            }
         }
     }
 }
@@ -62,4 +65,42 @@ pub struct LighterParams {
     /// in USDC: it takes positions over only while it keeps its initial
     /// margin, so an empty LLP would refuse every takeover.
     pub llp_collateral_usd: u64,
+    /// Canonical market names to Lighter's native symbols where the two
+    /// differ (DALOC's `XYZ100` is Lighter's `US100`, `xyz:GOLD` resolves as
+    /// `GOLD` to `XAU`, and so on). Keys are bare names after any builder-dex
+    /// `dex:` prefix is stripped; a name Lighter already lists is never
+    /// rewritten, so a native symbol keeps precedence. The adapter's own
+    /// deployment table rather than a compiled list, so a listing rename is a
+    /// row and not a rebuild.
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
+}
+
+impl LighterParams {
+    /// The alias table is one-step, bare names: a source or target is not
+    /// empty, neither carries a dex prefix (resolution strips the prefix
+    /// before matching, so a prefixed key would never be consulted), a source
+    /// is not its own target, and no target is itself a source (a chain or
+    /// cycle would resolve to a name the listing never holds). Pure.
+    pub fn check_aliases(&self) -> Result<(), String> {
+        for (external, native) in &self.aliases {
+            if external.is_empty() || native.is_empty() {
+                return Err(format!("alias `{external}` -> `{native}` has an empty name"));
+            }
+            if external.contains(':') || native.contains(':') {
+                return Err(format!(
+                    "alias `{external}` -> `{native}` carries a dex prefix; aliases map bare canonical names to Lighter's native symbols"
+                ));
+            }
+            if external == native {
+                return Err(format!("alias `{external}` maps to itself"));
+            }
+            if self.aliases.contains_key(native) {
+                return Err(format!(
+                    "alias `{external}` -> `{native}` targets another alias; aliases resolve in one step"
+                ));
+            }
+        }
+        Ok(())
+    }
 }

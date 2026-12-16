@@ -45,10 +45,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let params: LighterParams = row.adapter(&cfg.unit.name).map_err(|reason| crate::Error::Config { reason })?;
     let gateway = cfg.chain_row(&row.gateway).map_err(|e| crate::Error::Config { reason: e.to_string() })?;
     crate::follow::LIMITS.check_reserve(row.source.reserve_per_minute).map_err(|reason| crate::Error::Config { reason })?;
-    let market = Arc::new(LighterMarket::load(
-        row.state_dir.join("lighter-feed.json"),
-        row.source.markets.clone(),
-    )?);
+    let market = Arc::new(LighterMarket::load_with(row.state_dir.join("lighter-feed.json"), row.source.markets.clone(), params.aliases.clone())?);
     // The mirror moment (`[venue] clock`): from the first write on, the real
     // venue's live values wait until the followed chains have applied their
     // time (`diorama_market::moment`; the venue process's clock releases them).

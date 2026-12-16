@@ -39,7 +39,8 @@ verify_signatures = true
 # has none, is out and CRV in) and the deployment's 24 active mirror HIP-3
 # perps (DALOC instruments 80..103, under their Lighter symbols: US100,
 # TSLA, ..., OPENAI, NBIS); any other listed perp's book streams while it is
-# needed (an order, a position, a read). On the venue's /stream that is
+# needed (an order, a position, a read). Canonical scenario names map to
+# these native symbols through the `aliases` rows below. On the venue's /stream that is
 # `market_stats/all` and an `order_book` and a `trade` channel a kept market:
 # 109 of the IP's 1,000 subscriptions, 109 of its 200 client messages a
 # minute at connect (54 kept markets: 1 + 2 * 54; the keepalive is a ping
@@ -83,6 +84,15 @@ zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
 # is the real venue's own answer, `{"seconds":1537}` at 2026-12-09T10:09:47Z
 # (it has read 1607, 1796 and 5929 s on other days), never a shorter one.
 withdrawal_delay_secs = 1537
+# The canonical market names DALOC's scenario rows use where Lighter lists
+# the same underlying under another native symbol. `instrument_of` resolves
+# both the canonical name and Hyperliquid's `dex:COIN` spelling to Lighter's
+# symbol; a native symbol Lighter lists always keeps precedence, and a chain
+# or prefixed row is refused at load. Read from DALOC's Lighter venue rows
+# against Lighter's live `orderBookDetails` (2026-12-15): Hyperliquid's
+# `xyz:XYZ100` is Lighter's `US100`, GOLD is XAU, SILVER is XAG, CL is WTI,
+# SP500 is US500, SKHX is SKHYNIXUSD and io's OAI is OPENAI.
+aliases = { XYZ100 = "US100", GOLD = "XAU", SILVER = "XAG", CL = "WTI", SP500 = "US500", SKHX = "SKHYNIXUSD", OAI = "OPENAI" }
 # The LLP is mainnet's account (its index), seeded once with
 # `llp_collateral_usd` (mainnet holds $74M there): it takes positions over only
 # while it keeps its initial margin, so an empty LLP would refuse every

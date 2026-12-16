@@ -145,15 +145,20 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     /// A venue listing HYPE, quoted at 60, and ETH at 1,500, whose accounts
-    /// reset.
+    /// reset. `aliases` maps canonical names to the plane's symbols.
     pub(crate) struct Fake {
         pub plane: PricePlane,
         pub epoch: Mutex<u64>,
         pub resets: bool,
+        pub aliases: std::collections::BTreeMap<String, String>,
     }
 
     impl Fake {
         pub(crate) fn new(resets: bool) -> Arc<Self> {
+            Self::with_aliases(resets, std::collections::BTreeMap::new())
+        }
+
+        pub(crate) fn with_aliases(resets: bool, aliases: std::collections::BTreeMap<String, String>) -> Arc<Self> {
             let plane = PricePlane::default();
             let quote = Quote {
                 mark: Decimal::from(60),
@@ -167,6 +172,7 @@ pub(crate) mod tests {
                 plane,
                 epoch: Mutex::new(1),
                 resets,
+                aliases,
             })
         }
     }
@@ -176,7 +182,10 @@ pub(crate) mod tests {
             &self.plane
         }
         fn instrument_of(&self, asset: &str) -> Option<String> {
-            matches!(asset, "HYPE" | "ETH").then(|| asset.to_string())
+            if matches!(asset, "HYPE" | "ETH") {
+                return Some(asset.to_string());
+            }
+            self.aliases.get(asset).cloned()
         }
         fn hold_at(&self, instrument: &str, price: Decimal, hold: Hold) -> diorama_market::Result<()> {
             let now = diorama_config::boot::now_ms();

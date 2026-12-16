@@ -337,6 +337,12 @@ pub(crate) struct Markets {
     markets: String,
 }
 
+/// `GET /control/references?markets=ETH,@166`: one row per asked market, in
+/// order. The plane is read at the venue's instrument for the asked name
+/// (`instrument_of`), so a canonical or `dex:COIN` spelling reaches the venue
+/// book it names; the row echoes the asked market so a caller keeping rows by
+/// the name it asked for finds it. A market the venue does not list resolves
+/// to no instrument and answers with no reference rather than a guess.
 pub(crate) async fn references(
     axum::extract::State(control): State,
     Query(query): Query<Markets>,
@@ -348,9 +354,18 @@ pub(crate) async fn references(
             .split(',')
             .map(str::trim)
             .filter(|market| !market.is_empty())
-            .map(|market| Reference::read(control.venue.plane(), market, now))
+            .map(|market| reference(control.venue.as_ref(), market, now))
             .collect(),
     )
+}
+
+/// One asked market's reference row: read on the venue's own instrument and
+/// labelled with the market as asked. Pure.
+fn reference(venue: &dyn VenueControl, market: &str, now: u64) -> Reference {
+    let instrument = venue.instrument_of(market);
+    let mut row = Reference::read(venue.plane(), instrument.as_deref().unwrap_or(market), now);
+    row.market = market.to_string();
+    row
 }
 
 #[cfg(test)]
@@ -402,6 +417,35 @@ mod tests {
         let out = set_price(venue.as_ref(), set("GOLD", r#","price":"2000""#));
         assert!(matches!(out, Err(Fault::Venue(diorama_market::Error::NotFound { .. }))));
         assert!(venue.plane.holds().is_empty());
+    }
+
+    /// Law: the references route reads the venue's instrument for the asked
+    /// name (a canonical alias resolves to the venue's own symbol) and echoes
+    /// the asked market so a caller keeping rows by its request finds it; an
+    /// unlisted market still answers with no reference rather than a guess.
+    #[test]
+    fn a_reference_resolves_an_alias_to_the_venues_instrument_and_echoes_the_asked_market() {
+        let venue = Fake::with_aliases(
+            true,
+            [("GOLD".to_string(), "XAU".to_string())].into_iter().collect(),
+        );
+        let now = now_ms();
+        venue.plane.put_quote(
+            "XAU",
+            diorama_market::plane::Quote {
+                mark: Decimal::from(2500),
+                oracle: Decimal::from(2501),
+                funding: Decimal::ZERO,
+            },
+            now,
+        );
+        let gold = reference(venue.as_ref(), "GOLD", now);
+        assert_eq!(gold.market, "GOLD", "the asked market is echoed");
+        assert_eq!(gold.reference, Some(Decimal::from(2501)), "read on the venue's XAU book");
+        assert_eq!(gold.oracle, Some(Decimal::from(2501)));
+        assert!(gold.oracle_live);
+        let unknown = reference(venue.as_ref(), "NOPE", now);
+        assert_eq!((unknown.market.as_str(), unknown.reference, unknown.oracle_live), ("NOPE", None, false));
     }
 
     /// The scenario record names a market-posture hold with the live market

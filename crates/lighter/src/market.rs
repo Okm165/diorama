@@ -41,28 +41,15 @@ struct Tape {
 
 const ARTIFACT: &str = "lighter market overrides";
 
-/// The deployment's canonical instrument names that differ from Lighter's native
-/// symbols: `(canonical, Lighter)`. Read from DALOC's Lighter venue rows against
-/// Lighter's live `orderBookDetails` (2026-12-15): Hyperliquid's `xyz:XYZ100`
-/// is Lighter's `US100`, GOLD is XAU, SILVER is XAG, CL is WTI, SP500 is
-/// US500, SKHX is SKHYNIXUSD and io's OAI is OPENAI. A name already listed is
-/// never rewritten, so a future native symbol keeps precedence.
-const ALIASES: &[(&str, &str)] = &[
-    ("XYZ100", "US100"),
-    ("GOLD", "XAU"),
-    ("SILVER", "XAG"),
-    ("CL", "WTI"),
-    ("SP500", "US500"),
-    ("SKHX", "SKHYNIXUSD"),
-    ("OAI", "OPENAI"),
-];
-
 /// The venue's market (see the module docs).
 pub struct LighterMarket {
     plane: PricePlane,
     listing: RwLock<Option<(Listing, Registry)>>,
     /// The books always kept streamed: the unit's `markets`.
     kept: Vec<String>,
+    /// Canonical names to Lighter's native symbols, from the unit's adapter
+    /// rows ([`diorama_config::adapters::LighterParams::aliases`]).
+    aliases: BTreeMap<String, String>,
     /// The markets someone needs now (an order, a position, a read).
     interest: Arc<Interest>,
     /// The venue's REST source, for a book needed before its stream
@@ -107,21 +94,34 @@ impl LighterMarket {
     /// The market resuming the owned values persisted at `path`, keeping the
     /// `kept` books always streamed.
     pub fn load(path: PathBuf, kept: Vec<String>) -> Result<Self> {
+        Self::load_with(path, kept, BTreeMap::new())
+    }
+
+    /// The market resuming the owned values persisted at `path`, with the
+    /// unit's canonical-to-native alias rows.
+    pub fn load_with(path: PathBuf, kept: Vec<String>, aliases: BTreeMap<String, String>) -> Result<Self> {
         let file = PlaneFile::new(Some(path), ARTIFACT);
         Ok(Self {
             plane: file.load()?,
             file,
-            ..Self::memory(kept)
+            ..Self::memory_with(kept, aliases)
         })
     }
 
     /// A market that persists nothing.
     #[must_use]
     pub fn memory(kept: Vec<String>) -> Self {
+        Self::memory_with(kept, BTreeMap::new())
+    }
+
+    /// A market that persists nothing, with the unit's alias rows.
+    #[must_use]
+    pub fn memory_with(kept: Vec<String>, aliases: BTreeMap<String, String>) -> Self {
         Self {
             plane: PricePlane::default(),
             listing: RwLock::new(None),
             kept,
+            aliases,
             interest: Arc::default(),
             rest: OnceLock::new(),
             stats: RwLock::new(BTreeMap::new()),
@@ -143,7 +143,8 @@ impl LighterMarket {
     /// builder-dex market name (`xyz:GOLD`, `io:OAI`), when listed. A scenario
     /// row names one asset by its canonical or reference market and fans the
     /// move out to every venue, so this venue resolves both spellings to the
-    /// one book it holds under its own symbol.
+    /// one book it holds under its own symbol through the unit's alias rows;
+    /// a listed native symbol is never rewritten.
     #[must_use]
     pub fn instrument_of(&self, asset: &str) -> Option<String> {
         let listing = self.listing()?;
@@ -151,7 +152,7 @@ impl LighterMarket {
             return Some(listed.detail.symbol.clone());
         }
         let coin = asset.rsplit_once(':').map_or(asset, |(_, coin)| coin);
-        let native = ALIASES.iter().find(|(external, _)| *external == coin).map_or(coin, |(_, native)| *native);
+        let native = self.aliases.get(coin).map_or(coin, String::as_str);
         listing.by_symbol(native).map(|listed| listed.detail.symbol.clone())
     }
 
@@ -552,7 +553,15 @@ mod tests {
     #[test]
     fn canonical_and_prefixed_names_resolve_to_lighters_native_symbols() {
         let body: serde_json::Value = serde_json::from_str(include_str!("../fixtures/mirror-order-book-details.json")).unwrap();
-        let market = LighterMarket::memory(Vec::new());
+        let unit: toml::Value = toml::from_str(include_str!("../../../config/units/lighter/unit.toml")).unwrap();
+        let mut aliases: BTreeMap<String, String> = unit["venue"]["adapter"]["aliases"]
+            .as_table()
+            .expect("the Lighter unit's alias rows")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().expect("a native symbol").to_owned()))
+            .collect();
+        assert_eq!(aliases.len(), 7, "the seven canonical names Lighter spells differently");
+        let market = LighterMarket::memory_with(Vec::new(), aliases.clone());
         market.put_listing(Listing::parse(&body).unwrap());
         let table = [
             ("US100", "US100"),
@@ -582,6 +591,13 @@ mod tests {
         }
         assert_eq!(market.instrument_of("xyz:ANTH"), None, "ANTH is not listed on Lighter");
         assert_eq!(market.instrument_of("NOPE"), None);
+        // A market Lighter lists under its own symbol keeps it, even if an
+        // operator's alias table names that symbol as a canonical source.
+        aliases.insert("XAU".into(), "US100".into());
+        let shadowed = LighterMarket::memory_with(Vec::new(), aliases);
+        shadowed.put_listing(Listing::parse(&body).unwrap());
+        assert_eq!(shadowed.instrument_of("XAU").as_deref(), Some("XAU"), "native symbol precedence");
+        assert_eq!(shadowed.instrument_of("xyz:GOLD").as_deref(), Some("XAU"), "canonical alias still resolves");
     }
 
     /// Law: a listed market the engine cannot use is named once, when it is

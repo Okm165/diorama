@@ -147,10 +147,12 @@ asset answers 404); a perp-only move goes to the asset row's own venue. Each
 venue resolves the row's canonical symbol or `dex:COIN` to its own book
 (Lighter's `instrument_of` maps canonical names such as `XYZ100`, `GOLD` and
 `OAI` or prefixed `xyz:GOLD` / `io:OAI` to its native `US100`, `XAU`, `OPENAI`
-and exact symbols), so one asset-wide move holds Hyperliquid's `xyz:GOLD` and
-Lighter's `XAU` together. A venue that does not list the underlying answers
-404. The pools and the prints follow the asset-wide hold of the venue their
-row names (`GET /control/references` of that venue).
+through the Lighter unit's `[venue.adapter] aliases` rows, and keeps any
+native symbol it lists as precedence), so one asset-wide move holds Hyperliquid's
+`xyz:GOLD` and Lighter's `XAU` together. A venue that does not list the
+underlying answers 404. The pools and the prints follow the asset-wide hold of
+the venue their row names (`GET /control/references` of that venue, which
+resolves the same aliases while echoing the asked market).
 
 ## The moves
 
