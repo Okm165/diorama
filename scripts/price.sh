@@ -206,10 +206,10 @@ py() { python3 -I -c "$@"; }
 # ---- an asset's planes --------------------------------------------------------
 
 MARKETS=""; HOME_VENUE=""; FEED_1=""; FEED_999=""; POOL_999=""
-row_of_market() { # row_of_market <venue market> -> the row whose reference market it is
+row_of_market() { # row_of_market <venue market> -> the row naming that market
   local row
   for row in $(assets); do
-    [ "$(conf "asset.$row" markets | awk '{print $1}')" = "$1" ] && { echo "$row"; return 0; }
+    case " $(conf "asset.$row" markets) " in *" $1 "*) echo "$row"; return 0 ;; esac
   done
   return 0
 }

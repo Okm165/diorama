@@ -280,7 +280,6 @@ of `mainnet.zklighter.elliot.ai` and Ethereum on 2026-12-05.
 - Open-interest limits, the order quote limit, `force_reduce_only`, trading
   hours, and Lighter's volume quotas and speed bumps (an order executes at
   once).
-- Lighter's WebSocket API.
 - The LLP's own pool economics (shares, APY): it is an account with
   collateral, seeded once.
 - Assets other than USDC: a deposit of another asset or to the spot route is

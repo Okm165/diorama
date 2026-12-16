@@ -297,12 +297,15 @@ arbitrage = true
 # ---- the cross-margin HIP-3 perps (Lighter's mirror set) ----------------------
 #
 # One row per builder-dex underlying the deployment lists on Hyperliquid and
-# Lighter mirrors: xyz's 22 cross markets and io's OAI and NBIS. The row's
-# venue and first market are Hyperliquid's `dex:COIN` name (the reference for
-# pools and a perp-only move); an asset-wide `make price` / `make price-reset`
-# fans out to every venue pod, and Lighter's control API resolves the canonical
-# or `dex:COIN` name to its native symbol (GOLD is XAU, XYZ100 is US100,
-# SKHX is SKHYNIXUSD, OAI is OPENAI). A row with a deployed chain-999 print
+# Lighter mirrors: xyz's 22 cross markets and io's OAI and NBIS. The four
+# underlyings io also lists on xyz's canonical instruments (NVDA, SNDK, SKHX,
+# DRAM) name both Hyperliquid dex markets in `markets`, so an asset-wide move
+# holds every venue market on the one underlying together. The row's venue and
+# first market are Hyperliquid's `dex:COIN` name (the reference for pools and a
+# perp-only move); an asset-wide `make price` / `make price-reset` fans out to
+# every venue pod, and Lighter's control API resolves the canonical or
+# `dex:COIN` name to its native symbol (GOLD is XAU, XYZ100 is US100, SKHX is
+# SKHYNIXUSD, OAI is OPENAI). A row with a deployed chain-999 print
 # (`config/units/hyperevm/unit.toml` `prints`) carries its `feed_999`; the
 # six xyz markets without one (SNDK, CRCL, SKHX, DRAM, SPCX, SKHY) are priced
 # from the dex's own oracle, and io's markets carry no chain print.
@@ -316,7 +319,7 @@ markets = "xyz:TSLA"
 feed_999 = "xyz:TSLA"
 [asset.NVDA]
 venue = "hyperliquid"
-markets = "xyz:NVDA"
+markets = "xyz:NVDA io:NVDA"
 feed_999 = "xyz:NVDA"
 [asset.GOLD]
 venue = "hyperliquid"
@@ -352,13 +355,13 @@ markets = "xyz:MU"
 feed_999 = "xyz:MU"
 [asset.SNDK]
 venue = "hyperliquid"
-markets = "xyz:SNDK"
+markets = "xyz:SNDK io:SNDK"
 [asset.CRCL]
 venue = "hyperliquid"
 markets = "xyz:CRCL"
 [asset.SKHX]
 venue = "hyperliquid"
-markets = "xyz:SKHX"
+markets = "xyz:SKHX io:SKHX"
 [asset.SILVER]
 venue = "hyperliquid"
 markets = "xyz:SILVER"
@@ -377,7 +380,7 @@ markets = "xyz:SP500"
 feed_999 = "xyz:SP500"
 [asset.DRAM]
 venue = "hyperliquid"
-markets = "xyz:DRAM"
+markets = "xyz:DRAM io:DRAM"
 [asset.SPCX]
 venue = "hyperliquid"
 markets = "xyz:SPCX"
