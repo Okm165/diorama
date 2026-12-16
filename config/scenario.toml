@@ -297,18 +297,19 @@ arbitrage = true
 # ---- the cross-margin HIP-3 perps (Lighter's mirror set) ----------------------
 #
 # One row per builder-dex underlying the deployment lists on Hyperliquid and
-# Lighter mirrors: xyz's 22 cross markets and io's OAI and NBIS. The four
-# underlyings io also lists on xyz's canonical instruments (NVDA, SNDK, SKHX,
-# DRAM) name both Hyperliquid dex markets in `markets`, so an asset-wide move
-# holds every venue market on the one underlying together. The row's venue and
-# first market are Hyperliquid's `dex:COIN` name (the reference for pools and a
-# perp-only move); an asset-wide `make price` / `make price-reset` fans out to
-# every venue pod, and Lighter's control API resolves the canonical or
-# `dex:COIN` name to its native symbol (GOLD is XAU, XYZ100 is US100, SKHX is
-# SKHYNIXUSD, OAI is OPENAI). A row with a deployed chain-999 print
-# (`config/units/hyperevm/unit.toml` `prints`) carries its `feed_999`; the
-# six xyz markets without one (SNDK, CRCL, SKHX, DRAM, SPCX, SKHY) are priced
-# from the dex's own oracle, and io's markets carry no chain print.
+# Lighter mirrors: xyz's 22 cross markets and io's OAI, NBIS and EWY. The
+# seven underlyings io also lists on xyz's canonical instruments (NVDA, SNDK,
+# SKHX, DRAM, AAPL, GOOGL, MU) name both Hyperliquid dex markets in `markets`,
+# so an asset-wide move holds every venue market on the one underlying
+# together. The row's venue and first market are Hyperliquid's `dex:COIN`
+# name (the reference for pools and a perp-only move); an asset-wide
+# `make price` / `make price-reset` fans out to every venue pod, and Lighter's
+# control API resolves the canonical or `dex:COIN` name to its native symbol
+# (GOLD is XAU, XYZ100 is US100, SKHX is SKHYNIXUSD, OAI is OPENAI). A row with
+# a deployed chain-999 print (`config/units/hyperevm/unit.toml` `prints`)
+# carries its `feed_999`; the six xyz markets without one (SNDK, CRCL, SKHX,
+# DRAM, SPCX, SKHY) are priced from the dex's own oracle, and io's markets
+# carry no chain print.
 [asset.XYZ100]
 venue = "hyperliquid"
 markets = "xyz:XYZ100"
@@ -335,7 +336,7 @@ markets = "xyz:META"
 feed_999 = "xyz:META"
 [asset.AAPL]
 venue = "hyperliquid"
-markets = "xyz:AAPL"
+markets = "xyz:AAPL io:AAPL"
 feed_999 = "xyz:AAPL"
 [asset.MSFT]
 venue = "hyperliquid"
@@ -343,7 +344,7 @@ markets = "xyz:MSFT"
 feed_999 = "xyz:MSFT"
 [asset.GOOGL]
 venue = "hyperliquid"
-markets = "xyz:GOOGL"
+markets = "xyz:GOOGL io:GOOGL"
 feed_999 = "xyz:GOOGL"
 [asset.AMZN]
 venue = "hyperliquid"
@@ -351,7 +352,7 @@ markets = "xyz:AMZN"
 feed_999 = "xyz:AMZN"
 [asset.MU]
 venue = "hyperliquid"
-markets = "xyz:MU"
+markets = "xyz:MU io:MU"
 feed_999 = "xyz:MU"
 [asset.SNDK]
 venue = "hyperliquid"
@@ -397,3 +398,6 @@ markets = "io:OAI"
 [asset.NBIS]
 venue = "hyperliquid"
 markets = "io:NBIS"
+[asset.EWY]
+venue = "hyperliquid"
+markets = "io:EWY"

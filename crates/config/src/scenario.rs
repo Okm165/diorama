@@ -469,16 +469,16 @@ amount = 1000000
         assert!(pools.iter().all(|p| p.reference.venue == "hyperliquid"), "every tracked pool names its venue");
     }
 
-    /// The 24 cross-margin HIP-3 perps Lighter mirrors have a scenario row
+    /// The 25 cross-margin HIP-3 perps Lighter mirrors have a scenario row
     /// each, so `make price` and `make price-reset` hold them on every venue
     /// that lists them: the 16 xyz prints with their chain-999 feed, the six
-    /// xyz oracle-priced markets without one, and io's OAI and NBIS. The
+    /// xyz oracle-priced markets without one, and io's OAI, NBIS and EWY. The
     /// row names the canonical underlying; its reference market is
-    /// Hyperliquid's `dex:COIN` spelling. The four underlyings io lists on
+    /// Hyperliquid's `dex:COIN` spelling. The seven underlyings io lists on
     /// xyz's canonical instruments name both dex markets, so one asset-wide
     /// move holds every venue market on that one underlying together.
     #[test]
-    #[allow(clippy::too_many_lines)] // the table of 24 mirrored rows is the law's data
+    #[allow(clippy::too_many_lines)] // the table of 25 mirrored rows is the law's data
     fn the_tracked_table_names_every_hip3_mirror_asset() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
         let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");
@@ -507,6 +507,7 @@ amount = 1000000
             ("ANT", "xyz:ANT", true),
             ("OAI", "io:OAI", false),
             ("NBIS", "io:NBIS", false),
+            ("EWY", "io:EWY", false),
         ];
         for (name, market, printed) in mirrored {
             let row = table.asset.get(name).unwrap_or_else(|| panic!("[asset.{name}] is missing"));
@@ -518,7 +519,15 @@ amount = 1000000
             assert_eq!(row.feed_999.as_deref(), printed.then_some(market), "{name}");
             assert!(row.pool_1.is_none() && row.pool_999.is_none(), "{name} carries no pool");
         }
-        for (name, second) in [("NVDA", "io:NVDA"), ("SNDK", "io:SNDK"), ("SKHX", "io:SKHX"), ("DRAM", "io:DRAM")] {
+        for (name, second) in [
+            ("NVDA", "io:NVDA"),
+            ("SNDK", "io:SNDK"),
+            ("SKHX", "io:SKHX"),
+            ("DRAM", "io:DRAM"),
+            ("AAPL", "io:AAPL"),
+            ("GOOGL", "io:GOOGL"),
+            ("MU", "io:MU"),
+        ] {
             let row = table.asset.get(name).expect("the shared underlying's row");
             let markets: Vec<&str> = row.markets.as_deref().expect("its markets").split_whitespace().collect();
             let xyz = format!("xyz:{name}");

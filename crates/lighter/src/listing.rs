@@ -203,10 +203,10 @@ pub(crate) mod tests {
     use super::*;
 
     /// Law: the venue unit keeps the books of the owner's 30 crypto perps
-    /// (2026-12-11: by rank, XTEN out, CRV in) and the deployment's 24
+    /// (2026-12-11: by rank, XTEN out, CRV in) and the deployment's 25
     /// mirror HIP-3 perps, each as Lighter lists it: in the recorded
     /// listings (`fixtures/order-book-details.json` for the 30,
-    /// `fixtures/mirror-order-book-details.json` for the 24, the venue's own
+    /// `fixtures/mirror-order-book-details.json` for the 25, the venue's own
     /// documents) under the id the listing names, with the lot (size
     /// decimals), tick (price decimals), minimums and maintenance fraction
     /// the markets lane read from the same API.
@@ -234,10 +234,10 @@ pub(crate) mod tests {
             ("AAPL", 113), ("MSFT", 115), ("GOOGL", 116), ("AMZN", 114), ("MU", 164), ("SNDK", 11649),
             ("CRCL", 121), ("SKHYNIXUSD", 161), ("XAG", 93), ("WTI", 145), ("BRENTOIL", 159),
             ("US500", 180), ("DRAM", 195), ("SPCX", 194), ("SKHY", 216), ("ANT", 10902), ("OPENAI", 192),
-            ("NBIS", 189),
+            ("NBIS", 189), ("EWY", 166),
         ];
-        assert_eq!(followed, listed.map(|(symbol, _)| symbol), "the owner's 30 and the 24 mirror perps, in order");
-        assert_eq!(followed.len(), 54, "30 crypto + 24 HIP-3 mirror perps");
+        assert_eq!(followed, listed.map(|(symbol, _)| symbol), "the owner's 30 and the 25 mirror perps, in order");
+        assert_eq!(followed.len(), 55, "30 crypto + 25 HIP-3 mirror perps");
         for (symbol, id) in listed {
             assert_eq!(listing.by_symbol(symbol).map(|m| m.detail.market_id), Some(id), "{symbol}");
         }
@@ -251,6 +251,7 @@ pub(crate) mod tests {
             ("XAU", 92, 4, 2, "0.0015", 240),
             ("OPENAI", 192, 4, 2, "0.0035", 1000),
             ("NBIS", 189, 4, 2, "0.0250", 600),
+            ("EWY", 166, 4, 2, "0.0300", 300),
         ];
         for (symbol, id, lot, tick, min_base, maintenance) in table {
             let d = &listing.by_symbol(symbol).unwrap_or_else(|| panic!("{symbol} is not listed")).detail;

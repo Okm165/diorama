@@ -45,3 +45,10 @@ follows (ETH, BTC, SOL, HYPE, ZEC, XRP, DOGE) from Lighter mainnet's public
 document otherwise as served): their ids, decimals, minimums and margin
 fractions are what the simulator serves and margins with
 (`crate::listing`'s tests hold the followed list to it).
+
+`mirror-order-book-details.json`: the rows of the 25 active HIP-3 mirror
+perpetuals the venue unit follows (DALOC perpetual instruments 38..59, 73,
+76 and 81; `crate::listing`'s tests hold the followed list to it). Their
+rows are the venue's own `orderBookDetails` documents; EWY's row was read
+2026-12-16 (`market_id` 166, `size_decimals` 4, `price_decimals` 2,
+maintenance 3 %, minimum 0.0300 EWY).

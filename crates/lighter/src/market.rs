@@ -583,7 +583,10 @@ mod tests {
             ("io:OAI", "OPENAI"),
             ("NBIS", "NBIS"),
             ("io:NBIS", "NBIS"),
+            ("EWY", "EWY"),
+            ("io:EWY", "EWY"),
             ("xyz:TSLA", "TSLA"),
+            ("io:AAPL", "AAPL"),
             ("xyz:SKHY", "SKHY"),
         ];
         for (asset, native) in table {

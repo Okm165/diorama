@@ -334,10 +334,40 @@ mod tests {
             "para:OTHERS",
             "para:BTCD",
             "io:OAI",
+            "io:ANTH",
+            "io:SNDK",
+            "io:NBIS",
+            "io:EWY",
+            "io:DRAM",
+            "io:NVDA",
             "io:SKHX",
+            "io:AAPL",
+            "io:GOOGL",
+            "io:MU",
         ] {
             assert!(markets.iter().any(|market| market == name), "lost `{name}`");
         }
+        let mut io: Vec<&str> = markets
+            .iter()
+            .filter(|market| market.starts_with("io:"))
+            .map(String::as_str)
+            .collect();
+        let mut expected = vec![
+            "io:AAPL",
+            "io:ANTH",
+            "io:DRAM",
+            "io:EWY",
+            "io:GOOGL",
+            "io:MU",
+            "io:NBIS",
+            "io:NVDA",
+            "io:OAI",
+            "io:SKHX",
+            "io:SNDK",
+        ];
+        io.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(io, expected, "the unit lists exactly io's 11 cross markets, no isolated-only one");
     }
 
     /// D21. Law: a follower reserve past Hyperliquid's minute is refused at

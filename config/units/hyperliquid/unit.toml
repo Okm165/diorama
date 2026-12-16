@@ -64,11 +64,11 @@ reserve_per_minute = 600
 # markets (133 live) and 22 of them carry no `marginMode` restriction (the
 # other 134 are `noCross` or `strictIsolated` and are not simulated). The xyz
 # list below is exactly those 22; para:TREAD remains the consumer's OD-26-3
-# listing. para's
-# TOTAL2, OTHERS and BTCD, and io's OAI, ANTH, SNDK, NBIS, DRAM, NVDA and SKHX
-# are the other builder dexes' simulated cross markets. The dexes flx, vntl,
-# hyna, km, abcd and cash list only delisted markets; mkts's one live market
-# is strict-isolated.
+# listing. para's TOTAL2, OTHERS and BTCD, and io's 11 cross markets read
+# from its `meta` on 2026-12-16 (OAI, ANTH, SNDK, NBIS, EWY, DRAM, NVDA,
+# SKHX, AAPL, GOOGL and MU) are the other builder dexes' simulated cross
+# markets. The dexes flx, vntl, hyna, km, abcd and cash list only delisted
+# markets; mkts's one live market is strict-isolated.
 spot_markets = [
   "PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188",
   "@182", "@150", "@719",
@@ -95,7 +95,8 @@ markets = [
   "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS",
   "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM",
   "XPL", "XTEN", "YGG", "ZETA", "ZK", "ZORA", "para:TOTAL2", "para:OTHERS",
-  "para:BTCD", "io:OAI", "io:ANTH", "io:SNDK", "io:NBIS", "io:DRAM", "io:NVDA", "io:SKHX",
+  "para:BTCD", "io:OAI", "io:ANTH", "io:SNDK", "io:NBIS", "io:EWY", "io:DRAM", "io:NVDA",
+  "io:SKHX", "io:AAPL", "io:GOOGL", "io:MU",
 ]
 
 [venue.adapter]
