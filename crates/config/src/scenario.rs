@@ -469,6 +469,68 @@ amount = 1000000
         assert!(pools.iter().all(|p| p.reference.venue == "hyperliquid"), "every tracked pool names its venue");
     }
 
+    /// The 24 cross-margin HIP-3 perps Lighter mirrors have a scenario row
+    /// each, so `make price` and `make price-reset` hold them on every venue
+    /// that lists them: the 16 xyz prints with their chain-999 feed, the six
+    /// xyz oracle-priced markets without one, and io's OAI and NBIS. The
+    /// row names the canonical underlying; its reference market is
+    /// Hyperliquid's `dex:COIN` spelling.
+    #[test]
+    fn the_tracked_table_names_every_hip3_mirror_asset() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
+        let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");
+        let mirrored = [
+            ("XYZ100", "xyz:XYZ100", true),
+            ("TSLA", "xyz:TSLA", true),
+            ("NVDA", "xyz:NVDA", true),
+            ("GOLD", "xyz:GOLD", true),
+            ("INTC", "xyz:INTC", true),
+            ("META", "xyz:META", true),
+            ("AAPL", "xyz:AAPL", true),
+            ("MSFT", "xyz:MSFT", true),
+            ("GOOGL", "xyz:GOOGL", true),
+            ("AMZN", "xyz:AMZN", true),
+            ("MU", "xyz:MU", true),
+            ("SNDK", "xyz:SNDK", false),
+            ("CRCL", "xyz:CRCL", false),
+            ("SKHX", "xyz:SKHX", false),
+            ("SILVER", "xyz:SILVER", true),
+            ("CL", "xyz:CL", true),
+            ("BRENTOIL", "xyz:BRENTOIL", true),
+            ("SP500", "xyz:SP500", true),
+            ("DRAM", "xyz:DRAM", false),
+            ("SPCX", "xyz:SPCX", false),
+            ("SKHY", "xyz:SKHY", false),
+            ("ANT", "xyz:ANT", true),
+            ("OAI", "io:OAI", false),
+            ("NBIS", "io:NBIS", false),
+        ];
+        for (name, market, printed) in mirrored {
+            let row = table.asset.get(name).unwrap_or_else(|| panic!("[asset.{name}] is missing"));
+            assert_eq!(
+                row.reference(),
+                Some(VenueMarket { venue: "hyperliquid".into(), market: market.into() }),
+                "{name}"
+            );
+            assert_eq!(row.feed_999.as_deref(), printed.then_some(market), "{name}");
+            assert!(row.pool_1.is_none() && row.pool_999.is_none(), "{name} carries no pool");
+        }
+        let engine: toml::Value = toml::from_str(
+            &std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperevm/unit.toml"))
+                .expect("the HyperEVM unit"),
+        )
+        .expect("the HyperEVM unit parses");
+        let prints: BTreeSet<&str> = engine["engine"]["prints"]
+            .as_array()
+            .expect("the unit's prints")
+            .iter()
+            .map(|row| row["name"].as_str().expect("a print name"))
+            .collect();
+        let print_rows: BTreeSet<&str> =
+            mirrored.iter().filter(|(_, _, printed)| *printed).map(|(_, market, _)| *market).collect();
+        assert_eq!(print_rows, prints, "every chain-999 print has a scenario row and every printed row a feed");
+    }
+
     /// A pool's writer is stated: a row that names a pool and says nothing
     /// about `arbitrage` is refused, so "ambient" cannot be written down.
     #[test]

@@ -33,15 +33,17 @@ verify_signatures = true
 # published funding from `market_stats/all`, and the order book of each market
 # someone needs), and its REST API for the listing (`orderBookDetails`, every
 # `poll_interval_ms`) and the reconciliation of a quote or a book the stream
-# left older than that. `markets` are the books always kept streamed (the ones
-# the deployment trades: the owner's listing of 2026-12-11, the 30 crypto
-# perps of both venues with the deepest open interest on the thinner one and
-# a Binance history, by rank: XTEN, which has none, is out and CRV in);
-# any other listed perp's book streams while it is needed (an order, a
-# position, a read). On the venue's /stream that is market_stats/all and an
-# order_book and a trade channel a kept market: 61 of the IP's 1,000
-# subscriptions, 61 of its 200 client messages a minute at connect (the
-# keepalive is a ping frame, not counted), no account channel.
+# left older than that. `markets` are the books always kept streamed: the
+# owner's 30 crypto perps (the listing of 2026-12-11, the deepest open
+# interest on the thinner venue and a Binance history, by rank: XTEN, which
+# has none, is out and CRV in) and the deployment's 24 active mirror HIP-3
+# perps (DALOC instruments 80..103, under their Lighter symbols: US100,
+# TSLA, ..., OPENAI, NBIS); any other listed perp's book streams while it is
+# needed (an order, a position, a read). On the venue's /stream that is
+# `market_stats/all` and an `order_book` and a `trade` channel a kept market:
+# 109 of the IP's 1,000 subscriptions, 109 of its 200 client messages a
+# minute at connect (54 kept markets: 1 + 2 * 54; the keepalive is a ping
+# frame, not counted), no account channel.
 [venue.source]
 rest = "@lighter_rest"
 ws = "@lighter_ws"
@@ -60,6 +62,9 @@ markets = [
   "BNB", "XRP", "XMR", "VVV", "ENA", "PUMP", "PAXG", "ZRO",
   "ADA", "WLD", "LINK", "GRAM", "STRK", "GRASS", "DOGE", "AVAX",
   "WLFI", "UNI", "LDO", "SUI", "MON", "CRV",
+  "US100", "TSLA", "NVDA", "XAU", "INTC", "META", "AAPL", "MSFT",
+  "GOOGL", "AMZN", "MU", "SNDK", "CRCL", "SKHYNIXUSD", "XAG", "WTI",
+  "BRENTOIL", "US500", "DRAM", "SPCX", "SKHY", "ANT", "OPENAI", "NBIS",
 ]
 spot_markets = []
 

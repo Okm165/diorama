@@ -23,7 +23,13 @@
 #              spot pair). The first one is the reference: a percentage move
 #              is taken from it, and the asset's pool is held to it (a perp's
 #              oracle price, a spot pair's mid). An asset-wide price move goes
-#              to every venue (each holds the asset where it lists it).
+#              to every venue (each holds the asset where it lists it). A
+#              venue resolves the canonical symbol or a builder-dex `dex:COIN`
+#              to its own listing where the venues name one underlying
+#              differently (Lighter's `XAU` is Hyperliquid's `xyz:GOLD`,
+#              `US100` is `xyz:XYZ100`, `SKHYNIXUSD` is `xyz:SKHX`, `OPENAI`
+#              is `io:OAI`), keeping its own book's symbol in its control
+#              response; a venue that does not list the asset answers 404.
 #   feed_1     the feed's name on the mainnet engine's GET /admin/feed; several
 #              are separated by commas (ETH and BTC are each priced by two
 #              aggregators: the `(guard)` feed and the one Aave reads)
@@ -286,3 +292,104 @@ feed_999 = "USDT/USD"
 pool_999 = "0x55443b2A8Ee28dc35172d9e7D8982b4282415356"
 token_999 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb"
 arbitrage = true
+
+# ---- the cross-margin HIP-3 perps (Lighter's mirror set) ----------------------
+#
+# One row per builder-dex underlying the deployment lists on Hyperliquid and
+# Lighter mirrors: xyz's 22 cross markets and io's OAI and NBIS. The row's
+# venue and first market are Hyperliquid's `dex:COIN` name (the reference for
+# pools and a perp-only move); an asset-wide `make price` / `make price-reset`
+# fans out to every venue pod, and Lighter's control API resolves the canonical
+# or `dex:COIN` name to its native symbol (GOLD is XAU, XYZ100 is US100,
+# SKHX is SKHYNIXUSD, OAI is OPENAI). A row with a deployed chain-999 print
+# (`config/units/hyperevm/unit.toml` `prints`) carries its `feed_999`; the
+# six xyz markets without one (SNDK, CRCL, SKHX, DRAM, SPCX, SKHY) are priced
+# from the dex's own oracle, and io's markets carry no chain print.
+[asset.XYZ100]
+venue = "hyperliquid"
+markets = "xyz:XYZ100"
+feed_999 = "xyz:XYZ100"
+[asset.TSLA]
+venue = "hyperliquid"
+markets = "xyz:TSLA"
+feed_999 = "xyz:TSLA"
+[asset.NVDA]
+venue = "hyperliquid"
+markets = "xyz:NVDA"
+feed_999 = "xyz:NVDA"
+[asset.GOLD]
+venue = "hyperliquid"
+markets = "xyz:GOLD"
+feed_999 = "xyz:GOLD"
+[asset.INTC]
+venue = "hyperliquid"
+markets = "xyz:INTC"
+feed_999 = "xyz:INTC"
+[asset.META]
+venue = "hyperliquid"
+markets = "xyz:META"
+feed_999 = "xyz:META"
+[asset.AAPL]
+venue = "hyperliquid"
+markets = "xyz:AAPL"
+feed_999 = "xyz:AAPL"
+[asset.MSFT]
+venue = "hyperliquid"
+markets = "xyz:MSFT"
+feed_999 = "xyz:MSFT"
+[asset.GOOGL]
+venue = "hyperliquid"
+markets = "xyz:GOOGL"
+feed_999 = "xyz:GOOGL"
+[asset.AMZN]
+venue = "hyperliquid"
+markets = "xyz:AMZN"
+feed_999 = "xyz:AMZN"
+[asset.MU]
+venue = "hyperliquid"
+markets = "xyz:MU"
+feed_999 = "xyz:MU"
+[asset.SNDK]
+venue = "hyperliquid"
+markets = "xyz:SNDK"
+[asset.CRCL]
+venue = "hyperliquid"
+markets = "xyz:CRCL"
+[asset.SKHX]
+venue = "hyperliquid"
+markets = "xyz:SKHX"
+[asset.SILVER]
+venue = "hyperliquid"
+markets = "xyz:SILVER"
+feed_999 = "xyz:SILVER"
+[asset.CL]
+venue = "hyperliquid"
+markets = "xyz:CL"
+feed_999 = "xyz:CL"
+[asset.BRENTOIL]
+venue = "hyperliquid"
+markets = "xyz:BRENTOIL"
+feed_999 = "xyz:BRENTOIL"
+[asset.SP500]
+venue = "hyperliquid"
+markets = "xyz:SP500"
+feed_999 = "xyz:SP500"
+[asset.DRAM]
+venue = "hyperliquid"
+markets = "xyz:DRAM"
+[asset.SPCX]
+venue = "hyperliquid"
+markets = "xyz:SPCX"
+[asset.SKHY]
+venue = "hyperliquid"
+markets = "xyz:SKHY"
+[asset.ANT]
+venue = "hyperliquid"
+markets = "xyz:ANT"
+feed_999 = "xyz:ANT"
+[asset.OAI]
+venue = "hyperliquid"
+markets = "io:OAI"
+[asset.NBIS]
+venue = "hyperliquid"
+markets = "io:NBIS"

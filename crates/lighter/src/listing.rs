@@ -202,21 +202,42 @@ fn instrument(detail: &MarketDetail) -> Option<Instrument> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Law: the venue unit keeps the books of the owner's listing (2026-12-11:
-    /// the 30 crypto perps of both venues with a Binance history, by rank;
-    /// XTEN out, CRV in), each as Lighter lists it: in the
-    /// recorded listing (`fixtures/order-book-details.json`, the venue's own
-    /// documents of those 30, 2026-12-11) under the id the listing names,
-    /// with the lot (size decimals), tick (price decimals), minimums and
-    /// maintenance fraction the markets lane read from the same API.
+    /// Law: the venue unit keeps the books of the owner's 30 crypto perps
+    /// (2026-12-11: by rank, XTEN out, CRV in) and the deployment's 24
+    /// mirror HIP-3 perps, each as Lighter lists it: in the recorded
+    /// listings (`fixtures/order-book-details.json` for the 30,
+    /// `fixtures/mirror-order-book-details.json` for the 24, the venue's own
+    /// documents) under the id the listing names, with the lot (size
+    /// decimals), tick (price decimals), minimums and maintenance fraction
+    /// the markets lane read from the same API.
     #[test]
     fn every_followed_market_is_listed_as_lighter_lists_it() {
         let recorded: serde_json::Value = serde_json::from_str(include_str!("../fixtures/order-book-details.json")).unwrap();
-        let listing = Listing::parse(&recorded).unwrap();
+        let mirror: serde_json::Value = serde_json::from_str(include_str!("../fixtures/mirror-order-book-details.json")).unwrap();
+        let combined = serde_json::json!({
+            "code": 200,
+            "order_book_details": recorded["order_book_details"].as_array().unwrap().iter()
+                .chain(mirror["order_book_details"].as_array().unwrap())
+                .cloned().collect::<Vec<_>>(),
+            "spot_order_book_details": [],
+        });
+        let listing = Listing::parse(&combined).unwrap();
         let unit: toml::Value = toml::from_str(include_str!("../../../config/units/lighter/unit.toml")).unwrap();
         let followed: Vec<&str> = unit["venue"]["source"]["markets"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
-        let listed = [("BTC", 1), ("ETH", 0), ("LIT", 120), ("HYPE", 24), ("ZEC", 90), ("SOL", 2), ("NEAR", 10), ("AAVE", 27), ("BNB", 25), ("XRP", 7), ("XMR", 77), ("VVV", 69), ("ENA", 29), ("PUMP", 45), ("PAXG", 48), ("ZRO", 60), ("ADA", 39), ("WLD", 6), ("LINK", 8), ("GRAM", 12), ("STRK", 104), ("GRASS", 52), ("DOGE", 3), ("AVAX", 9), ("WLFI", 72), ("UNI", 30), ("LDO", 46), ("SUI", 16), ("MON", 91), ("CRV", 36)];
-        assert_eq!(followed, listed.map(|(symbol, _)| symbol), "the owner's 30, in the listing's order");
+        let listed = [
+            ("BTC", 1), ("ETH", 0), ("LIT", 120), ("HYPE", 24), ("ZEC", 90), ("SOL", 2), ("NEAR", 10),
+            ("AAVE", 27), ("BNB", 25), ("XRP", 7), ("XMR", 77), ("VVV", 69), ("ENA", 29), ("PUMP", 45),
+            ("PAXG", 48), ("ZRO", 60), ("ADA", 39), ("WLD", 6), ("LINK", 8), ("GRAM", 12), ("STRK", 104),
+            ("GRASS", 52), ("DOGE", 3), ("AVAX", 9), ("WLFI", 72), ("UNI", 30), ("LDO", 46), ("SUI", 16),
+            ("MON", 91), ("CRV", 36),
+            ("US100", 181), ("TSLA", 112), ("NVDA", 110), ("XAU", 92), ("INTC", 137), ("META", 117),
+            ("AAPL", 113), ("MSFT", 115), ("GOOGL", 116), ("AMZN", 114), ("MU", 164), ("SNDK", 11649),
+            ("CRCL", 121), ("SKHYNIXUSD", 161), ("XAG", 93), ("WTI", 145), ("BRENTOIL", 159),
+            ("US500", 180), ("DRAM", 195), ("SPCX", 194), ("SKHY", 216), ("ANT", 10902), ("OPENAI", 192),
+            ("NBIS", 189),
+        ];
+        assert_eq!(followed, listed.map(|(symbol, _)| symbol), "the owner's 30 and the 24 mirror perps, in order");
+        assert_eq!(followed.len(), 54, "30 crypto + 24 HIP-3 mirror perps");
         for (symbol, id) in listed {
             assert_eq!(listing.by_symbol(symbol).map(|m| m.detail.market_id), Some(id), "{symbol}");
         }
@@ -226,6 +247,10 @@ pub(crate) mod tests {
             ("ZEC", 90, 3, 3, "0.004", 300),
             ("XRP", 7, 0, 6, "4", 300),
             ("DOGE", 3, 0, 6, "65", 399),
+            ("US100", 181, 6, 0, "0.000200", 200),
+            ("XAU", 92, 4, 2, "0.0015", 240),
+            ("OPENAI", 192, 4, 2, "0.0035", 1000),
+            ("NBIS", 189, 4, 2, "0.0250", 600),
         ];
         for (symbol, id, lot, tick, min_base, maintenance) in table {
             let d = &listing.by_symbol(symbol).unwrap_or_else(|| panic!("{symbol} is not listed")).detail;

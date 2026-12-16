@@ -41,6 +41,22 @@ struct Tape {
 
 const ARTIFACT: &str = "lighter market overrides";
 
+/// The deployment's canonical instrument names that differ from Lighter's native
+/// symbols: `(canonical, Lighter)`. Read from DALOC's Lighter venue rows against
+/// Lighter's live `orderBookDetails` (2026-12-15): Hyperliquid's `xyz:XYZ100`
+/// is Lighter's `US100`, GOLD is XAU, SILVER is XAG, CL is WTI, SP500 is
+/// US500, SKHX is SKHYNIXUSD and io's OAI is OPENAI. A name already listed is
+/// never rewritten, so a future native symbol keeps precedence.
+const ALIASES: &[(&str, &str)] = &[
+    ("XYZ100", "US100"),
+    ("GOLD", "XAU"),
+    ("SILVER", "XAG"),
+    ("CL", "WTI"),
+    ("SP500", "US500"),
+    ("SKHX", "SKHYNIXUSD"),
+    ("OAI", "OPENAI"),
+];
+
 /// The venue's market (see the module docs).
 pub struct LighterMarket {
     plane: PricePlane,
@@ -122,10 +138,21 @@ impl LighterMarket {
         &self.kept
     }
 
-    /// The market Lighter lists for `asset`: its own symbol, when listed.
+    /// The market Lighter lists for `asset`: its own native symbol, or the
+    /// native symbol of a canonical name (`XYZ100`, `GOLD`, `OAI`, ...) or
+    /// builder-dex market name (`xyz:GOLD`, `io:OAI`), when listed. A scenario
+    /// row names one asset by its canonical or reference market and fans the
+    /// move out to every venue, so this venue resolves both spellings to the
+    /// one book it holds under its own symbol.
     #[must_use]
     pub fn instrument_of(&self, asset: &str) -> Option<String> {
-        self.listing()?.by_symbol(asset).map(|listed| listed.detail.symbol.clone())
+        let listing = self.listing()?;
+        if let Some(listed) = listing.by_symbol(asset) {
+            return Some(listed.detail.symbol.clone());
+        }
+        let coin = asset.rsplit_once(':').map_or(asset, |(_, coin)| coin);
+        let native = ALIASES.iter().find(|(external, _)| *external == coin).map_or(coin, |(_, native)| *native);
+        listing.by_symbol(native).map(|listed| listed.detail.symbol.clone())
     }
 
     /// A new listing from the source. A listed market whose fields the
@@ -516,6 +543,45 @@ mod tests {
         let after = crate::now_ms() + diorama_follow::interest::GRACE_MS + 1;
         assert_eq!(market.wanted_markets(after), ["BTC"], "the grace ran out");
         assert!(market.plane().book("ETH", now).is_none(), "its book evicted");
+    }
+
+    /// Law: the canonical names a scenario row uses (its canonical symbol or
+    /// Hyperliquid's `dex:COIN`) resolve to the one Lighter market holding
+    /// that underlying, under Lighter's native symbol; a market Lighter does
+    /// not list resolves to none.
+    #[test]
+    fn canonical_and_prefixed_names_resolve_to_lighters_native_symbols() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("../fixtures/mirror-order-book-details.json")).unwrap();
+        let market = LighterMarket::memory(Vec::new());
+        market.put_listing(Listing::parse(&body).unwrap());
+        let table = [
+            ("US100", "US100"),
+            ("XYZ100", "US100"),
+            ("xyz:XYZ100", "US100"),
+            ("GOLD", "XAU"),
+            ("xyz:GOLD", "XAU"),
+            ("XAU", "XAU"),
+            ("SILVER", "XAG"),
+            ("xyz:SILVER", "XAG"),
+            ("CL", "WTI"),
+            ("xyz:CL", "WTI"),
+            ("SP500", "US500"),
+            ("xyz:SP500", "US500"),
+            ("SKHX", "SKHYNIXUSD"),
+            ("xyz:SKHX", "SKHYNIXUSD"),
+            ("io:SKHX", "SKHYNIXUSD"),
+            ("OAI", "OPENAI"),
+            ("io:OAI", "OPENAI"),
+            ("NBIS", "NBIS"),
+            ("io:NBIS", "NBIS"),
+            ("xyz:TSLA", "TSLA"),
+            ("xyz:SKHY", "SKHY"),
+        ];
+        for (asset, native) in table {
+            assert_eq!(market.instrument_of(asset).as_deref(), Some(native), "{asset}");
+        }
+        assert_eq!(market.instrument_of("xyz:ANTH"), None, "ANTH is not listed on Lighter");
+        assert_eq!(market.instrument_of("NOPE"), None);
     }
 
     /// Law: a listed market the engine cannot use is named once, when it is
