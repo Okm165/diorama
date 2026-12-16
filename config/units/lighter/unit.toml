@@ -37,8 +37,8 @@ verify_signatures = true
 # owner's 30 crypto perps (the listing of 2026-12-11, the deepest open
 # interest on the thinner venue and a Binance history, by rank: XTEN, which
 # has none, is out and CRV in) and the deployment's 24 active mirror HIP-3
-# perps (DALOC instruments 80..103, under their Lighter symbols: US100,
-# TSLA, ..., OPENAI, NBIS); any other listed perp's book streams while it is
+# perps (DALOC perpetual instruments 38..59, 73 and 76, under their Lighter
+# symbols: US100, TSLA, ..., OPENAI, NBIS); any other listed perp's book streams while it is
 # needed (an order, a position, a read). Canonical scenario names map to
 # these native symbols through the `aliases` rows below. On the venue's /stream that is
 # `market_stats/all` and an `order_book` and a `trade` channel a kept market:
