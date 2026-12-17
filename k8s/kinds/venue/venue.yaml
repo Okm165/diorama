@@ -89,7 +89,16 @@ spec:
           resources:
             # No CPU limit. Measured 2026-12-07: 289 MiB for both venues in one
             # process (Hyperliquid the larger: its market plane and books);
-            # 512Mi bounds each venue's pod on the shared node.
+            # 512Mi bounded each venue's pod on the shared node.
+            # Memory 1Gi is a stopgap, not a sizing: at 512Mi Lighter's pod was
+            # OOM-killed 5 times in 41 h (2026-12-15 19:58Z to 12-17 14:16Z;
+            # the last run 12.5 h, 12-16 21:15Z to 12-17 09:47Z) and held 449
+            # MiB RSS 4.5 h after that restart, against Hyperliquid's 198 MiB.
+            # The cause is unknown: a read of its bounded structures (each
+            # market's tape, the relay cache, the tx, order and deposit
+            # histories, the stream ladders) found none that grows without
+            # bound. One template, so both venues take it. Wrong if Lighter
+            # still dies at 1Gi; then measure what grows.
             # CPU: a request the scheduler weighs. At 5m (cpu.weight 2, the
             # lowest) the Hyperliquid sim had the smallest share of a host at a
             # load average near 100, and its bridge fell 4-6 min behind
@@ -101,7 +110,7 @@ spec:
             # times the average. Wrong if a burst's sampled use (cpu.stat's
             # usage over the burst) passes it.
             requests: { cpu: "250m", memory: 256Mi }
-            limits: { memory: 512Mi }
+            limits: { memory: 1Gi }
       volumes:
         - name: unit
           secret: { secretName: venue-unit, defaultMode: 288 }
