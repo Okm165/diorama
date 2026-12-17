@@ -28,8 +28,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
-/// The trades kept per market for the served `trade` channel.
-pub const TAPE: usize = 1_000;
+/// The trades kept per market for the served `trade` channel, of each kind
+/// (trades, liquidations): the first frame's [`crate::serve::RECENT`] of each
+/// with as many again for the batches between two flushes.
+pub const TAPE: usize = 2 * crate::serve::RECENT;
 
 /// One market's tape: the venue's trades as it sent them, numbered in the
 /// order they arrived (the venue's `trade_id` is not an arrival order).
@@ -251,7 +253,8 @@ impl LighterMarket {
     }
 
     /// Append the venue's `trades` of market `id` to its tape (one already on
-    /// it, by `trade_id`, is skipped), the oldest past [`TAPE`] dropped.
+    /// it, by `trade_id`, is skipped), the oldest of its kind past [`TAPE`]
+    /// dropped.
     pub fn put_trades(&self, id: u16, trades: &[serde_json::Value]) {
         let mut tapes = self.tapes.lock().unwrap_or_else(PoisonError::into_inner);
         let tape = tapes.entry(id).or_default();
@@ -261,8 +264,12 @@ impl LighterMarket {
             }
             tape.next = tape.next.wrapping_add(1);
             tape.trades.push_back((tape.next, trade.clone()));
-            while tape.trades.len() > TAPE {
-                tape.trades.pop_front();
+            let kind = |t: &serde_json::Value| t["type"] == "liquidation";
+            let same = |(_, t): &(u64, serde_json::Value)| kind(t) == kind(trade);
+            if tape.trades.iter().filter(|kept| same(kept)).count() > TAPE {
+                if let Some(oldest) = tape.trades.iter().position(same) {
+                    tape.trades.remove(oldest);
+                }
             }
         }
     }
@@ -645,5 +652,23 @@ mod tests {
         market.put_listing(crate::listing::tests::listing());
         let (first, second) = (market.listing().unwrap(), market.listing().unwrap());
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// Law: a tape keeps the newest [`TAPE`] of each kind (trades,
+    /// liquidations), so a `trade` subscription's first frame has its
+    /// [`crate::serve::RECENT`] of each kind however many of the other kind
+    /// arrived since, and a market's tape never holds more than both.
+    #[test]
+    fn a_tape_keeps_the_recent_trades_of_each_kind() {
+        let market = LighterMarket::memory(vec!["ETH".to_string()]);
+        let trade = |id: u64, kind: &str| serde_json::json!({ "trade_id": id, "type": kind });
+        let liquidations: Vec<_> = (0..60).map(|id| trade(id, "liquidation")).collect();
+        market.put_trades(0, &liquidations);
+        let trades: Vec<_> = (60..2_000).map(|id| trade(id, "trade")).collect();
+        market.put_trades(0, &trades);
+        let (kept, _) = market.trades_after(0, 0);
+        let liquidations = kept.iter().filter(|t| t["type"] == "liquidation").count();
+        assert_eq!((liquidations, kept.len() - liquidations), (60, TAPE));
+        assert!(crate::serve::RECENT <= TAPE && kept.last().unwrap()["trade_id"] == 1_999);
     }
 }
