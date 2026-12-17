@@ -44,7 +44,9 @@ const ARTIFACT: &str = "lighter market overrides";
 /// The venue's market (see the module docs).
 pub struct LighterMarket {
     plane: PricePlane,
-    listing: RwLock<Option<(Listing, Registry)>>,
+    /// Shared, never copied per read: the listing carries every listed perp
+    /// with its verbatim document, and a book push or a served flush reads it.
+    listing: RwLock<Option<(Arc<Listing>, Registry)>>,
     /// The books always kept streamed: the unit's `markets`.
     kept: Vec<String>,
     /// Canonical names to Lighter's native symbols, from the unit's adapter
@@ -162,10 +164,10 @@ impl LighterMarket {
     pub fn put_listing(&self, listing: Listing) {
         let registry = listing.registry();
         let mut slot = self.listing.write().unwrap_or_else(PoisonError::into_inner);
-        for symbol in newly_left_out(slot.as_ref(), (&listing, &registry)) {
+        for symbol in newly_left_out(slot.as_ref().map(|(l, r)| (&**l, r)), (&listing, &registry)) {
             tracing::warn!(market = %symbol, "lighter listing: a listed market's fields are unusable; left out of the registry (not tradable here)");
         }
-        *slot = Some((listing, registry));
+        *slot = Some((Arc::new(listing), registry));
     }
 
     /// Whether Lighter lists `symbol` (as of the last listing read).
@@ -345,12 +347,12 @@ impl LighterMarket {
 
     /// The listing (`None` until the source has answered).
     #[must_use]
-    pub fn listing(&self) -> Option<Listing> {
+    pub fn listing(&self) -> Option<Arc<Listing>> {
         self.listing
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|(listing, _)| listing.clone())
+            .map(|(listing, _)| Arc::clone(listing))
     }
 
     /// Hold `symbol` at `moved`: mark and index held, the book moved by the
@@ -387,7 +389,7 @@ impl LighterMarket {
 
 /// The markets `next` lists but leaves out of its registry that `previous`
 /// did not already leave out. Pure.
-fn newly_left_out(previous: Option<&(Listing, Registry)>, (listing, registry): (&Listing, &Registry)) -> Vec<String> {
+fn newly_left_out(previous: Option<(&Listing, &Registry)>, (listing, registry): (&Listing, &Registry)) -> Vec<String> {
     let left_out = |(listing, registry): (&Listing, &Registry), symbol: &str| listing.by_symbol(symbol).is_some() && registry.instrument(symbol).is_none();
     listing
         .markets
@@ -614,8 +616,7 @@ mod tests {
         let registry = listing.registry();
         assert!(registry.instrument("MKR").is_none(), "unusable fractions");
         assert_eq!(newly_left_out(None, (&listing, &registry)), ["MKR"]);
-        let previous = (listing.clone(), registry.clone());
-        assert!(newly_left_out(Some(&previous), (&listing, &registry)).is_empty(), "named once");
+        assert!(newly_left_out(Some((&listing, &registry)), (&listing, &registry)).is_empty(), "named once");
     }
 
     /// Law: a per-coin lookup tells warming from unknown through the shared
@@ -632,5 +633,17 @@ mod tests {
         let unknown = market.registry_for_lookup("NOPE").expect("the registry has landed");
         assert!(unknown.instrument("NOPE").is_none(), "unknown, not warming");
         assert!(market.registry_for_coin("NOPE").is_none() && market.registry_for_coin("ETH").is_some());
+    }
+
+    /// Law: reading the listing hands out the one stored listing, never a
+    /// copy: a book push and a served flush read it per market, and a deep
+    /// copy (every listed perp with its verbatim document) per read made the
+    /// work per push O(|listing|·doc) and per flush O(|listing|²·doc).
+    #[test]
+    fn the_listing_is_shared_never_copied() {
+        let market = LighterMarket::memory(vec!["ETH".to_string()]);
+        market.put_listing(crate::listing::tests::listing());
+        let (first, second) = (market.listing().unwrap(), market.listing().unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

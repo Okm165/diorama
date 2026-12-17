@@ -316,7 +316,7 @@ fn a_silent_market_goes_stale_on_its_own_clock_while_another_flows() {
 fn a_late_push_of_an_unsubscribed_channel_lands_nowhere() {
     let listed = two_market_lane().market.listing().unwrap();
     let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
-    market.put_listing(listed);
+    market.put_listing((*listed).clone());
     let lane = MarketStream { market, depth: 2 };
     let meter = meter();
     let mut socket = Socket::<MarketStream>::default();
