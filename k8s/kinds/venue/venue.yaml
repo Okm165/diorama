@@ -67,15 +67,20 @@ spec:
           # as the freshness signal. The 3 s timeouts date from 2026-11-21,
           # when the default 1 s reported `context deadline exceeded` on a
           # healthy pod (a worker waiting on an fsync; the write now runs off
-          # the workers).
+          # the workers). Startup and readiness probe every 2 s: a Recreate
+          # roll has no endpoint until both have passed, and at 10 s each
+          # added up to 10 s of refused connections once the plane served
+          # (2026-12-17 14:33Z: Hyperliquid refused 2 s past its ready line,
+          # Lighter 10 s past its start). 300 × 2 s keeps the startup gate's
+          # ten minutes.
           startupProbe:
             httpGet: { path: /readyz, port: 8091 }
-            periodSeconds: 10
+            periodSeconds: 2
             timeoutSeconds: 3
-            failureThreshold: 60
+            failureThreshold: 300
           readinessProbe:
             httpGet: { path: /healthz, port: 8091 }
-            periodSeconds: 10
+            periodSeconds: 2
             timeoutSeconds: 3
           livenessProbe:
             # Liveness asks "is it dead": a restart drops every tester's venue
