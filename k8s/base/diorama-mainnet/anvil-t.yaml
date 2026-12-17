@@ -359,14 +359,65 @@ spec:
                 --no-request-size-limit \
                 --no-fork-node-info > "$LOG_FIFO" 2>&1 &
               ANVIL_PID=$!
-              trap 'kill -TERM "$ANVIL_PID" 2>/dev/null' TERM INT
+              # The hold before a stop. anvil keeps serving while it writes its
+              # exit dump, and the dump holds only the chain as it was when anvil
+              # began to serialize it: a block the engine mined after that is
+              # answered, read and then gone when anvil restarts, and the engine
+              # mines that height again with another hash. Measured 2026-12-17
+              # 12:49:38-46Z: the memory watch stopped anvil, blocks 26657759-60
+              # were re-mined, and DALOC's journal source, which had judged 26657759
+              # final, halted, as it must when a final block changes. A chain never
+              # rewinds, so block production stops before anvil does: the engine
+              # (T's one producer, above) is held with its `/admin/pause`, and anvil
+              # is stopped only once its head has stood still for 6 s (a step
+              # already running mines its block first; 60 s at most, then anvil is
+              # stopped anyway, since memory keeps growing). The engine is the
+              # instance's Service, as the fork source is. `/state/.engine-held` is
+              # written only when this run paused it: a halt an operator had set is
+              # left alone and never released here. The next run releases its own
+              # hold once anvil answers, from the dump; a boot that refuses its
+              # state never does, so the engine mines nothing onto a history in
+              # question. The CCTP attester's install mines one block when the head
+              # has stood still (crates/cctp/src/attester.rs): it runs at a
+              # deployment's start, never inside a stop.
+              ENGINE_URL=http://engine:8080
+              engine() { # engine <GET|POST> <path>: the engine's answer; fails unless it answers 2xx in 5 s
+                perl -MHTTP::Tiny -e 'my $r = HTTP::Tiny->new(timeout => 5)->request($ARGV[0], $ARGV[1]); print $r->{content} // ""; exit($r->{success} ? 0 : 1)' "$1" "$ENGINE_URL$2"
+              }
+              hold_production() {
+                case "$(engine GET /status 2>/dev/null)" in
+                  *'"halted":true'*) echo "anvil-t: hold: the engine is already halted; that halt is left as it is" >&2 ;;
+                  *) if engine POST /admin/pause >/dev/null 2>&1; then
+                       : > /state/.engine-held
+                       echo "anvil-t: hold: the engine is paused for the stop" >&2
+                     else
+                       echo "anvil-t: hold: the engine did not answer; stopping on a still head alone" >&2
+                     fi ;;
+                esac
+                SEEN=""; STILL=0; WAITED=0
+                while [ "$STILL" -lt 3 ] && [ "$WAITED" -lt 60 ]; do
+                  HEAD=$(cast block-number --rpc-url http://127.0.0.1:8545 2>/dev/null || echo none)
+                  if [ "$HEAD" = "$SEEN" ]; then STILL=$((STILL + 1)); else STILL=0; SEEN="$HEAD"; fi
+                  sleep 2; WAITED=$((WAITED + 2))
+                done
+                echo "anvil-t: hold: head $SEEN stood still (after ${WAITED} s); stopping anvil" >&2
+              }
+              trap 'hold_production; kill -TERM "$ANVIL_PID" 2>/dev/null' TERM INT
               # The serving marker: from here this run has blocks of its own,
-              # kept only by its exit dump (the boot check above reads it).
+              # kept only by its exit dump (the boot check above reads it). Then
+              # the previous run's hold, if it set one, is released.
               (
                 until cast block-number --rpc-url http://127.0.0.1:8545 >/dev/null 2>&1; do
                   sleep 2; kill -0 "$ANVIL_PID" 2>/dev/null || exit 0
                 done
                 date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-serving
+                if [ -f /state/.engine-held ]; then
+                  until engine POST /admin/resume >/dev/null 2>&1; do
+                    sleep 5; kill -0 "$ANVIL_PID" 2>/dev/null || exit 0
+                  done
+                  rm -f /state/.engine-held
+                  echo "anvil-t: hold: the engine is resumed on the restored chain" >&2
+                fi
               ) &
               # The memory watch: above MEMORY_STOP_AT_PERCENT of the container's
               # limit (its anonymous memory: the page cache of the dump file is
@@ -382,6 +433,7 @@ spec:
                 ANON=$(awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/memory.stat)
                 if [ "${ANON:-0}" -gt "$STOP_AT" ] && kill -0 "$ANVIL_PID" 2>/dev/null; then
                   echo "anvil-t: memory watch: anonymous memory $ANON B is over ${MEMORY_STOP_AT_PERCENT}% of the limit $LIMIT B; stopping anvil cleanly (it dumps its state; the container restarts from the dump)" >&2
+                  hold_production
                   kill -TERM "$ANVIL_PID"
                   wait "$ANVIL_PID"
                   echo "anvil-t: memory watch: anvil stopped (exit $?) after its dump; restarting from it" >&2
