@@ -143,6 +143,11 @@ const RATE_WINDOW_MS: u64 = 60_000;
 /// limit: ceiling of `1_000 / rate_per_second` ms, never zero (25 a second is
 /// one slot every 40 ms). An endpoint whose provider publishes only a minute
 /// budget keeps the rolling-minute count and no synthetic per-second spacing.
+/// The longest a request waits for a rated node's next paced slot rather than
+/// take a node with less of its minute left: one second, a per-second limit's
+/// whole period. A node whose slot is further off counts as spent.
+const PACE_WAIT_MS: u64 = 1_000;
+
 fn second_gap_ms(rate_per_second: u64) -> u64 {
     let rate = rate_per_second.max(1);
     1_000u64.saturating_add(rate - 1).checked_div(rate).unwrap_or(1_000).max(1)
@@ -742,8 +747,10 @@ impl EndpointPool {
     /// IP's published budget, shared by every reader on it), so it serves
     /// only what no unrated node does (the master's routing decision of
     /// 2026-12-13: HyperEVM's official RPC gets only what the archive does
-    /// not serve). None admitted: the earliest instant a cooldown or a rate
-    /// window frees one.
+    /// not serve). A rated node only waiting for its next paced slot (at most
+    /// [`PACE_WAIT_MS`] off) keeps its place: when it ranks first, the request
+    /// waits for that slot. None admitted: the earliest instant a cooldown or a
+    /// rate window frees one.
     pub fn admit_for(&self, now_ms: u64, roles: &[&str], read: StateRead) -> Admission {
         self.admit_for_weighted(now_ms, roles, read, 1)
     }
@@ -760,7 +767,8 @@ impl EndpointPool {
             &self.endpoints,
             splitmix64(self.start.fetch_add(1, Ordering::Relaxed) ^ self.seed),
         );
-        let mut rated: Vec<(usize, u64)> = Vec::new();
+        // (index, minute share left, the instant its next paced slot opens).
+        let mut rated: Vec<(usize, u64, u64)> = Vec::new();
         let mut unrated = Vec::with_capacity(indices.len());
         let mut cooling = Vec::with_capacity(indices.len());
         let mut spent_until = u64::MAX;
@@ -771,24 +779,37 @@ impl EndpointPool {
             }
             match self.budget_weighted(index, now_ms, body_calls) {
                 (None, _) => unrated.push(index),
-                (Some(left), free_at) if u64::from(left) < body_calls || free_at > now_ms => {
+                (Some(left), free_at) if u64::from(left) < body_calls || free_at > now_ms.saturating_add(PACE_WAIT_MS) => {
                     spent_until = spent_until.min(free_at);
                 }
-                (Some(left), _) => {
+                (Some(left), free_at) => {
                     let rate = match (self.endpoints[index].rate_per_minute, self.endpoints[index].rate_per_second) {
                         (Some(minute), _) => u64::from(minute.max(1)),
                         (None, Some(second)) => u64::from(second.max(1)) * 60,
                         (None, None) => 1,
                     };
                     // Most of its minute left first: left / rate, compared exactly.
-                    rated.push((index, u64::from(left) * 1_000_000 / rate));
+                    rated.push((index, u64::from(left) * 1_000_000 / rate, free_at));
                 }
             }
         }
         rated.sort_by_key(|a| std::cmp::Reverse(a.1));
+        // The rated node with most of its minute left is the one to spend,
+        // even when its next paced slot is a moment away: the request waits
+        // for that slot rather than spend a scarcer node's minute (measured
+        // 2026-12-17 on HyperEVM: the official node, the only one serving
+        // system transactions, at its 100 calls a minute for 42 h while the
+        // archive, paced at one call per 40 ms, used 31 of its 1,500; every
+        // read sent inside the archive's slot gap went to the official node,
+        // and the follow's system-transaction bodies waited a minute for room).
+        if unrated.is_empty() {
+            if let Some(&(_, _, ready_at)) = rated.first().filter(|(_, _, ready_at)| *ready_at > now_ms) {
+                return Admission { indices: Vec::new(), degraded: false, retry_after_ms: ready_at - now_ms, rate_spent: true };
+            }
+        }
         let healthy: Vec<usize> = unrated
             .into_iter()
-            .chain(rated.into_iter().map(|(index, _)| index))
+            .chain(rated.into_iter().filter(|(_, _, ready_at)| *ready_at <= now_ms).map(|(index, _, _)| index))
             .collect();
         self.admission(now_ms, healthy, &cooling, spent_until)
     }
@@ -1306,8 +1327,13 @@ impl EndpointPool {
                 break;
             }
             // Reserve the body's whole call weight atomically: losing the race against a concurrent caller
-            // skips this endpoint without counting an attempt.
+            // counts no attempt. Before anything is sent the round ends there and the call is admitted again
+            // once there is room (the admission's order holds: the next node is a scarcer minute, not a
+            // spare one); after a fault, the failover goes on to the next node.
             if !self.reserve_attempt(index, trial.weight, now_ms()) {
+                if !trial.sent {
+                    return None;
+                }
                 continue;
             }
             trial.attempts += 1;
@@ -2161,6 +2187,77 @@ mod tests {
         assert!(pool.reserve_attempt(0, 3, next));
         assert!(!pool.reserve_attempt(0, 26, next + 3 * gap), "a body wider than the second cannot fit");
         assert_eq!(pool.snapshot()[0].items, 6);
+    }
+
+    /// The HyperEVM set as deployed (config/units/hyperevm/host.example.toml): the official node, the
+    /// only one serving system transactions, at 100 calls a minute; the archive at 1,500 a minute paced
+    /// 25 a second.
+    fn paced_hyperevm() -> EndpointPool {
+        let official = EndpointSpec {
+            roles: ["system_txs".to_string()].into(),
+            ..node("https://official.example", StateDepth::Latest, 20, Some(100))
+        };
+        let archive = EndpointSpec {
+            rate_per_minute: Some(1500),
+            rate_per_second: Some(25),
+            ..node("https://archive.example", StateDepth::Archive, 3, None)
+        };
+        EndpointPool::from_specs([official, archive], Scheme::Http, PoolPolicy::default()).unwrap()
+    }
+
+    /// Law (2026-12-17, V's follow 60-120 s late): a rated node that is only waiting for its next paced
+    /// slot keeps its rank. While it has the most of its minute left, a read waits for its slot (a paced
+    /// wait, not a failure) and is never sent to a node with less of its minute left; a read only the
+    /// other node serves goes to it at once; once the slot is open the paced node is first. Measured
+    /// before: the official node at its 100 calls a minute for 42 h, the archive at 31 of its 1,500,
+    /// every read sent inside the archive's 40 ms slot gap spilled onto the official node, and the
+    /// follow's system-transaction bodies waited about a minute for room.
+    #[test]
+    fn a_paced_node_with_most_of_its_minute_left_is_waited_for_not_spilled_over() {
+        let pool = paced_hyperevm();
+        let now = now_ms();
+        assert!(pool.reserve_attempt(0, 61, now), "a window's system transactions on the official node");
+        assert!(pool.reserve_attempt(1, 3, now), "one three-call body on the archive: its next slot is 120 ms off");
+        let admission = pool.admit(now, &[]);
+        assert!(admission.indices.is_empty() && admission.rate_spent && !admission.degraded, "a paced wait: {admission:?}");
+        assert_eq!(admission.retry_after_ms, 120);
+        assert_eq!(pool.admit(now, &["system_txs"]).indices, vec![0], "what only the official node serves goes at once");
+        assert_eq!(pool.admit(now + 120, &[]).indices, vec![1, 0], "its slot open: the archive first");
+        pool.record_failure(1, now + 120);
+        assert_eq!(pool.admit(now + 120, &[]).indices, vec![0], "a cooling archive fails over to the official node");
+    }
+
+    /// One attempt per endpoint asked, each served by the endpoint's index.
+    struct Where(std::sync::Mutex<Vec<usize>>);
+
+    impl Attempt for Where {
+        type Output = usize;
+        type Fault = &'static str;
+
+        async fn attempt(&self, index: usize) -> AttemptOutcome<usize, &'static str> {
+            self.0.lock().unwrap().push(index);
+            AttemptOutcome::Served(index)
+        }
+    }
+
+    /// Law (the executor's side of the same): a read is sent to the archive after its slot, never to
+    /// the official node it had room on; losing a node's slot to a concurrent caller sends nothing to
+    /// the next node, the call is admitted again.
+    #[test]
+    fn a_read_waits_for_the_paced_node_rather_than_spend_the_scarce_one() {
+        let pool = paced_hyperevm();
+        let now = now_ms();
+        assert!(pool.reserve_attempt(0, 61, now) && pool.reserve_attempt(1, 3, now));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let asked = Where(std::sync::Mutex::default());
+        let served = runtime.block_on(pool.execute(&asked, &[])).expect("served after the slot");
+        assert_eq!((served.index, asked.0.lock().unwrap().clone()), (1, vec![1]));
+
+        let mut trial = Trial { weight: 1, attempts: 0, sent: false, last: None };
+        assert!(pool.reserve_attempt(1, 3, now_ms() + 1_000), "a concurrent caller takes the archive's next slots");
+        let lost = runtime.block_on(pool.try_round_weighted(&asked, &[1, 0], &mut trial));
+        assert!(lost.is_none() && !trial.sent, "nothing sent this round");
+        assert_eq!(asked.0.lock().unwrap().clone(), vec![1], "the official node was not asked");
     }
 
     #[test]
