@@ -13,18 +13,20 @@ use std::time::Duration;
 /// How often the venue looks for a run past its deadline.
 const DEADLINE_POLL: Duration = Duration::from_secs(5);
 
-/// `POST /control/run/start`: open a run on this venue. Every name is a
-/// market it lists; one it does not list is refused by name (404), so the
+/// `POST /control/run/start`: open a run on this venue over exactly the
+/// run's names it lists (an asset's row names every venue's spelling, and a
+/// venue lists only some: Lighter lists `HYPE`, not Hyperliquid's spot
+/// `@107`). A run naming none of its markets is refused (404), so the
 /// scenario verb's fan-out skips the venues without the asset.
 pub(crate) async fn start(axum::extract::State(control): State, Json(start): Json<RunStart>) -> Result<Json<Run>, Fault> {
-    for coin in &start.names {
-        if control.venue.instrument_of(coin).is_none() {
-            return Err(Fault::Venue(diorama_market::Error::NotFound {
-                what: format!("`{coin}` (this venue does not list it)"),
-            }));
-        }
+    let names: Vec<String> =
+        start.names.iter().filter(|coin| control.venue.instrument_of(coin).is_some()).cloned().collect();
+    if names.is_empty() {
+        return Err(Fault::Venue(diorama_market::Error::NotFound {
+            what: format!("{:?} (this venue lists none of them)", start.names),
+        }));
     }
-    let run = control.runs.start(start, now_ms())?;
+    let run = control.runs.start(RunStart { names, ..start }, now_ms())?;
     tracing::warn!(run = %run.start.id, asset = %run.start.asset, markets = ?run.start.names, by = %run.start.by, deadline_ms = run.deadline_ms, "test run started");
     Ok(Json(run))
 }
@@ -161,5 +163,22 @@ mod tests {
         assert!(matches!(ctl.runs.log().last().unwrap().event, Event::Ended { why: EndWhy::Deadline, .. }));
         let gold = Json(RunStart { names: vec!["GOLD".into()], ..weth("gold", 60).0 });
         assert!(matches!(start(axum::extract::State(ctl), gold).await, Err(Fault::Venue(diorama_market::Error::NotFound { .. }))));
+    }
+
+    /// A run whose row names markets this venue does not list (another
+    /// venue's spelling) opens over the ones it lists; a move of an unlisted
+    /// one is 404 (skipped by the fan-out), never the no-run 403.
+    #[tokio::test]
+    async fn a_run_opens_over_the_names_this_venue_lists_and_an_unlisted_move_is_not_found() {
+        let venue = Fake::new(true);
+        let ctl = control(venue.clone(), "http://127.0.0.1:1");
+        let both = Json(RunStart { names: vec!["ETH".into(), "@107".into()], ..weth("both", 60).0 });
+        let run = start(axum::extract::State(ctl.clone()), both).await.unwrap().0;
+        assert_eq!(run.start.names, ["ETH".to_string()]);
+        let moved = prices::price(axum::extract::State(ctl.clone()), set("ETH", Some("1000"))).await.unwrap().0;
+        assert_eq!(moved.mark, Some(Decimal::from(1_000)));
+        let unlisted = prices::price(axum::extract::State(ctl.clone()), set("@107", Some("1"))).await;
+        assert!(matches!(unlisted, Err(Fault::Venue(diorama_market::Error::NotFound { .. }))));
+        assert!(!ctl.runs.log().iter().any(|e| matches!(e.event, Event::Refused { .. })), "an unlisted market is not a refusal");
     }
 }

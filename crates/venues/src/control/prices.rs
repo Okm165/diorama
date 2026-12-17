@@ -125,11 +125,14 @@ pub(crate) async fn price(
 }
 
 /// The open run a move of `coin` is taken in (`None`: a hand-back, which
-/// needs none); outside one, the refusal.
+/// needs none); outside one, the refusal. A market this venue does not list
+/// is refused as unlisted (404) before any run is asked, so a fan-out across
+/// venues skips it rather than dying on a run no venue could open for it.
 fn in_run(control: &Control, coin: &str, moves: bool) -> Result<Option<String>, Fault> {
     if !moves {
         return Ok(None);
     }
+    instrument(control.venue.as_ref(), coin)?;
     Ok(Some(control.runs.allows(coin, now_ms())?))
 }
 
