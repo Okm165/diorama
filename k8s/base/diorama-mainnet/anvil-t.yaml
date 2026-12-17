@@ -194,12 +194,27 @@ spec:
               # margin-agent deploys exceed EIP-170 — discover it now, not at
               # runtime). --hardfork stays bpo2 here (V takes cancun — the real
               # HyperEVM's fork).
-              # --transaction-block-keeper 100000 is the receipt window, the
-              # figure V settled on: the old 1e6 kept every transaction of
-              # every block for the pod's life and was V's OOM source
-              # (2026-11-02), and every one of them is re-serialized by each
-              # state dump. T mines one block per source block, so 100000
-              # blocks is ~14 days of receipts — longer than an epoch lives.
+              # --transaction-block-keeper 18000 is the receipt window: 60 h
+              # of T's blocks (one per source block, 12 s). A consumer reads
+              # its logs with eth_getLogs and backfills after an outage, and
+              # needs about 2 days of them; 60 h is that with 12 h to spare.
+              # Past it a block's transactions, receipts and logs are gone
+              # and eth_getLogs over it answers nothing, silently (anvil
+              # 1.8.6, `mined_logs_for_block`): a backfill reaching further
+              # back reads nothing there. Measured 2026-12-17 on the 1.37 GB
+              # exit dump (23,794 blocks, 3.3 days): 1.20 GB of it is
+              # transactions, 1.13 GB of those the call traces' copies of
+              # contract bytecode, and 1.05 GB the 3,907 swaps through the
+              # SwapRouter the pool keeper's chain-1 arbitrage sends (about
+              # 268 KB each; 2,722 WETH swaps in 43 h). At the 100000 V
+              # settled on (~14 days here) the transactions would have kept
+              # growing to several GB, and a restart reloads them all (7766
+              # Mi 11 min after one, against the watch's stop at ~8.5 GiB).
+              # At 18000 they stop at about 60 h of swaps (~0.9 GB at the
+              # measured 364 MB a day). anvil prunes one block a mined block
+              # (the one 18000 back), so after the first boot under this
+              # flag the transactions already older than 60 h stay until the
+              # next epoch; nothing newer accumulates.
               # No --gas-limit: anvil 1.8.6 takes the fork block's own (Ethereum's
               # 60M at the pin), and the engine sets each block's to its parent's
               # (`set_next_block_context`), so T's limit follows the chain's. The
@@ -349,7 +364,7 @@ spec:
                 --no-mining \
                 --auto-impersonate \
                 --prune-history 32 \
-                --transaction-block-keeper 100000 \
+                --transaction-block-keeper 18000 \
                 --state /state/anvil-state.json \
                 --state-interval 31536000 \
                 --timeout 20000 \

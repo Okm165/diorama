@@ -78,10 +78,12 @@ done
 #    `--state-interval`; anvil then dumped every 60 s, its DEFAULT_DUMP_INTERVAL,
 #    and stalled the chain up to 24 s a minute). The interval is a year: no run
 #    reaches it, so the only dump is the exit's.
-COMMON="--color never|--host 0.0.0.0|--port 8545|--fork-block-number \"\$PIN\"|--chain-id \"\$EVM_CHAIN_ID\"|--code-size-limit 99999|--disable-pool-balance-checks|--order fifo|--auto-impersonate|--transaction-block-keeper 100000|--state /state/anvil-state.json|--state-interval 31536000|--timeout 20000|--retries 1|--fork-retry-backoff 1000|--no-rate-limit|--no-request-size-limit|--no-fork-node-info"
+COMMON="--color never|--host 0.0.0.0|--port 8545|--fork-block-number \"\$PIN\"|--chain-id \"\$EVM_CHAIN_ID\"|--code-size-limit 99999|--disable-pool-balance-checks|--order fifo|--auto-impersonate|--state /state/anvil-state.json|--state-interval 31536000|--timeout 20000|--retries 1|--fork-retry-backoff 1000|--no-rate-limit|--no-request-size-limit|--no-fork-node-info"
 declare -A FLAGS=(
-  [anvil-t]="$COMMON|--fork-url \"\$EVM_URL\"|--hardfork bpo2|--enable-tx-gas-limit|--no-mining|--prune-history 32"
-  [anvil-v]="$COMMON|--fork-url \"\$EVM_FORK_URL\"|--hardfork cancun|--gas-limit \"\$GAS_LIMIT\"|--slots-in-an-epoch 0|--block-time 1|--prune-history 500"
+  # The receipt window: T's 60 h of 12 s blocks (a consumer's 2-day log
+  # backfill, with 12 h to spare); V's 100000 one-second blocks.
+  [anvil-t]="$COMMON|--fork-url \"\$EVM_URL\"|--hardfork bpo2|--enable-tx-gas-limit|--no-mining|--prune-history 32|--transaction-block-keeper 18000"
+  [anvil-v]="$COMMON|--fork-url \"\$EVM_FORK_URL\"|--hardfork cancun|--gas-limit \"\$GAS_LIMIT\"|--slots-in-an-epoch 0|--block-time 1|--prune-history 500|--transaction-block-keeper 100000"
 )
 for pair in diorama-mainnet:anvil-t diorama-venue:anvil-v; do
   overlay=${pair%:*} deploy=${pair#*:}
