@@ -341,6 +341,62 @@ fn the_forks_endpoint_group_takes_its_chain_id_from_the_row() {
     assert!(err.contains("endpoints.anvil.chain_id 1"), "{err}");
 }
 
+/// Law: a node the engine and the fork-source both read is split between their
+/// pools, and the two parts never exceed the provider's row. Uses the deployed
+/// HyperEVM rows: the dRPC archive's 1,500 a minute and 25 a second go 600 + 900
+/// and 10 + 15, and paced as slot gaps (rounded up) they stay within 25 a second.
+/// The official node serves only the latest state, which the fork never reads,
+/// so the engine keeps its 100 a minute whole.
+#[test]
+fn a_node_both_the_engine_and_the_fork_read_is_split_between_them_within_its_row() {
+    let unit = tracked_with_template("hyperevm");
+    let urls = unit.fork_upstreams();
+    let row = |spender| {
+        unit.spender_specs(&urls, spender)
+            .into_iter()
+            .map(|spec| (diorama_anvil::endpoint_host(&spec.url).to_owned(), (spec.rate_per_minute, spec.rate_per_second)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (engine, fork) = (row(Spender::Engine), row(Spender::ForkSource));
+    assert_eq!(fork["hyperliquid.drpc.org"], (Some(600), Some(10)));
+    assert_eq!(engine["hyperliquid.drpc.org"], (Some(900), Some(15)));
+    assert_eq!(engine["rpc.hyperliquid.xyz"], (Some(100), None), "a latest-only node stays the engine's whole");
+    let whole = unit.endpoint_specs(&urls);
+    for spec in &whole {
+        let host = diorama_anvil::endpoint_host(&spec.url);
+        if let (Some(rate), (Some(a), _), (Some(b), _)) = (spec.rate_per_minute, engine[host], fork[host]) {
+            if unit.spent_by_both(spec) {
+                assert_eq!(a + b, rate, "{host}: the minute parts sum to the row");
+            }
+        }
+    }
+    // Paced: each pool spaces its calls 1,000 / rate ms apart, rounded up.
+    let per_second = |rate: u32| 1_000.0 / f64::from(1_000u32.div_ceil(rate));
+    assert!(per_second(10) + per_second(15) <= 25.0, "{} + {}", per_second(10), per_second(15));
+}
+
+/// The parts of a row: the fork-source's is its percent rounded down, never
+/// zero, never the whole; the engine's is the rest. A share outside 1-99, or a
+/// row of 1 on a node both spend, is refused at check time.
+#[test]
+fn a_rate_row_splits_into_two_nonzero_parts_that_sum_to_it() {
+    for (rate, percent, fork, engine) in [(25, 40, 10, 15), (1500, 40, 600, 900), (2, 40, 1, 1), (3, 99, 2, 1), (100, 1, 1, 99), (7, 50, 3, 4)] {
+        assert_eq!(rate_part(rate, percent, Spender::ForkSource), fork, "{rate} at {percent} %");
+        assert_eq!(rate_part(rate, percent, Spender::Engine), engine, "{rate} at {percent} %");
+    }
+    let mut zero = tracked_with_template("hyperevm");
+    zero.engine.as_mut().unwrap().fork_source.rate_share_percent = 100;
+    let err = zero.check().unwrap_err().to_string();
+    assert!(err.contains("rate_share_percent must be 1-99"), "{err}");
+
+    let mut one = tracked_with_template("hyperevm");
+    let group = one.endpoints.get_mut("evm").unwrap();
+    let archive = group.entries.iter_mut().find(|e| e.url.contains("drpc")).unwrap();
+    archive.rate_per_second = Some(1);
+    let err = one.check().unwrap_err().to_string();
+    assert!(err.contains("hyperliquid.drpc.org") && err.contains("cannot split"), "{err}");
+}
+
 /// Every endpoint states what it serves: a URL list with no capability, or
 /// an unknown name in a flat `roles` list, is refused at check time.
 #[test]

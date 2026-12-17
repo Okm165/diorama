@@ -329,6 +329,17 @@ impl Unit {
         if !fork_archive {
             issues.push("chain.fork: no node of the set serves state at a past block; the fork reads state at its pin".into());
         }
+        // A node the engine and the forwarder both spend is split between them
+        // (`Unit::spender_specs`): a row of 1 has no part for both.
+        for spec in self.endpoint_specs(chain.fork.as_slice()) {
+            let one = spec.rate_per_minute == Some(1) || spec.rate_per_second == Some(1);
+            if one && self.spent_by_both(&spec) {
+                issues.push(format!(
+                    "chain.fork: {} has a rate row of 1, which the engine and the fork-source cannot split",
+                    diorama_anvil::endpoint_label(&spec.url)
+                ));
+            }
+        }
     }
 
     fn check_sections(&self, issues: &mut Vec<String>) {
@@ -724,6 +735,9 @@ fn check_engine_bounds(eng: &EngineSection, issues: &mut Vec<String>) {
                 "engine.fork_source.{name}: every attempt needs a budget and the attempts must sum to at most 18000 ms (anvil stops waiting at 20 s)"
             ));
         }
+    }
+    if !(1..=99).contains(&fork.rate_share_percent) {
+        issues.push("engine.fork_source.rate_share_percent must be 1-99: the engine and the forwarder each need a part of a shared node's rows".into());
     }
 }
 

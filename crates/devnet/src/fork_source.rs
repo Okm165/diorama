@@ -261,6 +261,16 @@ fn client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+/// Each rated node's rows as this pool paces them, for the start line (host
+/// only: the URL can carry a key). Pure.
+fn rate_rows(specs: &[diorama_anvil::EndpointSpec]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|spec| spec.rate_per_minute.is_some() || spec.rate_per_second.is_some())
+        .map(|spec| format!("{} {:?}/min {:?}/s", diorama_anvil::endpoint_host(&spec.url), spec.rate_per_minute, spec.rate_per_second))
+        .collect()
+}
+
 /// Serve the forwarder for the instance at `config` until the process ends.
 pub async fn run<E>(config: &std::path::Path) -> Result<(), E>
 where
@@ -283,15 +293,20 @@ where
     if urls.is_empty() {
         return Err(fault("fork source", "the unit names no fork source ([chain] fork)".to_owned()));
     }
-    let pool = EndpointPool::from_specs(instance.endpoint_specs(&urls), diorama_anvil::Scheme::Http, instance.endpoint_policy())
+    // A node the engine reads too carries only the forwarder's part of its
+    // rate rows: both pods leave on one IP and pace their own pools.
+    let specs = instance.spender_specs(&urls, diorama_config::Spender::ForkSource);
+    let rates = rate_rows(&specs);
+    let pool = EndpointPool::from_specs(specs, diorama_anvil::Scheme::Http, instance.endpoint_policy())
         .map_err(|e| fault("fork source nodes", e.to_string()))?;
-    let read = instance.chain.as_ref().and_then(|chain| chain.fork_pin).map_or(StateRead::ByHash, StateRead::At);
+    let read = instance.fork_read();
     pool.require("the fork source", &[], read).map_err(|e| fault("fork source nodes", e.to_string()))?;
     let client = client().map_err(|e| fault("fork source http client", e.to_string()))?;
     let addr = format!("{}:{}", section.addr, section.port);
     tracing::info!(
         nodes = ?urls.iter().map(|u| diorama_anvil::endpoint_host(u).to_owned()).collect::<Vec<_>>(),
         read = ?read,
+        rates = ?rates,
         point_read_timeouts_ms = ?section.point_read_timeouts_ms,
         other_timeouts_ms = ?section.other_timeouts_ms,
         "fork source starting"
@@ -323,6 +338,7 @@ mod tests {
             point_read_timeouts_ms: vec![4000, 5000, 6000],
             other_timeouts_ms: vec![9000, 9000],
             slow_fetch_ms: 1000,
+            rate_share_percent: 40,
         }
     }
 
