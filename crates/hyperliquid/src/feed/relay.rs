@@ -42,10 +42,13 @@ pub(crate) const MAX_STREAMS: usize = 850;
 pub(crate) const MAX_BOOKS: usize = 300;
 
 /// One upstream stream. The coin is the venue's name (`BTC`, `xyz:TSLA`).
+/// The order is the subscribe order when the venue's limits admit only part
+/// of a wave (a reconnect while the old socket is still counted): contexts
+/// (every coin's mark and oracle) first, as they win the cap.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stream {
-    Book(String),
     Ctx(String),
+    Book(String),
     /// The public trade tape: new trades only, as the venue serves them. Wanted
     /// exactly while a downstream client subscribes to the coin's `trades`, so
     /// the upstream cost follows the demand (the lease's coin is the same one).

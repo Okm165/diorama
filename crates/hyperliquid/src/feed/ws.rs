@@ -54,6 +54,15 @@ use std::time::Duration;
 /// a compliant quiet feed is never rotated.
 const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// How long the venue keeps counting a gone socket's subscriptions against
+/// the IP. Measured 2026-12-17: the socket ended silently just before
+/// 13:29:18Z, and the new one was answered "Cannot subscribe to more than…"
+/// until 13:30:05 and admitted at 13:30:16, about 50 s (an upper figure:
+/// the new socket's own forgotten context streams counted too). The venue's own
+/// bound on a silent client is 60 s (docs §16.3), so a socket it has not
+/// seen close is gone to it within that.
+const RELEASE_AFTER_CLOSE: Duration = Duration::from_secs(60);
+
 /// One server push (or ack). `channel` tags the payload.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "channel")]
@@ -79,12 +88,56 @@ pub(crate) enum WsMessage {
     /// ([`crate::feed::candles`]).
     #[serde(rename = "candle")]
     Candle { data: WsCandle },
+    /// The venue's acknowledgement of a subscribe or an unsubscribe, naming
+    /// the subscription.
+    #[serde(rename = "subscriptionResponse")]
+    SubscriptionResponse { data: WsAck },
     #[serde(rename = "pong")]
     Pong,
     #[serde(rename = "error")]
     Error { data: String },
     #[serde(other)]
     Other,
+}
+
+/// What an acknowledgement says: the method and the subscription it names
+/// (as the venue echoes it).
+#[derive(Debug, Deserialize)]
+pub(crate) struct WsAck {
+    method: String,
+    #[serde(default)]
+    subscription: serde_json::Value,
+}
+
+/// The venue's answer to a subscribe it already holds on this socket:
+/// `Already subscribed: {"type":"activeAssetCtx","coin":"BTC"}` (the live
+/// upstream, 2026-12-17 13:35:19Z).
+const ALREADY_SUBSCRIBED: &str = "Already subscribed";
+
+/// The venue's answer to an unsubscribe of what the socket does not hold.
+const ALREADY_UNSUBSCRIBED: &str = "Already unsubscribed";
+
+/// The stream a subscription object names, as the venue echoes it in an
+/// acknowledgement or an error (`{"type":"l2","c":"BTC"}`,
+/// `{"type":"activeAssetCtx","coin":"BTC"}`); `None` for a channel the
+/// socket does not track one by one (`allMids`). Pure.
+fn stream_of(subscription: &serde_json::Value) -> Option<Stream> {
+    let field = |name: &str| subscription.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
+    let coin = || field("coin").or_else(|| field("c"));
+    match subscription.get("type")?.as_str()? {
+        "l2" | "l2Book" => coin().map(Stream::Book),
+        "activeAssetCtx" => coin().map(Stream::Ctx),
+        "trades" => coin().map(Stream::Trades),
+        "candle" => Some(Stream::Candle(coin()?, field("interval")?)),
+        _ => None,
+    }
+}
+
+/// The stream an error's text names after its `prefix` (`Already
+/// subscribed: {…}`), if it names one. Pure.
+fn named_stream(data: &str, prefix: &str) -> Option<Stream> {
+    let json = data.strip_prefix(prefix)?.trim_start_matches(':').trim();
+    stream_of(&serde_json::from_str(json).ok()?)
 }
 
 /// What routes a candle frame: its coin and its interval. The rest of the
@@ -179,6 +232,7 @@ impl Protocol for MarketStream {
     type Socket = l2::Rebuilder;
     const PING_EVERY: Duration = Duration::from_secs(30);
     const IDLE: Duration = DATA_IDLE_TIMEOUT;
+    const RELEASE_AFTER_CLOSE: Duration = RELEASE_AFTER_CLOSE;
 
     fn opening(&self) -> Result<Vec<String>, serde_json::Error> {
         Ok(vec![encode("subscribe", Subscription::AllMids)?])
@@ -221,9 +275,16 @@ impl Protocol for MarketStream {
                 self.feed.put_mids(data.mids, now_ms);
                 Frame::Data
             }
+            // A context and a tape are a stream's own data, as a book is: the
+            // stream delivered (the venue holds it), and only a carried
+            // stream's frame is folded.
             WsMessage::ActiveAssetCtx { data } => {
+                let stream = Stream::Ctx(data.coin.clone());
+                if !live.contains(&stream) {
+                    return Frame::Control;
+                }
                 self.feed.put_ctx(data.coin, data.ctx, now_ms);
-                Frame::Data
+                Frame::Of(stream)
             }
             WsMessage::L2Book { data } => {
                 let stream = Stream::Book(data.coin.clone());
@@ -235,29 +296,19 @@ impl Protocol for MarketStream {
             }
             WsMessage::L2 { data } => self.fold_l2(&data, live, books, now_ms),
             WsMessage::Trades { data } => {
+                let Some(stream) = data.first().map(|trade| Stream::Trades(trade.coin.clone())).filter(|stream| live.contains(stream)) else {
+                    return Frame::Control;
+                };
                 self.feed.put_market_trades(data);
-                Frame::Data
+                Frame::Of(stream)
             }
             WsMessage::Candle { data } => {
                 self.feed.put_candle(&data.s, &data.i, text);
                 Frame::Of(Stream::Candle(data.s, data.i))
             }
-            // The venue's per-IP subscription limit (measured 2026-12-11 at
-            // a pod's restart, its predecessor's socket still counted).
-            WsMessage::Error { data } if data.starts_with("Cannot subscribe to more than") => Frame::Saturated,
-            WsMessage::Error { data } => match classify_subscription_error(live.iter().map(Stream::coin), &data) {
-                // One refused coin is not the lane's failure: allMids and
-                // every other stream stay live, the REST poller backfills the
-                // coin, and the relay does not ask for it again for a while
-                // (its book, context and tape, and the candles it carries).
-                SubscriptionFailure::Coin(coin) => {
-                    let mut refused = vec![Stream::Book(coin.clone()), Stream::Ctx(coin.clone()), Stream::Trades(coin.clone())];
-                    refused.extend(live.iter().filter(|stream| matches!(stream, Stream::Candle(of, _) if *of == coin)).cloned());
-                    Frame::Refused(refused)
-                }
-                SubscriptionFailure::Session(error) => Frame::Failed(error),
-            },
-            WsMessage::Pong | WsMessage::Other => Frame::Control,
+            WsMessage::Error { data } => fold_error(&data, live),
+            WsMessage::SubscriptionResponse { data } if data.method == "subscribe" => stream_of(&data.subscription).map_or(Frame::Control, Frame::Confirmed),
+            WsMessage::SubscriptionResponse { .. } | WsMessage::Pong | WsMessage::Other => Frame::Control,
         }
     }
 
@@ -305,6 +356,36 @@ impl MarketStream {
             Some(coin) if live.contains(&Stream::Book(coin.clone())) => Frame::Resync(Stream::Book(coin)),
             _ => Frame::Control,
         }
+    }
+}
+
+/// The venue's error frame, read against what the socket carries: the IP is
+/// full, the socket already holds a stream (live, confirmed), an unsubscribe
+/// of what it no longer holds, one coin's refusal, or the session's. Pure.
+fn fold_error(data: &str, live: &BTreeSet<Stream>) -> Frame<Stream> {
+    match data {
+        // The venue's per-IP subscription limit (measured 2026-12-11 at
+        // a pod's restart, its predecessor's socket still counted).
+        data if data.starts_with("Cannot subscribe to more than") => Frame::Saturated,
+        // The socket holds the stream already: it is live, whatever the
+        // socket's books said (never a coin's refusal, never the
+        // session's failure).
+        data if data.starts_with(ALREADY_SUBSCRIBED) => named_stream(data, ALREADY_SUBSCRIBED).map_or(Frame::Control, Frame::Confirmed),
+        // An unsubscribe of what the socket does not hold: it is gone,
+        // as asked.
+        data if data.starts_with(ALREADY_UNSUBSCRIBED) => Frame::Control,
+        data => match classify_subscription_error(live.iter().map(Stream::coin), data) {
+            // One refused coin is not the lane's failure: allMids and
+            // every other stream stay live, the REST poller backfills the
+            // coin, and the relay does not ask for it again for a while
+            // (its book, context and tape, and the candles it carries).
+            SubscriptionFailure::Coin(coin) => {
+                let mut refused = vec![Stream::Book(coin.clone()), Stream::Ctx(coin.clone()), Stream::Trades(coin.clone())];
+                refused.extend(live.iter().filter(|stream| matches!(stream, Stream::Candle(of, _) if *of == coin)).cloned());
+                Frame::Refused(refused)
+            }
+            SubscriptionFailure::Session(error) => Frame::Failed(error),
+        },
     }
 }
 
@@ -381,7 +462,119 @@ mod tests {
             r#"{"channel":"subscriptionResponse","data":{"method":"subscribe"}}"#,
         )
         .unwrap();
-        assert!(matches!(ack, WsMessage::Other));
+        assert!(matches!(ack, WsMessage::SubscriptionResponse { data } if data.method == "subscribe" && stream_of(&data.subscription).is_none()));
+        let unknown: WsMessage = serde_json::from_str(r#"{"channel":"notAChannel","data":1}"#).unwrap();
+        assert!(matches!(unknown, WsMessage::Other));
+    }
+
+    /// The venue's real frames (the tape and the context as captured above,
+    /// the error as the live upstream sent it 2026-12-17 13:35:19Z).
+    const TAPE_BTC: &str = r#"{"channel":"trades","data":[{"coin":"BTC","side":"A","px":"81280.5","sz":"0.0025","time":1795403548842,"hash":"0x759c2c1b785e42db77150449652de30207f60001135161ad1964d76e37521cc6","tid":455934785646454,"users":["0xba5f4f92f396e6de20d3dae5eefa65f4ecca806a","0xed8de5c194aa58df656a915912530f0ce8333e5b"]}]}"#;
+    const CTX_BTC: &str = r#"{"channel":"activeAssetCtx","data":{"coin":"BTC","ctx":{"funding":"0.0000125","openInterest":"1","prevDayPx":"1","dayNtlVlm":"1","premium":null,"oraclePx":"81280.0","markPx":"81271.0","midPx":null,"impactPxs":null,"dayBaseVlm":"1"}}}"#;
+    const ALREADY_CTX_BTC: &str = r#"{"channel":"error","data":"Already subscribed: {\"type\":\"activeAssetCtx\",\"coin\":\"BTC\"}"}"#;
+    const ALREADY_BOOK_BTC: &str = r#"{"channel":"error","data":"Already subscribed: {\"type\":\"l2\",\"c\":\"BTC\"}"}"#;
+    const SATURATED: &str = r#"{"channel":"error","data":"Cannot subscribe to more than 1000 channels."}"#;
+
+    /// Law (fix 1, 2026-12-17): a context frame and a tape frame mark their
+    /// own stream seen, exactly as a book frame does; they land in the feed
+    /// and are the socket's data. A context of a coin the socket does not
+    /// carry is folded nowhere.
+    #[test]
+    fn ctx_and_trades_frames_mark_their_stream_seen() {
+        let client = client();
+        let feed = Arc::clone(&stream(&client).feed);
+        assert!(feed.want_book("BTC"));
+        let mut state = SessionState::default();
+        let _ = frames(&client, &mut state, crate::now_ms());
+        assert_eq!(handle(&client, &mut state, CTX_BTC), diorama_follow::Handled::Data { first: true });
+        assert!(state.seen().contains(&Stream::Ctx("BTC".into())), "the context delivered");
+        assert_eq!(feed.mark("BTC"), Some(Decimal::from(81_271)));
+        assert_eq!(handle(&client, &mut state, TAPE_BTC), diorama_follow::Handled::Data { first: false });
+        assert!(state.seen().contains(&Stream::Trades("BTC".into())), "the tape delivered");
+        assert!(!state.seen().contains(&Stream::Book("BTC".into())), "one stream's data is not another's");
+
+        let mut idle = SessionState::default();
+        let stray = CTX_BTC.replace("\"BTC\"", "\"NOPE\"");
+        assert_eq!(handle(&client, &mut idle, &stray), diorama_follow::Handled::Quiet, "a context the socket does not carry");
+        assert!(feed.mark("NOPE").is_none() && !idle.has_delivered());
+    }
+
+    /// Law (fix 2, 2026-12-17 13:30Z and 13:35:19Z): the venue's "Already
+    /// subscribed" confirms the stream is live on the socket. It is neither a
+    /// coin's refusal (13:30: 105 coins refused and left to REST for five
+    /// minutes) nor the session's failure (13:35:19: BTC's second answer,
+    /// with its coin already dropped, tore the socket down); and a stream
+    /// confirmed so is kept when the venue next says the IP is full.
+    #[test]
+    fn already_subscribed_keeps_the_stream_live() {
+        let client = client();
+        let feed = Arc::clone(&stream(&client).feed);
+        assert!(feed.want_book("BTC"));
+        let mut state = SessionState::default();
+        let now = crate::now_ms();
+        let _ = frames(&client, &mut state, now);
+        let before = state.live().clone();
+        for answer in [ALREADY_BOOK_BTC, ALREADY_CTX_BTC] {
+            assert_eq!(handle(&client, &mut state, answer), diorama_follow::Handled::Quiet, "{answer}");
+        }
+        assert_eq!(state.live(), &before, "nothing left the socket");
+        assert!(state.confirmed().contains(&Stream::Ctx("BTC".into())) && state.confirmed().contains(&Stream::Book("BTC".into())));
+        assert!(frames(&client, &mut state, now).is_empty(), "nothing refused, nothing to ask again");
+        assert!(matches!(handle(&client, &mut state, r#"{"channel":"error","data":"Already subscribed: {\"type\":\"allMids\"}"}"#), diorama_follow::Handled::Quiet), "allMids too");
+        assert!(matches!(handle(&client, &mut state, r#"{"channel":"error","data":"Already unsubscribed: {\"type\":\"l2\",\"c\":\"BTC\"}"}"#), diorama_follow::Handled::Quiet), "nor is its unsubscribe twin a refusal");
+
+        let handled = handle(&client, &mut state, SATURATED);
+        assert_eq!(handled, diorama_follow::Handled::Saturated(vec![Stream::Ctx("xyz:TSLA".into()), Stream::Trades("BTC".into())]), "only the silent, unconfirmed ones");
+        assert!(state.live().contains(&Stream::Ctx("BTC".into())) && state.live().contains(&Stream::Book("BTC".into())), "the confirmed are kept");
+    }
+
+    /// Law (fix 1, 2026-12-17 13:29:21Z): when the venue says the IP is full,
+    /// a stream that delivered any data (a book, a context, a tape) or that
+    /// the venue acknowledged is kept, for the venue holds it; only the
+    /// silent, unacknowledged ones are dropped. Contexts used to be dropped
+    /// (their frames were no stream's), leaving them held upstream and
+    /// forgotten here, and their resubscribe was answered "Already
+    /// subscribed".
+    #[test]
+    fn saturated_keeps_streams_that_delivered_any_data() {
+        let client = client();
+        let feed = Arc::clone(&stream(&client).feed);
+        assert!(feed.want_book("BTC") && feed.want_book("xyz:TSLA"));
+        let mut state = SessionState::default();
+        let _ = frames(&client, &mut state, crate::now_ms());
+        handle(&client, &mut state, CTX_BTC);
+        handle(&client, &mut state, TAPE_BTC);
+        handle(&client, &mut state, &l2_snapshot("xyz:TSLA"));
+        handle(&client, &mut state, r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"activeAssetCtx","coin":"xyz:TSLA"}}}"#);
+        let handled = handle(&client, &mut state, SATURATED);
+        let kept: BTreeSet<Stream> = [Stream::Ctx("BTC".into()), Stream::Trades("BTC".into()), Stream::Book("xyz:TSLA".into()), Stream::Ctx("xyz:TSLA".into())].into();
+        let dropped: BTreeSet<Stream> = [Stream::Book("BTC".into()), Stream::Trades("xyz:TSLA".into())].into();
+        assert!(matches!(&handled, diorama_follow::Handled::Saturated(out) if out.iter().cloned().collect::<BTreeSet<_>>() == dropped), "{handled:?}");
+        assert_eq!(state.live(), &kept, "what delivered or was acknowledged stays");
+    }
+
+    /// Law (the reconnect, 2026-12-17): the venue still counts a gone
+    /// socket's subscriptions for [`RELEASE_AFTER_CLOSE`], so the meter does;
+    /// a new socket is admitted only what the venue's 1,000 leave beside
+    /// them, contexts first, and the rest once they are released.
+    #[test]
+    fn a_reconnect_asks_only_what_the_old_sockets_count_leaves_contexts_first() {
+        let client = client();
+        let feed = Arc::clone(&stream(&client).feed);
+        let _lease = feed.lease_coin("BTC").unwrap();
+        let now = crate::now_ms();
+        let mut old = SessionState::default();
+        assert_eq!(frames(&client, &mut old, now).len(), 4);
+        let release = now + u64::try_from(RELEASE_AFTER_CLOSE.as_millis()).unwrap();
+        feed.meter.disconnected_until(old.held(), release);
+        let others = crate::feed::limits::LIMITS.ws_subscriptions - 4 - 2;
+        assert!(feed.meter.try_subscribe(others, now), "the IP's other subscriptions");
+        let mut new = SessionState::default();
+        let mut first = frames(&client, &mut new, now);
+        first.sort();
+        assert_eq!(first, [ctx_sub("BTC"), ctx_sub("xyz:TSLA")], "two slots left: the contexts take them");
+        assert!(frames(&client, &mut new, release - 1).is_empty(), "the old socket still counted");
+        assert_eq!(frames(&client, &mut new, release), [sub("BTC"), trade_sub("BTC")], "released: the rest");
     }
 
     fn pool() -> EndpointPool {
@@ -843,7 +1036,7 @@ mod tests {
         let _ = frames(&client, &mut state, now);
         let _listener = feed.candles.subscribe("BTC", "1m").unwrap();
         let free = crate::feed::limits::LIMITS.ws_subscriptions - feed.meter.open().1;
-        assert!(feed.meter.try_subscribe(free), "every slot the venue allows the IP is held");
+        assert!(feed.meter.try_subscribe(free, now), "every slot the venue allows the IP is held");
         assert!(frames(&client, &mut state, now).is_empty(), "no slot: the candle stream is not asked for");
         assert!(!state.live().contains(&Stream::Candle("BTC".into(), "1m".into())));
         feed.meter.unsubscribed(free);

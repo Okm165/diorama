@@ -20,6 +20,8 @@ tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# A session law reads the follower's own log lines.
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

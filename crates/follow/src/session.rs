@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -46,6 +47,10 @@ pub const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// The sync cadence: the wanted streams are diffed against the socket's this
 /// often.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The budget for the close frame a session leaves with: a socket that
+/// cannot take it is gone anyway.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type Source = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
@@ -210,7 +215,10 @@ impl<P: Protocol> Follower<P> {
         }
         let mut socket = Socket::<P>::default();
         let outcome = self.connected(at, &mut socket).await;
-        self.meter.disconnected(socket.held());
+        // The venue may count the gone socket's subscriptions a while yet:
+        // the next socket is admitted only what it still allows.
+        let release = u64::try_from(P::RELEASE_AFTER_CLOSE.as_millis()).unwrap_or(u64::MAX);
+        self.meter.disconnected_until(socket.held(), now_ms().saturating_add(release));
         outcome
     }
 
@@ -230,7 +238,12 @@ impl<P: Protocol> Follower<P> {
         if let Some(outcome) = send(&mut sink, frames).await {
             return outcome;
         }
-        self.pump(at, socket, &mut sink, &mut source).await
+        let outcome = self.pump(at, socket, &mut sink, &mut source).await;
+        // Leave with a close frame, so the venue can release the socket's
+        // subscriptions at once rather than when it finds the socket gone
+        // (a no-op on a socket the venue already closed).
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
+        outcome
     }
 
     /// The select loop: the deadline, the keepalive, the sync and the reads.
@@ -296,7 +309,14 @@ impl<P: Protocol> Follower<P> {
     fn read(&self, at: Endpoint<'_>, socket: &mut Socket<P>, read: Read, deadline: &mut Instant) -> Option<Outcome> {
         let text = match read {
             Some(Ok(Message::Text(text))) => text,
-            Some(Ok(Message::Close(_))) | None => return Some(closed(socket.has_delivered())),
+            Some(Ok(Message::Close(frame))) => {
+                log_close(at, socket, &close_reason(frame.as_ref()));
+                return Some(closed(socket.has_delivered()));
+            }
+            None => {
+                log_close(at, socket, EOF_REASON);
+                return Some(closed(socket.has_delivered()));
+            }
             Some(Ok(_)) => return None,
             Some(Err(error)) if socket.has_delivered() => {
                 tracing::warn!(endpoint = %diorama_anvil::endpoint_label(at.url), error = %error, "venue websocket read failed; reconnecting");
@@ -320,8 +340,11 @@ impl<P: Protocol> Follower<P> {
                 None
             }
             Handled::Failed(error) => Some(Outcome::Failed(StreamError::Refused(error))),
+            // The venue answers each refused subscribe of a wave: the one
+            // that dropped streams is the wave's line, the rest are its echo.
+            Handled::Saturated(dropped) if dropped.is_empty() => None,
             Handled::Saturated(dropped) => {
-                tracing::warn!(endpoint = %diorama_anvil::endpoint_label(at.url), dropped = dropped.len(), "the venue holds all the subscriptions it allows the IP; the undelivered ones dropped, subscribing paused");
+                tracing::warn!(endpoint = %diorama_anvil::endpoint_label(at.url), dropped = dropped.len(), live = socket.live().len(), "the venue holds all the subscriptions it allows the IP; the ones it neither delivered nor confirmed dropped, subscribing paused");
                 None
             }
             Handled::Closing => {
@@ -331,6 +354,31 @@ impl<P: Protocol> Follower<P> {
             Handled::Quiet => None,
         }
     }
+}
+
+/// The reason a socket that ended with no close frame is logged with.
+const EOF_REASON: &str = "end of stream, no close frame";
+
+/// What a venue's close frame says: its code and its reason, if any. Pure.
+fn close_reason(frame: Option<&CloseFrame>) -> String {
+    match frame {
+        Some(frame) if frame.reason.is_empty() => format!("close frame, code {}", frame.code),
+        Some(frame) => format!("close frame, code {}: {}", frame.code, frame.reason),
+        None => "close frame, no code".to_string(),
+    }
+}
+
+/// The one line a socket the venue closed is logged with: why, and how much
+/// it carried (the subscriptions a reconnect asks for again, which the venue
+/// may still count for a while).
+fn log_close<P: Protocol>(at: Endpoint<'_>, socket: &Socket<P>, reason: &str) {
+    tracing::warn!(
+        endpoint = %diorama_anvil::endpoint_label(at.url),
+        reason,
+        streams = socket.live().len(),
+        delivered = socket.has_delivered(),
+        "the venue closed the websocket; reconnecting"
+    );
 }
 
 /// Send `frames` in order; a send fault fails the session.

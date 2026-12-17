@@ -80,6 +80,59 @@ async fn a_closing_venue_is_met_again_as_served() {
     assert!(!pool.admit(diorama_anvil::now_ms(), &[]).indices.is_empty(), "the endpoint was not cooled");
 }
 
+/// The log lines written while a law runs.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// Law (fix 3, 2026-12-17 13:29:18Z: the upstream socket ended and the
+/// follower reconnected without a word): a socket the venue closes is logged
+/// once, at WARN, with the reason (the close frame's code and words, or the
+/// stream's end with no frame) and how many streams it carried.
+#[test]
+fn a_close_is_logged_once_at_warn_with_its_reason_and_streams() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let pool = EndpointPool::new(&["ws://127.0.0.1:1".to_string()], diorama_anvil::Scheme::Ws, diorama_anvil::PoolPolicy::default()).unwrap();
+    let toy = Toy::default();
+    toy.want.lock().unwrap().extend([1, 2]);
+    let follower = Follower::new(toy, pool, Arc::new(Meter::new(limits(10, 100), 0)));
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(follower.protocol(), &follower.meter, 0).unwrap().len(), 2);
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+    let at = Endpoint { index: 0, url: "ws://127.0.0.1:1" };
+    tracing::subscriber::with_default(subscriber, || {
+        let mut deadline = Instant::now();
+        assert_eq!(socket.handle(follower.protocol(), &follower.meter, "of 1", 0), Handled::Data { first: true });
+        let close = Message::Close(Some(CloseFrame { code: CloseCode::Away, reason: "server restart".into() }));
+        assert!(matches!(follower.read(at, &mut socket, Some(Ok(close)), &mut deadline), Some(Outcome::Served)));
+        let mut silent = Socket::<Toy>::default();
+        assert!(matches!(follower.read(at, &mut silent, None, &mut deadline), Some(Outcome::Failed(StreamError::ClosedBeforeData))));
+    });
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains("the venue closed the websocket")).collect();
+    assert_eq!(lines.len(), 2, "one line per close: {text}");
+    assert!(lines.iter().all(|line| line.contains("WARN")), "{text}");
+    assert!(lines[0].contains("close frame, code 1001: server restart") && lines[0].contains("streams=2") && lines[0].contains("delivered=true"), "{}", lines[0]);
+    assert!(lines[1].contains(EOF_REASON) && lines[1].contains("streams=0"), "{}", lines[1]);
+}
+
 #[test]
 fn reconnect_never_spins_below_the_floor() {
     assert_eq!(reconnect_delay(Duration::ZERO), MIN_RECONNECT_DELAY);

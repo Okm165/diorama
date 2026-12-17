@@ -55,6 +55,7 @@ impl Protocol for Toy {
             "fail" => Frame::Failed(n.to_string()),
             "closing" => Frame::Closing,
             "full" => Frame::Saturated,
+            "held" => Frame::Confirmed(n),
             _ => Frame::Control,
         }
     }
@@ -205,6 +206,52 @@ fn a_full_ip_drops_the_undelivered_and_pauses_subscribing() {
     assert_eq!(meter.open().1, 1, "the dropped ones' slots freed");
     assert!(socket.sync(&toy, &meter, 1_000 + 9_999).unwrap().is_empty(), "paused");
     assert_eq!(socket.sync(&toy, &meter, 1_000 + 10_000).unwrap(), ["sub 2", "sub 3"], "after the pause");
+}
+
+/// Law (2026-12-17): a stream the venue says it holds stays live: it is not
+/// data (the socket has not delivered), never a refusal, and when the venue
+/// next says the IP is full it is kept beside the delivering ones; the word
+/// of a stream the socket does not carry changes nothing.
+#[test]
+fn a_confirmed_stream_stays_live_through_a_full_ip() {
+    let toy = toy([1, 2, 3]);
+    let meter = Meter::new(limits(10, 100), 0);
+    let mut socket = Socket::<Toy>::default();
+    assert_eq!(socket.sync(&toy, &meter, 0).unwrap().len(), 3);
+    assert_eq!(socket.handle(&toy, &meter, "held 2", 0), Handled::Quiet);
+    assert_eq!(socket.handle(&toy, &meter, "held 9", 0), Handled::Quiet);
+    assert!(!socket.has_delivered(), "a confirmation is not data");
+    assert_eq!(socket.confirmed().iter().copied().collect::<Vec<_>>(), [2]);
+    assert!(toy.refused.lock().unwrap().is_empty());
+    socket.handle(&toy, &meter, "of 1", 0);
+    assert_eq!(socket.handle(&toy, &meter, "full", 0), Handled::Saturated(vec![3]));
+    assert_eq!(socket.live().iter().copied().collect::<Vec<_>>(), [1, 2], "the delivering and the confirmed are held by the venue");
+    assert_eq!(meter.open().1, 2);
+}
+
+/// Law (2026-12-17: 415 subscribes every 11 s, the venue's whole message
+/// minute, while it kept saying the IP was full): the refusals of one wave
+/// start one pause; each pause that ends in the same answer doubles the
+/// next, up to [`SATURATED_PAUSE_MAX`]; a subscribe the venue takes again
+/// starts the count over.
+#[test]
+fn a_full_ip_is_asked_again_less_often_while_it_stays_full() {
+    let toy = toy([1, 2]);
+    let meter = Meter::new(limits(10, 1_000), 0);
+    let mut socket = Socket::<Toy>::default();
+    let mut now = 0;
+    assert_eq!(socket.sync(&toy, &meter, now).unwrap().len(), 2);
+    for pause in [10_000, 20_000, 40_000, 60_000, 60_000] {
+        socket.handle(&toy, &meter, "full", now);
+        assert_eq!(socket.handle(&toy, &meter, "full", now + 1), Handled::Saturated(vec![]), "the wave's echo");
+        assert!(socket.sync(&toy, &meter, now + pause - 1).unwrap().is_empty(), "paused {pause} ms");
+        now += pause;
+        assert_eq!(socket.sync(&toy, &meter, now).unwrap(), ["sub 1", "sub 2"], "asked again after {pause} ms");
+    }
+    socket.handle(&toy, &meter, "of 1", now);
+    socket.handle(&toy, &meter, "full", now);
+    assert!(socket.sync(&toy, &meter, now + 9_999).unwrap().is_empty());
+    assert_eq!(socket.sync(&toy, &meter, now + 10_000).unwrap(), ["sub 2"], "the venue took one: back to the first pause");
 }
 
 /// D06. Law: only a carried stream's own data is an observation. A pong is

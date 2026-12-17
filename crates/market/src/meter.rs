@@ -128,6 +128,8 @@ pub struct Meter {
     messages: Mutex<Window>,
     /// Open connections and held subscriptions.
     open: Mutex<(u32, u32)>,
+    /// Closed sockets' subscriptions the venue still counts: (until, n).
+    lingering: Mutex<Vec<(u64, u32)>>,
     /// REST weight recorded past a bound since the meter was built.
     overrun: AtomicU64,
 }
@@ -146,6 +148,7 @@ impl Meter {
             connects: Mutex::default(),
             messages: Mutex::default(),
             open: Mutex::default(),
+            lingering: Mutex::default(),
             overrun: AtomicU64::new(0),
         }
     }
@@ -237,10 +240,35 @@ impl Meter {
         open.1 = open.1.saturating_sub(subscriptions);
     }
 
-    /// Hold `n` more subscriptions; `false` past the limit (none taken).
-    pub fn try_subscribe(&self, n: u32) -> bool {
+    /// A connection closed, its `subscriptions` still counted until
+    /// `release_at_ms`: a venue that keeps counting a gone socket's
+    /// subscriptions against the IP for a while (Hyperliquid: measured
+    /// 2026-12-17, its "Cannot subscribe to more than…" for about 50 s
+    /// after a reconnect) is not asked for more than it still allows. The
+    /// connection itself is released at once.
+    pub fn disconnected_until(&self, subscriptions: u32, release_at_ms: u64) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if open.1.saturating_add(n) > self.limits.ws_subscriptions {
+        open.0 = open.0.saturating_sub(1);
+        open.1 = open.1.saturating_sub(subscriptions);
+        if subscriptions > 0 {
+            self.lingering.lock().unwrap_or_else(PoisonError::into_inner).push((release_at_ms, subscriptions));
+        }
+    }
+
+    /// The closed sockets' subscriptions the venue still counts at `now_ms`
+    /// ([`Self::disconnected_until`]); the released ones are forgotten.
+    pub fn lingering(&self, now_ms: u64) -> u32 {
+        let mut lingering = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
+        lingering.retain(|(until, _)| now_ms < *until);
+        lingering.iter().fold(0u32, |sum, (_, n)| sum.saturating_add(*n))
+    }
+
+    /// Hold `n` more subscriptions at `now_ms`; `false` past the limit, the
+    /// closed sockets' still counted ones included (none taken).
+    pub fn try_subscribe(&self, n: u32, now_ms: u64) -> bool {
+        let lingering = self.lingering(now_ms);
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if open.1.saturating_add(lingering).saturating_add(n) > self.limits.ws_subscriptions {
             return false;
         }
         open.1 += n;
@@ -332,13 +360,34 @@ mod tests {
         assert!(meter.try_connect(0) && meter.try_connect(0), "two connections");
         assert!(!meter.try_connect(0), "a third is refused");
         assert_eq!(meter.rest_used(0), 2, "each charged as a REST request");
-        assert!(meter.try_subscribe(3) && !meter.try_subscribe(1), "three subscriptions, no fourth");
+        assert!(meter.try_subscribe(3, 0) && !meter.try_subscribe(1, 0), "three subscriptions, no fourth");
         meter.disconnected(2);
         assert_eq!(meter.open(), (1, 1));
         assert!(meter.try_connect(0), "a connection freed");
         assert_eq!(meter.take_messages(4, 0), 4);
         assert_eq!(meter.take_messages(4, 0), 1, "only the minute's rest");
         assert_eq!(meter.take_messages(4, 60_000), 4, "the minute slid");
+    }
+
+    /// Law: a closed socket's subscriptions the venue still counts are
+    /// counted here until their release: a new socket is admitted only what
+    /// the venue's limit leaves beside them (Hyperliquid's "Cannot subscribe
+    /// to more than…" after a reconnect, 2026-12-17 13:29Z), and all of it
+    /// once they are released. The connection itself is free at once.
+    #[test]
+    fn a_closed_sockets_subscriptions_count_until_the_venue_releases_them() {
+        let meter = Meter::new(LIMITS, 50);
+        assert!(meter.try_connect(0) && meter.try_subscribe(2, 0));
+        meter.disconnected_until(2, 10_000);
+        assert_eq!(meter.open(), (0, 0));
+        assert!(meter.try_connect(1), "the connection is released at once");
+        assert_eq!(meter.lingering(9_999), 2);
+        assert!(meter.try_subscribe(1, 9_999), "the venue's three, less the two it still counts");
+        assert!(!meter.try_subscribe(1, 9_999), "no more until the release");
+        assert!(meter.try_subscribe(2, 10_000), "released: the whole limit again");
+        assert_eq!(meter.lingering(10_000), 0);
+        meter.disconnected_until(0, 20_000);
+        assert_eq!(meter.lingering(10_000), 0, "a socket that held nothing leaves nothing");
     }
 
     /// D21. Law: a spend stays in the rolling minute through 59,999 ms after it
