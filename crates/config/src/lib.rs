@@ -54,7 +54,7 @@ pub use sections::{
 pub use unit::{
     MemoryWatch,
     ChainRow, ChainSection, ClientSection, FollowHead, Kind, OwnChain, Unit, UnitMeta,
-    WatchEntry, RETH_STATE_WINDOW_BLOCKS,
+    WatchEntry, RETH_STATE_WINDOW_BLOCKS, rate_part, Spender,
 };
 
 use std::path::{Path, PathBuf};

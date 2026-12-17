@@ -104,6 +104,17 @@ other_timeouts_ms = [9000, 9000]
 # so a stall names its cause here: 1 s is twice the slowest answer of the
 # 150 measured (p99 481 ms) bar one.
 slow_fetch_ms = 1000
+# The forwarder's part of each rate row of a node the engine reads too (the
+# HyperEVM dRPC archive: 25 a second and 1,500 a minute per IP); the engine
+# keeps the rest. Both pods leave the host on one IP, and each paced its own
+# pool at the whole row. Measured 2026-12-17 14:49-15:12Z: 1,171 fork-source
+# lines with dRPC 429 plus 27 in the engine, whose follow window then stalled.
+# 40 % gives the forwarder 10 a second and 600 a minute, the engine 15 and
+# 900. The forwarder's steady load was 5-29 calls a minute and its read storm
+# 330 a minute (H8-A). The engine's archive reads were 31 a minute before
+# 148e27a and are estimated at ~70 after it (not measured). Its per-second
+# slots bind first in a catch-up.
+rate_share_percent = 40
 
 [engine.anvil]
 # The fork the engine drives: the `anvil` endpoint group every chain unit

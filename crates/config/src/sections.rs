@@ -488,6 +488,11 @@ pub struct ForkSourceSection {
     /// duration (every fetch is a DEBUG line): anvil serves nothing while a
     /// fork read is outstanding, so a stall names its cause here.
     pub slow_fetch_ms: u64,
+    /// The fork-source's part, in percent, of each rate row of a node it and
+    /// the engine both read (`Unit::spender_specs`); the engine takes the rest.
+    /// Each process paces its own pool, so without the split both spend a
+    /// provider's whole per-IP row and the provider refuses the excess.
+    pub rate_share_percent: u32,
 }
 
 /// `[chain.endpoint_guard]`: the chain's endpoint as its clients reach it.

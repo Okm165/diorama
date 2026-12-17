@@ -264,13 +264,14 @@ pub fn build_clients(
 
 /// Build the source pool from the instance's attributed endpoints and shared
 /// policy. One constructor for both mirrors: the roles/chain ids/cooldowns are
-/// the config's, never a per-profile default.
+/// the config's, never a per-profile default. A node the fork-source reads too
+/// carries the engine's part of its rate rows (`Unit::spender_specs`).
 pub fn source_pool(
     cfg: &diorama_config::Unit,
     urls: &Endpoints,
 ) -> diorama_anvil::Result<diorama_anvil::EndpointPool> {
     diorama_anvil::EndpointPool::from_specs(
-        cfg.endpoint_specs(urls.as_slice()),
+        cfg.spender_specs(urls.as_slice(), diorama_config::Spender::Engine),
         diorama_anvil::Scheme::Http,
         cfg.endpoint_policy(),
     )

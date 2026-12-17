@@ -235,6 +235,31 @@ pub struct OwnChain {
 /// rebased-cursor gap bound is the same measured window, not a second copy.
 pub const RETH_STATE_WINDOW_BLOCKS: u64 = 10_064;
 
+/// The two processes of a chain unit that read the same upstream nodes, each
+/// pacing its own pool ([`Unit::spender_specs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spender {
+    /// The engine's source pool (the follow, the verifier, the probes).
+    Engine,
+    /// The `fork-source` forwarder (anvil's fork reads).
+    ForkSource,
+}
+
+/// One spender's part of a rate row of `rate`. The fork-source takes `percent`
+/// of it, rounded down, kept in `1..=rate-1`; the engine takes the rest. The
+/// parts sum to exactly `rate`, and a per-second part becomes a slot gap
+/// rounded up (`diorama_anvil`), so paced together they never exceed the row.
+/// A row of 1 cannot be split: `check` refuses it on a node both spend.
+#[must_use]
+pub fn rate_part(rate: u32, percent: u32, spender: Spender) -> u32 {
+    let fork = u32::try_from(u64::from(rate) * u64::from(percent) / 100).unwrap_or(rate);
+    let fork = fork.clamp(1, rate.saturating_sub(1).max(1));
+    match spender {
+        Spender::ForkSource => fork,
+        Spender::Engine => rate.saturating_sub(fork).max(1),
+    }
+}
+
 impl Unit {
     /// The watched addresses, as the engine's COW scope.
     pub fn watch_set(&self) -> HashSet<Address> {
@@ -286,6 +311,48 @@ impl Unit {
             .as_ref()
             .map(|chain| chain.fork.as_slice().to_vec())
             .unwrap_or_default()
+    }
+
+    /// The state every fork read asks: at the fork's pin, or, before one is
+    /// set, at a block named by its hash.
+    pub fn fork_read(&self) -> diorama_anvil::StateRead {
+        self.chain
+            .as_ref()
+            .and_then(|chain| chain.fork_pin)
+            .map_or(diorama_anvil::StateRead::ByHash, diorama_anvil::StateRead::At)
+    }
+
+    /// [`Self::endpoint_specs`] for one of a chain unit's two upstream spenders.
+    /// A node both spend (a fork node serving the fork's read, which the
+    /// engine's source set names too) carries the spender's part of its rate
+    /// rows (`[engine.fork_source] rate_share_percent`, [`rate_part`]). The two
+    /// parts sum to at most the row, so the two pools together never exceed
+    /// the provider's per-IP limit. Every other node keeps its rows whole.
+    pub fn spender_specs(&self, urls: &[String], spender: Spender) -> Vec<diorama_anvil::EndpointSpec> {
+        let Some(percent) = self.engine.as_ref().map(|engine| engine.fork_source.rate_share_percent) else {
+            return self.endpoint_specs(urls);
+        };
+        self.endpoint_specs(urls)
+            .into_iter()
+            .map(|mut spec| {
+                if self.spent_by_both(&spec) {
+                    spec.rate_per_minute = spec.rate_per_minute.map(|rate| rate_part(rate, percent, spender));
+                    spec.rate_per_second = spec.rate_per_second.map(|rate| rate_part(rate, percent, spender));
+                }
+                spec
+            })
+            .collect()
+    }
+
+    /// Whether the engine and the fork-source both spend this node: a chain
+    /// unit with an engine names it in its source set and in its fork set,
+    /// and the node serves the fork's read, so the forwarder can admit it.
+    pub(crate) fn spent_by_both(&self, spec: &diorama_anvil::EndpointSpec) -> bool {
+        let (Some(_), Some(chain)) = (&self.engine, &self.chain) else {
+            return false;
+        };
+        let named = |set: &Endpoints| set.as_slice().iter().any(|url| url.trim_end_matches('/') == spec.url.trim_end_matches('/'));
+        named(&chain.fork) && named(&chain.source) && spec.state.serves(self.fork_read())
     }
 
     /// A chain unit's sections, moved out for the run path.
