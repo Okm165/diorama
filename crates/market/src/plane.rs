@@ -139,7 +139,9 @@ struct Live {
     /// ascending, the rate in force from `at_ms` until the next sample. A
     /// venue's served rate is the running estimate of the current interval's
     /// charge, so the charge for a boundary is the value **in force at** it,
-    /// captured as the value each write introduces. Bounded to three hours.
+    /// captured as the value each write introduces. Only the changes are
+    /// stored (a write repeating the rate in force adds none), over three
+    /// hours plus the sample in force when they begin.
     rate_samples: BTreeMap<String, VecDeque<(u64, Decimal)>>,
     books: BTreeMap<String, Book>,
     /// The instant of the book's last update: its served `time` and the
@@ -160,11 +162,15 @@ impl Live {
         let samples = self.rate_samples.entry(coin.to_owned()).or_default();
         // A burst of updates inside one millisecond replaces rather than
         // duplicates (the last write to that instant is what was served).
+        // A write that repeats the rate in force changes no step: no sample.
         match samples.back_mut() {
             Some(last) if last.0 == at_ms => last.1 = rate,
+            Some(last) if last.1 == rate => {}
             _ => samples.push_back((at_ms, rate)),
         }
-        while samples.front().is_some_and(|(at, _)| *at < keep_from) {
+        // The sample in force at `keep_from` stays: it is older than the
+        // window but holds the step the window opens on.
+        while samples.get(1).is_some_and(|(at, _)| *at < keep_from) {
             samples.pop_front();
         }
     }
@@ -1075,5 +1081,81 @@ mod tests {
         plane.put_paid_rates("ETH", [(hour, Decimal::new(9, 6))]);
         assert_eq!(plane.funding_at("ETH", hour), Some(Decimal::new(9, 6)), "the venue's paid rate");
         assert_eq!(plane.funding_at("ETH", 2 * hour), Some(Decimal::new(125, 7)), "no paid rate there: the estimate");
+    }
+
+    fn samples(plane: &PricePlane, coin: &str) -> usize {
+        plane.live().rate_samples.get(coin).map_or(0, VecDeque::len)
+    }
+
+    /// Law: the rate history is a step function, so a write that repeats the
+    /// rate in force adds no sample, and the rate stays in force past the
+    /// three-hour window of writes that never changed it.
+    #[test]
+    fn an_unchanged_rate_adds_no_sample() {
+        let plane = PricePlane::default();
+        let hour = FUNDING_HOUR_MS;
+        for i in 0..10_000 {
+            plane.put_quote("ETH", quote(100), hour + i * 1_500);
+        }
+        assert_eq!(samples(&plane, "ETH"), 1);
+        let four_hours_on = plane.funding_at("ETH", 5 * hour);
+        assert_eq!(four_hours_on, Some(Decimal::new(125, 7)), "still in force");
+    }
+
+    /// Law: storing change points only is lossless: at every instant of the
+    /// last three hours of writes, the rate in force is the one the full
+    /// write log puts in force (the last write strictly before it, a burst
+    /// in one millisecond counting as its last write), and the store holds
+    /// one sample per change, never one per write.
+    #[test]
+    fn the_rate_in_force_in_the_window_is_the_write_logs() {
+        let plane = PricePlane::default();
+        let hour = FUNDING_HOUR_MS;
+        let mut log: Vec<(u64, Decimal)> = Vec::new();
+        let mut bursts = Vec::new();
+        let (mut at, mut seed) = (hour, 7_u64);
+        let (mul, inc) = (6_364_136_223_846_793_005, 1_442_695_040_888_963_407);
+        while at < 6 * hour {
+            seed = seed.wrapping_mul(mul).wrapping_add(inc);
+            // Rates from a small set, mostly repeating the last; sometimes
+            // a second write inside the same millisecond.
+            let fresh = Decimal::new(i64::try_from((seed >> 33) & 3).unwrap(), 6);
+            let last = log.last().map_or(Decimal::ZERO, |l| l.1);
+            let rate = if seed >> 60 == 0 { fresh } else { last };
+            let mut written = quote(100);
+            written.funding = rate;
+            plane.put_quote("ETH", written, at);
+            match log.last_mut() {
+                Some(last) if last.0 == at => {
+                    last.1 = rate;
+                    bursts.push(at);
+                }
+                _ => log.push((at, rate)),
+            }
+            if (seed >> 58) & 1 == 0 {
+                at += (seed >> 40) % 3_000 + 1;
+            }
+        }
+        let last_write = log.last().unwrap().0;
+        let before = |t: u64| log.partition_point(|(at, _)| *at < t);
+        let in_force = |t: u64| log[..before(t)].last().map(|l| l.1);
+        let from = last_write - 3 * hour;
+        let a_change = |w: &[(u64, Decimal)]| w[1].0 >= from && w[0].1 != w[1].1;
+        let changes = log.windows(2).filter(|w| a_change(w)).count();
+        let writes = log.iter().filter(|(at, _)| *at >= from).count();
+        let what = format!("{changes} changes in {writes} writes");
+        assert!(changes > 20 && writes > 5 * changes, "{what}");
+        let instants = log.iter().flat_map(|(at, _)| [*at, *at + 1]);
+        let grid = (from..=last_write + 1).step_by(997);
+        for t in instants.chain(grid).filter(|t| *t >= from) {
+            assert_eq!(plane.funding_at("ETH", t), in_force(t), "in force at {t}");
+        }
+        // One sample per change in the window, plus the one in force as it
+        // opens, plus at most one per same-millisecond burst (a burst that
+        // reverts the rate leaves an equal neighbour).
+        let bursts = bursts.iter().filter(|at| **at >= from).count();
+        let kept = samples(&plane, "ETH");
+        let what = format!("{kept} kept, {changes} changes, {bursts} bursts, {writes} writes");
+        assert!(kept <= changes + 1 + bursts && kept * 5 < writes, "{what}");
     }
 }
