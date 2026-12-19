@@ -276,7 +276,10 @@ impl Venue {
         let row = self.admit(signer)?;
         self.check_registration(signer, row, registration)?;
         let executed = self.register(registration, signer)?;
-        self.commit((sent, registration.hash), signer, row, &executed)
+        // Lighter shows a type-54 registration's `PubKey` in `info` as an
+        // empty string, and the key's address as `event_info.x`
+        let shown = if sent.0 == CHANGE_ECDSA_PUB_KEY { without_key(sent.1) } else { sent.1.to_owned() };
+        self.commit(((sent.0, &shown), registration.hash), signer, row, &executed)
     }
 
     /// Lighter's checks before a transaction queues: the account, the
@@ -347,7 +350,8 @@ impl Venue {
             event: json!({
                 "type": if registration.key.key_type() == 0 { "ChangePubKey" } else { "ChangeEcdsaPubKey" },
                 "account_index": signer.account,
-                "api_key_index": signer.api_key
+                "api_key_index": signer.api_key,
+                "x": registration.key.shown()
             }),
         })
     }
@@ -543,6 +547,16 @@ enum Outcome {
 }
 
 /// The transaction's JSON, or Lighter's refusal.
+/// A registration's `tx_info` as Lighter shows it back: its `PubKey` an
+/// empty string (the key is shown as its address in `event_info.x`).
+fn without_key(tx_info: &str) -> String {
+    let mut info: serde_json::Value = serde_json::from_str(tx_info).unwrap_or_default();
+    if let Some(fields) = info.as_object_mut() {
+        fields.insert("PubKey".into(), serde_json::Value::String(String::new()));
+    }
+    info.to_string()
+}
+
 fn parse<T: serde::de::DeserializeOwned>(tx_info: &str) -> Result<T> {
     serde_json::from_str(tx_info).map_err(|e| Error::rejected_with(INVALID_TX_INFO, &e.to_string()))
 }

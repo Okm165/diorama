@@ -559,7 +559,8 @@ async fn api_keys(State(venue): State<Arc<Venue>>, Query(params): Params) -> Res
                         api_key_index: *key,
                         nonce: s.next_nonce(index, *key),
                         key_type: ApiKey::from_bytes(public).map_or(1, ApiKey::key_type),
-                        public_key: alloy_primitives::hex::encode(public),
+                        public_key: ApiKey::from_bytes(public)
+                            .map_or_else(|| alloy_primitives::hex::encode(public), ApiKey::shown),
                     })
                     .collect()
             })

@@ -86,6 +86,20 @@ impl Fault {
 }
 
 impl ApiKey {
+    /// The key as the venue shows it (`apikeys`' `public_key`, and a type-54
+    /// transaction's `event_info.x`): an ECDSA key as its address
+    /// ([`ecdsa_address`], EIP-55), never its point; the revoked ECDSA key
+    /// and a Schnorr key as their bytes in hex.
+    #[must_use]
+    pub fn shown(self) -> String {
+        match self {
+            ApiKey::Ecdsa(key) => {
+                ecdsa_address(&key).map_or_else(|| alloy_primitives::hex::encode(key), |a| a.to_checksum(None))
+            }
+            ApiKey::Schnorr(key) => alloy_primitives::hex::encode(key),
+        }
+    }
+
     /// The key a registration installed (`None`: neither scheme's length).
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -140,6 +154,16 @@ impl ApiKey {
             ApiKey::Schnorr(key) => verify_schnorr(&key, &text_hash(text), signature),
         }
     }
+}
+
+/// The address Lighter shows for an ECDSA key: keccak256 of
+/// "LIGHTER_L2_ECDSA_V1" and the uncompressed point's x and y, its last
+/// twenty bytes. `None` for bytes that are no point (the revoked key).
+#[must_use]
+pub fn ecdsa_address(key: &[u8; 33]) -> Option<Address> {
+    let point = k256::ecdsa::VerifyingKey::from_sec1_bytes(key).ok()?.to_encoded_point(false);
+    let hashed = keccak256([b"LIGHTER_L2_ECDSA_V1".as_slice(), &point.as_bytes()[1..]].concat());
+    Some(Address::from_slice(&hashed[12..]))
 }
 
 /// The revoked ECDSA key (not a curve point).

@@ -32,6 +32,14 @@ fn public() -> Vec<u8> {
     crate::signature::tests::vector_key().to_vec()
 }
 
+/// The address Lighter shows for [`public`]: keccak256("LIGHTER_L2_ECDSA_V1"
+/// ‖ x ‖ y)[12..], worked out apart from this crate from Lighter's page
+/// (<https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys>,
+/// "How the API shows ECDSA keys").
+fn address() -> alloy_primitives::Address {
+    "0xc24157b7e7dd1a2a6a49bef84b2fc85b96835e34".parse().unwrap()
+}
+
 /// A `ChangeECDSAPubKey` as lighter-go encodes it: the key installed at the
 /// account's index, signed by the key and by the owner (neither checked).
 fn register(nonce: i64, public: &[u8]) -> Value {
@@ -214,8 +222,8 @@ async fn a_limit_order_outside_the_fat_finger_band_is_refused() {
 
 /// Decision 255: a key the venue does not show cannot sign (`21108`), and
 /// `ChangeECDSAPubKey` installs it — the transaction spends the key's first
-/// nonce, `apikeys` then shows the public key, and an order at the next nonce
-/// signs with it.
+/// nonce, `apikeys` then shows the key as Lighter shows an ECDSA key, its
+/// address (never its point), and an order at the next nonce signs with it.
 #[tokio::test]
 async fn a_key_is_registered_before_it_can_sign() {
     let venue = deposited();
@@ -236,7 +244,7 @@ async fn a_key_is_registered_before_it_can_sign() {
             keys["api_keys"][0]["public_key"].clone(),
             keys["api_keys"][0]["key_type"].clone(),
         ),
-        (json!(3), json!(alloy_primitives::hex::encode(public())), json!(1))
+        (json!(3), json!(address().to_checksum(None)), json!(1))
     );
     assert_eq!(next_nonce(&venue).await, 1);
     let (status, sent) = send(&venue, 14, &create_order(1, (2, 10_000, 10_100), (1, 0, 0))).await;
@@ -453,6 +461,26 @@ fn signed_by_another_key(mut tx: Value) -> Value {
     let signature: k256::ecdsa::Signature = other.sign_prehash(digest.as_slice()).unwrap();
     tx["Sig"] = json!(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()));
     tx
+}
+
+/// Lighter's page on ECDSA keys: a type-54 registration's transaction shows
+/// its `PubKey` in `info` as an empty string, and the key's address in
+/// `event_info.x`; the revoked key (0x02 and 32 zero bytes) is shown as it
+/// is, in hex.
+#[tokio::test]
+async fn an_ecdsa_registrations_answer_hides_the_key_and_names_its_address() {
+    let venue = deposited();
+    let (status, sent) = send(&venue, 54, &register(0, &public())).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let hash = sent["tx_hash"].as_str().unwrap();
+    let (_, tx) = get(&venue, &format!("/api/v1/tx?by=hash&value={hash}")).await;
+    let info: Value = serde_json::from_str(tx["info"].as_str().unwrap()).unwrap();
+    let event: Value = serde_json::from_str(tx["event_info"].as_str().unwrap()).unwrap();
+    assert_eq!((info["PubKey"].clone(), info["AccountIndex"].clone()), (json!(""), json!(ACCOUNT)), "{info}");
+    assert_eq!(event["x"], json!(address().to_checksum(None)), "{event}");
+    let mut revoked = [0u8; 33];
+    revoked[0] = 2;
+    assert_eq!(crate::signature::ApiKey::Ecdsa(revoked).shown(), alloy_primitives::hex::encode(revoked));
 }
 
 /// With verification on, lighter-go's own key registration (the key's
