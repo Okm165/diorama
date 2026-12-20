@@ -611,7 +611,7 @@ async fn spot_state(state: &ApiState, _body: Bytes, user: Address) -> Result<Res
         user,
         |account| {
             Ok(Json(crate::wire::SpotClearinghouseState {
-                balances: crate::render::served_spot_balances(account, &state.feed)?,
+                balances: crate::render::served_spot_balances(account, &state.feed, state.sim.rules())?,
                 token_to_available_after_maintenance: crate::render::available_after_maintenance(
                     account,
                     &state.feed,

@@ -375,7 +375,7 @@ fn a_unified_accounts_realized_loss_settles_into_its_spot_balance() {
 /// `total` and the `tokenToAvailableAfterMaintenance` entry, as wire text.
 fn served_usdc(account: &Account, feed: &MarketFeed) -> (String, String) {
     let body = serde_json::to_value(crate::wire::SpotClearinghouseState {
-        balances: crate::render::served_spot_balances(account, feed).unwrap(),
+        balances: crate::render::served_spot_balances(account, feed, &crate::sim::hl()).unwrap(),
         token_to_available_after_maintenance: crate::render::available_after_maintenance(
             account,
             feed,

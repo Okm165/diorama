@@ -14,7 +14,6 @@ crates/hyperliquid/src/api/ws.rs	request_reply	lines	61	60	venue
 crates/hyperliquid/src/gateway/mod.rs	Gateway.send_asset	lines	85	60	venue
 crates/market/src/engine/account.rs	apply_fill	lines	64	60	market
 crates/market/src/engine/account.rs	assemble	lines	90	60	market
-crates/market/src/engine/account.rs	pool_after_maintenance	lines	95	60	market
 crates/market/src/engine/account.rs	settle_spot_fill	lines	72	60	market
 crates/market/src/engine/funding.rs	accrue_dex	lines	80	60	market
 crates/market/src/engine/order.rs	Sim.cancel_with	depth	6	5	market

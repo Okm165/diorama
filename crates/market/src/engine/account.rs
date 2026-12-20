@@ -1238,13 +1238,76 @@ pub const COLLATERAL_TOKEN: u32 = 0;
 /// The pool behind [`available_after_maintenance`], each term passed through
 /// `term`: the wire's rounding for the served figure, the identity for the
 /// bound the venue itself moves money against ([`spot_bridge_bound`]), which
-/// must not gain what a rounding adds.
+/// must not gain what a rounding adds. It is the pool's balance
+/// ([`unified_balances`]) less its requirement. Pure.
 pub fn pool_after_maintenance(
     account: &Account,
     feed: &dyn Market,
     rules: &Rules,
     term: fn(Decimal) -> Decimal,
 ) -> Result<Vec<(u32, Decimal)>> {
+    pool_terms(account, feed, rules, term)?
+        .into_iter()
+        .map(|(token, balance, requirement)| {
+            Ok((
+                token,
+                sub(balance, requirement, "unified pool after maintenance")?,
+            ))
+        })
+        .collect()
+}
+
+/// A unified account's **balance** of each collateral token, the spot row's
+/// served `total`: the token's equity — what was deposited, less fees, plus
+/// realised profit and funding, plus every position's unrealised profit at
+/// the served mark on every dex margining against the token. Each term passes
+/// through `term` (the wire's rounding for the served row). Empty for a
+/// standard account, whose spot row is its stored balance. Pure. Read by the
+/// served spot rows (`spotClearinghouseState` and its websocket push).
+///
+/// Decided 20 Dec 2026: under unified the spot `total` moves with unrealised
+/// profit, and `tokenToAvailableAfterMaintenance` is that total less the
+/// requirement (`available + crossMaintenanceMarginUsed + Σ isolated
+/// marginUsed == total`, the venue's ratio `available = spotTotal −
+/// isolatedMargin`). Evidence: daloc's codec, decided 18 Dec 2026 on a live
+/// 27-position unified account (the total moved by −3.446 as the summed
+/// unrealised profit did, the total less that sum constant); the venue's
+/// identity measured 2026-11-26 on three unified accounts with open positions
+/// (`total 1004.29863968`, maintenance `17.287138`, available
+/// `987.01150168`); and the docs ("unified account ... show all balances and
+/// holds in the spot clearinghouse state. Individual perp dex user states are
+/// not meaningful"). The mirror served the stored cash as the total, so a
+/// 2 ETH long on k8s33 read a constant `9998.90192785` beside `unrealizedPnl`
+/// +613.64, and a consumer reading the total as equity never saw the PnL.
+/// Rejected: storing the unrealised profit into the balance each tick (the
+/// stored balance is the cash every transfer bound and the precompile read;
+/// the profit is not cash until a close realises it). The liquidation reads
+/// the same equity ([`unified_equity`]: the total less isolated margins and
+/// the spot orders' reserve, on a single dex). Wrong if a recorded unified
+/// account's `total` is seen not to move with its unrealised profit.
+pub fn unified_balances(
+    account: &Account,
+    feed: &dyn Market,
+    rules: &Rules,
+    term: fn(Decimal) -> Decimal,
+) -> Result<Vec<(u32, Decimal)>> {
+    Ok(pool_terms(account, feed, rules, term)?
+        .into_iter()
+        .map(|(token, balance, _)| (token, balance))
+        .collect())
+}
+
+/// The unified pool of each collateral token as `(token, balance,
+/// requirement)`, each term through `term`: the one computation the served
+/// total ([`unified_balances`]) and the served available
+/// ([`pool_after_maintenance`]) are read from, so the venue's identity
+/// `available + requirement == total` holds over the served terms. Pure.
+fn pool_terms(
+    account: &Account,
+    feed: &dyn Market,
+    rules: &Rules,
+    term: fn(Decimal) -> Decimal,
+) -> Result<Vec<(u32, Decimal, Decimal)>> {
     if account.mode != AccountMode::UnifiedAccount {
         return Ok(Vec::new());
     }
@@ -1278,8 +1341,64 @@ pub fn pool_after_maintenance(
     // identity missed by `Σ isolated marginUsed + Σ cross uPnL` (measured
     // 2026-11-24: `0xc86c`'s isolated HYPE short, residual −3.647123333).
     let mapped = feed.collateral_tokens();
+    let perp_pool = perp_pool(account, feed, rules, term, &mapped)?;
+    let mut collateral: Vec<u32> = mapped.into_iter().map(|(_, token)| token).collect();
+    collateral.push(COLLATERAL_TOKEN);
+    let mut out = Vec::new();
+    for (token, entry) in &account.spot {
+        if !collateral.contains(token) {
+            continue;
+        }
+        let spot_side = spot_side(account, feed, entry, *token, term)?;
+        let (value, required) = perp_pool.get(token).copied().unwrap_or_default();
+        out.push((*token, add(spot_side, value, "unified pool")?, required));
+    }
+    Ok(out)
+}
+
+/// The spot side of a collateral token's unified pool: the stored total less
+/// the perp part of the served hold, each term through `term`. Pure. Read by
+/// [`pool_terms`].
+///
+/// Only the **perp part** of the hold is the overlap with the perp ledgers.
+/// The other part — what the account's resting spot orders reserve
+/// (`entry.hold`) — is in no perp `accountValue`, and the venue does not
+/// deduct it from the available figure: measured on the venue 2026-11-24,
+/// four unified accounts with resting spot buys served `available +
+/// maintenance == (total − hold) + Σ limitPx·sz + Σ accountValue` to 0.0, i.e.
+/// `available == total` on an account with only a resting bid. Subtracting the
+/// served hold made the figure `venue − R`. The served row's hold is the
+/// reserve and the perp part as one number, so the perp part enters as that
+/// number less the reserve.
+fn spot_side(
+    account: &Account,
+    feed: &dyn Market,
+    entry: &SpotEntry,
+    token: u32,
+    term: fn(Decimal) -> Decimal,
+) -> Result<Decimal> {
+    let perp_hold = sub(
+        term(served_hold(account, feed, entry, token)?),
+        entry.hold,
+        "the perp part of the served hold",
+    )?;
+    sub(term(entry.total), perp_hold, "spot after the perp hold")
+}
+
+/// The perp side of each collateral token's unified pool, `token → (Σ served
+/// marginSummary.accountValue, Σ (crossMaintenanceMarginUsed + Σ isolated
+/// marginUsed))` over every dex with activity margining against it, each term
+/// through `term`; `mapped` is the feed's `(dex, collateral token)` list. Pure.
+/// Read by [`pool_terms`].
+fn perp_pool(
+    account: &Account,
+    feed: &dyn Market,
+    rules: &Rules,
+    term: fn(Decimal) -> Decimal,
+    mapped: &[(String, u32)],
+) -> Result<BTreeMap<u32, (Decimal, Decimal)>> {
     let position_dexs = account.position_dexs();
-    let mut perp_free: BTreeMap<u32, Decimal> = BTreeMap::new();
+    let mut perp_pool: BTreeMap<u32, (Decimal, Decimal)> = BTreeMap::new();
     for dex in account.dexs_with_activity() {
         // A dex the feed maps margins against its token; a ledger on a dex the
         // feed does not list has no known token and is skipped (a position
@@ -1302,42 +1421,17 @@ pub fn pool_after_maintenance(
             isolated,
             "maintenance",
         )?;
-        let free = sub(
+        let (value, required) = perp_pool
+            .entry(token)
+            .or_insert((Decimal::ZERO, Decimal::ZERO));
+        *value = add(
+            *value,
             term(v.margin_summary.account_value),
-            requirement,
-            "perp value after maintenance",
+            "unified perp pool",
         )?;
-        let total = perp_free.entry(token).or_insert(Decimal::ZERO);
-        *total = add(*total, free, "unified perp pool")?;
+        *required = add(*required, requirement, "unified requirement")?;
     }
-    let mut collateral: Vec<u32> = mapped.into_iter().map(|(_, token)| token).collect();
-    collateral.push(COLLATERAL_TOKEN);
-    let mut out = Vec::new();
-    for (token, entry) in &account.spot {
-        if !collateral.contains(token) {
-            continue;
-        }
-        // Only the **perp part** of the hold is the overlap with the perp
-        // ledgers. The other part — what the account's resting spot orders
-        // reserve (`entry.hold`) — is in no perp `accountValue`, and the venue
-        // does not deduct it from this figure: measured on the venue
-        // 2026-11-24, four unified accounts with resting spot buys served
-        // `available + maintenance == (total − hold) + Σ limitPx·sz + Σ accountValue`
-        // to 0.0, i.e. `available == total` on an account with only a resting
-        // bid. Subtracting the served hold here made the figure `venue − R`.
-        //
-        // The served row's hold is `reserve + perp part` as one number, so the
-        // perp part enters as that number less the reserve.
-        let perp_hold = sub(
-            term(served_hold(account, feed, entry, *token)?),
-            entry.hold,
-            "the perp part of the served hold",
-        )?;
-        let spot_side = sub(term(entry.total), perp_hold, "spot after the perp hold")?;
-        let perp = perp_free.get(token).copied().unwrap_or(Decimal::ZERO);
-        out.push((*token, add(spot_side, perp, "unified pool")?));
-    }
-    Ok(out)
+    Ok(perp_pool)
 }
 
 /// The spot balance of `token` free for margin: total minus hold (zero when

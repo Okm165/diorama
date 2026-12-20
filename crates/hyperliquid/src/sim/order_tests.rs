@@ -2848,3 +2848,71 @@ async fn order_status_by_cloid_and_history_answer_a_refused_order() {
     assert_eq!(rows.len(), 1, "{history}");
     assert_eq!(rows[0]["status"], "iocCancelRejected");
 }
+
+/// Law: a unified account's spot USDC `total` is its equity: deposits, less
+/// fees, plus realised profit and funding, plus every position's unrealised
+/// profit at the served mark. It moves with the mark, and a close at the
+/// mark moves it by the close's fee alone (the profit was in it already).
+/// `tokenToAvailableAfterMaintenance + crossMaintenanceMarginUsed` is that
+/// total (the venue's ratio: `available = spotTotal − isolatedMargin`), and
+/// the venue's own liquidation reads the same equity.
+///
+/// Evidence: daloc's codec (endpoints/hyperliquid/src/codec.rs, decided
+/// 18 Dec 2026 on a live 27-position unified account: the total and the sum
+/// of unrealised profit moved together by −3.446); the venue's measured
+/// identity `available + maintenance == total` (`1004.29863968`,
+/// `17.287138`, `987.01150168`, three unified accounts with open
+/// positions). Seen on k8s33 (20 Dec 2026): a 2 ETH long at 1,220.08 served
+/// a constant `total` 9,998.90192785 beside `unrealizedPnl` +613.64.
+#[tokio::test]
+async fn a_unified_spot_total_moves_with_the_mark_and_a_close_at_the_mark_keeps_it() {
+    let feed = feed_with_book(book("ETH", &[("999", "5")], &[("1000", "5")]), meta_with("ETH", 10));
+    let (sim, a) = funded_sim(&feed, "10000");
+    sim.set_mode(a, crate::wire::UserAbstraction::UnifiedAccount, &feed).unwrap();
+    let fill = sim.order(&feed, a, &ioc(Side::Buy, "2")).unwrap();
+    assert_eq!(fill.avg_px, Decimal::from(1000));
+    let fee = |notional: i64| Decimal::from(notional) * taker_fee();
+    let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
+    let feed = std::sync::Arc::new(feed);
+    let sim = std::sync::Arc::new(sim);
+    let state = std::sync::Arc::new(crate::api::ApiState::new(feed.clone(), sim.clone(), api, None, std::time::Duration::from_secs(1)));
+    let ask = |body: serde_json::Value| {
+        let state = state.clone();
+        async move {
+            let response = crate::api::info::info(axum::extract::State(state), axum::body::Bytes::from(body.to_string())).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+    let number = |v: &serde_json::Value| v.as_str().unwrap_or_else(|| panic!("a decimal string: {v}")).parse::<Decimal>().unwrap();
+    // (served total, available + maintenance, the liquidation's equity)
+    let read = || async {
+        let spot = ask(serde_json::json!({"type": "spotClearinghouseState", "user": a})).await;
+        let perp = ask(serde_json::json!({"type": "clearinghouseState", "user": a})).await;
+        let usdc = spot["balances"].as_array().unwrap().iter().find(|b| b["token"] == 0).unwrap();
+        let available = number(&spot["tokenToAvailableAfterMaintenance"][0][1]);
+        let account = sim.account(a).unwrap().unwrap();
+        let view = crate::sim::account::view(&account, &*feed, &hl(), "").unwrap();
+        let equity = diorama_market::engine::account::unified_equity(&account, &*feed, "", &view).unwrap();
+        (number(&usdc["total"]), available + number(&perp["crossMaintenanceMarginUsed"]), equity)
+    };
+    let deposit = Decimal::from(10000);
+    let open_fee = fee(2000);
+    for (mark, profit) in [("1000", 0), ("1300", 600), ("900", -200), ("1300", 600)] {
+        feed.put_ctx("ETH".into(), crate::wire::test_ctx(mark, mark), crate::now_ms());
+        let (total, pool, equity) = read().await;
+        let expected = deposit - open_fee + Decimal::from(profit);
+        assert_eq!(total, expected, "mark {mark}: the total is the deposit less the fee plus the unrealised profit");
+        assert_eq!(pool, total, "mark {mark}: available + maintenance is the total");
+        assert_eq!(equity, total, "mark {mark}: the liquidation reads the served equity");
+    }
+    // Close at the mark (the bid is 1300): the total moves by the close's fee.
+    let (before, _, _) = read().await;
+    feed.put_book(book("ETH", &[("1300", "5")], &[("1301", "5")]), crate::now_ms());
+    let close = sim.order(&feed, a, &reduce(Side::Sell, "2")).unwrap();
+    assert_eq!(close.avg_px, Decimal::from(1300));
+    let (after, pool, equity) = read().await;
+    assert_eq!(after, before - fee(2600), "a close at the mark leaves the total but for its fee");
+    assert_eq!((pool, equity), (after, after));
+    assert_eq!(sim.account(a).unwrap().unwrap().spot[&0].total, after, "flat: the stored balance is the served one");
+}

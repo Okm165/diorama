@@ -3,7 +3,7 @@
 //! `clearinghouseState` (its margin summaries and `assetPositions`), the spot
 //! balances with their served hold, and `tokenToAvailableAfterMaintenance`
 //! summed from the terms as the wire carries them.
-use crate::sim::account::{pool_after_maintenance, served_hold, view, Account};
+use crate::sim::account::{pool_after_maintenance, served_hold, unified_balances, view, Account};
 use crate::sim::rules::Rules;
 use crate::wire::{
     decimal_nano, AssetPosition, ClearinghouseState, CumFunding, Leverage, MarginSummary,
@@ -120,16 +120,25 @@ pub(crate) fn identity_holds(state: &ClearinghouseState) -> bool {
 }
 
 /// The spot balances as `/info` and the websocket serve them: each row's `hold`
-/// is [`served_hold`]. The control plane and the seed read [`spot_balances`],
-/// the stored state.
+/// is [`served_hold`], and a unified account's collateral row's `total` is the
+/// token's equity at the served marks ([`unified_balances`]: it moves with the
+/// positions' unrealised profit, and the served
+/// `tokenToAvailableAfterMaintenance` plus the requirement is that total).
+/// The control plane and the seed read [`spot_balances`], the stored state.
+/// Pure.
 pub(crate) fn served_spot_balances(
     account: &Account,
     feed: &dyn Market,
+    rules: &Rules,
 ) -> Result<Vec<SpotBalance>> {
     let mut rows = spot_balances(account);
+    let totals = unified_balances(account, feed, rules, decimal_nano::served)?;
     for row in &mut rows {
         if let Some(entry) = account.spot.get(&row.token) {
             row.hold = served_hold(account, feed, entry, row.token)?;
+        }
+        if let Some((_, total)) = totals.iter().find(|(token, _)| *token == row.token) {
+            row.total = *total;
         }
     }
     Ok(rows)
@@ -153,7 +162,8 @@ pub(crate) fn spot_balances(account: &Account) -> Vec<SpotBalance> {
 }
 
 /// The unified account's `tokenToAvailableAfterMaintenance`: the collateral
-/// token's balance minus the perp maintenance — the identity the consumer
+/// token's balance (the served `total`, [`served_spot_balances`]) minus the
+/// perp maintenance — the identity the consumer
 /// reconciles (`available + maintenance == the token's balance`, its hard
 /// gate, measured live against the venue). Standard accounts serve none: their
 /// spot side is not read for equity.
