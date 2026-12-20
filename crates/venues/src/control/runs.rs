@@ -50,6 +50,7 @@ pub(crate) fn end_run(control: &Control, id: &str, why: EndWhy) -> Result<Run, F
     for coin in &run.start.names {
         let instrument = control.venue.instrument_of(coin).unwrap_or_else(|| coin.clone());
         control.venue.hand_back(&instrument)?;
+        control.venue.plane().quiet(&instrument, 0, now_ms());
     }
     control.runs.ended(id, why, run.start.names.clone(), now_ms())?;
     tracing::warn!(run = id, ?why, markets = ?run.start.names, "test run ended: its markets follow the live source again");
@@ -145,6 +146,47 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["refused", "started", "moved", "moved", "ended", "refused"]);
         assert!(matches!(&log[4].event, Event::Ended { why: EndWhy::Ended, restored, .. } if restored == &["ETH".to_string()]));
+    }
+
+    fn quiet(coin: &str, seconds: u64) -> Json<prices::QuietRequest> {
+        Json(serde_json::from_str(&format!(r#"{{"coin":"{coin}","seconds":{seconds}}}"#)).unwrap())
+    }
+
+    /// Law (D2b): a coin's quiet is a move - refused outside a run (403,
+    /// logged as a refusal), refused while a scenario holds the coin, taken
+    /// inside a run naming it and logged there; a quiet coin's live writes
+    /// stop landing while the venue's other market keeps landing; the run's
+    /// end clears it, and so does a hand-back; a clear is always served.
+    #[tokio::test]
+    async fn a_quiet_is_taken_only_in_a_run_and_its_end_clears_it() {
+        let venue = Fake::new(true);
+        let ctl = control(venue.clone(), "http://127.0.0.1:1");
+        let refused = prices::quiet(axum::extract::State(ctl.clone()), quiet("ETH", 60)).await;
+        assert!(matches!(refused, Err(Fault::Run(diorama_devnet::Error::Run(_)))), "outside a run");
+        assert!(!venue.plane.is_quiet("ETH", now_ms()));
+        assert_eq!(start(axum::extract::State(ctl.clone()), weth("quiet", 600)).await.unwrap().0.start.id, "quiet");
+        assert_eq!(prices::price(axum::extract::State(ctl.clone()), set("ETH", Some("1400"))).await.unwrap().0.mark, Some(Decimal::from(1_400)));
+        let held = prices::quiet(axum::extract::State(ctl.clone()), quiet("ETH", 60)).await;
+        assert!(matches!(held, Err(Fault::BadRequest(_))), "a held coin is never quiet");
+        assert!(!prices::price(axum::extract::State(ctl.clone()), set("ETH", None)).await.unwrap().0.owned, "handed back");
+        let out = prices::quiet(axum::extract::State(ctl.clone()), quiet("ETH", 60)).await.unwrap().0;
+        assert!(out.quiet_until_ms > now_ms() && venue.plane.is_quiet("ETH", now_ms()));
+        let live = |mark: i64| diorama_market::plane::Quote { mark: Decimal::from(mark), oracle: Decimal::from(mark), funding: Decimal::ZERO };
+        venue.plane.put_quote("ETH", live(1_600), now_ms());
+        venue.plane.put_quote("HYPE", live(61), now_ms());
+        assert_eq!(venue.plane.mark("ETH"), Some(Decimal::from(1_500)), "nothing new for the quiet coin");
+        assert_eq!(venue.plane.mark("HYPE"), Some(Decimal::from(61)), "the other market keeps landing");
+        assert!(ctl.runs.log().iter().any(|e| matches!(&e.event, Event::Moved { detail, .. } if detail.starts_with("quiet for 60 s"))), "logged in its run");
+        assert_eq!(end(axum::extract::State(ctl.clone()), Json(RunEnd { id: "quiet".into() })).await.unwrap().0.start.names, ["ETH"]);
+        assert!(!venue.plane.is_quiet("ETH", now_ms()), "the run's end clears it");
+        venue.plane.put_quote("ETH", live(1_600), now_ms());
+        assert_eq!(venue.plane.mark("ETH"), Some(Decimal::from(1_600)), "and the live source lands again");
+
+        assert_eq!(start(axum::extract::State(ctl.clone()), weth("again", 600)).await.unwrap().0.start.id, "again");
+        assert!(prices::quiet(axum::extract::State(ctl.clone()), quiet("ETH", 60)).await.unwrap().0.quiet_until_ms > 0);
+        assert!(!prices::price(axum::extract::State(ctl.clone()), set("ETH", None)).await.unwrap().0.owned);
+        assert!(!venue.plane.is_quiet("ETH", now_ms()), "a hand-back clears it");
+        assert!(prices::quiet(axum::extract::State(ctl.clone()), quiet("ETH", 0)).await.is_ok(), "a clear is always served");
     }
 
     /// The deadline ends a run by itself, hands its market back and logs it;

@@ -230,6 +230,7 @@ fn hold_at(
 fn hand_back(venue: &dyn VenueControl, coin: String) -> Result<PriceMoveResponse, Fault> {
     let instrument = instrument(venue, &coin)?;
     venue.hand_back(&instrument)?;
+    venue.plane().quiet(&instrument, 0, now_ms());
     Ok(PriceMoveResponse {
         served_control_owned: venue.plane().market_is_owned(&instrument, now_ms()),
         coin,
@@ -261,6 +262,54 @@ pub(crate) async fn stall(axum::extract::State(control): State, Json(req): Json<
     let until = control.venue.plane().stall(req.seconds, now_ms());
     tracing::info!(seconds = req.seconds, stalled_until_ms = until, "live market plane stall set");
     Json(StallResponse { stalled_until_ms: until })
+}
+
+/// `quiet`: one coin's outage (D2b, the true outage drill): for `seconds`
+/// the live source's writes of `coin` stop landing, so the venue answers
+/// nothing new for it - its mark, oracle, book and mid stay as last observed,
+/// served with that observation's clock - while every other market keeps
+/// following the live source ([`diorama_market::plane::PricePlane::quiet`]).
+/// A quiet is a price move: taken only inside an open run naming the coin
+/// (403 outside one), recorded in the run's log, ended by its deadline, by
+/// the run's end and by the coin's hand-back. `seconds: 0` clears it, always
+/// served. A held coin is refused: a held price is served as the scenario's
+/// present, never quiet (hand it back first, as `make venue-quiet` does).
+/// Unlike the stall it is served without the operator controls.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuietRequest {
+    pub coin: String,
+    pub seconds: u64,
+    /// Who asked (the scenario verb's command line), for the run's log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct QuietResponse {
+    pub coin: String,
+    pub instrument: String,
+    /// The deadline (ms since the epoch; 0 = not quiet).
+    pub quiet_until_ms: u64,
+}
+
+pub(crate) async fn quiet(axum::extract::State(control): State, Json(req): Json<QuietRequest>) -> Result<Json<QuietResponse>, Fault> {
+    let run = in_run(&control, &req.coin, req.seconds > 0)?;
+    let instrument = instrument(control.venue.as_ref(), &req.coin)?;
+    let plane = control.venue.plane();
+    let now = now_ms();
+    if req.seconds > 0 && plane.holds().iter().any(|(coin, _, _)| *coin == instrument) {
+        return Err(Fault::BadRequest(format!(
+            "{instrument} is held by a scenario: a held price is served as its present, never quiet; hand it back first"
+        )));
+    }
+    let until = plane.quiet(&instrument, req.seconds, now);
+    if let Some(run) = run {
+        let why = req.reason.map(|r| format!(" ({r})")).unwrap_or_default();
+        control.runs.moved(&run, &req.coin, format!("quiet for {} s: no live write lands{why}", req.seconds), now)?;
+    }
+    tracing::warn!(coin = %req.coin, %instrument, seconds = req.seconds, quiet_until_ms = until, "quiet: the coin's live writes stop landing");
+    Ok(Json(QuietResponse { coin: req.coin, instrument, quiet_until_ms: until }))
 }
 
 /// One held price as `GET /control/scenarios` serves it.
@@ -297,7 +346,15 @@ pub(crate) struct ScenariosResponse {
     pub funding: Vec<String>,
     /// The staleness drill's deadline (0 = not stalled).
     pub stalled_until_ms: u64,
+    /// The quiet coins (one coin's outage) and their deadlines.
+    pub quiet: Vec<QuietCoin>,
     pub journal: Vec<JournalEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct QuietCoin {
+    pub coin: String,
+    pub until_ms: u64,
 }
 
 pub(crate) async fn scenarios(axum::extract::State(control): State) -> Json<ScenariosResponse> {
@@ -327,6 +384,7 @@ fn scenarios_of(control: &Control, now: u64) -> ScenariosResponse {
         scripted_books: plane.scripted_books(),
         funding: plane.owned_funding(now),
         stalled_until_ms: plane.stalled_until(now),
+        quiet: plane.quiet_coins(now).into_iter().map(|(coin, until_ms)| QuietCoin { coin, until_ms }).collect(),
         journal: plane.journal(),
     }
 }

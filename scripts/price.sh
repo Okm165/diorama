@@ -298,7 +298,7 @@ scenarios() {
     [ "$code" = 200 ] || { SCENARIOS=""; return 0; }
     records="$records$(echo "${out%$'\n'*}" | jq -c --arg v "${venue#*/}" '.held |= map(. + {venue: $v}) | .journal |= map(. + {venue: $v})')"$'\n'
   done
-  SCENARIOS=$(printf '%s' "$records" | jq -cs '{held: map(.held[]), journal: map(.journal[]), scripted_books: map(.scripted_books[]), funding: map(.funding[]), stalled_until_ms: (map(.stalled_until_ms) | max // 0)}')
+  SCENARIOS=$(printf '%s' "$records" | jq -cs '{held: map(.held[]), journal: map(.journal[]), scripted_books: map(.scripted_books[]), funding: map(.funding[]), stalled_until_ms: (map(.stalled_until_ms) | max // 0), quiet: map(.quiet // [] | .[])}')
 }
 held_row() { # held_row <coin> -> the scenario record's held entry for it (the row's venue's)
   [ -n "$SCENARIOS" ] || return 0
@@ -934,6 +934,25 @@ outage() { # outage <asset>: stop writing its feeds
   status_asset "$asset"
 }
 
+quiet() { # quiet <asset> <secs>: every venue that lists the asset stops answering anything new for it (one coin's outage)
+  local asset="$1" secs="$2" coin venue answer took=""
+  resolve "$asset"
+  [ -n "$MARKETS" ] || die "$asset has no venue market"
+  [[ "$secs" =~ ^[1-9][0-9]*$ ]] || die "give SECS=<seconds>: a quiet always expires (make price-reset ASSET=$asset or make run-end ends it sooner)"
+  echo "== $(now)  $asset: the venues answer nothing new for $MARKETS for $secs s (their live writes stop landing; the other markets keep following; price-reset or run-end ends it)"
+  for coin in $MARKETS; do
+    # A held price is served as the scenario's present, never quiet: the
+    # coin is handed back to its live source first, then quieted there.
+    hand_back "$coin"
+    for venue in $(venues); do
+      answer=$(venue_control "$venue" quiet "$(jq -cn --arg c "$coin" --argjson s "$secs" --arg r "run $RUN: make venue-quiet ASSET=$1 SECS=$secs" '{coin: $c, seconds: $s, reason: $r}')")
+      [ -z "$answer" ] || { took="$took ${venue#*/}"; printf '  %s  venue  %-12s %s quiet until %s\n' "$(now)" "${venue#*/}" "$coin" "$(echo "$answer" | jq -r '.quiet_until_ms / 1000 | floor | todate')"; }
+    done
+  done
+  [ -n "$took" ] || die "no venue lists $MARKETS: nothing was quieted"
+  status_asset "$asset"
+}
+
 hold() { # hold <asset> <secs> <price> <pct>: keep the pool away from the venue
   local asset="$1" secs="$2" price="$3" pct="$4" ref target
   resolve "$asset"
@@ -1075,7 +1094,7 @@ case "${1:-}" in
   run-start) shift; run_start "$@"; exit ;;
   run-end) run_end "${2:-}"; exit ;;
   runs) runs; exit ;;
-  move|basis|outage|hold|path)
+  move|basis|outage|hold|path|quiet)
     [ -n "${RUN:-}" ] || die "price overrides are taken only inside a recorded test run (the owner's decision, 2026-12-13): make run-start RUN=<id> ASSET=<asset> PCT=<signed %>|PRICE=<usd> STEPS=<n> STEP_SECS=<s> DEADLINE=<minutes> BY=<who>; outside one every plane refuses them" ;;
 esac
 
@@ -1085,7 +1104,8 @@ case "${1:-}" in
   reset)  reset "${2:-}" ;;
   outage) outage "${2:-}" ;;
   hold)   hold "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+  quiet)  quiet "${2:-}" "${3:-}" ;;
   status) status "${2:-}" ;;
   path)   path "${2:-}" "${3:-}" "${4:-}" "${5:-0}" ;;
-  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] [owned|market] | basis <asset> <bp> [steps] [step_secs] [owned|market] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset] | path <file> [owned|market] [dry]" ;;
+  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] [owned|market] | basis <asset> <bp> [steps] [step_secs] [owned|market] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | quiet <asset> <secs> | status [asset] | path <file> [owned|market] [dry]" ;;
 esac

@@ -434,6 +434,9 @@ price-status: ## Every plane's price for an asset, read-only: make price-status 
 feed-outage: ## Stop writing an asset's feeds so they age (price-reset resumes): make feed-outage ASSET=WHYPE
 	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh outage "$(ASSET)"
 
+venue-quiet: ## One coin's outage: every venue listing the asset answers nothing new for it for SECS (price-reset or run-end ends it): make venue-quiet RUN=<id> ASSET=WETH SECS=480
+	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh quiet "$(ASSET)" "$(SECS)"
+
 pool-hold: ## Keep a pool away from the venue's price for SECS (price-reset ends it): make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]
 	@KUBECTL="$(KUBECTL)" RUN="$(RUN)" ./scripts/price.sh hold "$(ASSET)" "$(SECS)" "$(PRICE)" "$(PCT)"
 

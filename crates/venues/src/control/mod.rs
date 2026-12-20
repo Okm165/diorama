@@ -54,6 +54,7 @@ pub(crate) fn router(control: Arc<Control>, controls: bool) -> Router {
         .route("/control/run/start", post(runs::start))
         .route("/control/run/end", post(runs::end))
         .route("/control/price", post(prices::price))
+        .route("/control/quiet", post(prices::quiet))
         .route("/control/crash", post(prices::crash))
         .route("/control/rally", post(prices::rally));
     let routes = if controls {
@@ -271,6 +272,7 @@ pub(crate) mod tests {
             ("/control/price", serde_json::json!({"coin": "ETH", "price": "1230"})),
             ("/control/crash", serde_json::json!({"coin": "ETH", "pct": "18"})),
             ("/control/rally", serde_json::json!({"coin": "ETH", "pct": "18"})),
+            ("/control/quiet", serde_json::json!({"coin": "ETH", "seconds": 60})),
         ] {
             assert_eq!(refused(path, body).await, 403, "{path} outside a run");
         }

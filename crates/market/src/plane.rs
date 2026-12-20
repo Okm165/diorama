@@ -195,6 +195,9 @@ pub struct PricePlane {
     journal: RwLock<VecDeque<JournalEntry>>,
     /// The staleness drill's deadline (0 = not stalled).
     stalled_until_ms: AtomicU64,
+    /// The quiet coins and their deadlines (one coin's outage:
+    /// [`PricePlane::quiet`]).
+    quiet: RwLock<BTreeMap<String, u64>>,
     /// The mirror moment's hold (`None`: live writes land at once, as on a
     /// real venue; [`crate::moment`]).
     held: Mutex<Option<LiveHold>>,
@@ -220,6 +223,7 @@ impl PricePlane {
             overrides: RwLock::new(overrides),
             journal: RwLock::new(journal),
             stalled_until_ms: AtomicU64::new(0),
+            quiet: RwLock::new(BTreeMap::new()),
             held: Mutex::new(None),
         }
     }
@@ -314,6 +318,46 @@ impl PricePlane {
         }
     }
 
+    // ---- one coin's outage ------------------------------------------------
+
+    /// Quiet `coin` for `seconds` from `now_ms` (0 clears): its live quote,
+    /// book and mid writes stop landing, so it is served as last observed,
+    /// with that observation's own clock, and ages as a coin whose venue
+    /// stopped sending it does; every other coin is untouched. The stall's
+    /// one-coin form: the scenario's own writes are never gated, and a quiet
+    /// coin is not served `controlOwned` (it is an outage, not a scenario
+    /// price). Returns the deadline (0 = not quiet).
+    pub fn quiet(&self, coin: &str, seconds: u64, now_ms: u64) -> u64 {
+        let mut quiet = self.quiet.write().unwrap_or_else(PoisonError::into_inner);
+        if seconds == 0 {
+            quiet.remove(coin);
+            return 0;
+        }
+        let until = now_ms.saturating_add(seconds.saturating_mul(1_000));
+        quiet.insert(coin.to_string(), until);
+        until
+    }
+
+    /// Whether `coin` is quiet at `now_ms`.
+    pub fn is_quiet(&self, coin: &str, now_ms: u64) -> bool {
+        self.quiet
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(coin)
+            .is_some_and(|until| now_ms < *until)
+    }
+
+    /// The coins quiet at `now_ms`, with their deadlines.
+    pub fn quiet_coins(&self, now_ms: u64) -> Vec<(String, u64)> {
+        self.quiet
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, until)| now_ms < **until)
+            .map(|(coin, until)| (coin.clone(), *until))
+            .collect()
+    }
+
     // ---- live writes (the source) -----------------------------------------
 
     /// One instrument's quote at `now_ms` (its funding sample with it).
@@ -340,6 +384,9 @@ impl PricePlane {
     }
 
     fn land_quote_seen(&self, coin: &str, quote: Quote, (rate_ms, oldest_ms): (u64, u64)) {
+        if self.is_quiet(coin, rate_ms.max(oldest_ms)) {
+            return;
+        }
         let mut live = self.live_mut();
         live.note_rate_sample(coin, rate_ms, quote.funding);
         live.quote_at.insert(coin.to_string(), oldest_ms);
@@ -360,6 +407,9 @@ impl PricePlane {
     }
 
     fn land_book(&self, book: Book, now_ms: u64) -> (usize, usize) {
+        if self.is_quiet(&book.coin, now_ms) {
+            return (0, 0);
+        }
         let pruned = if self.read_overrides().books.contains_key(&book.coin) {
             (0, 0)
         } else {
@@ -391,8 +441,21 @@ impl PricePlane {
         }
     }
 
-    fn land_mids(&self, scope: &str, mids: BTreeMap<String, Decimal>, now_ms: u64) {
+    fn land_mids(&self, scope: &str, mut mids: BTreeMap<String, Decimal>, now_ms: u64) {
+        let quiet: Vec<String> = self.quiet_coins(now_ms).into_iter().map(|(coin, _)| coin).collect();
         let mut live = self.live_mut();
+        // A quiet coin keeps the mid it was last observed at (or none): the
+        // scope's answer lands whole for every other coin.
+        for coin in &quiet {
+            match live.mids.get(scope).and_then(|old| old.get(coin)).copied() {
+                Some(old) => {
+                    mids.insert(coin.clone(), old);
+                }
+                None => {
+                    mids.remove(coin);
+                }
+            }
+        }
         live.mids.insert(scope.to_string(), mids);
         live.mids_at.insert(scope.to_string(), now_ms);
     }
@@ -1037,6 +1100,56 @@ mod tests {
         assert_eq!(plane.book("BTC", 1_001 + window).unwrap().time, 1_000, "served with its last update's instant, never now");
         plane.put_book(book("BTC"), 1_001 + window);
         assert_eq!(plane.book_age("BTC", 1_001 + window, window), BookAge::Fresh, "its own update renews it");
+    }
+
+    /// Law (D2b, the true outage): while a coin is quiet its venue answers
+    /// nothing new for it - its live quote, book and mid stay as last
+    /// observed, served with that observation's clock, so it ages past the
+    /// staleness window - while every other coin keeps landing; the quiet is
+    /// not a scenario price (not `controlOwned`), and it ends at its deadline
+    /// or when cleared, after which the coin's next writes land again.
+    #[test]
+    fn a_quiet_coin_answers_nothing_new_and_others_are_untouched() {
+        let plane = PricePlane::default();
+        let book = |coin: &str, px: i64| Book { coin: coin.into(), time: 0, levels: [vec![Level { px: Decimal::from(px), sz: Decimal::ONE, n: 1 }], vec![]], spread: None, clocks: None };
+        let mids = |eth: i64, btc: i64| BTreeMap::from([("ETH".to_string(), Decimal::from(eth)), ("BTC".to_string(), Decimal::from(btc))]);
+        for coin in ["ETH", "BTC"] {
+            plane.put_quote(coin, quote(100), 1_000);
+            plane.put_book(book(coin, 99), 1_000);
+        }
+        plane.put_mids(mids(100, 100), 1_000);
+        assert_eq!(plane.quiet("ETH", 60, 1_000), 61_000);
+        assert!(plane.is_quiet("ETH", 1_000) && !plane.is_quiet("BTC", 1_000));
+        assert_eq!(plane.quiet_coins(2_000), vec![("ETH".to_string(), 61_000)]);
+        let window = PricePlane::MAX_STALE_MS;
+        for at in (2_000..=2_000 + window).step_by(1_000) {
+            for coin in ["ETH", "BTC"] {
+                plane.put_quote(coin, quote(200), at);
+                plane.put_book(book(coin, 199), at);
+            }
+            plane.put_mids(mids(200, 200), at);
+        }
+        let now = 2_000 + window;
+        assert_eq!(plane.mark("ETH"), Some(Decimal::from(100)), "the quiet coin's mark is its last observed");
+        assert_eq!(plane.last_quote_at("ETH"), Some(1_000), "its quote keeps its own clock");
+        assert!(plane.stale_ms("ETH", now).unwrap() > window, "and ages past the window");
+        assert_eq!(plane.book("ETH", now).unwrap().time, 1_000, "its book is served with its last observation");
+        assert_eq!(plane.book("ETH", now).unwrap().levels[0][0].px, Decimal::from(99));
+        assert_eq!(plane.book_age("ETH", now, window), BookAge::Stale(now - 1_000));
+        assert_eq!(plane.live_mids().get("ETH"), Some(&Decimal::from(100)), "its mid is its last observed");
+        assert!(!plane.market_is_owned("ETH", now), "an outage, not a scenario price");
+        assert_eq!(plane.mark("BTC"), Some(Decimal::from(200)), "another coin is untouched");
+        assert_eq!(plane.last_quote_at("BTC"), Some(now));
+        assert_eq!(plane.book_age("BTC", now, window), BookAge::Fresh);
+        assert_eq!(plane.live_mids().get("BTC"), Some(&Decimal::from(200)));
+        assert_eq!(plane.quiet("ETH", 0, now), 0, "cleared");
+        plane.put_quote("ETH", quote(300), now + 1);
+        assert_eq!(plane.mark("ETH"), Some(Decimal::from(300)), "the next write lands again");
+        plane.quiet("BTC", 1, now);
+        assert!(!plane.is_quiet("BTC", now + 1_000), "a quiet ends at its deadline");
+        plane.put_book(book("BTC", 5), now + 1_000);
+        assert_eq!(plane.book("BTC", now + 1_000).unwrap().levels[0][0].px, Decimal::from(5));
+        assert!(plane.quiet_coins(now + 1_000).is_empty());
     }
 
     /// Law: a mids scope is replaced only by its own next write and dated on
