@@ -199,22 +199,32 @@ impl Sim {
         };
         let mut closed = self.check_cross_leg(&pass, &v)?;
         closed.extend(self.check_isolated_legs(&pass, &v, account)?);
-        let equity = account::unified_equity(account, feed, dex, &v)?;
+        let equity = account::unified_equity(account, feed, &self.rules, dex, &v)?;
         Ok((closed, equity))
     }
 
     /// The cross leg: the venue's own cross figure (the total minus the
     /// isolated margins — the served identity, measured live) against the
-    /// cross maintenance.
+    /// cross maintenance. A unified account's cross leg is judged on its
+    /// token's pool ([`account::unified_pool`]): the pool's equity, its
+    /// summed maintenance and close-out, so every rung reads the pool's
+    /// ratio; the rescue still acts on this dex's own cross positions.
     fn check_cross_leg(&self, pass: &Pass<'_>, v: &account::AccountView) -> Result<Vec<String>> {
-        // A unified account's spot collateral is part of its cross equity even
-        // though the served `crossMarginSummary` excludes it. The order lane
-        // trades against it; the waterfall must not liquidate the position it
-        // just allowed.
-        let figures = LegFigures {
-            equity: account::unified_equity(pass.account, pass.feed, pass.dex, v)?,
-            maintenance: v.cross_maintenance_margin_used,
-            close_out: cross_close_out(pass, v)?,
+        let figures = match account::unified_pool(pass.account, pass.feed, &self.rules, pass.dex)? {
+            // A pool dex with no cross position has no cross leg to rescue:
+            // the pool's breach is its other dexes' to act on (a rescue that
+            // closed nothing here would defer this dex's isolated legs too).
+            Some(_) if !has_cross_position(pass) => return Ok(Vec::new()),
+            Some(pool) => LegFigures {
+                equity: pool.equity,
+                maintenance: pool.maintenance,
+                close_out: pool.close_out,
+            },
+            None => LegFigures {
+                equity: v.perp_cross_value,
+                maintenance: v.cross_maintenance_margin_used,
+                close_out: cross_close_out(pass, v)?,
+            },
         };
         self.rescue_leg(pass, Leg::Cross, figures)
     }
@@ -875,6 +885,15 @@ fn market_close_fee(pass: &Pass<'_>, coin: &str, fee: crate::rules::CloseFee) ->
         }
         other => other,
     }
+}
+
+/// Whether the pass's dex holds a cross position of the account. Pure. Read by
+/// the cross leg.
+fn has_cross_position(pass: &Pass<'_>) -> bool {
+    pass.account
+        .positions
+        .iter()
+        .any(|(coin, p)| pass.owns(Leg::Cross, coin, p))
 }
 
 /// The cross leg's close-out requirement: the sum of its positions' (Lighter's

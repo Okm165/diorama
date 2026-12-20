@@ -899,3 +899,63 @@ fn every_clearinghouse_surface_carries_the_same_liquidation_px() {
         }
     }
 }
+
+/// Law: a unified account's cross positions on every dex margining against
+/// one collateral token are margined as one pool. The pool is liquidated when
+/// its equity (the token's spot balance less the spot orders' reserve, plus
+/// every such dex's cross value: its ledger and cross unrealised profit) is
+/// below every such dex's cross maintenance summed (docs, account abstraction
+/// modes: "This balance collateralizes all cross margin positions in that
+/// asset"; margining, HIP-3: "For unified account and portfolio margin, the
+/// user's cross margin positions in DEXs with the same collateral all share
+/// margin"; the docs' Unified Account Ratio, Σ crossMaintenanceMarginUsed over
+/// `spotTotal − isolatedMargin`, per token). A winner on `xyz` keeps a loser
+/// on the default dex alive, and the served `liquidationPx` of ETH, read with
+/// the `xyz` book in the pool, is where the pool's tick liquidates.
+#[test]
+fn a_unified_pool_liquidates_on_its_pooled_equity_not_one_dexs() {
+    let rig = Rig::new();
+    let a = Address::repeat_byte(0xe3);
+    rig.fund_unified(a, "150");
+    rig.open(a, "ETH", (true, "10", 10));
+    rig.open(a, "xyz:TSLA", (false, "8", 20));
+    // ETH −100, TSLA +160: the pool holds ~209 against ~61 of maintenance.
+    // The default dex alone (its −100, spot less the xyz margin) is ~9
+    // against its 45.
+    rig.mark("ETH", dec("90"));
+    rig.mark("xyz:TSLA", dec("80"));
+    assert!(rig.tick().is_empty(), "the xyz winner is in the pool's equity");
+    assert_ne!(rig.szi(a, "ETH"), Decimal::ZERO);
+
+    let liq = rig.liq(a, "ETH").expect("the pool backs the long");
+    assert!(liq < dec("90"), "liq {liq}");
+    let (before, past) = around(liq, true);
+    rig.mark("ETH", before);
+    assert!(rig.tick().is_empty(), "no liquidation at {before} (liq {liq})");
+    rig.mark("ETH", past);
+    let out = rig.tick();
+    assert_eq!(out.len(), 1, "liquidated at {past} (liq {liq})");
+    assert!(out[0].positions_closed.contains(&"ETH".to_string()), "{out:?}");
+    assert_eq!(rig.szi(a, "ETH"), Decimal::ZERO);
+}
+
+/// Law: a loss on one dex of a unified pool is the pool's: the default dex's
+/// healthy ETH long is liquidated with the `xyz` loser once the pool's equity
+/// is below its summed maintenance (the same docs as above). Judged per dex,
+/// the default dex read spot less the xyz margin, ~109 against its 50, and
+/// only the xyz leg closed.
+#[test]
+fn a_loss_on_one_dex_of_a_unified_pool_breaches_the_whole_pool() {
+    let rig = Rig::new();
+    let a = Address::repeat_byte(0xe4);
+    rig.fund_unified(a, "150");
+    rig.open(a, "ETH", (true, "10", 10));
+    rig.open(a, "xyz:TSLA", (true, "8", 20));
+    // TSLA −120: the pool holds ~29 against 50 + 17 of maintenance.
+    rig.mark("xyz:TSLA", dec("85"));
+    let out = rig.tick();
+    assert_eq!(out.len(), 1);
+    let mut closed = out[0].positions_closed.clone();
+    closed.sort();
+    assert_eq!(closed, vec!["ETH".to_string(), "xyz:TSLA".to_string()]);
+}

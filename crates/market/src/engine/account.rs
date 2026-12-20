@@ -1102,6 +1102,20 @@ pub fn view(
     rules: &Rules,
     dex: &str,
 ) -> Result<AccountView> {
+    let mut v = view_unfilled(account, feed, rules, dex)?;
+    fill_cross_liquidation_px(account, feed, rules, dex, &mut v)?;
+    Ok(v)
+}
+
+/// [`view`] without the cross rows' `liquidationPx`: every figure the
+/// unified pool sums over its dexes ([`unified_pool`]). The served price
+/// reads the pool, so the pool cannot read the served price. Pure.
+fn view_unfilled(
+    account: &Account,
+    feed: &dyn Market,
+    rules: &Rules,
+    dex: &str,
+) -> Result<AccountView> {
     let meta = feed.registry_of(dex);
     let margining = Margining {
         schedule: &rules.margin,
@@ -1125,7 +1139,7 @@ pub fn view(
     // venue holds on the dex's collateral token — the part the wallet's own
     // cash does not cover, bounded by the token's balance.
     let held_on_spot = spot_funded_margin(account, feed, feed.collateral_token_of(dex), dex)?;
-    let mut v = assemble(
+    assemble(
         account,
         dex,
         &totals,
@@ -1133,22 +1147,20 @@ pub fn view(
         by_coin,
         held_on_spot,
         &rules.transfer,
-    )?;
-    fill_cross_liquidation_px(account, feed, dex, &mut v, margining)?;
-    Ok(v)
+    )
 }
 
 /// Fill the cross rows' `liquidationPx`: the price at which the dex's cross
 /// leg falls below its maintenance requirement, every *other* cross position
 /// held at the current mark (the venue's own displayed estimate). The equity is
 /// the one the waterfall tests ([`unified_equity`]), so the served price and
-/// the liquidation trigger are the same figure by construction.
+/// the liquidation trigger are the same figure by construction. Pure.
 fn fill_cross_liquidation_px(
     account: &Account,
     feed: &dyn Market,
+    rules: &Rules,
     dex: &str,
     v: &mut AccountView,
-    margining: Margining<'_>,
 ) -> Result<()> {
     if !v
         .asset_positions
@@ -1157,7 +1169,12 @@ fn fill_cross_liquidation_px(
     {
         return Ok(());
     }
-    let equity = unified_equity(account, feed, dex, v)?;
+    let equity = unified_equity(account, feed, rules, dex, v)?;
+    let meta = feed.registry_of(dex);
+    let margining = Margining {
+        schedule: &rules.margin,
+        meta: meta.as_ref(),
+    };
     let cross_maintenance = v.cross_maintenance_margin_used;
     for row in &mut v.asset_positions {
         if row.mode != MarginMode::Cross {
@@ -1631,25 +1648,115 @@ pub fn available_margin(
     )
 }
 
-/// The account's cross equity for the liquidation waterfall: the perp
-/// sub-ledger's cross value plus a **unified** account's spot collateral. The
-/// waterfall must see the same unified balance the order lane trades against;
-/// a spot-only unified account with a small perp position is not insolvent.
+/// One dex's cross equity against its own cross maintenance: what the served
+/// cross `liquidationPx` is solved on, and the liquidation record's figure. A
+/// standard account's is the dex's cross value. A **unified** account's is
+/// its pool's equity less the cross maintenance of the pool's other dexes
+/// ([`unified_pool`]), so this dex's leg is below its own maintenance exactly
+/// when the pool is below the pool's, and a price solved on it moves this
+/// dex's coin alone. Pure. Read by the served view and the waterfall.
 pub fn unified_equity(
     account: &Account,
     feed: &dyn Market,
+    rules: &Rules,
     dex: &str,
     view: &AccountView,
 ) -> Result<Decimal> {
-    let mut equity = view.perp_cross_value;
-    if account.mode == AccountMode::UnifiedAccount {
-        equity = add(
-            equity,
-            unified_spot_available(account, feed, dex)?,
-            "unified spot collateral",
-        )?;
+    match unified_pool(account, feed, rules, dex)? {
+        Some(pool) => {
+            let others = sub(
+                pool.maintenance,
+                view.cross_maintenance_margin_used,
+                "the pool's other dexes' maintenance",
+            )?;
+            sub(pool.equity, others, "the dex's share of the pool")
+        }
+        None => Ok(view.perp_cross_value),
     }
-    Ok(equity)
+}
+
+/// A unified account's cross pool on one collateral token: the figures the
+/// venue liquidates it on. Read by [`unified_equity`] and the waterfall's
+/// cross leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnifiedPool {
+    /// The token's spot balance less the spot orders' reserve, plus every
+    /// dex's cross value (its ledger and its cross unrealised profit) over the
+    /// dexes margining against the token. Isolated margin is excluded: it is
+    /// parked on its position (the ledger rests at minus it).
+    pub equity: Decimal,
+    /// Every such dex's `crossMaintenanceMarginUsed`, summed.
+    pub maintenance: Decimal,
+    /// Every such dex's cross close-out requirement, summed; `None` when the
+    /// schedule defines no close-out level.
+    pub close_out: Option<Decimal>,
+}
+
+/// The cross pool of `dex`'s collateral token for a unified account; `None`
+/// for a standard account, whose dexes are margined each on its own. Pure.
+///
+/// Decided 20 Dec 2026: under unified, every cross position on every dex
+/// margining against one token shares that token's balance, and the pool is
+/// liquidated on the pool's equity against the pool's summed cross
+/// maintenance (docs, account abstraction modes: "This balance collateralizes
+/// all cross margin positions in that asset"; margining, HIP-3 margin modes:
+/// "For unified account and portfolio margin, the user's cross margin
+/// positions in DEXs with the same collateral all share margin"; the docs'
+/// Unified Account Ratio: Σ crossMaintenanceMarginUsed over `spotTotal −
+/// isolatedMargin`, per collateral token). This is daloc's reading too
+/// (endpoints/hyperliquid codec, 18 Dec 2026: the total against the summed
+/// maintenance). Every rung of the ladder judges a dex's cross leg on the pool's
+/// pair, so the pool breaches as one, and each of its dexes' cross legs is
+/// rescued in the pass that sees the breach. Rejected: each dex on its own
+/// cross value plus the spot balance less the other dexes' initial margin
+/// (the earlier rule). It ignored another dex's unrealised profit and loss,
+/// so a winner on one dex did not keep a loser on another alive, and a loss
+/// on one dex never reached the other. Wrong if the venue is seen to liquidate
+/// a unified account's dex while its pool's ratio is below one, or to leave a
+/// dex alone while the ratio is above it.
+pub fn unified_pool(
+    account: &Account,
+    feed: &dyn Market,
+    rules: &Rules,
+    dex: &str,
+) -> Result<Option<UnifiedPool>> {
+    if account.mode != AccountMode::UnifiedAccount {
+        return Ok(None);
+    }
+    let token = feed.collateral_token_of(dex);
+    let mut dexs: std::collections::BTreeSet<String> = account
+        .dexs_with_activity()
+        .into_iter()
+        .filter(|d| feed.collateral_token_of(d) == token)
+        .collect();
+    dexs.insert(dex.to_string());
+    let mut pool = UnifiedPool {
+        equity: spot_collateral(account, token)?,
+        maintenance: Decimal::ZERO,
+        close_out: Some(Decimal::ZERO),
+    };
+    for d in &dexs {
+        let v = view_unfilled(account, feed, rules, d)?;
+        pool.equity = add(pool.equity, v.perp_cross_value, "unified pool equity")?;
+        pool.maintenance = add(
+            pool.maintenance,
+            v.cross_maintenance_margin_used,
+            "unified pool maintenance",
+        )?;
+        for (coin, p) in &account.positions {
+            if p.leverage != MarginMode::Cross || scope_of(coin) != d.as_str() {
+                continue;
+            }
+            let Some(facts) = v.facts.get(coin) else {
+                continue;
+            };
+            pool.close_out = match (pool.close_out, facts.close_out) {
+                (Some(sum), Some(own)) => Some(add(sum, own, "unified pool close-out")?),
+                _ => None,
+            };
+        }
+    }
+    Ok(Some(pool))
 }
 
 /// The Core→EVM spot bridge bound: the collateral token's

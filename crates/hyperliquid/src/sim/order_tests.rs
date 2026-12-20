@@ -2893,7 +2893,7 @@ async fn a_unified_spot_total_moves_with_the_mark_and_a_close_at_the_mark_keeps_
         let available = number(&spot["tokenToAvailableAfterMaintenance"][0][1]);
         let account = sim.account(a).unwrap().unwrap();
         let view = crate::sim::account::view(&account, &*feed, &hl(), "").unwrap();
-        let equity = diorama_market::engine::account::unified_equity(&account, &*feed, "", &view).unwrap();
+        let equity = diorama_market::engine::account::unified_equity(&account, &*feed, &hl(), "", &view).unwrap();
         (number(&usdc["total"]), available + number(&perp["crossMaintenanceMarginUsed"]), equity)
     };
     let deposit = Decimal::from(10000);
