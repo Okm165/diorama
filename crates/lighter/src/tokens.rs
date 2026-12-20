@@ -19,8 +19,15 @@ pub const SCOPES: &str = "read.*";
 /// The shortest life a token may be given (5 minutes, docs).
 pub const MIN_LIFE_SECS: u64 = 5 * 60;
 
-/// The longest (10 years, docs), counted in 365.25-day years.
-pub const MAX_LIFE_SECS: u64 = 10 * 31_557_600;
+/// The longest: "at most 10 years after creation" (docs, `tokens/create`,
+/// https://docs.lighter.xyz/api/api-keys/tokens_create, read 20 Dec 2026),
+/// which does not say how long a year is. Counted in 365-day years, the
+/// shortest reading: a life the mirror grants is then one the venue grants
+/// under any count, so a client is never let through here with a life
+/// Lighter may refuse (it was 365.25-day years, 216,000 s past daloc's own
+/// bound, `config/venues/lighter.toml` `[lighter.tokens] most`). Wrong if
+/// Lighter is seen to grant a longer life: then this is that life.
+pub const MAX_LIFE_SECS: u64 = 10 * 365 * 86_400;
 
 /// One token the venue issued.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +126,8 @@ mod tests {
         assert!(!revoked.reads(700, now, owners));
         assert!(!life_allowed(now + MIN_LIFE_SECS - 1, now) && life_allowed(now + MIN_LIFE_SECS, now));
         assert!(life_allowed(now + MAX_LIFE_SECS, now) && !life_allowed(now + MAX_LIFE_SECS + 1, now));
+        // ten 365-day years and not a second more: the shortest reading of the docs' "10 years"
+        assert!(life_allowed(now + 315_360_000, now) && !life_allowed(now + 315_360_001, now));
         assert_ne!(random(), random(), "a fresh secret each time");
     }
 }
