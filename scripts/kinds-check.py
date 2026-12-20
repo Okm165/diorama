@@ -221,9 +221,12 @@ def check_probes(rendered):
 
 
 # Every process of Diorama's own logs its crates at debug and their dependencies at info; a chain's anvil keeps
-# its own level (at debug a chain floods its log: one line per RPC method).
+# its own level (at debug a chain floods its log: one line per RPC method); and a fork source logs at info: its
+# debug line is one a fetch from upstream (daloc PERF3, 20 Dec 2026: 2,001 lines in ten minutes on the mainnet
+# fork, two days after its start), and what it says at info (its start, a failed fetch) is what a reader needs.
 LOGS = "info,diorama=debug"
 ANVIL_LOGS = {None, "warn"}
+CONTAINER_LOGS = {"fork-source": "info"}
 
 
 def check_logs(rendered):
@@ -240,8 +243,8 @@ def check_logs(rendered):
                 if c["name"] == "anvil-env":
                     if level not in ANVIL_LOGS:
                         faults.append(f"{where}: an anvil logs at RUST_LOG={level} (it keeps its own level)")
-                elif level != LOGS:
-                    faults.append(f"{where}: RUST_LOG={level}, not {LOGS}")
+                elif level != CONTAINER_LOGS.get(c["name"], LOGS):
+                    faults.append(f"{where}: RUST_LOG={level}, not {CONTAINER_LOGS.get(c['name'], LOGS)}")
                 else:
                     count += 1
     return count
@@ -298,8 +301,8 @@ def main():
     print(f"kinds: {len(units('chain'))} chain units one shape, their startup budget covers each boot wait, "
           f"every chain's Service publishes its fork, its clients reach it through its guard, an engine roll "
           f"restarts no anvil, {venues} venue units one shape and one exposure, "
-          f"every process keeps the probes' convention, {logs} processes log Diorama's crates at debug, the anvils "
-          "their own level")
+          f"every process keeps the probes' convention, {logs} processes log Diorama's crates at debug but a fork "
+          "source at info, the anvils their own level")
     return 0
 
 
