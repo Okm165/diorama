@@ -141,7 +141,7 @@ class UpstreamLabelTest(unittest.TestCase):
     KEY = "k3yK3yk3yK3yk3yK3yk3yK3y"
 
     def test_the_label_is_the_scheme_and_the_host(self) -> None:
-        self.assertEqual(guard.upstream_label("http://127.0.0.1:31546"), "http://127.0.0.1:31546")
+        self.assertEqual(guard.upstream_label("http://127.0.0.1:30545"), "http://127.0.0.1:30545")
         self.assertEqual(guard.upstream_label("https://rpc.example/evm"), "https://rpc.example")
         self.assertEqual(guard.upstream_label("http://[::1]:8545/x"), "http://[::1]:8545")
 

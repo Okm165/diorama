@@ -28,7 +28,7 @@ which is the one public path to the deal cheatcodes, rate-limited per address.
 One guard per chain (``make public-rpc`` installs both as user units)::
 
     python3 public-rpc-guard.py --listen 127.0.0.1:31556 \
-        --upstream http://127.0.0.1:31546 --allow-chain-id 900000001
+        --upstream http://127.0.0.1:30545 --allow-chain-id 900000001
     python3 public-rpc-guard.py --listen 127.0.0.1:31555 \
         --upstream http://127.0.0.1:31545 --allow-chain-id 900000999
 """
@@ -690,7 +690,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Public method-allowlist JSON-RPC guard for the Diorama mirrors")
     parser.add_argument("--listen", default="127.0.0.1:18545", help="loopback HOST:PORT to bind")
     upstream = parser.add_mutually_exclusive_group(required=True)
-    upstream.add_argument("--upstream", help="raw mirror RPC, e.g. http://127.0.0.1:31546")
+    upstream.add_argument("--upstream", help="raw mirror RPC, e.g. http://127.0.0.1:30545")
     upstream.add_argument(
         "--upstream-spec",
         help="a unit's host.toml whose [endpoints.evm] http names the upstream (the external chain source)",

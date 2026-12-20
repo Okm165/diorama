@@ -5,7 +5,7 @@ must not reach.
 
 | public surface | funnel upstream | serves | never serves |
 |---|---|---|---|
-| chain 1 RPC (`mainnet-1`) | `127.0.0.1:31556` → `public-rpc-guard.py` → raw anvil-t `127.0.0.1:31546` | eth_* reads, `eth_sendRawTransaction`, net_*, web3_* | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* |
+| chain 1 RPC (`mainnet-1`) | `127.0.0.1:31556` → `public-rpc-guard.py` → raw anvil-t `127.0.0.1:30545` | eth_* reads, `eth_sendRawTransaction`, net_*, web3_* | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* |
 | chain 999 RPC (`hyperliquid-1`) | `127.0.0.1:31555` → `public-rpc-guard.py` → raw anvil-v `127.0.0.1:31545` | same | same |
 | original mainnet reth (`reth`) | `127.0.0.1:31557` → `public-rpc-guard.py --upstream-spec` → the chain-1 source the mainnet specialization names (`[endpoints.evm] http`) | the same eth_*/net_*/web3_* reads and `eth_sendRawTransaction` as the mirrors, but against **real mainnet** (chain 1, reth v2.8.0) — the node the chain-1 mirror forks from | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* (the same guard as the mirrors) |
 | venue (`venue`) | `127.0.0.1:31090` → the hyperliquid venue's API port 8090 | `/info`, `/exchange`, `/ws`, `/health` | the control port 8091 (`/control/*`, metrics) |
