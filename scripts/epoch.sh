@@ -19,6 +19,11 @@
 #             curl -s -H 'content-type: application/json' \
 #               -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}' \
 #               <[endpoints.evm] http> | jq -r '.result.number' | xargs printf '%d\n'
+#   DALOC_PLACE  (environment, optional) daloc's HyperEVM place file
+#           (daloc/config/chains/hyperevm.toml, or a deployment directory's
+#           chains/hyperevm.toml): once anvil-v serves, its reads are replayed
+#           on it (scripts/prewarm-v.sh) so the consumer's first start reads
+#           warm state. Unset: the prewarm is skipped, and says so.
 #   V_PIN   the chain-999 fork block. Absent: the fork source's head minus
 #           V_PIN_OFFSET, resolved again after the image build (the head moves
 #           while the images build) and written like an explicit pin (re-run
@@ -331,6 +336,17 @@ $KUBECTL -n "$T_NS" rollout status deploy/fork-source --timeout=300s
 $KUBECTL -n "$V_NS" rollout status deploy/fork-source --timeout=300s
 $KUBECTL -n "$T_NS" rollout status deploy/anvil-t --timeout=1260s
 $KUBECTL -n "$V_NS" rollout status deploy/anvil-v --timeout=1260s
+# anvil-v mines nothing while it serves a read of state it has not fetched
+# yet (~0.45 s a slot, serial): daloc's first start on a fresh fork stopped
+# its blocks for 270 s (k8s34, 2026-12-21 16:35Z). Its reads are replayed
+# now, before any consumer starts; a fetched slot stays for the fork's life.
+PREWARM=""
+if [ -n "${DALOC_PLACE:-}" ]; then
+  PREWARM=$(V_NS="$V_NS" KUBECTL="$KUBECTL" ./scripts/prewarm-v.sh "$DALOC_PLACE")
+  echo "$PREWARM"
+else
+  echo "prewarm-v: skipped (DALOC_PLACE unset)"
+fi
 $KUBECTL -n "$T_NS" rollout status deploy/engine --timeout=960s
 # The mainnet engine's lag the moment it serves: the figure the follow has to
 # bring down (before its first applied block the cursor reads 0, so the lag
@@ -441,6 +457,19 @@ for side in t v; do
   expect "chain-$chain cold reads" "three untouched addresses through the node:$(echo "$got" | sed 's/ \([0-9]*\)/ \1 ms/g') (bound ${COLD_READ_MAX_SECS}s each; 99000 = failed)" \
     at_most "$worst" $((COLD_READ_MAX_SECS * 1000))
 done
+
+# The prewarm's second pass reads only warm state: a warm read answers from
+# anvil's own memory (~35 ms each through cast, measured 2026-12-21), a cold
+# one waits for the fork source (>= 230 ms on the fastest archive), so
+# 100 ms a read separates the two.
+if [ -n "$PREWARM" ]; then
+  warm=$(echo "$PREWARM" | sed -n 's/^prewarm-v pass 2: \([0-9]*\) reads in \([0-9]*\) ms$/\1 \2/p')
+  warm_reads=${warm% *}; warm_ms=${warm#* }
+  expect "chain-999 prewarm warm" "$(echo "$PREWARM" | tr '\n' ';')" \
+    test "${warm_ms:-0}" -gt 0 -a "${warm_ms:-0}" -le $(( ${warm_reads:-0} * 100 ))
+else
+  check ok "chain-999 prewarm" "skipped: DALOC_PLACE unset"
+fi
 
 # The clocks. T's blocks carry the source's block timestamps (the follow
 # margin behind its head, so tens of seconds behind the wall clock); V's carry

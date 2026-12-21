@@ -324,6 +324,9 @@ secrets: ## Create the namespace (idempotent)
 epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
 	@KUBECTL="$(KUBECTL)" MAKE="$(MAKE)" TAG="$(TAG)" ./scripts/epoch.sh "$(T_PIN)" "$(V_PIN)"
 
+prewarm-v: ## Replay daloc's HyperEVM reads on anvil-v so its next start reads warm state: make prewarm-v PLACE=<daloc chains/hyperevm.toml>
+	@KUBECTL="$(KUBECTL)" ./scripts/prewarm-v.sh "$(PLACE)"
+
 ##@ Host access (loopback only: the services bind ClusterIP by design)
 
 # Exactly the forwards `harness.env` names, in the background. The file is read,
@@ -505,7 +508,7 @@ help: ## Show this help
 	@echo
 
 .PHONY: up spec-present tag-present harness-env apply diff delete bind-claims unbind-claims deps build import registry-push check-pins deploy-engine \
-	secrets epoch port-forward endpoints status logs logs-check smoke \
+	secrets epoch prewarm-v port-forward endpoints status logs logs-check smoke \
 	mirror-freshness substrate-attest pin-show \
 	price basis price-reset price-status feed-outage pool-hold \
 	test-engine config-check config-lint fitness ci lint design-assertions ast-scope help
