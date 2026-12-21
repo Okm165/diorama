@@ -742,7 +742,7 @@ impl Rpc {
         }
         let classified = self.attempt_admitted(0, method, body, witness).await;
         match &classified {
-            Ok(_) => self.pool.record_success(0, now_ms()),
+            Ok(_) => self.pool.record_answer(0, now, now_ms()),
             Err(_) => self.pool.record_failure(0, now_ms()),
         }
         Ok((endpoint.to_string(), classified?))
@@ -1646,7 +1646,7 @@ impl Rpc {
             Ok(value) => {
                 let decoded = serde_json::from_str(value.get())
                     .map_err(|source| Self::decode(endpoint, method, source))?;
-                self.pool.record_success(index, now_ms());
+                self.pool.record_answer(index, now, now_ms());
                 Ok(decoded)
             }
             Err(fault) => {

@@ -12,7 +12,9 @@
 //!    callers get distinct starts without a lock.
 //! 2. **What happens to a failed endpoint?** It is skipped for an
 //!    exponentially growing cooldown (base 1 s, cap 60 s) and retried in a
-//!    later round. A success clears the failure count immediately.
+//!    later round. A success lifts the cooldown and takes one failure off the
+//!    count (a flapping endpoint's next fault resumes where its count stands);
+//!    an answer to a request sent before the latest fault changes no health.
 //! 3. **What if every endpoint is cooling?** The pool refuses admission and
 //!    reports the earliest retry. One jittered emergency probe per cooldown
 //!    window is allowed, so an outage is never a permanent refusal *and* never
@@ -310,6 +312,9 @@ struct Health {
     items: AtomicU64,
     faults: AtomicU64,
     last_ok_ms: AtomicU64,
+    /// When the latest fault was recorded (ms): an answer to a request sent
+    /// before it is no evidence about the endpoint since.
+    last_fault_ms: AtomicU64,
     /// Declared roles this endpoint has been measured **not** to serve, as a
     /// bitmask over its own `EndpointSpec::roles` (the set's iteration order
     /// is its `Ord` order, so bit `n` is stable for the process). A
@@ -335,6 +340,7 @@ impl Health {
             items: AtomicU64::new(0),
             faults: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(0),
+            last_fault_ms: AtomicU64::new(0),
             retired: AtomicU64::new(0),
             sent: std::sync::Mutex::new(VecDeque::new()),
             next_at_ms: AtomicU64::new(0),
@@ -1152,12 +1158,33 @@ impl EndpointPool {
         })
     }
 
-    /// A served answer: the endpoint is healthy again.
-    pub fn record_success(&self, index: usize, now_ms: u64) {
+    /// A served answer to a request sent at `sent_ms`, arriving at `now_ms`.
+    ///
+    /// The minimal rule that keeps a flapping endpoint's cooldown: an answer to
+    /// a request sent before the endpoint's latest fault is no evidence about it
+    /// since (a burst's in-flight answers arrive after its first refusal), so it
+    /// changes no health but `last_ok_ms`; a fresh answer lifts the cooldown and
+    /// takes **one** failure off the count. A node failing more than half its
+    /// attempts climbs to the cap; one failing a few cools briefly; one that
+    /// recovered returns to the base step by step, not in one answer. Measured
+    /// 2026-12-21 (rpc.hyperlend.finance, 92% served, 503s in bursts of up to
+    /// nine): zeroing on every success kept its cooldown at the base second.
+    pub fn record_answer(&self, index: usize, sent_ms: u64, now_ms: u64) {
         let health = &self.health[index];
-        health.failures.store(0, Ordering::Relaxed);
+        health.last_ok_ms.fetch_max(now_ms, Ordering::Relaxed);
+        if sent_ms < health.last_fault_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = health
+            .failures
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |failures| Some(failures.saturating_sub(1)));
         health.down_until_ms.store(0, Ordering::Relaxed);
-        health.last_ok_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// A served answer to a request sent just now (a serial caller: one
+    /// request in flight on the endpoint): [`Self::record_answer`].
+    pub fn record_success(&self, index: usize, now_ms: u64) {
+        self.record_answer(index, now_ms, now_ms);
     }
 
     /// A fault: cool the endpoint down for an exponentially growing window.
@@ -1172,6 +1199,7 @@ impl EndpointPool {
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         health.faults.fetch_add(1, Ordering::Relaxed);
+        health.last_fault_ms.fetch_max(now_ms, Ordering::Relaxed);
         // The exponent is bounded by the type, not by a guessed failure
         // count: a shift past u64's width saturates to the cap, exactly as a
         // large-but-representable exponent does.
@@ -1339,9 +1367,10 @@ impl EndpointPool {
             }
             trial.attempts += 1;
             trial.sent = true;
+            let sent_ms = now_ms();
             match attempt.attempt(index).await {
                 AttemptOutcome::Served(value) => {
-                    self.record_success(index, now_ms());
+                    self.record_answer(index, sent_ms, now_ms());
                     return Some(Served { index, value });
                 }
                 AttemptOutcome::Fault(fault) => {
@@ -1578,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_grow_to_the_cap_and_success_resets() {
+    fn repeated_failures_grow_to_the_cap_and_a_success_lifts_the_cooldown() {
         let pool = http(&["http://a", "http://b"]);
         let policy = pool.policy();
         for _ in 0..8 {
@@ -1590,9 +1619,41 @@ mod tests {
         assert!(down >= policy.cooldown_max_ms);
         pool.record_success(0, 10_000);
         let snapshot = pool.snapshot();
-        assert_eq!(snapshot[0].failures, 0);
+        assert_eq!(snapshot[0].failures, 7, "one answer takes one failure off, not all");
         assert_eq!(snapshot[0].down_until_ms, 0);
         assert_eq!(snapshot[0].last_ok_ms, 10_000);
+    }
+
+    /// Law (2026-12-21, the HyperEVM engine after the 15:34Z epoch): a flapping endpoint keeps its
+    /// cooldown through one success. Measured: rpc.hyperlend.finance served 92% of 9,711 requests and
+    /// refused the rest with HTTP 503 in concurrent bursts (787 faults in 415 bursts, up to nine in
+    /// half a second); every success zeroed the failure count and lifted the cooldown, so the burst's
+    /// in-flight answers re-admitted it at once and its cooldown never passed the base second. An answer
+    /// to a request sent before the latest fault says nothing of the endpoint since, so it changes no
+    /// health; a fresh answer lifts the cooldown and takes one failure off the count, not all of them.
+    #[test]
+    fn a_flapping_endpoint_keeps_its_cooldown_through_one_success() {
+        let pool = http(&["http://a", "http://b"]);
+        for at in [1_000, 1_010, 1_020] {
+            pool.record_failure(0, at);
+        }
+        let cooling = pool.snapshot()[0].down_until_ms;
+        assert!(cooling >= 1_020 + 4_000, "three faults: four seconds");
+        pool.record_answer(0, 1_005, 1_030);
+        let stale = &pool.snapshot()[0];
+        assert_eq!(
+            (stale.failures, stale.down_until_ms, stale.last_ok_ms),
+            (3, cooling, 1_030),
+            "an answer sent before the latest fault keeps the cooldown"
+        );
+        pool.record_answer(0, 6_000, 6_100);
+        let fresh = &pool.snapshot()[0];
+        assert_eq!((fresh.failures, fresh.down_until_ms), (2, 0), "a fresh answer lifts it, one failure off");
+        pool.record_failure(0, 7_000);
+        assert!(
+            pool.snapshot()[0].down_until_ms >= 7_000 + 4_000,
+            "the next fault resumes at the count's cooldown, not the base second"
+        );
     }
 
     #[test]

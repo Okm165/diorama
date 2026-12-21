@@ -201,11 +201,12 @@ impl Forwarder {
             let host = diorama_anvil::endpoint_host(&url).to_owned();
             let remaining = budget.saturating_sub(attempt_started.elapsed()).max(Duration::from_millis(1));
             let started = std::time::Instant::now();
+            let sent_ms = diorama_anvil::now_ms();
             let fetched = self.attempt(&url, body.clone(), remaining).await;
             self.timed(&method, &host, started.elapsed(), &fetched);
             match fetched {
                 Ok((status, bytes)) if !try_elsewhere(status) => {
-                    self.pool.record_success(index, diorama_anvil::now_ms());
+                    self.pool.record_answer(index, sent_ms, diorama_anvil::now_ms());
                     if attempt > 0 {
                         tracing::warn!(source = %host, attempt = attempt + 1, "fork source: answered on a retry");
                     }
