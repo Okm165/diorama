@@ -12,6 +12,7 @@
 //! bounded retry and the attempt budget live in the common spine. This module
 //! implements only one request against one endpoint and the venue's own
 //! answer-vs-endpoint-fault boundary.
+use futures_util::StreamExt as _;
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
 use crate::wire::{InfoRequest, L2Book, MetaAndAssetCtxs};
@@ -273,6 +274,10 @@ enum Due {
     Warm,
 }
 
+/// How many silent books a pass reads at once: 16 x 100 ms reads land in
+/// two rounds, and the venue's weight, not this, is what the meter bounds.
+const BOOK_READS_IN_FLIGHT: usize = 8;
+
 /// The heavy reads a warm pass spends (see [`plan`]).
 const HEAVY_PER_PASS: usize = 2;
 
@@ -357,10 +362,15 @@ impl Poller {
     }
 
     /// Run the poller forever (the sim's market-plane task).
+    /// Passes start one interval apart, a pass longer than that starting the
+    /// next at once (not an interval after it ends): a quiet book's
+    /// observation is then about one interval old (C13).
     pub async fn run(self) {
+        let mut passes = tokio::time::interval(self.interval);
+        passes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            passes.tick().await;
             self.pass().await;
-            tokio::time::sleep(self.interval).await;
         }
     }
 
@@ -493,6 +503,19 @@ impl Poller {
         }
     }
 
+    /// The books the socket left silent past one interval, read together
+    /// ([`BOOK_READS_IN_FLIGHT`] at a time), each admitted by the meter first.
+    ///
+    /// Decided 21 Dec 2026 (DIORPC C13, ORCH; k8s34: the venue's `l2` channel
+    /// sends nothing for an unchanged book, so about 90 of the 180 configured
+    /// books were silent, and read one after another they took about 23 s a
+    /// pass; with the 8 s sleep after it, para:BTCD was observed every 31 s and
+    /// daloc aged it out). Rejected: the serial read (a quiet book's age grows
+    /// with the number of quiet books); treating a silent stream as current (it
+    /// cannot tell an unchanged book from a dead subscription, `feed::ws`). The
+    /// meter still bounds the weight; a refused read ends the pass's reads as
+    /// before. Wrong if the venue's weight a minute, not the read's latency,
+    /// is what holds a quiet book back: then the meter's share is the limit.
     async fn books(&self) {
         let now = crate::now_ms();
         let window = self.window_ms();
@@ -505,6 +528,7 @@ impl Poller {
                 coins.push(coin);
             }
         }
+        let mut reads = Vec::new();
         for coin in &coins {
             // WSS primary, REST gap reconciliation: a book the socket updated
             // within one poll interval is not re-read. A scripted book owns the
@@ -520,14 +544,21 @@ impl Poller {
                 n_sig_figs: None,
                 mantissa: None,
             };
+            // each read is admitted by the meter before it is sent; the first
+            // it refuses ends this pass's book reads
             if !self.gated(&req) {
-                return;
+                break;
             }
-            match self.api.info::<L2Book>(&req).await {
-                Ok(book) => self.feed.put_book(book, crate::now_ms()),
-                Err(e) => self.rest_fault("l2Book", &e),
-            }
+            reads.push(req);
         }
+        futures_util::stream::iter(reads)
+            .for_each_concurrent(BOOK_READS_IN_FLIGHT, |req| async move {
+                match self.api.info::<L2Book>(&req).await {
+                    Ok(book) => self.feed.put_book(book, crate::now_ms()),
+                    Err(e) => self.rest_fault("l2Book", &e),
+                }
+            })
+            .await;
     }
 
     async fn mids(&self) {
@@ -784,6 +815,44 @@ mod tests {
             "the default dex's, next in the rotation"
         );
         assert_eq!(second.len(), 4);
+    }
+
+    /// Law (C13, 21 Dec 2026): a pass re-reads its silent books together, not
+    /// one after another, so a quiet book's observation is about one interval
+    /// old however many books are quiet. Sixteen configured books, none fresh,
+    /// a venue answering each `l2Book` after 100 ms: the pass reads every one
+    /// within 800 ms (the bound in flight is 8: two rounds), and each is held.
+    /// Mutation: the serial read (before C13) takes 16 x 100 ms = 1.6 s, and on
+    /// k8s34 renewed para:BTCD's book every 31 s (8 s + about 90 quiet books).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_reads_its_silent_books_together() {
+        use axum::response::IntoResponse;
+        let venue = axum::Router::new().route(
+            "/info",
+            axum::routing::post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                if body["type"] != "l2Book" {
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let coin = body["coin"].as_str().unwrap_or_default().to_string();
+                axum::Json(serde_json::json!({"coin": coin, "time": crate::now_ms(), "levels": [[], []]}))
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, venue).await });
+        let coins: Vec<String> = (0..16).map(|i| format!("C{i}")).collect();
+        let feed = Arc::new(MarketFeed::memory(coins.clone()));
+        let poller = Poller::new(feed.clone(), RestClient::new(&[url]).unwrap(), Duration::from_secs(8));
+
+        let started = std::time::Instant::now();
+        poller.books().await;
+        let took = started.elapsed();
+        let now = crate::now_ms();
+        let held = coins.iter().filter(|c| feed.book(c, now).is_some()).count();
+        assert_eq!(held, 16, "every silent book read");
+        assert!(took < Duration::from_millis(800), "read together: {took:?}");
     }
 
     /// A bad request is the venue's answer; an endpoint wall is a failover.
