@@ -114,6 +114,9 @@ pub enum Error {
         endpoint: crate::EndpointLabel,
         method: String,
         detail: String,
+        /// The provider's own rate refusal (HTTP 429/503) and its stated
+        /// wait: the pool learns the node's pace from it.
+        throttle: Option<crate::pool::Throttle>,
     },
 
     /// Every endpoint in the pool refused across every round. The last fault
@@ -479,12 +482,14 @@ mod tests {
             detail: "HTTP 200: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,                     \"message\":\"historical state needed to replay block 26401441 is not \
                      available\"}}'"
                 .into(),
+            throttle: None,
         }
         .is_history_unavailable());
         assert!(!Error::EndpointFault {
             endpoint: "http://x".into(),
             method: "debug_traceTransaction".into(),
             detail: "HTTP 200: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,                     \"message\":\"revert: nope\"}}".into(),
+            throttle: None,
         }
         .is_history_unavailable());
     }

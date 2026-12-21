@@ -15,6 +15,9 @@
 //!    later round. A success lifts the cooldown and takes one failure off the
 //!    count (a flapping endpoint's next fault resumes where its count stands);
 //!    an answer to a request sent before the latest fault changes no health.
+//!    A provider's own rate refusal (HTTP 429/503) also teaches a node with no
+//!    stated rate a measured pace ([`EndpointPool::record_throttle`]): it is
+//!    sent no faster than the provider showed it takes, not hammered.
 //! 3. **What if every endpoint is cooling?** The pool refuses admission and
 //!    reports the earliest retry. One jittered emergency probe per cooldown
 //!    window is allowed, so an outage is never a permanent refusal *and* never
@@ -154,6 +157,16 @@ const PACE_WAIT_MS: u64 = 1_000;
 fn second_gap_ms(rate_per_second: u64) -> u64 {
     let rate = rate_per_second.max(1);
     1_000u64.saturating_add(rate - 1).checked_div(rate).unwrap_or(1_000).max(1)
+}
+
+/// The slowest pace a node with no stated rate is ever taught by its
+/// provider's refusals: one call a second, the base cooldown's step. A
+/// provider that refuses even that is cooled by its growing cooldown.
+const LEARNED_FLOOR_PER_MINUTE: u32 = 60;
+
+/// The even spacing of a learned pace: `60_000 / per_minute` ms, rounded up.
+fn learned_gap_ms(per_minute: u32) -> u64 {
+    RATE_WINDOW_MS.div_ceil(u64::from(per_minute.max(1)))
 }
 
 /// The client-side `eth_getLogs` range cap when an endpoint does not declare
@@ -315,6 +328,18 @@ struct Health {
     /// When the latest fault was recorded (ms): an answer to a request sent
     /// before it is no evidence about the endpoint since.
     last_fault_ms: AtomicU64,
+    /// The faults that were the provider's own rate refusal.
+    throttles: AtomicU64,
+    /// The calls a minute a node with no stated rate was measured to take
+    /// before its provider refused (0: never refused), spaced evenly through
+    /// `next_at_ms`.
+    learned_per_minute: AtomicU32,
+    /// When the learned pace was last cut, and last raised (ms).
+    last_cut_ms: AtomicU64,
+    last_raise_ms: AtomicU64,
+    /// The bodies (sent ms, calls) of the last minute of a node with no
+    /// stated rate: the measure a refusal cuts its pace from.
+    bodies: std::sync::Mutex<VecDeque<(u64, u64)>>,
     /// Declared roles this endpoint has been measured **not** to serve, as a
     /// bitmask over its own `EndpointSpec::roles` (the set's iteration order
     /// is its `Ord` order, so bit `n` is stable for the process). A
@@ -341,6 +366,11 @@ impl Health {
             faults: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(0),
             last_fault_ms: AtomicU64::new(0),
+            throttles: AtomicU64::new(0),
+            learned_per_minute: AtomicU32::new(0),
+            last_cut_ms: AtomicU64::new(0),
+            last_raise_ms: AtomicU64::new(0),
+            bodies: std::sync::Mutex::new(VecDeque::new()),
             retired: AtomicU64::new(0),
             sent: std::sync::Mutex::new(VecDeque::new()),
             next_at_ms: AtomicU64::new(0),
@@ -368,6 +398,12 @@ pub struct EndpointSnapshot {
     pub items: u64,
     pub faults: u64,
     pub last_ok_ms: u64,
+    /// The faults that were the provider's own rate refusal (HTTP 429/503).
+    pub throttles: u64,
+    /// The calls a minute this process measured an unrated node to take
+    /// before it refused for its own rate (`None`: never refused; a rated
+    /// node keeps its row and never learns one).
+    pub learned_per_minute: Option<u32>,
 }
 
 /// One call's admission decision. Healthy endpoints are returned in random
@@ -470,6 +506,34 @@ pub trait Attempt {
     }
 
     async fn attempt(&self, index: usize) -> AttemptOutcome<Self::Output, Self::Fault>;
+
+    /// Whether `fault` was the provider's own rate refusal (HTTP 429 or 503),
+    /// and the wait it stated: the pool then learns the node's pace rather
+    /// than only cooling it. `None` (the default): an ordinary fault.
+    fn throttle(&self, _fault: &Self::Fault) -> Option<Throttle> {
+        None
+    }
+}
+
+/// A provider's refusal for its own rate: HTTP 429 or 503, and the wait its
+/// `Retry-After` stated, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Throttle {
+    pub retry_after_ms: Option<u64>,
+}
+
+/// Whether an HTTP status is a provider's refusal for its own rate or load:
+/// 429 (Too Many Requests) or 503 (Service Unavailable).
+#[must_use]
+pub const fn is_rate_refusal(status: u16) -> bool {
+    status == 429 || status == 503
+}
+
+/// A `Retry-After` value in ms: its delta-seconds form. An HTTP-date (or
+/// anything else) states no wait this process can trust on its own clock.
+#[must_use]
+pub fn retry_after_ms(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().map(|seconds| seconds.saturating_mul(1_000))
 }
 
 /// A validated set of endpoints plus their health. Cloning shares the
@@ -784,20 +848,19 @@ impl EndpointPool {
                 cooling.push(index);
                 continue;
             }
+            // A node with no stated rate, taught a pace by its provider's
+            // refusal, keeps its place in the unrated tier but waits for its
+            // slot; meanwhile the rated nodes serve, each within its row.
+            if let Some(wait) = self.learned_wait(index, now_ms) {
+                spent_until = spent_until.min(now_ms.saturating_add(wait));
+                continue;
+            }
             match self.budget_weighted(index, now_ms, body_calls) {
                 (None, _) => unrated.push(index),
                 (Some(left), free_at) if u64::from(left) < body_calls || free_at > now_ms.saturating_add(PACE_WAIT_MS) => {
                     spent_until = spent_until.min(free_at);
                 }
-                (Some(left), free_at) => {
-                    let rate = match (self.endpoints[index].rate_per_minute, self.endpoints[index].rate_per_second) {
-                        (Some(minute), _) => u64::from(minute.max(1)),
-                        (None, Some(second)) => u64::from(second.max(1)) * 60,
-                        (None, None) => 1,
-                    };
-                    // Most of its minute left first: left / rate, compared exactly.
-                    rated.push((index, u64::from(left) * 1_000_000 / rate, free_at));
-                }
+                (Some(left), free_at) => rated.push((index, self.minute_share(index, left), free_at)),
             }
         }
         rated.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -819,6 +882,17 @@ impl EndpointPool {
             .chain(rated.into_iter().filter(|(_, _, ready_at)| *ready_at <= now_ms).map(|(index, _, _)| index))
             .collect();
         self.admission(now_ms, healthy, &cooling, spent_until)
+    }
+
+    /// The share of its minute a rated node has `left`, in millionths (left /
+    /// rate, compared exactly): the most of its minute left is spent first.
+    fn minute_share(&self, index: usize, left: u32) -> u64 {
+        let rate = match (self.endpoints[index].rate_per_minute, self.endpoints[index].rate_per_second) {
+            (Some(minute), _) => u64::from(minute.max(1)),
+            (None, Some(second)) => u64::from(second.max(1)) * 60,
+            (None, None) => 1,
+        };
+        u64::from(left) * 1_000_000 / rate
     }
 
     /// The admission result once every endpoint's health, depth and budget are classified: the ordered healthy
@@ -964,9 +1038,7 @@ impl EndpointPool {
         let minute = self.endpoints[index].rate_per_minute;
         let second = self.endpoints[index].rate_per_second;
         if minute.is_none() && second.is_none() {
-            self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
-            self.health[index].items.fetch_add(items, Ordering::Relaxed);
-            return true;
+            return self.reserve_unrated(index, items, now_ms);
         }
         let mut sent = self.health[index]
             .sent
@@ -1002,6 +1074,32 @@ impl EndpointPool {
         drop(sent);
         self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
         self.health[index].items.fetch_add(items, Ordering::Relaxed);
+        true
+    }
+
+    /// [`Self::reserve_attempt`] for a node whose row states no rate: always
+    /// admitted, unless its provider taught it a pace and its next slot is
+    /// still ahead; its bodies are kept a minute, the measure a refusal cuts
+    /// the pace from.
+    fn reserve_unrated(&self, index: usize, items: u64, now_ms: u64) -> bool {
+        let health = &self.health[index];
+        let mut bodies = health.bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while bodies.front().is_some_and(|(at, _)| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS) {
+            bodies.pop_front();
+        }
+        let learned = health.learned_per_minute.load(Ordering::Relaxed);
+        if learned > 0 {
+            if now_ms < health.next_at_ms.load(Ordering::Relaxed) {
+                return false;
+            }
+            health
+                .next_at_ms
+                .store(now_ms.saturating_add(learned_gap_ms(learned).saturating_mul(items)), Ordering::Relaxed);
+        }
+        bodies.push_back((now_ms, items));
+        drop(bodies);
+        health.attempts.fetch_add(1, Ordering::Relaxed);
+        health.items.fetch_add(items, Ordering::Relaxed);
         true
     }
 
@@ -1058,6 +1156,9 @@ impl EndpointPool {
     /// (or the endpoint is unrated).
     #[must_use]
     pub fn spent_for_items(&self, index: usize, now_ms: u64, items: u64) -> Option<u64> {
+        if let Some(wait) = self.learned_wait(index, now_ms) {
+            return Some(wait);
+        }
         let (left, at) = self.budget_weighted(index, now_ms, items.max(1));
         left?;
         (at > now_ms).then(|| at.saturating_sub(now_ms).max(1))
@@ -1107,10 +1208,28 @@ impl EndpointPool {
     /// now (`None`: it has budget and a slot, or no stated rate): a wait in ms.
     #[must_use]
     pub fn spent_for(&self, index: usize, now_ms: u64) -> Option<u64> {
+        if let Some(wait) = self.learned_wait(index, now_ms) {
+            return Some(wait);
+        }
         match self.budget(index, now_ms) {
             (Some(_), free_at) if free_at > now_ms => Some(free_at.saturating_sub(now_ms).max(1)),
             _ => None,
         }
+    }
+
+    /// Whether `index`'s row states no rate (the owner's exception).
+    fn unrated(&self, index: usize) -> bool {
+        self.endpoints[index].rate_per_minute.is_none() && self.endpoints[index].rate_per_second.is_none()
+    }
+
+    /// The wait for the next slot of a node with no stated rate whose
+    /// provider taught it a pace (`None`: no pace, or its slot is open).
+    fn learned_wait(&self, index: usize, now_ms: u64) -> Option<u64> {
+        if !self.unrated(index) || self.health[index].learned_per_minute.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let next = self.health[index].next_at_ms.load(Ordering::Relaxed);
+        (next > now_ms).then(|| next - now_ms)
     }
 
     /// Whether `index` serves `roles` and `read` (its declared, unretired
@@ -1179,6 +1298,60 @@ impl EndpointPool {
             .failures
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |failures| Some(failures.saturating_sub(1)));
         health.down_until_ms.store(0, Ordering::Relaxed);
+        // A clean minute since the last cut and the last raise: a quarter more
+        // pace (the provider's capacity moves; a fixed cut would starve it).
+        let learned = health.learned_per_minute.load(Ordering::Relaxed);
+        let raised = health.last_raise_ms.load(Ordering::Relaxed);
+        if learned > 0
+            && now_ms.saturating_sub(health.last_cut_ms.load(Ordering::Relaxed)) >= RATE_WINDOW_MS
+            && now_ms.saturating_sub(raised) >= RATE_WINDOW_MS
+            && health
+                .last_raise_ms
+                .compare_exchange(raised, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            health
+                .learned_per_minute
+                .store(learned.saturating_add((learned / 4).max(1)), Ordering::Relaxed);
+        }
+    }
+
+    /// A provider's own rate refusal (HTTP 429/503) of a request sent at
+    /// `sent_ms`: a fault (the cooldown grows as for any), held for the wait
+    /// its `Retry-After` stated (up to the cooldown cap), and, for a node whose
+    /// row states no rate, a measured pace: three quarters of the calls it took
+    /// in the last minute (or of its current pace, the lower), spaced evenly,
+    /// never below [`LEARNED_FLOOR_PER_MINUTE`]. A refusal of a request sent
+    /// before the last cut is the same event (a burst's in-flight refusals) and
+    /// cuts nothing. A rated node keeps its row: the owner's stated budget is
+    /// not replaced by a measured one. Each clean minute raises the pace by a
+    /// quarter ([`Self::record_answer`]).
+    pub fn record_throttle(&self, index: usize, sent_ms: u64, retry_after_ms: Option<u64>, now_ms: u64) {
+        self.record_failure(index, now_ms);
+        let health = &self.health[index];
+        health.throttles.fetch_add(1, Ordering::Relaxed);
+        if let Some(wait) = retry_after_ms {
+            let until = now_ms.saturating_add(wait.min(self.policy.cooldown_max_ms));
+            health.down_until_ms.fetch_max(until, Ordering::Relaxed);
+        }
+        if !self.unrated(index) || sent_ms < health.last_cut_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        let used: u64 = {
+            let mut bodies = health.bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while bodies.front().is_some_and(|(at, _)| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS) {
+                bodies.pop_front();
+            }
+            bodies.iter().map(|(_, calls)| *calls).sum()
+        };
+        let current = match health.learned_per_minute.load(Ordering::Relaxed) {
+            0 => u64::MAX,
+            pace => u64::from(pace),
+        };
+        let cut = current.min(used.max(1)).saturating_mul(3) / 4;
+        let pace = u32::try_from(cut).unwrap_or(u32::MAX).max(LEARNED_FLOOR_PER_MINUTE);
+        health.learned_per_minute.store(pace, Ordering::Relaxed);
+        health.last_cut_ms.store(now_ms, Ordering::Relaxed);
     }
 
     /// A served answer to a request sent just now (a serial caller: one
@@ -1374,7 +1547,10 @@ impl EndpointPool {
                     return Some(Served { index, value });
                 }
                 AttemptOutcome::Fault(fault) => {
-                    self.record_failure(index, now_ms());
+                    match attempt.throttle(&fault) {
+                        Some(throttle) => self.record_throttle(index, sent_ms, throttle.retry_after_ms, now_ms()),
+                        None => self.record_failure(index, now_ms()),
+                    }
                     tracing::debug!(
                         endpoint = %crate::endpoint_label(self.url(index)),
                         "endpoint fault; cooling it down and trying the next endpoint"
@@ -1405,6 +1581,8 @@ impl EndpointPool {
                 items: health.items.load(Ordering::Relaxed),
                 faults: health.faults.load(Ordering::Relaxed),
                 last_ok_ms: health.last_ok_ms.load(Ordering::Relaxed),
+                throttles: health.throttles.load(Ordering::Relaxed),
+                learned_per_minute: Some(health.learned_per_minute.load(Ordering::Relaxed)).filter(|pace| *pace > 0),
             })
             .collect()
     }
@@ -1654,6 +1832,120 @@ mod tests {
             pool.snapshot()[0].down_until_ms >= 7_000 + 4_000,
             "the next fault resumes at the count's cooldown, not the base second"
         );
+    }
+
+    /// The HyperEVM archive set as deployed 2026-12-21: the unrated hyperlend archive and dRPC's
+    /// archive at 1,500 a minute.
+    fn archive_pair() -> EndpointPool {
+        EndpointPool::from_specs(
+            [
+                node("https://unrated.example", StateDepth::Archive, 1, None),
+                node("https://rated.example", StateDepth::Archive, 3, Some(1_500)),
+            ],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap()
+    }
+
+    /// Law: a 429/503 is the provider's own rate refusal, and the pool learns the unrated node's
+    /// measured pace from it rather than hammering it. Measured 2026-12-21: rpc.hyperlend.finance,
+    /// unrated and so tried first, took ~230 calls a minute and refused 8% with HTTP 503 in bursts.
+    /// The first refusal sets its pace to three quarters of the calls it took in the last minute,
+    /// spaced evenly; refusals of requests sent before that cut are the same event and cut nothing;
+    /// while it waits for its next slot the rated node serves (its row still bounds it); each clean
+    /// minute raises the pace by a quarter; the pace never drops below one call a second.
+    #[test]
+    fn a_providers_refusal_teaches_an_unrated_node_a_measured_pace() {
+        let pool = archive_pair();
+        let start = 1_000_000;
+        for call in 0..240 {
+            assert!(pool.reserve_attempt(0, 1, start + call * 250), "unrated: never refused before a refusal");
+        }
+        let cut = start + 59_900;
+        pool.record_throttle(0, cut - 100, None, cut);
+        assert_eq!(pool.snapshot()[0].learned_per_minute, Some(180), "three quarters of its minute's 240");
+        assert_eq!(pool.snapshot()[0].throttles, 1);
+        pool.record_throttle(0, cut - 50, None, cut + 10);
+        assert_eq!(pool.snapshot()[0].learned_per_minute, Some(180), "the same burst cuts once");
+        assert_eq!(pool.snapshot()[0].throttles, 2);
+
+        let open = cut + 10_000;
+        pool.record_answer(0, open, open);
+        assert!(pool.reserve_attempt(0, 1, open), "its slot is open");
+        assert!(!pool.reserve_attempt(0, 1, open + 1), "the next waits its paced gap");
+        assert_eq!(pool.spent_for(0, open + 1), Some(333), "60,000 / 180, rounded up, less the 1 ms gone");
+        assert_eq!(pool.admit(open + 1, &[]).indices, vec![1], "the rated node serves meanwhile");
+        assert_eq!(pool.admit(open + 334, &[]).indices, vec![0, 1], "its slot open: it is first again");
+
+        let clean = cut + RATE_WINDOW_MS;
+        pool.record_answer(0, clean, clean);
+        assert_eq!(pool.snapshot()[0].learned_per_minute, Some(225), "a clean minute: a quarter more");
+        pool.record_answer(0, clean + 1, clean + 1);
+        assert_eq!(pool.snapshot()[0].learned_per_minute, Some(225), "once a minute");
+
+        for (step, at) in (0..20u64).map(|step| (step, clean + 10_000 + step * 10)) {
+            pool.record_throttle(0, at, None, at + 1);
+            assert!(pool.snapshot()[0].learned_per_minute >= Some(60), "step {step}: floor of one a second");
+        }
+        assert_eq!(pool.snapshot()[0].learned_per_minute, Some(60));
+    }
+
+    /// Law: a rated node keeps its row (the owner's stated budget is never replaced by a measured
+    /// one); its refusal cools it and is counted. A stated `Retry-After` holds any node for that
+    /// wait, up to the cooldown cap.
+    #[test]
+    fn a_retry_after_is_honoured_and_a_rated_row_is_kept() {
+        let pool = archive_pair();
+        let now = 5_000_000;
+        pool.record_throttle(1, now, Some(30_000), now);
+        let rated = &pool.snapshot()[1];
+        assert_eq!((rated.learned_per_minute, rated.throttles), (None, 1));
+        assert!(rated.down_until_ms >= now + 30_000, "the stated wait");
+        pool.record_throttle(0, now, Some(3_600_000), now);
+        let capped = pool.snapshot()[0].down_until_ms;
+        let policy = pool.policy();
+        assert!(
+            capped >= now + policy.cooldown_max_ms && capped <= now + policy.cooldown_max_ms + policy.jitter_ms,
+            "an hour is held to the cooldown cap: {capped}"
+        );
+        assert_eq!(retry_after_ms(Some("120")), Some(120_000));
+        assert_eq!(retry_after_ms(Some(" 2 ")), Some(2_000));
+        assert_eq!(retry_after_ms(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+        assert_eq!(retry_after_ms(None), None);
+        assert!(is_rate_refusal(503) && is_rate_refusal(429) && !is_rate_refusal(502));
+    }
+
+    /// One endpoint refusing for its rate, the next serving.
+    struct Refused;
+
+    impl Attempt for Refused {
+        type Output = usize;
+        type Fault = Option<Throttle>;
+
+        async fn attempt(&self, index: usize) -> AttemptOutcome<usize, Option<Throttle>> {
+            if index == 0 {
+                AttemptOutcome::Fault(Some(Throttle { retry_after_ms: None }))
+            } else {
+                AttemptOutcome::Served(index)
+            }
+        }
+
+        fn throttle(&self, fault: &Option<Throttle>) -> Option<Throttle> {
+            *fault
+        }
+    }
+
+    /// Law (the executor's side): a fault the transport names a rate refusal is recorded as one.
+    #[test]
+    fn the_executor_records_a_rate_refusal_as_one() {
+        let pool = archive_pair();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let served = runtime.block_on(pool.execute(&Refused, &[])).expect("the rated node serves");
+        assert_eq!(served.index, 1);
+        let refused = &pool.snapshot()[0];
+        assert_eq!((refused.throttles, refused.faults), (1, 1));
+        assert!(refused.learned_per_minute.is_some());
     }
 
     #[test]

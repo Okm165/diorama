@@ -110,7 +110,7 @@ fn try_elsewhere(status: StatusCode) -> bool {
 }
 
 impl Forwarder {
-    async fn attempt(&self, url: &str, body: Bytes, budget: Duration) -> Result<(StatusCode, Bytes), String> {
+    async fn attempt(&self, url: &str, body: Bytes, budget: Duration) -> Result<(StatusCode, Bytes, Option<u64>), String> {
         let response = self
             .client
             .post(url)
@@ -121,17 +121,20 @@ impl Forwarder {
             .await
             .map_err(describe)?;
         let status = response.status();
+        let retry_after = diorama_anvil::retry_after_ms(
+            response.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()),
+        );
         let bytes = response.bytes().await.map_err(describe)?;
-        Ok((status, bytes))
+        Ok((status, bytes, retry_after))
     }
 
     /// One fetch's DEBUG line (method, source, duration, outcome), and a
     /// WARN when it took over `slow_fetch_ms`: anvil serves and mines
     /// nothing while a fork read is outstanding, so a stall names its cause
     /// here. Pure but for the log.
-    fn timed(&self, method: &str, source: &str, took: Duration, fetched: &Result<(StatusCode, Bytes), String>) {
+    fn timed(&self, method: &str, source: &str, took: Duration, fetched: &Result<(StatusCode, Bytes, Option<u64>), String>) {
         let outcome = match fetched {
-            Ok((status, _)) => format!("HTTP {}", status.as_u16()),
+            Ok((status, _, _)) => format!("HTTP {}", status.as_u16()),
             Err(fault) => fault.clone(),
         };
         let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
@@ -180,6 +183,27 @@ impl Forwarder {
         }
     }
 
+    /// A failed fetch into the pool's health: a 429/503 is the provider's
+    /// own rate refusal (the pool learns the node's pace from it), anything
+    /// else a fault. The fault's text for the forwarder's answer.
+    fn record_fault(&self, index: usize, sent_ms: u64, host: &str, fault: Result<(StatusCode, Bytes, Option<u64>), String>) -> String {
+        let now = diorama_anvil::now_ms();
+        match fault {
+            Ok((status, _, retry_after)) if diorama_anvil::is_rate_refusal(status.as_u16()) => {
+                self.pool.record_throttle(index, sent_ms, retry_after, now);
+                format!("{host} answered HTTP {status}")
+            }
+            Ok((status, _, _)) => {
+                self.pool.record_failure(index, now);
+                format!("{host} answered HTTP {status}")
+            }
+            Err(e) => {
+                self.pool.record_failure(index, now);
+                format!("{host}: {e}")
+            }
+        }
+    }
+
     async fn forward(&self, body: Bytes) -> Response {
         let mut last = String::from("no attempt was made");
         let (method, calls) = asked(&body);
@@ -205,17 +229,15 @@ impl Forwarder {
             let fetched = self.attempt(&url, body.clone(), remaining).await;
             self.timed(&method, &host, started.elapsed(), &fetched);
             match fetched {
-                Ok((status, bytes)) if !try_elsewhere(status) => {
+                Ok((status, bytes, _)) if !try_elsewhere(status) => {
                     self.pool.record_answer(index, sent_ms, diorama_anvil::now_ms());
                     if attempt > 0 {
                         tracing::warn!(source = %host, attempt = attempt + 1, "fork source: answered on a retry");
                     }
                     return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
                 }
-                Ok((status, _)) => last = format!("{host} answered HTTP {status}"),
-                Err(e) => last = format!("{host}: {e}"),
+                fault => last = self.record_fault(index, sent_ms, &host, fault),
             }
-            self.pool.record_failure(index, diorama_anvil::now_ms());
             tracing::warn!(attempt = attempt + 1, budget_ms, fault = %last, "fork source: an attempt failed");
         }
         // 503 is the one refusal anvil's own retry layer retries.

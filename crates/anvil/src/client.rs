@@ -585,15 +585,16 @@ impl Rpc {
             .map_err(|source| Self::encode(endpoint, method, source))
     }
 
-    /// One HTTP round trip to **one** endpoint: the raw status and body. The
-    /// boundary decision belongs to [`Self::answer`] (single) /
+    /// One HTTP round trip to **one** endpoint: the raw status and body, and
+    /// the provider's rate refusal (HTTP 429/503 with its `Retry-After`) if it
+    /// refused. The boundary decision belongs to [`Self::answer`] (single) /
     /// [`Self::classify`] (batch).
     async fn post_raw_at(
         &self,
         endpoint: &str,
         method: &str,
         body: &RawValue,
-    ) -> Result<(reqwest::StatusCode, String)> {
+    ) -> Result<(reqwest::StatusCode, String, Option<crate::pool::Throttle>)> {
         let resp = self
             .http
             .post(endpoint)
@@ -603,11 +604,16 @@ impl Rpc {
             .await
             .map_err(|source| Self::transport(endpoint, method, source))?;
         let status = resp.status();
+        let throttle = crate::pool::is_rate_refusal(status.as_u16()).then(|| crate::pool::Throttle {
+            retry_after_ms: crate::pool::retry_after_ms(
+                resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()),
+            ),
+        });
         let text = resp
             .text()
             .await
             .map_err(|source| Self::transport(endpoint, method, source))?;
-        Ok((status, text))
+        Ok((status, text, throttle))
     }
 
     /// The read path's one send: the shared [`EndpointPool::execute`] owns
@@ -743,6 +749,9 @@ impl Rpc {
         let classified = self.attempt_admitted(0, method, body, witness).await;
         match &classified {
             Ok(_) => self.pool.record_answer(0, now, now_ms()),
+            Err(Error::EndpointFault { throttle: Some(throttle), .. }) => {
+                self.pool.record_throttle(0, now, throttle.retry_after_ms, now_ms());
+            }
             Err(_) => self.pool.record_failure(0, now_ms()),
         }
         Ok((endpoint.to_string(), classified?))
@@ -782,7 +791,7 @@ impl Rpc {
         body: &RawValue,
     ) -> Result<ResponsePacket> {
         let endpoint = self.pool.url(index);
-        let (status, text) = match self.post_raw_at(endpoint, method, body).await {
+        let (status, text, throttle) = match self.post_raw_at(endpoint, method, body).await {
             Ok(answer) => answer,
             Err(fault) => {
                 tracing::debug!(
@@ -805,6 +814,7 @@ impl Rpc {
                 endpoint: endpoint.into(),
                 method: method.to_string(),
                 detail: format!("HTTP {}: {}", status.as_u16(), truncate(&text, 300)),
+                throttle,
             });
         }
         match Self::classify(endpoint, method, status, &text) {
@@ -821,6 +831,7 @@ impl Rpc {
                     endpoint: endpoint.into(),
                     method: method.to_string(),
                     detail: format!("HTTP {}: {fault}", status.as_u16()),
+                    throttle,
                 })
             }
         }
@@ -911,6 +922,13 @@ impl Attempt for RpcAttempt<'_> {
         {
             Ok(answer) => AttemptOutcome::Served(answer),
             Err(fault) => AttemptOutcome::Fault(fault),
+        }
+    }
+
+    fn throttle(&self, fault: &Error) -> Option<crate::pool::Throttle> {
+        match fault {
+            Error::EndpointFault { throttle, .. } => *throttle,
+            _ => None,
         }
     }
 }
@@ -1630,7 +1648,7 @@ impl Rpc {
             let retry_after_ms = self.pool.spent_for_items(index, now_ms(), 1).unwrap_or(1);
             return Err(Error::PoolCooling { retry_after_ms, cause: crate::pool::Wait::RateWindow });
         }
-        let (status, text) = match self
+        let (status, text, throttle) = match self
             .post_raw_at(endpoint, method, &request.take_request())
             .await
         {
@@ -1650,7 +1668,10 @@ impl Rpc {
                 Ok(decoded)
             }
             Err(fault) => {
-                self.pool.record_failure(index, now_ms());
+                match throttle {
+                    Some(throttle) => self.pool.record_throttle(index, now, throttle.retry_after_ms, now_ms()),
+                    None => self.pool.record_failure(index, now_ms()),
+                }
                 let caps = Self::required_capabilities(method);
                 if fault.is_method_not_found() && !caps.is_empty() {
                     self.retire_capabilities(endpoint, caps);
