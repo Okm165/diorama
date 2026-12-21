@@ -24,7 +24,7 @@ use diorama_devnet::plane::Plane;
 use diorama_devnet::plane::ReapplyRange;
 use diorama_config::bundle::{ClockPolicy, MinePolicy};
 use parity::parity_step;
-use prepend::{prepend_and_mark, scan_own_blocks};
+use prepend::{mark_own_writes, prepend_and_mark};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -106,10 +106,15 @@ async fn write_and_mine(ctx: &Ctx, header: &Header, filtered: &[Write], slot: Sl
 /// venue interaction. A scan that cannot complete keeps the marks already in
 /// memory and the walk retries from the last clean block: a named, bounded
 /// degradation.
-async fn journal_and_scan(ctx: &Ctx, n: u64, entries: &[JournalEntry], t_head: u64) -> Result<()> {
+///
+/// The scan starts at the watermark it shares with the prepend's scan and the
+/// shadow loop, never at the head the apply read before its prepend mined:
+/// from there it re-traced the block the prepend had just scanned (every
+/// devnet block traced twice, ~100 ms apart, measured 2026-12-21).
+async fn journal_and_scan(ctx: &Ctx, n: u64, entries: &[JournalEntry]) -> Result<()> {
     ctx.plane.journal.record(n, entries)?;
     ctx.plane.journal.prune(n);
-    if let Err(e) = scan_own_blocks(ctx, t_head).await {
+    if let Err(e) = mark_own_writes(ctx).await {
         tracing::warn!(error = %e, "inline shadow scan incomplete");
     }
     Ok(())
@@ -197,7 +202,7 @@ pub(crate) async fn step(ctx: &Ctx, n: u64) -> Result<ApplyOutcome> {
         diorama_devnet::journal::read_before_values(&ctx.target_rpc, &plan.writes, t_head).await?;
 
     let applied = write_and_mine(ctx, &header, &plan.writes, slot).await?;
-    journal_and_scan(ctx, n, &entries, t_head).await?;
+    journal_and_scan(ctx, n, &entries).await?;
     // The parent-stream continuity marker (reorg detection reads it).
     ctx.plane.state.set_source_last(n, header.hash, header.timestamp)?;
 
@@ -453,6 +458,10 @@ pub(crate) async fn align_context(ctx: &Ctx, header: &Header) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;
 
 #[cfg(test)]
 mod tests {

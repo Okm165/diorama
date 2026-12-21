@@ -32,8 +32,20 @@ pub(crate) struct Chain {
     pub storage: BTreeMap<(Address, U256), B256>,
     /// A method the node answers with an error.
     pub refused: Option<&'static str>,
+    /// The blocks that carry one transaction (a devnet tx; [`devnet_tx`]),
+    /// whose trace answers an empty state diff.
+    pub txs: std::collections::BTreeSet<u64>,
     /// The method of every call, in order.
     pub calls: Vec<String>,
+}
+
+/// Block `n`'s one devnet transaction (in a block hashed `block`): from an
+/// account of its own, a plain call with no value.
+pub(crate) fn devnet_tx(n: u64, block: B256) -> Value {
+    json!({"type": "0x0", "hash": word(0x7e, n), "nonce": "0x0", "blockHash": block,
+        "blockNumber": format!("{n:#x}"), "transactionIndex": "0x0", "from": Address::from_word(word(0x5e, n)),
+        "to": Address::with_last_byte(0xee), "value": "0x0", "gasPrice": "0x1", "gas": "0x5208",
+        "input": "0x", "v": "0x1b", "r": "0x1", "s": "0x1"})
 }
 
 /// A word that names `n` under `tag`: distinct for distinct pairs.
@@ -68,7 +80,8 @@ impl Chain {
             "stateRoot": zero, "transactionsRoot": zero, "receiptsRoot": zero,
             "logsBloom": format!("0x{}", "00".repeat(256)), "difficulty": "0x0", "number": format!("{n:#x}"),
             "gasLimit": "0x1c9c380", "gasUsed": "0x0", "timestamp": format!("{:#x}", 1_700_000_000 + n * 12), "extraData": "0x",
-            "mixHash": marked.mix, "nonce": "0x0000000000000000", "baseFeePerGas": "0x1", "uncles": [], "transactions": [], "size": "0x0"})
+            "mixHash": marked.mix, "nonce": "0x0000000000000000", "baseFeePerGas": "0x1", "uncles": [],
+            "transactions": if self.txs.contains(&n) { vec![devnet_tx(n, marked.hash)] } else { Vec::new() }, "size": "0x0"})
     }
 
     /// The storage key a call names: its address and its slot, whichever of
@@ -94,6 +107,7 @@ impl Chain {
                 Value::Null
             }
             "eth_chainId" => json!("0x1"),
+            "debug_traceTransaction" => json!({"pre": {}, "post": {}}),
             "eth_blockNumber" => json!(format!("{:#x}", self.head)),
             "eth_getBlockByNumber" => match call["params"][0].as_str().unwrap_or_default() {
                 "latest" | "safe" => self.block(self.head),

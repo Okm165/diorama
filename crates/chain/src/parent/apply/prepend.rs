@@ -78,7 +78,7 @@ pub(crate) async fn mark_own_writes(ctx: &Ctx) -> Result<()> {
 /// Scan T's blocks from `from` up to the current head (the apply's own devnet
 /// blocks included). Anchored at the pin like every scan: a re-pin mid-apply
 /// must not walk the source's blocks.
-pub(super) async fn scan_own_blocks(ctx: &Ctx, from: u64) -> Result<()> {
+async fn scan_own_blocks(ctx: &Ctx, from: u64) -> Result<()> {
     let now = ctx.target_rpc.block_number().await?;
     let pin = ctx.target_rpc.fork_block().await?.unwrap_or(0);
     let from = diorama_devnet::scan::scan_anchor(from, pin);
