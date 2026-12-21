@@ -271,3 +271,46 @@ async fn a_split_batch_keeps_an_upstream_failure_visible() {
     let answer = reqwest::Client::new().post(&guard).json(&batch).send().await.unwrap();
     assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
 }
+
+/// A node's WebSocket: it holds a client's socket open, reading until the
+/// client goes.
+async fn node_ws(upgrade: axum::extract::ws::WebSocketUpgrade) -> axum::response::Response {
+    upgrade.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
+}
+
+/// Law (2026-12-21 21:45:02Z and 21:46:29Z: each guard's roll reset daloc's
+/// chain sockets, 'Connection reset without closing handshake', and its
+/// indexer re-listened from its checkpoint): on its shutdown signal the guard
+/// closes every client's socket with a Close frame, 1001 going away, before
+/// it ends, so a client sees a planned close, never a reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_connected_at_shutdown_is_closed_1001_not_reset() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::Message;
+    let node = Arc::new(Node::default());
+    let node_url = listen(Router::new().route("/", axum::routing::post(node_rpc).get(node_ws)).with_state(node)).await;
+    let addr = closed_port().await.trim_start_matches("http://").to_owned();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_until::<ShellFault>(Arc::new(Guard::new(&node_url, CAP).unwrap()), addr.clone(), async move {
+        stopped.await.ok();
+    }));
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok((socket, _)) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await {
+            client = Some(socket);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client = client.expect("the guard never served its socket");
+    tokio::time::sleep(Duration::from_millis(100)).await; // the splice reaches the node
+    stop.send(()).unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), client.next()).await;
+    match frame {
+        Ok(Some(Ok(Message::Close(Some(close))))) => assert_eq!(close.code, CloseCode::Away, "1001 going away"),
+        other => panic!("the client was not closed with 1001: {other:?}"),
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    assert!(matches!(ended, Ok(Ok(Ok(())))), "the guard did not end: {ended:?}");
+}

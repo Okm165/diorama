@@ -125,7 +125,18 @@ pub struct Guard {
     upstream_ws: String,
     cap: u64,
     client: reqwest::Client,
+    /// Set once, when the guard stops: every WebSocket splice closes its
+    /// client with 1001 going away ([`Guard::close_sockets`]).
+    closing: tokio::sync::watch::Sender<bool>,
+    /// One clone per live splice: the sockets still open are its count less
+    /// the guard's own.
+    live: Arc<()>,
 }
+
+/// How long a stopping guard waits for its sockets to close (inside the pod's
+/// 30 s grace), and how long one splice waits for its client's Close reply.
+const CLOSE_DRAIN: Duration = Duration::from_secs(5);
+const CLOSE_REPLY: Duration = Duration::from_secs(1);
 
 impl Guard {
     /// A guard of `upstream` (an `http://` node) refusing ranges over `cap`.
@@ -139,7 +150,28 @@ impl Guard {
                 .timeout(UPSTREAM_TIMEOUT)
                 .http1_only()
                 .build()?,
+            closing: tokio::sync::watch::Sender::new(false),
+            live: Arc::new(()),
         })
+    }
+
+    /// Close every client socket with 1001 going away and wait, up to
+    /// `drain`, for each splice to finish its closing handshake. Returns the
+    /// sockets still open at the bound (each then ends with the process).
+    pub(crate) async fn close_sockets(&self, drain: Duration) -> usize {
+        let open = Arc::strong_count(&self.live) - 1;
+        self.closing.send_replace(true);
+        let deadline = tokio::time::Instant::now() + drain;
+        while Arc::strong_count(&self.live) > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let left = Arc::strong_count(&self.live) - 1;
+        if left > 0 {
+            tracing::warn!(open, left, "endpoint guard: sockets still open at the close bound");
+        } else {
+            tracing::info!(closed = open, "endpoint guard: every socket closed with 1001 going away");
+        }
+        left
     }
 
     /// The refusal of `call` when it asks a range over the cap. IO: a tag
@@ -235,6 +267,8 @@ impl Guard {
     /// A client's socket spliced to the node's: frames both ways, a refused
     /// call answered on the client's socket and not sent on.
     async fn splice(self: Arc<Self>, client: WebSocket) {
+        let _live = Arc::clone(&self.live);
+        let mut closing = self.closing.subscribe();
         let Ok((node, _)) = tokio_tungstenite::connect_async(self.upstream_ws.as_str()).await else {
             tracing::warn!("endpoint guard: the node refused a WebSocket");
             return;
@@ -251,36 +285,66 @@ impl Guard {
                 }
             }
         };
-        let from_client = async {
-            while let Some(Ok(frame)) = client_rx.next().await {
-                let frame = match &frame {
-                    ClientMessage::Text(text) => match self.refused_frame(text.as_str()).await {
-                        Some((refusals, rest)) => {
-                            if answers.send(ClientMessage::Text(refusals.into())).await.is_err() {
-                                break;
-                            }
-                            match rest {
-                                Some(rest) => ClientMessage::Text(rest.into()),
-                                None => continue,
-                            }
-                        }
-                        None => frame,
-                    },
-                    _ => frame,
-                };
-                if !frame_to_node(&mut node_tx, frame).await {
-                    break;
-                }
-            }
-        };
-        let to_client = async move {
+        let from_client = self.client_to_node(&mut client_rx, &answers, &mut node_tx);
+        let to_client = async {
             while let Some(frame) = outbox.recv().await {
                 if client_tx.send(frame).await.is_err() {
                     break;
                 }
             }
         };
-        tokio::select! { () = from_node => {}, () = from_client => {}, () = to_client => {} }
+        let stopping = async {
+            let _ = closing.wait_for(|closing| *closing).await;
+        };
+        let stopped = tokio::select! {
+            () = from_node => false,
+            () = from_client => false,
+            () = to_client => false,
+            () = stopping => true,
+        };
+        if stopped {
+            // What the node already sent goes first, then the planned close.
+            while let Ok(frame) = outbox.try_recv() {
+                if client_tx.send(frame).await.is_err() {
+                    return;
+                }
+            }
+            close_client(&mut client_tx, &mut client_rx).await;
+            let _ = node_tx.close().await;
+        }
+    }
+
+    /// The client's frames on to the node, a refused call answered on the
+    /// client's socket (`answers`) and not sent on; ends when either side
+    /// does.
+    async fn client_to_node<S>(
+        &self,
+        client_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+        answers: &tokio::sync::mpsc::Sender<ClientMessage>,
+        node_tx: &mut S,
+    ) where
+        S: SinkExt<NodeMessage> + Unpin,
+    {
+        while let Some(Ok(frame)) = client_rx.next().await {
+            let frame = match &frame {
+                ClientMessage::Text(text) => match self.refused_frame(text.as_str()).await {
+                    Some((refusals, rest)) => {
+                        if answers.send(ClientMessage::Text(refusals.into())).await.is_err() {
+                            break;
+                        }
+                        match rest {
+                            Some(rest) => ClientMessage::Text(rest.into()),
+                            None => continue,
+                        }
+                    }
+                    None => frame,
+                },
+                _ => frame,
+            };
+            if !frame_to_node(node_tx, frame).await {
+                break;
+            }
+        }
     }
 
     /// A text frame's refusals and what of it goes on to the node (`None`:
@@ -413,9 +477,44 @@ where
     let guard = Guard::new(&section.upstream, cap).map_err(|e| fault(e.to_string()))?;
     tracing::info!(cap, "endpoint guard starting");
     let addr = format!("{}:{}", section.addr, section.port);
-    let stop = diorama_config::boot::shutdown_signal();
-    let served = router(Arc::new(guard));
-    crate::engine::serve_router_until("endpoint guard", diorama_config::served::Requests::Forward, addr, served, stop).await
+    serve_until(Arc::new(guard), addr, diorama_config::boot::shutdown_signal()).await
+}
+
+/// Serve `guard` at `addr` until `stop`, then close its clients' sockets
+/// with 1001 going away (bounded by [`CLOSE_DRAIN`]) before it returns: a
+/// roll must read as a planned reconnect, not a reset (2026-12-21 21:45:02Z,
+/// daloc's indexer: 'Connection reset without closing handshake').
+pub async fn serve_until<E>(guard: Arc<Guard>, addr: String, stop: impl std::future::Future<Output = ()>) -> Result<(), E>
+where
+    E: From<ShellFault>,
+{
+    let served = router(Arc::clone(&guard));
+    crate::engine::serve_router_until("endpoint guard", diorama_config::served::Requests::Forward, addr, served, stop).await?;
+    guard.close_sockets(CLOSE_DRAIN).await;
+    Ok(())
+}
+
+/// Close a client's socket with 1001 going away, then wait (bounded by
+/// [`CLOSE_REPLY`]) for its Close, which completes the closing handshake.
+async fn close_client(
+    tx: &mut futures_util::stream::SplitSink<WebSocket, ClientMessage>,
+    rx: &mut futures_util::stream::SplitStream<WebSocket>,
+) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::AWAY,
+        reason: "the endpoint guard is stopping".into(),
+    };
+    if tx.send(ClientMessage::Close(Some(frame))).await.is_err() {
+        return;
+    }
+    let reply = async {
+        while let Some(Ok(frame)) = rx.next().await {
+            if matches!(frame, ClientMessage::Close(_)) {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_REPLY, reply).await;
 }
 
 #[cfg(test)]
