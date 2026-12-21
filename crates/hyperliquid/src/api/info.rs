@@ -532,7 +532,12 @@ fn deserialize_failure() -> Response {
 /// *source* would pay on this transfer (Circle's rule: charged once, on an
 /// account's first outbound action) or `0.0`. The real venue answers
 /// `fee: "1.0"` for a destination it has never seen; the sim does not tie the
-/// fee to the destination.
+/// fee to the destination. Known divergence, not fixed (daloc ORCH, 20 Dec
+/// 2026): by that answer the real venue charges the *sender* of a spot
+/// transfer to a new account, so an account funded so is activated there, while
+/// the sim still has it owe the fee on its first outbound (daloc's keeper
+/// pre-fund read as the owner's 1 USDC, k8s33 19:26-19:40Z). daloc's c3 removes
+/// that path: an account is made by its owner's own deposit, Circle's case.
 fn pre_transfer_check(state: &ApiState, user: Address, source: Address) -> Result<Response> {
     let check = state.sim.pre_transfer(user, source)?;
     let fee = if check.source_owes {
