@@ -207,6 +207,16 @@ accounts = [
   { contract = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", slot = "0x4", nested = true },
   { contract = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", slot = "0x0" },
   { contract = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", slot = "0x2", nested = true },
+  # DALOC's R62 collaterals, each token's balances then allowances mapping
+  # (read 2026-12-20 on the mirror: `balanceOf` of a pool holder from the
+  # balances base, `allowance` under a state override at the allowances base):
+  # wstETH 0/1, cbBTC 9/10 (Circle's FiatToken, as USDC), weETH 101/102.
+  { contract = "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0", slot = "0x0" },
+  { contract = "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0", slot = "0x1", nested = true },
+  { contract = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", slot = "0x9" },
+  { contract = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", slot = "0xa", nested = true },
+  { contract = "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee", slot = "0x65" },
+  { contract = "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee", slot = "0x66", nested = true },
 ]
 # The reserve whose rate the fork's own borrowing could move (its rate stays
 # mainnet's until our share moves it more than 1 bp a year: a warning then).
@@ -276,6 +286,22 @@ address = "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"
 note = "wstETH"
 
 [[watchlist]]
+address = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+note = "cbBTC (DALOC R62 collateral)"
+
+[[watchlist]]
+address = "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+note = "weETH (DALOC R62 collateral; its getRate reads the two below)"
+
+[[watchlist]]
+address = "0x308861a430be4cce5502d0a12724771fc6daf216"
+note = "ether.fi LiquidityPool (weETH.liquidityPool(): its pooled ether)"
+
+[[watchlist]]
+address = "0x35fa164735182de50811e8e2e824cfb9b6118ac2"
+note = "eETH (weETH.eETH(): its total shares)"
+
+[[watchlist]]
 address = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 note = "Universal Router"
 
@@ -334,6 +360,26 @@ own_whole = true
 [[watchlist]]
 address = "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863"
 note = "UniV3 wstETH/USDC 0.05% (swap-rate feed)"
+own_whole = true
+
+# DALOC's R62 sales a pool away from the cash (each then sold on through
+# WETH's or WBTC's own pool above): the deepest UniV3 pool of each against
+# its underlying on the mirror, 2026-12-20 (`factory.getPool`, then the
+# pool's two balances): wstETH/WETH 0.01 % 3,787 + 3,340; weETH/WETH 0.05 %
+# 1,038 + 3,808; cbBTC/WBTC 0.01 % 215 + 48.
+[[watchlist]]
+address = "0x109830a1aaad605bbf02a9dfa7b0b92ec2fb7daa"
+note = "UniV3 wstETH/WETH 0.01% (DALOC's wstETH sale, first pool)"
+own_whole = true
+
+[[watchlist]]
+address = "0x7a415b19932c0105c82fdb6b720bb01b0cc2cae3"
+note = "UniV3 weETH/WETH 0.05% (DALOC's weETH sale, first pool)"
+own_whole = true
+
+[[watchlist]]
+address = "0xe8f7c89c5efa061e340f2d2f206ec78fd8f7e124"
+note = "UniV3 cbBTC/WBTC 0.01% (DALOC's cbBTC sale, first pool)"
 own_whole = true
 
 [[watchlist]]
@@ -455,6 +501,18 @@ note = "Aave WBTC source: WBTC/BTC aggregator"
 [[watchlist]]
 address = "0xe1D97bF61901B075E9626c8A2340a7De385861Ef"
 note = "Aave oracle source: wstETH/USD"
+
+[[watchlist]]
+address = "0x87625393534d5c102cadb66d37201df24cc26d4c"
+note = "Aave oracle source: weETH/USD (CAPO: ETH/USD x weETH.getRate)"
+
+[[watchlist]]
+address = "0x5c647ce0ae10658ec44fa4e11a51c96e94efd1dd"
+note = "aEthcbBTC"
+
+[[watchlist]]
+address = "0xbdfa7b7893081b35fb54027489e2bc7a38275129"
+note = "aEthweETH"
 
 # The fork the engine drives (in-namespace service DNS). Its Service publishes
 # the fork while it is not Ready (T's readiness fails on an old head, and the

@@ -344,13 +344,33 @@ async fn probe_candidate(
 /// harness could not mint was the pool's own asset.
 const UPGRADEABLE_ERC20_BALANCES_SLOT: u64 = 51;
 
+/// The slot weETH (0xCd5f…b7ee, ether.fi) keeps its balances at: an
+/// upgradeable ERC-20 with a second fifty-slot gap before its own storage.
+/// Measured on the Ethereum mirror 2026-12-20 (DALOC lane COLLAT): the
+/// weETH/WETH 0.05 % pool's `balanceOf` read back from mapping base 101 and
+/// from no base in 0..16 or 51.
+const GAPPED_UPGRADEABLE_ERC20_BALANCES_SLOT: u64 = 101;
+
+/// The base OpenZeppelin 5's namespaced `ERC20Upgradeable` keeps `_balances`
+/// at: its ERC-7201 location, `keccak256(abi.encode(uint256(keccak256(
+/// "openzeppelin.storage.ERC20")) - 1)) & ~0xff`, the mapping the struct's
+/// first field. Measured on the HyperEVM mirror 2026-12-20 (DALOC lane
+/// COLLAT): kHYPE (0xfD73…296D, Kinetiq) answered the kHYPE/WHYPE pool's
+/// `balanceOf` from it and from no small base.
+const NAMESPACED_ERC20_BALANCES_SLOT: U256 =
+    alloy_primitives::uint!(0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00_U256);
+
 /// The mapping bases a token's balances are looked for at, in order: 0..16
 /// covers the plain layouts and the common packed ones (USDC's
 /// `balanceAndBlacklistStates` sits at slot 9, WHYPE's balances at 3), then
-/// the upgradeable ERC-20's slot. Each is a layout a listed token was
-/// measured to use; a token outside them is reported, not guessed at.
-fn balance_slot_candidates() -> impl Iterator<Item = u64> {
-    (0u64..16).chain(std::iter::once(UPGRADEABLE_ERC20_BALANCES_SLOT))
+/// the upgradeable ERC-20's slots, plain and gapped, then OpenZeppelin 5's
+/// namespaced one. Each is a layout a listed token was measured to use; a
+/// token outside them is reported, not guessed at.
+fn balance_slot_candidates() -> impl Iterator<Item = U256> {
+    (0u64..16)
+        .chain([UPGRADEABLE_ERC20_BALANCES_SLOT, GAPPED_UPGRADEABLE_ERC20_BALANCES_SLOT])
+        .map(U256::from)
+        .chain(std::iter::once(NAMESPACED_ERC20_BALANCES_SLOT))
 }
 
 /// A discovered ERC-20 balance slot: its mapping index and its hex form.
@@ -380,7 +400,7 @@ async fn discover_balance_slot(
     let mut probes: Vec<ProbeRecord> = Vec::new();
     let mut fault: Option<diorama_anvil::Error> = None;
     for slot in balance_slot_candidates() {
-        let idx = diorama_anvil::mapping_slot(to, U256::from(slot));
+        let idx = diorama_anvil::mapping_slot(to, slot);
         let idx_hex = format!("0x{idx:064x}");
         let probe = match probe_candidate(target, token, data, B256::from(idx), sentinel).await {
             ProbeAnswer::Answered(probe) => Some(probe),
@@ -423,16 +443,28 @@ mod tests {
     use alloy_primitives::{address, b256};
 
     /// The bases the faucet looks at are the layouts its tokens were measured
-    /// to use: USDC's packed word at 9, WHYPE's balances at 3, and USDT0's —
-    /// OpenZeppelin's upgradeable ERC-20 — at 51, which 0..16 alone missed.
+    /// to use: USDC's packed word at 9, WHYPE's balances at 3, USDT0's —
+    /// OpenZeppelin's upgradeable ERC-20 — at 51, which 0..16 alone missed,
+    /// weETH's gapped one at 101 and kHYPE's namespaced (ERC-7201) base.
     #[test]
     fn the_candidates_cover_every_measured_layout() {
-        let candidates: Vec<u64> = balance_slot_candidates().collect();
-        for measured in [3, 9, UPGRADEABLE_ERC20_BALANCES_SLOT] {
-            assert!(candidates.contains(&measured), "base {measured} is not probed");
+        let candidates: Vec<U256> = balance_slot_candidates().collect();
+        let measured = [3, 9, UPGRADEABLE_ERC20_BALANCES_SLOT, GAPPED_UPGRADEABLE_ERC20_BALANCES_SLOT].map(U256::from);
+        for base in measured.into_iter().chain([NAMESPACED_ERC20_BALANCES_SLOT]) {
+            assert!(candidates.contains(&base), "base {base:#x} is not probed");
         }
-        assert_eq!(candidates.len(), 17, "0..16 and the upgradeable slot, each once");
-        assert_eq!(candidates.last(), Some(&51));
+        assert_eq!(candidates.len(), 19, "0..16, the two upgradeable slots and the namespaced one, each once");
+        assert_eq!(candidates.last(), Some(&NAMESPACED_ERC20_BALANCES_SLOT));
+    }
+
+    /// The namespaced base is OpenZeppelin 5's ERC-7201 location of its
+    /// ERC-20 storage, derived here as the library derives it, so the constant
+    /// is no number typed by hand.
+    #[test]
+    fn the_namespaced_base_is_the_erc7201_location_of_erc20_storage() {
+        let id = U256::from_be_bytes(alloy_primitives::keccak256("openzeppelin.storage.ERC20").0) - U256::from(1);
+        let location = U256::from_be_bytes(alloy_primitives::keccak256(id.to_be_bytes::<32>()).0) & !U256::from(0xff);
+        assert_eq!(location, NAMESPACED_ERC20_BALANCES_SLOT);
     }
 
     /// The word the probe overrides for base 51 is the one USDT0 answered the

@@ -182,6 +182,19 @@ contract = "0x5555555555555555555555555555555555555555"
 base_slot = "0x3"
 topic_index = 2
 
+# kHYPE (DALOC's R62 collateral at HyperLend): OpenZeppelin 5's namespaced
+# ERC-20, its balances at the ERC-7201 base (read 2026-12-20 on the mirror:
+# the kHYPE/WHYPE pool's `balanceOf` from it), keyed by a transfer's from and to.
+[[engine.closures.mappings]]
+contract = "0xfd739d4e423301ce9385c1fb8850539d657c296d"
+base_slot = "0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00"
+topic_index = 1
+
+[[engine.closures.mappings]]
+contract = "0xfd739d4e423301ce9385c1fb8850539d657c296d"
+base_slot = "0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00"
+topic_index = 2
+
 [[engine.closures.fixed]]
 contract = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
 # The RedStone multi-feed adapter's price words, mirrored from the source by
@@ -256,6 +269,13 @@ note = "WHYPE: the wrapped gas token"
 [[watchlist]]
 address = "0x94e8396e0869c9F2200760aF0621aFd240E1CF38"
 note = "wstHYPE: the staked gas token"
+
+# kHYPE's HyperLend price feeds are not followed: their words are not yet
+# measured, so its oracle stands at the pin and reads stale under DALOC's
+# R63 heartbeat rule, which is the intended reading until they are.
+[[watchlist]]
+address = "0xfd739d4e423301ce9385c1fb8850539d657c296d"
+note = "kHYPE: Kinetiq's staked HYPE (DALOC R62 collateral; balances by the closure above)"
 
 [[watchlist]]
 address = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
