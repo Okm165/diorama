@@ -358,6 +358,10 @@ pub async fn block_hash(rpc: &Rpc, n: u64) -> Result<Option<B256>> {
 }
 
 #[cfg(test)]
+#[path = "scan_loss_tests.rs"]
+mod loss_tests;
+
+#[cfg(test)]
 mod tests {
     use super::scan_anchor;
 
