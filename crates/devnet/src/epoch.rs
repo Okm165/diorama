@@ -208,6 +208,7 @@ mod tests {
             source_head: std::sync::atomic::AtomicU64::new(0),
             time_offset: AtomicU64::new(0),
             shadow_scanned_upto: AtomicU64::new(0),
+            scan_lock: tokio::sync::Mutex::new(()),
             reapply_from: Shared::new("reapply range", None),
             fixture_capture_secs: AtomicU64::new(0),
         }

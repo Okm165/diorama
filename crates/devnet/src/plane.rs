@@ -64,6 +64,11 @@ pub struct Plane {
     /// registry. Shared by the profile's scan loop and the applier's inline
     /// scan, so a block is traced once.
     pub shadow_scanned_upto: AtomicU64,
+    /// Held across one scan walk ([`crate::scan::scan_range`]): the profile's
+    /// shadow loop and the applier's inline scan walk one at a time, each from
+    /// the watermark as it stands when its turn comes, so a block one walk
+    /// traced is not traced again by the other.
+    pub scan_lock: tokio::sync::Mutex<()>,
     /// Set by `/admin/rewind`: devnet-chain blocks whose writes were rolled
     /// back but whose chain head is already past them. The profile's normal
     /// late-completion skip would leave them stale, so it re-applies the range
@@ -142,6 +147,7 @@ impl Plane {
             source_head: AtomicU64::new(0),
             time_offset: AtomicU64::new(offset),
             shadow_scanned_upto: AtomicU64::new(scanned_upto),
+            scan_lock: tokio::sync::Mutex::new(()),
             reapply_from: Shared::new("reapply range", None),
             fixture_capture_secs: AtomicU64::new(0),
         })

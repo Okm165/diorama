@@ -30,8 +30,9 @@ pub fn scan_anchor(watermark: u64, pin: u64) -> u64 {
     watermark.max(pin)
 }
 
-/// Scan the chain's blocks in `(from, to]`, advancing the high-water mark only
-/// past blocks that scanned cleanly. A trace fault stops the walk: re-scanning
+/// Scan the chain's blocks in `(from, to]` (from the watermark, when a walk
+/// that ran first has moved it past `from`), advancing the high-water mark
+/// only past blocks that scanned cleanly. A trace fault stops the walk: re-scanning
 /// is cheap (the marks are idempotent), while advancing past a failed block
 /// would lose its devnet writes silently — and the next parent diff would then
 /// overwrite the devnet's state, the exact COW failure the registry exists to
@@ -41,6 +42,17 @@ pub fn scan_anchor(watermark: u64, pin: u64) -> u64 {
 /// empty block is one call and no traces, and the harness mines one block per
 /// poll, so the empty share is what the counters are for.
 pub async fn scan_range(plane: &Plane, target: &Rpc, from: u64, to: u64) -> Result<ScanWalk> {
+    // One walk at a time per chain, and each from the watermark as its turn
+    // finds it: a caller's `from` was read before the turn, and the walk that
+    // held the lock may have moved the watermark past it (measured
+    // 2026-12-21: the shadow loop and the applier's scan both traced a block).
+    let _turn = plane.scan_lock.lock().await;
+    let from = from.max(plane.shadow_scanned_upto.load(Ordering::Relaxed));
+    walk(plane, target, from, to).await
+}
+
+/// [`scan_range`]'s walk, under its turn.
+async fn walk(plane: &Plane, target: &Rpc, from: u64, to: u64) -> Result<ScanWalk> {
     let mut walk = ScanWalk {
         walked: 0,
         empty: 0,
@@ -360,6 +372,10 @@ pub async fn block_hash(rpc: &Rpc, n: u64) -> Result<Option<B256>> {
 #[cfg(test)]
 #[path = "scan_loss_tests.rs"]
 mod loss_tests;
+
+#[cfg(test)]
+#[path = "scan_race_tests.rs"]
+mod race_tests;
 
 #[cfg(test)]
 mod tests {
