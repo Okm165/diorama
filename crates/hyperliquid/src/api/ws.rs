@@ -2130,6 +2130,29 @@ mod tests {
         server.abort();
     }
 
+    /// Law (C13, RISK's risk-hype-1, 21 Dec 2026): a held book (a control-owned
+    /// book, the sim's own, with no upstream observation) is the scenario's
+    /// present, stamped at each read, so its `l2Book` is pushed on every push
+    /// tick while it is held: at least once a second, as the venue pushes
+    /// `l2Book` on each block changed or not. Mutation: the levels-only dedup
+    /// (before 73e1c6c) pushed a held book once and then nothing for as long
+    /// as the hold lasted (Snapshot.volume[(12,1)] gone 23:06:28-23:09:04Z).
+    #[tokio::test]
+    async fn a_held_book_is_pushed_at_least_once_a_second_while_held() {
+        let (state, feed, _user) = market_world();
+        feed.own_book(&test_book("BTC", "100")).unwrap();
+        let (server, mut sockets) = serve_and_connect(state, 1).await;
+        let socket = &mut sockets[0];
+        subscribe_raw(socket, r#"{"type":"l2Book","coin":"BTC"}"#).await;
+        let frames = frames_within(socket, Duration::from_millis(3_300)).await;
+        let at: Vec<_> = frames.iter().filter(|(c, _)| c == "l2Book").map(|(_, t)| *t).collect();
+        assert!(at.len() >= 3, "pushed while held: {} frames in 3.3 s", at.len());
+        let widest = at.windows(2).map(|w| w[1] - w[0]).max().unwrap_or_default();
+        assert!(widest <= Duration::from_millis(1_100), "at least once a second: widest gap {widest:?}");
+        socket.close(None).await.ok();
+        server.abort();
+    }
+
     /// A change reaches the subscriber within a coalescing window, not a tick;
     /// a burst of writes is one frame; every subscription on the coin (and on
     /// other connections) gets it.
