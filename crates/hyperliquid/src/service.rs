@@ -288,15 +288,20 @@ mod tests {
         }
     }
 
-    /// Law: the unit simulates exactly the xyz dex's cross-margin markets —
-    /// every one of them (the 22 in the live capture) and no isolated-only
-    /// one. The other dexes' configured markets are untouched.
-    #[test]
-    fn the_unit_lists_exactly_the_xyz_cross_margin_markets() {
+    /// The markets the tracked Hyperliquid unit simulates, as its loader reads them.
+    fn unit_markets() -> Vec<String> {
         let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../config/units/hyperliquid/unit.toml");
         let (cfg, _) = Unit::inspect(&unit).unwrap();
-        let markets = cfg.venue.unwrap().source.markets;
+        cfg.venue.unwrap().source.markets
+    }
+
+    /// Law: the unit simulates exactly the xyz dex's cross-margin markets —
+    /// every one of them (the 22 in the live capture) and no isolated-only
+    /// one.
+    #[test]
+    fn the_unit_lists_exactly_the_xyz_cross_margin_markets() {
+        let markets = unit_markets();
         let capture: crate::wire::MetaAndAssetCtxs =
             serde_json::from_str(include_str!("../fixtures/xyz_meta_and_ctxs.json"))
                 .expect("the xyz capture");
@@ -325,6 +330,13 @@ mod tests {
         for name in &configured {
             assert!(cross.contains(name), "isolated-only market `{name}` listed");
         }
+    }
+
+    /// Law: the xyz dex's markets leave the other dexes' configured markets
+    /// untouched: each of them is still listed.
+    #[test]
+    fn the_unit_keeps_the_other_dexes_markets() {
+        let markets = unit_markets();
         for name in [
             "BTC",
             "ETH",
@@ -347,6 +359,12 @@ mod tests {
         ] {
             assert!(markets.iter().any(|market| market == name), "lost `{name}`");
         }
+    }
+
+    /// Law: the unit lists exactly io's 11 cross markets, no isolated-only one.
+    #[test]
+    fn the_unit_lists_exactly_ios_cross_markets() {
+        let markets = unit_markets();
         let mut io: Vec<&str> = markets
             .iter()
             .filter(|market| market.starts_with("io:"))
