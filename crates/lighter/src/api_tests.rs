@@ -568,6 +568,56 @@ async fn a_private_read_needs_the_accounts_auth_token() {
     assert_eq!((status, served["code"].clone()), (StatusCode::OK, json!(200)), "{served}");
 }
 
+/// An account's limits as Lighter serves them (`GET /api/v1/accountLimits`,
+/// lighter-python `AccountApi.account_limits` and `models/account_limits.py`):
+/// a private read behind the account's auth token, as `accountOrders` is,
+/// with every field the SDK's model requires. Every account here is
+/// Lighter's Standard tier (`feeTiers`: `standard`, 0 maker and 0 taker
+/// ticks), whose rates are the ones this simulator charges (`rules::rules`,
+/// none), so a client that reads a trade's omitted fee rate by the current
+/// tick reads the fee it was charged (DALOC's R8 reads it beside every
+/// fill's trades). An unknown account is `21100`.
+#[tokio::test]
+async fn an_accounts_limits_state_the_standard_tier_it_is_charged_at() {
+    let venue = verified();
+    send(&venue, 54, &signed("change_ecdsa_pub_key")).await;
+    let token = crate::signature::tests::vectors()["auth_token"].as_str().unwrap().to_string();
+    let read = |auth: Option<String>, uri: &'static str| {
+        let venue = venue.clone();
+        async move {
+            let mut request = Request::get(uri);
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            call(&venue, request.body(Body::empty()).unwrap()).await
+        }
+    };
+    let limits = "/api/v1/accountLimits?account_index=700";
+    let (status, refused) = read(None, limits).await;
+    assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(20013)), "{refused}");
+    let (status, served) = read(Some(token), limits).await;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    let tier = [
+        ("code", json!(200)),
+        ("user_tier", json!("standard")),
+        ("user_tier_name", json!("standard")),
+        ("current_maker_fee_tick", json!(0)),
+        ("current_taker_fee_tick", json!(0)),
+    ];
+    for (field, stated) in tier {
+        assert_eq!(served[field], stated, "{field}: {served}");
+    }
+    let required = [
+        "max_llp_percentage", "can_create_public_pool", "max_llp_amount", "effective_lit_stakes", "leased_lit",
+        "bo_user_tier_name", "bo_fee_rate",
+    ];
+    for field in required {
+        assert!(served.get(field).is_some_and(|v| !v.is_null()), "{field}: {served}");
+    }
+    let (_, unknown) = get(&deposited(), "/api/v1/accountLimits?account_index=9").await;
+    assert_eq!(unknown["code"], json!(21100), "{unknown}");
+}
+
 /// lighter-go's Schnorr transaction `name` as JSON.
 fn schnorr_signed(name: &str) -> Value {
     serde_json::from_str(&crate::signature::tests::schnorr_tx(name).0).unwrap()

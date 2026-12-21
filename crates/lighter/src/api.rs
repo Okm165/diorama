@@ -3,12 +3,12 @@
 //! (<https://docs.lighter.xyz/api>). A missing or malformed parameter is
 //! Lighter's `20001 invalid param`; every refusal is its `ResultCode` with
 //! HTTP 400. The private reads (`accountActiveOrders`, `accountOrders`,
-//! `accountOrderFills`, the deposit and withdrawal history, the token list)
-//! require the `authorization` header's auth token, as Lighter does, when the
-//! deployment verifies signatures: an API key's (`crate::signature::Token`)
-//! or a read-only `ro:` token the venue issued (`crate::tokens`); `20013
-//! invalid auth` otherwise. Creating and revoking a read-only token take an
-//! API key's token.
+//! `accountLimits`, `accountOrderFills`, the deposit and withdrawal history,
+//! the token list) require the `authorization` header's auth token, as
+//! Lighter does, when the deployment verifies signatures: an API key's
+//! (`crate::signature::Token`) or a read-only `ro:` token the venue issued
+//! (`crate::tokens`); `20013 invalid auth` otherwise. Creating and revoking
+//! a read-only token take an API key's token.
 //!
 //! - `GET  /api/v1/orderBookDetails?market_id=&filter=`
 //! - `GET  /api/v1/assetDetails?asset_id=`
@@ -17,6 +17,8 @@
 //! - `GET  /api/v1/accountsByL1Address?l1_address=`
 //! - `GET  /api/v1/accountActiveOrders?account_index=&market_id=`
 //! - `GET  /api/v1/accountOrders?account_index=&client_order_indexes=`
+//! - `GET  /api/v1/accountLimits?account_index=` (private: the account's tier
+//!   and current fee ticks)
 //! - `GET  /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=&limit=`
 //! - `GET  /api/v1/positionFunding?account_index=&limit=&start_timestamp=&end_timestamp=&side=&market_ids=&cursor=`
 //! - `GET  /api/v1/trades?sort_by=&limit=&account_index=&market_id=&type=&role=&ask_filter=&order_index=&from=&cursor=`
@@ -40,7 +42,7 @@ use crate::render::{self, Live};
 use crate::state::{AccountRow, OrderRecord};
 use crate::venue::Venue;
 use crate::wire::{
-    Account, ApiKeyRow, ApiKeys, DepositHistory, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, PositionFundings,
+    Account, AccountLimits, ApiKeyRow, ApiKeys, DepositHistory, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, PositionFundings,
     RespGetApiTokens, RespPostApiToken, RespRevokeApiToken, RespSendTx, RespWithdrawalDelay, SimpleOrder, SubAccounts, WithdrawHistory,
 };
 use alloy_primitives::Address;
@@ -74,6 +76,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/accountsByL1Address", get(accounts_by_l1_address))
         .route("/api/v1/accountActiveOrders", get(account_active_orders))
         .route("/api/v1/accountOrders", get(account_orders))
+        .route("/api/v1/accountLimits", get(account_limits))
         .route("/api/v1/accountOrderFills", get(account_order_fills))
         .route("/api/v1/positionFunding", get(position_funding))
         .route("/api/v1/tx", get(tx))
@@ -456,6 +459,34 @@ async fn account_orders(State(venue): State<Arc<Venue>>, headers: HeaderMap, Que
             .collect()
     });
     Ok(Json(venue.rendered(index, records)?))
+}
+
+/// The account's limits (`accountLimits`): Lighter's Standard tier, every
+/// account's here, its current fee ticks the rates this simulator charges
+/// (`rules::rules`'s perpetual rates, none, as Standard's 0 and 0), so what a
+/// client reads of a trade's omitted rate is the fee it was charged. A change
+/// to those rates shows here at once, under a tier no longer named for them,
+/// and `an_accounts_limits_state_the_standard_tier_it_is_charged_at` fails.
+/// What Lighter states beside (the LLP's limits, LIT stakes, the BO tier) is
+/// none of this simulator's: none, zero, and no discount (`bo_fee_rate` 1).
+async fn account_limits(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<AccountLimits>> {
+    private_account(&venue, &headers, &params)?;
+    let rates = venue.sim.rules().fees.perp;
+    let tick = |rate: Decimal| (rate * Decimal::from(1_000_000)).trunc().try_into().unwrap_or(i64::MAX);
+    Ok(Json(AccountLimits {
+        code: 200,
+        max_llp_percentage: 0,
+        user_tier: "standard".into(),
+        can_create_public_pool: false,
+        max_llp_amount: "0".into(),
+        current_maker_fee_tick: tick(rates.maker),
+        current_taker_fee_tick: tick(rates.taker),
+        effective_lit_stakes: "0".into(),
+        leased_lit: "0".into(),
+        user_tier_name: "standard".into(),
+        bo_user_tier_name: "standard".into(),
+        bo_fee_rate: 1,
+    }))
 }
 
 /// The account's fills in one market between two Unix seconds, newest

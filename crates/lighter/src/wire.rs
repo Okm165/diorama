@@ -371,6 +371,25 @@ pub struct NextNonce {
     pub nonce: i64,
 }
 
+/// `AccountLimits` (lighter-python `models/account_limits.py`): every field
+/// its model requires. The fee ticks are millionths of a fill's notional
+/// (`feeTiers`: 100 ticks are one basis point).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AccountLimits {
+    pub code: i32,
+    pub max_llp_percentage: i64,
+    pub user_tier: String,
+    pub can_create_public_pool: bool,
+    pub max_llp_amount: String,
+    pub current_maker_fee_tick: i64,
+    pub current_taker_fee_tick: i64,
+    pub effective_lit_stakes: String,
+    pub leased_lit: String,
+    pub user_tier_name: String,
+    pub bo_user_tier_name: String,
+    pub bo_fee_rate: i64,
+}
+
 /// `RespApiKeys`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiKeys {
