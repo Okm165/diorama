@@ -47,6 +47,7 @@ pub async fn scan_range(plane: &Plane, target: &Rpc, from: u64, to: u64) -> Resu
         shadowed: 0,
     };
     let mut pruned = 0u64;
+    let mut lost = (0u64, 0u64);
     let mut n = from + 1;
     while n <= to {
         let scanned = scan_block(target, &plane.shadow, n).await?;
@@ -58,6 +59,7 @@ pub async fn scan_range(plane: &Plane, target: &Rpc, from: u64, to: u64) -> Resu
             // resume there; the skipped blocks are named in the summary below.
             let edge = find_history_edge(target, n, to).await?;
             pruned += edge - n;
+            lost = (if lost.0 == 0 { n } else { lost.0 }, edge - 1);
             plane
                 .shadow_scanned_upto
                 .fetch_max(edge.saturating_sub(1), Ordering::Relaxed);
@@ -82,16 +84,17 @@ pub async fn scan_range(plane: &Plane, target: &Rpc, from: u64, to: u64) -> Resu
         n += 1;
     }
     if pruned > 0 {
-        // One summary per walk: a stale watermark after a restart can sit
-        // thousands of blocks behind anvil's `--prune-history` window
-        // (measured: one block re-logged 150 times in five minutes while the
-        // scan starved). The blocks are named and skipped — their writes
-        // cannot be recovered, and the watermark must advance past them.
-        tracing::warn!(
+        // One summary per walk. The watermark is saved with the marks and
+        // restored at boot, so a walk meets pruned blocks only when they were
+        // never scanned: the engine was down (or behind) longer than anvil's
+        // `--prune-history` window. Their devnet writes are lost to the
+        // registry (a parent diff may overwrite them); the range is named and
+        // the watermark advances past it, since walking it cannot succeed.
+        tracing::error!(
             pruned,
-            from = from + 1,
-            to,
-            "shadow scan skipped blocks older than anvil's history window"
+            lost_from = lost.0,
+            lost_to = lost.1,
+            "shadow scan lost blocks older than anvil's history window: their devnet writes are unmarked"
         );
     }
     Ok(walk)
@@ -376,5 +379,28 @@ mod tests {
         );
         assert_eq!(scan_anchor(120, 100), 120, "a cursor above the pin is kept");
         assert_eq!(scan_anchor(7, 0), 7, "no pin: the watermark is the anchor");
+    }
+
+    /// Law: a restart resumes the shadow scan at its saved watermark, not at
+    /// the pin. The watermark is saved with the marks it vouches for (one
+    /// write of the registry), so a reopened plane walks only the blocks
+    /// mined while it was down; a walk from the pin would meet blocks anvil
+    /// has pruned and skip them (2026-12-21 18:53Z: 1,031 blocks skipped at
+    /// a restart, every one already scanned).
+    #[test]
+    fn a_restart_resumes_the_shadow_scan_at_its_saved_watermark() {
+        use std::sync::atomic::Ordering;
+        let dir = crate::test_dir("scan-resume");
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || crate::plane::Plane::open(&dir, dir.join("journal"), 16, &[]).unwrap();
+        let plane = open();
+        plane.shadow_scanned_upto.store(26_680_674, Ordering::Relaxed);
+        plane.save_shadow().unwrap();
+        drop(plane);
+        assert_eq!(
+            open().shadow_scanned_upto.load(Ordering::Relaxed),
+            26_680_674,
+            "the reopened plane resumes where the saved scan stopped"
+        );
     }
 }

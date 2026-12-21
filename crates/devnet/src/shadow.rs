@@ -24,6 +24,13 @@ const ARTIFACT: &str = "shadow registry";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Shadow {
+    /// The scan's watermark when the registry was last saved
+    /// ([`crate::plane::Plane::shadow_scanned_upto`]): every devnet block up
+    /// to it was scanned into the marks saved with it. A restart resumes the
+    /// scan here; `0` (a fresh registry, or one saved before the watermark
+    /// was) leaves the profile's fresh-chain policy in charge.
+    #[serde(default)]
+    pub scanned_upto: u64,
     /// Storage slots the devnet has written.
     #[serde(default)]
     pub slots: BTreeMap<Address, BTreeSet<U256>>,

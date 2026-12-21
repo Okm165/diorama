@@ -129,6 +129,7 @@ impl Plane {
         let journal = Journal::new(journal_dir, journal_blocks)?;
         let state = StateFile::open(state_dir.join("cursor.json"))?;
         let offset = state.data.time_offset_seconds.unwrap_or(0);
+        let scanned_upto = shadow.scanned_upto;
         Ok(Self {
             shadow: Shared::new("shadow registry", shadow),
             shadow_path,
@@ -140,7 +141,7 @@ impl Plane {
             gap_paused: AtomicBool::new(false),
             source_head: AtomicU64::new(0),
             time_offset: AtomicU64::new(offset),
-            shadow_scanned_upto: AtomicU64::new(0),
+            shadow_scanned_upto: AtomicU64::new(scanned_upto),
             reapply_from: Shared::new("reapply range", None),
             fixture_capture_secs: AtomicU64::new(0),
         })
@@ -195,7 +196,13 @@ impl Plane {
         Ok(())
     }
 
+    /// Save the registry with the scan's watermark in the same write. The
+    /// watermark is read first: a block counts as scanned only after its
+    /// marks are in the registry, so the marks encoded after this read cover
+    /// every block up to it (a restart never resumes past an unsaved mark).
     pub fn save_shadow(&self) -> Result<()> {
+        let scanned_upto = self.shadow_scanned_upto.load(Ordering::Relaxed);
+        self.shadow.lock()?.scanned_upto = scanned_upto;
         shadow::save_registry(&self.shadow, &self.shadow_path, &self.metrics)
     }
 
