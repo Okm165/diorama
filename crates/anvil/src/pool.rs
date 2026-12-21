@@ -1177,7 +1177,7 @@ impl EndpointPool {
         }
         let _ = health
             .failures
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |failures| Some(failures.saturating_sub(1)));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |failures| Some(failures.saturating_sub(1)));
         health.down_until_ms.store(0, Ordering::Relaxed);
     }
 
