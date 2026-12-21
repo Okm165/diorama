@@ -30,11 +30,12 @@
 //! every request only on them: a node is admitted for a request when it
 //! serves the request's roles and its state read ([`StateRead`]: an archive
 //! read never reaches a latest-only node) and has budget left in its rate
-//! window. Among the admitted, the nodes with a stated rate are tried first,
-//! the one with the most of its minute left first, then the nodes with no
-//! stated rate: a published budget is spent before load reaches a node that
-//! states none (the owner's stated exception), and no node is sent more than
-//! its own row allows. A need no node declares is refused at start
+//! window. Among the admitted, the nodes with no stated rate are tried first
+//! (in weighted order), then the nodes with a stated rate, the one with the
+//! most of its minute left first: a rated node's minute is an IP's published
+//! budget, shared by every reader on it, so it serves only what no unrated
+//! node does (the master's routing decision of 2026-12-13, 2ed38a4), and no
+//! node is sent more than its own row allows. A need no node declares is refused at start
 //! ([`EndpointPool::require`]), never discovered at runtime.
 //!
 //! The pool is transport-free: it validates URL schemes and owns health, not
