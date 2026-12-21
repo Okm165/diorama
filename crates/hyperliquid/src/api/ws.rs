@@ -11,7 +11,9 @@
 //! the same cadence every account channel keeps); a whole-state market frame
 //! is pushed on the first read and again only when its content changed, a
 //! diffing channel (`fastAssetCtxs`, `pac`, `l2`) compares against its own
-//! previous state and stays quiet when nothing moved. `{"method":"ping"}`
+//! previous state and stays quiet when nothing moved. `pac` keeps the venue's
+//! own rhythm: a frame at most every ~5 s ([`PAC_PERIOD_MS`]), carrying the
+//! changes since the last frame sent. `{"method":"ping"}`
 //! answers `{"channel":"pong"}`. An unsupported channel (or an unknown coin)
 //! is answered with the venue's `error` frame — never silence.
 //!
@@ -375,6 +377,12 @@ impl diorama_follow::serve::Served for ApiState {
     }
 }
 
+/// `pac`'s period: the venue pushes it about every 5 s, not on every tick
+/// (MKT's read-only capture of mainnet, 2026-12-21 21:05Z: 13 pushes in 60 s,
+/// gaps 2.08 / median 5.06 / max 5.37 s; a quiet coin carried at most
+/// 10.12 s apart). A consumer's staleness margin rests on it.
+pub(super) const PAC_PERIOD_MS: u64 = 5_000;
+
 /// What a live subscription remembers between pushes: the previous state the
 /// next diff is computed against.
 enum Mem {
@@ -388,7 +396,9 @@ enum Mem {
     /// Nothing pushed yet on a diffing channel.
     Fresh,
     Fast(BTreeMap<String, FastCtx>),
-    Pac(ws_codec::PacSnapshot),
+    /// The last `pac` frame sent (what the next diffs against) and when it
+    /// was sent ([`PAC_PERIOD_MS`]).
+    Pac(ws_codec::PacSnapshot, u64),
     L2(L2Book),
     Candle(CandleSub),
     /// The newest fill id (`tid`) already pushed.
@@ -700,6 +710,30 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
     }
 }
 
+/// `pac`'s frame on this tick, at the venue's rhythm: at most one every
+/// [`PAC_PERIOD_MS`] after the first, each against the last frame SENT, so
+/// the changes of the ticks between are carried together; none while no dex
+/// has landed or nothing changed.
+fn pac_push(mem: &mut Mem, feed: &crate::feed::MarketFeed, now_ms: u64) -> Vec<String> {
+    if matches!(mem, Mem::Pac(_, sent) if now_ms < sent.saturating_add(PAC_PERIOD_MS)) {
+        return Vec::new();
+    }
+    let next = ws_codec::pac_snapshot(feed);
+    if next.is_empty() {
+        // No dex has landed: nothing to push yet, retry.
+        return Vec::new();
+    }
+    let prev = match mem {
+        Mem::Pac(prev, _) => Some(&*prev),
+        _ => None,
+    };
+    let Some(frame) = ws_codec::pac_frame(prev, &next) else {
+        return Vec::new();
+    };
+    *mem = Mem::Pac(next, now_ms);
+    encode(&WsPush::Pac { data: frame })
+}
+
 /// The frames one live subscription pushes on this tick: none while a diffing
 /// channel has nothing new, one for the whole-state channels.
 #[allow(clippy::too_many_lines)] // one match over the channels: the diffing state lives in the arms
@@ -722,22 +756,7 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
             *mem = Mem::Fast(next);
             encode(&WsPush::FastAssetCtxs { data: frame })
         }
-        (Subscription::Pac, mem) => {
-            let next = ws_codec::pac_snapshot(feed);
-            if next.is_empty() {
-                // No dex has landed: nothing to push yet, retry.
-                return Vec::new();
-            }
-            let prev = match mem {
-                Mem::Pac(prev) => Some(&*prev),
-                _ => None,
-            };
-            let Some(frame) = ws_codec::pac_frame(prev, &next) else {
-                return Vec::new();
-            };
-            *mem = Mem::Pac(next);
-            encode(&WsPush::Pac { data: frame })
-        }
+        (Subscription::Pac, mem) => pac_push(mem, feed, now_ms),
         (Subscription::L2 { c, s, m }, mem) => {
             let Some(book) = feed.book(c, now_ms) else {
                 return encode(&WsPush::Error {
@@ -2577,14 +2596,18 @@ mod tests {
             serde_json::json!({}),
             "xyz:GONE has no context"
         );
+        let later = crate::now_ms() + PAC_PERIOD_MS;
         assert!(
-            frames_of(live, &state).is_empty(),
+            pushes(live, &state, later).is_empty(),
             "nothing changed, no frame"
         );
         state
             .feed
             .put_ctx("xyz:TSLA".into(), test_ctx("201", "201"), crate::now_ms());
-        let frames = frames_of(live, &state);
+        let frames: Vec<serde_json::Value> = pushes(live, &state, later + PAC_PERIOD_MS)
+            .iter()
+            .map(|f| serde_json::from_str(f).unwrap())
+            .collect();
         let next = decode(&frames[0]);
         assert_eq!(next.as_array().unwrap().len(), 3, "every dex is listed");
         assert_eq!(next[0][1], serde_json::json!([{}]));
@@ -2612,6 +2635,38 @@ mod tests {
         );
         assert_eq!(fast["xyz:TSLA"]["markPx"], "201.0");
         assert_eq!(fast["flx:TSLA"]["midPx"], "300.0");
+    }
+
+    /// Law (mainnet's rhythm, MKT's capture 2026-12-21 21:05Z: 13 pac pushes in
+    /// 60 s, gaps 2.08 / median 5.06 / max 5.37 s, a quiet coin carried at most
+    /// 10.12 s apart): after its first, full frame, `pac` sends at most one
+    /// frame per ~5 s, and a frame carries every field changed since the last
+    /// frame SENT, not since the last tick. A coin that changed between frames
+    /// is carried once, in the next frame.
+    #[test]
+    fn pac_pushes_at_mainnets_five_second_rhythm() {
+        let (state, _) = dex_world();
+        let mut subs: Vec<Live> = Vec::new();
+        subscribe_to(&state, &mut subs, &serde_json::json!({"type": "pac"})).unwrap();
+        let live = subs.last_mut().unwrap();
+        let decode = |frames: &[String]| -> serde_json::Value {
+            let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+            serde_json::from_str(&ws_codec::inflate_b64(frame["data"].as_str().unwrap())).unwrap()
+        };
+        let t0 = crate::now_ms();
+        assert_eq!(pushes(live, &state, t0).len(), 1, "the first frame, at once");
+        state.feed.put_ctx("xyz:TSLA".into(), test_ctx("201", "201"), t0);
+        assert!(pushes(live, &state, t0 + 1_000).is_empty(), "no frame 1 s after the last");
+        state.feed.put_ctx("BTC".into(), test_ctx("50001", "50001"), t0);
+        assert!(pushes(live, &state, t0 + 2_000).is_empty(), "nor 2 s after it");
+        let frame = pushes(live, &state, t0 + 5_000);
+        assert_eq!(frame.len(), 1, "one frame ~5 s after the last");
+        let body = decode(&frame);
+        assert_eq!(body[2][1][0]["markPx"], "201.0", "it carries the change at 1 s");
+        assert_eq!(body[0][1][0]["markPx"], "50001.0", "and the one at 2 s");
+        state.feed.put_ctx("xyz:TSLA".into(), test_ctx("202", "202"), t0);
+        assert!(pushes(live, &state, t0 + 6_000).is_empty(), "the rhythm restarts at the frame sent");
+        assert_eq!(pushes(live, &state, t0 + 10_000).len(), 1);
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by

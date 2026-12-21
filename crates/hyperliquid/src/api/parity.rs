@@ -1791,7 +1791,8 @@ fn per_dex_pushes_list_the_dexes_in_the_venues_order() {
         crate::wire::funding_ctx("102", "102"),
         crate::now_ms(),
     );
-    let frames = pushes(&mut live, &state, crate::now_ms());
+    // One pac period on: the venue's next frame (`ws::PAC_PERIOD_MS`).
+    let frames = pushes(&mut live, &state, crate::now_ms() + super::ws::PAC_PERIOD_MS);
     let next = decode(&serde_json::from_str(&frames[0]).unwrap());
     let later: Vec<&str> = next["data"]
         .as_array()
