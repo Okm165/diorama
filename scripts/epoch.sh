@@ -24,7 +24,12 @@
 #           while the images build) and written like an explicit pin (re-run
 #           with V_PIN=<that block> to reproduce it).
 #
-# What it does, in order
+# What it does, in order (every probe that can fail runs before anything is
+# stopped: a red probe leaves the running epoch as it was)
+#   0. checks its inputs and the fork sources, builds the images the manifests
+#      name, tagged TAG, then resolves the venue pin again and checks every
+#      venue fork source on it (each probe tried 3 times, 5 s then 15 s apart,
+#      and failing closed with the source's own answer);
 #   1. scales every workload of the three instances to zero and waits for the
 #      pods to be gone;
 #   2. clears the epoch's persisted state (a Job per namespace, on the claims):
@@ -35,9 +40,8 @@
 #      cctp.json. No past state is kept. The fork RPC caches and any parked
 #      or backup file are left alone;
 #   3. writes the pins into the chains' host files (`fork_pin`);
-#   4. builds the images the manifests name, tagged TAG;
-#   5. applies the three instances at TAG and waits for the rollouts;
-#   6. asserts, one line per check, and soaks for SOAK_SECS.
+#   4. applies the three instances at TAG and waits for the rollouts;
+#   5. asserts, one line per check, and soaks for SOAK_SECS.
 #
 # Idempotent: every step is "delete if present, then create". A re-run with
 # the same pins produces the same epoch from scratch.
@@ -151,7 +155,7 @@ resolve_v_pin() {
     V_PIN_HOW="given"
   else
     V_PIN=$((V_HEAD - V_PIN_OFFSET))
-    V_PIN_HOW="resolved after the image build: fork source head $V_HEAD - $V_PIN_OFFSET"
+    V_PIN_HOW="resolved before the stop: fork source head $V_HEAD - $V_PIN_OFFSET"
   fi
   V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$V_SOURCE" | jq -r '.result.hash // empty')
@@ -164,18 +168,55 @@ check_v_fallbacks() {
   V_FALLBACKS=$(cfg_get hyperevm chain.fork | tail -n +2)
   for url in $V_FALLBACKS; do
     host=$(echo "$url" | sed -E 's#^https?://([^/?\#]*@)?([^/?\#]+).*#\2#')
-    [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
-    hash=$(curl -s -m 20 -H 'content-type: application/json' \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$url" | jq -r '.result.hash // empty')
-    [ "$hash" = "$V_PIN_HASH" ] || die "the chain-999 fork source $host serves block $V_PIN as ${hash:-nothing}, not $V_PIN_HASH"
+    probe_fallback "$url" "$host"
     echo "chain 999  fork source $host answers and agrees on the pin block"
   done
+}
+# One fallback probed up to 3 times (5 s, then 15 s between): a source that
+# blinks once is not a source that is gone, but one that never answers right
+# fails the epoch closed, before anything is stopped, with its last answer.
+probe_fallback() { # probe_fallback <url> <host>
+  local url="$1" host="$2" try id answer hash why=""
+  for try in 1 2 3; do
+    id=$(curl -s -m 20 -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' "$url" 2>&1 || true)
+    if [ "$(echo "$id" | jq -r '.result // empty' 2>/dev/null)" != 0x3e7 ]; then
+      why="does not answer chain id 999: eth_chainId answered ${id:-nothing}"
+    else
+      answer=$(curl -s -m 20 -H 'content-type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$url" 2>&1 || true)
+      hash=$(echo "$answer" | jq -r '.result.hash // empty' 2>/dev/null || true)
+      [ "$hash" = "$V_PIN_HASH" ] && return 0
+      why="serves block $V_PIN as ${hash:-nothing}, not $V_PIN_HASH: it answered $(echo "${answer:-nothing}" | head -c 300)"
+    fi
+    echo "chain 999  fork source $host, try $try of 3: $why" >&2
+    [ "$try" = 3 ] || sleep $(( try == 1 ? 5 : 15 ))
+  done
+  die "the chain-999 fork source $host $why (3 tries; nothing was stopped)"
 }
 resolve_v_pin
 check_v_fallbacks
 
 echo "chain 1    pin $T_PIN  hash $T_PIN_HASH  (source head $T_HEAD, finalized $T_FINAL, pin is $((T_HEAD - T_PIN)) behind head)"
 echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
+
+# ---- 0b. images, then the venue pin again, before the stop ---------------
+
+step "build the images (one at a time)"
+for i in "$T_NS" "$V_NS" "$C_NS"; do
+  $MAKE --no-print-directory build INSTANCE="$i" TAG="$TAG"
+done
+IMAGES=$(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds --include='*.yaml' | awk -v tag="$TAG" '{print $2 ":" tag}' | sort -u | tr '\n' ' ')
+echo "images: $IMAGES"
+
+# The venue pin is resolved again here: the image build takes minutes and the fork source's head moves. A pin
+# resolved before it is born ~1,000 blocks behind, and the follow pays for that replay at the provider's minute.
+# Both the build and this probe run before the stop: a red one leaves the running epoch untouched (decided
+# 21 Dec 2026: probed after the wipe, a fallback that blinked once left the mirror stopped and wiped, with no epoch).
+if [ "$V_PIN_GIVEN" = 0 ]; then
+  resolve_v_pin
+  check_v_fallbacks
+fi
 
 # ---- 1. stop ------------------------------------------------------------------
 
@@ -269,28 +310,13 @@ STAMP=$(now)
 write_pin "$T_SPEC" chain "$T_PIN" "chain-1 pin written $STAMP, hash $T_PIN_HASH (given; the source's finalized block was $T_FINAL)"
 echo "$T_SPEC: fork_pin = $(spec_pin "$T_SPEC")"
 
-# ---- 4. images -----------------------------------------------------------------
-
-step "build the images (one at a time)"
-for i in "$T_NS" "$V_NS" "$C_NS"; do
-  $MAKE --no-print-directory build INSTANCE="$i" TAG="$TAG"
-done
-IMAGES=$(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds --include='*.yaml' | awk -v tag="$TAG" '{print $2 ":" tag}' | sort -u | tr '\n' ' ')
-echo "images: $IMAGES"
-
-# The venue pin is resolved again here: the image build takes minutes and the fork source's head moves. A pin
-# resolved before it is born ~1,000 blocks behind, and the follow pays for that replay at the provider's minute.
-if [ "$V_PIN_GIVEN" = 0 ]; then
-  resolve_v_pin
-  check_v_fallbacks
-fi
 step "write the venue pin"
 STAMP=$(now)
 write_pin "$V_SPEC" chain "$V_PIN" "chain-999 pin written $STAMP, hash $V_PIN_HASH ($V_PIN_HOW)"
 echo "$V_SPEC: fork_pin = $(spec_pin "$V_SPEC")"
 echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
 
-# ---- 5. apply ------------------------------------------------------------------
+# ---- 4. apply ------------------------------------------------------------------
 
 step "apply the three instances"
 APPLIED_AT=$(now)
@@ -318,7 +344,7 @@ $KUBECTL -n "$V_NS" rollout status deploy/hyperliquid --timeout=600s
 $KUBECTL -n "$T_NS" rollout status deploy/lighter --timeout=600s
 $KUBECTL -n "$C_NS" rollout status deploy/cctp-bridge --timeout=960s
 
-# ---- 6. assert -----------------------------------------------------------------
+# ---- 5. assert -----------------------------------------------------------------
 
 t_cast() { $KUBECTL -n "$T_NS" exec deploy/anvil-t -c anvil -- cast "$@" --rpc-url http://127.0.0.1:8545; }
 v_cast() { $KUBECTL -n "$V_NS" exec deploy/anvil-v -c anvil -- cast "$@" --rpc-url http://127.0.0.1:8545; }
