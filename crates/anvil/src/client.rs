@@ -794,7 +794,9 @@ impl Rpc {
         let (status, text, throttle) = match self.post_raw_at(endpoint, method, body).await {
             Ok(answer) => answer,
             Err(fault) => {
-                tracing::debug!(
+                // One line per fault is TRACE: the pool writes the
+                // endpoint's minute (`endpoint minute`) with its counts.
+                tracing::trace!(
                     endpoint = %crate::endpoint_label(endpoint),
                     method,
                     error = %fault,
@@ -804,7 +806,7 @@ impl Rpc {
             }
         };
         if endpoint_fault(status, &text) {
-            tracing::debug!(
+            tracing::trace!(
                 endpoint = %crate::endpoint_label(endpoint),
                 method,
                 status = status.as_u16(),
@@ -820,7 +822,7 @@ impl Rpc {
         match Self::classify(endpoint, method, status, &text) {
             Ok(packet) => Ok(packet),
             Err(fault) => {
-                tracing::debug!(
+                tracing::trace!(
                     endpoint = %crate::endpoint_label(endpoint),
                     method,
                     error = %fault,

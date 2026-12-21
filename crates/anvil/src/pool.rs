@@ -18,6 +18,8 @@
 //!    A provider's own rate refusal (HTTP 429/503) also teaches a node with no
 //!    stated rate a measured pace ([`EndpointPool::record_throttle`]): it is
 //!    sent no faster than the provider showed it takes, not hammered.
+//!    Faults are logged once per endpoint per minute, with the minute's
+//!    counts ([`MinuteTally`]), never one line per fault.
 //! 3. **What if every endpoint is cooling?** The pool refuses admission and
 //!    reports the earliest retry. One jittered emergency probe per cooldown
 //!    window is allowed, so an outage is never a permanent refusal *and* never
@@ -340,6 +342,8 @@ struct Health {
     /// The bodies (sent ms, calls) of the last minute of a node with no
     /// stated rate: the measure a refusal cuts its pace from.
     bodies: std::sync::Mutex<VecDeque<(u64, u64)>>,
+    /// This minute's counts, written out once the minute has passed.
+    minute: std::sync::Mutex<MinuteTally>,
     /// Declared roles this endpoint has been measured **not** to serve, as a
     /// bitmask over its own `EndpointSpec::roles` (the set's iteration order
     /// is its `Ord` order, so bit `n` is stable for the process). A
@@ -371,9 +375,43 @@ impl Health {
             last_cut_ms: AtomicU64::new(0),
             last_raise_ms: AtomicU64::new(0),
             bodies: std::sync::Mutex::new(VecDeque::new()),
+            minute: std::sync::Mutex::new(MinuteTally::default()),
             retired: AtomicU64::new(0),
             sent: std::sync::Mutex::new(VecDeque::new()),
             next_at_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+/// One endpoint's counts for one wall-clock minute: the one log line the
+/// pool writes about an endpoint's faults (a fault per line flooded the
+/// HyperEVM engine's log with 1,574 DEBUG lines in 40 minutes, 2026-12-21).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinuteTally {
+    /// The minute's start (ms, a multiple of 60,000).
+    pub minute_ms: u64,
+    /// Bodies sent, answers recorded, faults, and the faults that were the
+    /// provider's own rate refusal.
+    pub sent: u64,
+    pub served: u64,
+    pub faults: u64,
+    pub throttles: u64,
+}
+
+impl MinuteTally {
+    fn is_empty(&self) -> bool {
+        self.sent == 0 && self.served == 0 && self.faults == 0
+    }
+
+    /// The line's level: WARN when the endpoint failed and served nothing in
+    /// the minute (a member down), INFO when it failed some and served others
+    /// (a flapping member the pool routed around), DEBUG when clean.
+    #[must_use]
+    pub fn level(&self) -> tracing::Level {
+        match (self.faults, self.served) {
+            (0, _) => tracing::Level::DEBUG,
+            (_, 0) => tracing::Level::WARN,
+            _ => tracing::Level::INFO,
         }
     }
 }
@@ -1074,6 +1112,7 @@ impl EndpointPool {
         drop(sent);
         self.health[index].attempts.fetch_add(1, Ordering::Relaxed);
         self.health[index].items.fetch_add(items, Ordering::Relaxed);
+        self.tally(index, now_ms, |minute| minute.sent += 1);
         true
     }
 
@@ -1100,6 +1139,7 @@ impl EndpointPool {
         drop(bodies);
         health.attempts.fetch_add(1, Ordering::Relaxed);
         health.items.fetch_add(items, Ordering::Relaxed);
+        self.tally(index, now_ms, |minute| minute.sent += 1);
         true
     }
 
@@ -1291,6 +1331,7 @@ impl EndpointPool {
     pub fn record_answer(&self, index: usize, sent_ms: u64, now_ms: u64) {
         let health = &self.health[index];
         health.last_ok_ms.fetch_max(now_ms, Ordering::Relaxed);
+        self.tally(index, now_ms, |minute| minute.served += 1);
         if sent_ms < health.last_fault_ms.load(Ordering::Relaxed) {
             return;
         }
@@ -1330,6 +1371,7 @@ impl EndpointPool {
         self.record_failure(index, now_ms);
         let health = &self.health[index];
         health.throttles.fetch_add(1, Ordering::Relaxed);
+        self.tally(index, now_ms, |minute| minute.throttles += 1);
         if let Some(wait) = retry_after_ms {
             let until = now_ms.saturating_add(wait.min(self.policy.cooldown_max_ms));
             health.down_until_ms.fetch_max(until, Ordering::Relaxed);
@@ -1373,6 +1415,7 @@ impl EndpointPool {
             .saturating_add(1);
         health.faults.fetch_add(1, Ordering::Relaxed);
         health.last_fault_ms.fetch_max(now_ms, Ordering::Relaxed);
+        self.tally(index, now_ms, |minute| minute.faults += 1);
         // The exponent is bounded by the type, not by a guessed failure
         // count: a shift past u64's width saturates to the cap, exactly as a
         // large-but-representable exponent does.
@@ -1392,6 +1435,58 @@ impl EndpointPool {
             .saturating_add(self.policy.cooldown_base_ms.max(1))
             .saturating_add(jitter);
         self.emergency_at.fetch_max(earliest, Ordering::Relaxed);
+    }
+
+    /// Count one event in `index`'s minute. The first event of a later
+    /// minute writes the finished one out (one line per endpoint per minute
+    /// with events; a minute with none writes nothing) and starts the next.
+    fn tally(&self, index: usize, now_ms: u64, count: impl FnOnce(&mut MinuteTally)) {
+        let start = now_ms - now_ms % RATE_WINDOW_MS;
+        let finished = {
+            let mut minute = self.health[index].minute.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let finished = (minute.minute_ms < start).then(|| {
+                std::mem::replace(&mut *minute, MinuteTally { minute_ms: start, ..MinuteTally::default() })
+            });
+            count(&mut minute);
+            finished
+        };
+        if let Some(finished) = finished.filter(|tally| !tally.is_empty()) {
+            self.log_minute(index, &finished);
+        }
+    }
+
+    /// The minute's one line for an endpoint (level by [`MinuteTally::level`]).
+    fn log_minute(&self, index: usize, tally: &MinuteTally) {
+        let health = &self.health[index];
+        let endpoint = crate::endpoint_label(self.url(index));
+        let learned = health.learned_per_minute.load(Ordering::Relaxed);
+        let failures = health.failures.load(Ordering::Relaxed);
+        macro_rules! line {
+            ($level:ident) => {
+                tracing::$level!(
+                    endpoint = %endpoint,
+                    minute_ms = tally.minute_ms,
+                    sent = tally.sent,
+                    served = tally.served,
+                    faults = tally.faults,
+                    throttles = tally.throttles,
+                    failures,
+                    learned_per_minute = learned,
+                    "endpoint minute"
+                )
+            };
+        }
+        match tally.level() {
+            tracing::Level::WARN => line!(warn),
+            tracing::Level::INFO => line!(info),
+            _ => line!(debug),
+        }
+    }
+
+    /// The current minute's counts of `index` (for `/status` and tests).
+    #[must_use]
+    pub fn minute_tally(&self, index: usize) -> MinuteTally {
+        *self.health[index].minute.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn jitter(&self, now_ms: u64, index: usize) -> u64 {
@@ -1551,10 +1646,6 @@ impl EndpointPool {
                         Some(throttle) => self.record_throttle(index, sent_ms, throttle.retry_after_ms, now_ms()),
                         None => self.record_failure(index, now_ms()),
                     }
-                    tracing::debug!(
-                        endpoint = %crate::endpoint_label(self.url(index)),
-                        "endpoint fault; cooling it down and trying the next endpoint"
-                    );
                     trial.last = Some(fault);
                 }
             }
@@ -1946,6 +2037,34 @@ mod tests {
         let refused = &pool.snapshot()[0];
         assert_eq!((refused.throttles, refused.faults), (1, 1));
         assert!(refused.learned_per_minute.is_some());
+    }
+
+    /// Law (2026-12-21: 1,574 DEBUG lines for 787 hyperlend faults in 40 minutes): an endpoint's
+    /// events are counted per wall-clock minute and written out once, when its next minute begins;
+    /// the line is WARN only for a member that failed and served nothing, INFO for one that flapped
+    /// and still served, DEBUG when clean.
+    #[test]
+    fn faults_are_counted_per_endpoint_per_minute() {
+        let pool = archive_pair();
+        let minute = 1_800_000;
+        assert!(pool.reserve_attempt(0, 1, minute + 1));
+        assert!(pool.reserve_attempt(0, 1, minute + 2));
+        pool.record_answer(0, minute + 1, minute + 3);
+        pool.record_throttle(0, minute + 2, None, minute + 4);
+        pool.record_failure(1, minute + 5);
+        assert_eq!(
+            pool.minute_tally(0),
+            MinuteTally { minute_ms: minute, sent: 2, served: 1, faults: 1, throttles: 1 }
+        );
+        assert_eq!(pool.minute_tally(0).level(), tracing::Level::INFO, "flapping, served");
+        assert_eq!(pool.minute_tally(1).level(), tracing::Level::WARN, "failed, served nothing");
+        assert!(pool.reserve_attempt(0, 1, minute + RATE_WINDOW_MS + 7));
+        assert_eq!(
+            pool.minute_tally(0),
+            MinuteTally { minute_ms: minute + RATE_WINDOW_MS, sent: 1, ..MinuteTally::default() },
+            "the next minute starts afresh"
+        );
+        assert_eq!(pool.minute_tally(0).level(), tracing::Level::DEBUG);
     }
 
     #[test]

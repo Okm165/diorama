@@ -232,14 +232,18 @@ impl Forwarder {
                 Ok((status, bytes, _)) if !try_elsewhere(status) => {
                     self.pool.record_answer(index, sent_ms, diorama_anvil::now_ms());
                     if attempt > 0 {
-                        tracing::warn!(source = %host, attempt = attempt + 1, "fork source: answered on a retry");
+                        // The failed attempts are in the pool's `endpoint minute` line.
+                        tracing::trace!(source = %host, attempt = attempt + 1, "fork source: answered on a retry");
                     }
                     return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
                 }
                 fault => last = self.record_fault(index, sent_ms, &host, fault),
             }
-            tracing::warn!(attempt = attempt + 1, budget_ms, fault = %last, "fork source: an attempt failed");
+            tracing::trace!(attempt = attempt + 1, budget_ms, fault = %last, "fork source: an attempt failed");
         }
+        // Every attempt failed: anvil is refused this read, the forwarder's one
+        // WARN (the per-endpoint counts are in the pool's `endpoint minute`).
+        tracing::warn!(method = %method, fault = %last, "fork source: no source answered");
         // 503 is the one refusal anvil's own retry layer retries.
         (
             StatusCode::SERVICE_UNAVAILABLE,
