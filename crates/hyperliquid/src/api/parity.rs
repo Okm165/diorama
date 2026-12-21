@@ -1453,6 +1453,42 @@ fn websocket_acks_and_frames_have_the_venues_shapes() {
     }
 }
 
+/// Law (C13, 21 Dec 2026): `l2Book` is the venue's snapshot channel, "pushed
+/// on each block that is at least 0.5 s since last push", changed or not
+/// (its subscriptions page). The sim pushes a book again for each new
+/// observation of it: a re-read with the same levels and a newer `time` is
+/// pushed, and only the same observation (time and levels) is held back. A
+/// book with the same `time` is never pushed twice, so a quiet coin is
+/// vouched for only as often as it is really read. Mutation: dedup on the
+/// levels alone (since f9ad764) kept a quiet book (para:BTCD on k8s34) from
+/// being pushed again after its first frame, so its subscriber aged it out.
+#[test]
+fn l2book_pushes_each_new_observation_of_a_book_even_with_its_levels_unchanged() {
+    let (state, _) = world();
+    let observed = crate::now_ms() - 5_000;
+    let mut first = book("ETH");
+    first.time = observed;
+    state.feed.put_book(first.clone(), observed);
+    let (_, frames, mut live) = subscribe(&state, &serde_json::json!({"type": "l2Book", "coin": "ETH"}));
+    assert_eq!(frames.len(), 1, "the book first");
+    assert_eq!(frames[0]["data"]["time"], observed);
+    assert!(
+        pushes(&mut live, &state, crate::now_ms()).is_empty(),
+        "the same observation is not pushed twice"
+    );
+    let mut again = first;
+    again.time = observed + 4_000;
+    state.feed.put_book(again, observed + 4_000);
+    let frames = pushes(&mut live, &state, crate::now_ms());
+    assert_eq!(frames.len(), 1, "a new observation, its levels unchanged, is pushed");
+    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(frame["data"]["time"], observed + 4_000);
+    assert!(
+        pushes(&mut live, &state, crate::now_ms()).is_empty(),
+        "and once"
+    );
+}
+
 /// A diffing channel pushes the change and nothing while nothing changes.
 #[test]
 fn l2_pushes_a_diff_in_the_venues_shape_then_goes_quiet() {

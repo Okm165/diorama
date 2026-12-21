@@ -390,8 +390,22 @@ enum Mem {
     /// channels).
     Whole,
     /// A whole-state market channel: pushed on the first read and then only
-    /// when its content (a book's levels, not its stamp) differs from the last
-    /// frame sent.
+    /// when its frame differs from the last one sent; a book's frame carries
+    /// its observation's `time`, so each new observation of a book is pushed,
+    /// its levels changed or not, as the venue pushes `l2Book` on each block
+    /// changed or not.
+    ///
+    /// Decided 21 Dec 2026 (DIORPC C13, ORCH; k8s34: para:BTCD's book was pushed
+    /// once and never again while its levels held, so daloc aged it out and read
+    /// it over REST every head): a book's frame is "the same" as the last one sent
+    /// only when its observation is (the whole frame, `time` included). The venue
+    /// pushes `l2Book` "on each block that is at least 0.5 s since last push",
+    /// changed or not; the sim pushes each observation it really made (a diff off
+    /// the upstream socket, a REST re-read), never one per tick, so a quiet book is
+    /// vouched for exactly as often as it is read. Rejected: dedup on the levels
+    /// alone (f9ad764, "content, not stamp": a quiet book went silent for good);
+    /// a push every tick stamped now (it would vouch for a book nobody read). Wrong
+    /// if the venue is measured to hold back an unchanged `l2Book`.
     Dedup(Option<String>),
     /// Nothing pushed yet on a diffing channel.
     Fresh,
@@ -817,31 +831,14 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
             let Some(frame) = push_frame(sub, state, now_ms) else {
                 return Vec::new();
             };
-            let key = dedup_key(sub, &frame);
-            if last.as_deref() == Some(key.as_str()) {
+            if last.as_deref() == Some(frame.as_str()) {
                 return Vec::new();
             }
-            *last = Some(key);
+            *last = Some(frame.clone());
             vec![frame]
         }
         (sub, _) => push_frame(sub, state, now_ms).into_iter().collect(),
     }
-}
-
-/// What makes a whole-state market frame "the same" as the last one sent: the
-/// frame itself, except a book's stamp (a book whose levels did not change is
-/// not an update, whatever its time says).
-fn dedup_key(sub: &Subscription, frame: &str) -> String {
-    if !matches!(sub, Subscription::L2Book { .. }) {
-        return frame.to_string();
-    }
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(frame) else {
-        return frame.to_string();
-    };
-    if let Some(data) = value.get_mut("data").and_then(|d| d.as_object_mut()) {
-        data.remove("time");
-    }
-    value.to_string()
 }
 
 fn encode(push: &WsPush) -> Vec<String> {
@@ -2083,8 +2080,10 @@ mod tests {
     }
 
     /// The market channels send the first frame at once and then nothing while
-    /// nothing changes (the real venue pushes on change, not on a clock), and
-    /// the account channel keeps its 1 s tick.
+    /// nothing changes or is observed again (no frame on a clock), and the
+    /// account channel keeps its 1 s tick; a book observed again with its levels
+    /// unchanged is pushed once per book subscription, as the venue pushes
+    /// `l2Book` changed or not (C13), and the same observation put again is not.
     #[tokio::test]
     async fn an_unchanged_market_sends_nothing_and_the_account_tick_is_kept() {
         let (state, feed, user) = market_world();
@@ -2114,14 +2113,19 @@ mod tests {
             (3..=5).contains(&accounts),
             "the account channel keeps the 1 s tick: {accounts}"
         );
-        // An identical rewrite of the book is not a change.
-        feed.put_book(test_book("BTC", "100"), crate::now_ms());
+        // The same levels observed again: a new observation of the book.
+        let again = crate::now_ms();
+        feed.put_book(test_book("BTC", "100"), again);
         let frames = frames_within(socket, Duration::from_millis(400)).await;
         assert_eq!(
-            count(&frames, "l2Book") + count(&frames, "bbo"),
-            0,
+            (count(&frames, "l2Book"), count(&frames, "bbo")),
+            (2, 0),
             "{frames:?}"
         );
+        // The same observation put again is not.
+        feed.put_book(test_book("BTC", "100"), again);
+        let frames = frames_within(socket, Duration::from_millis(400)).await;
+        assert_eq!(count(&frames, "l2Book") + count(&frames, "bbo"), 0, "{frames:?}");
         socket.close(None).await.ok();
         server.abort();
     }
