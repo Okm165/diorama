@@ -204,6 +204,22 @@ async fn the_lane_follows_lighter_and_resubscribes_after_a_reconnect() {
     assert!(wait(1400).await, "the first socket's stats and book landed");
     assert!(wait(1401).await, "the second socket's stats landed after the drop");
     assert_eq!(market.funding("ETH", crate::now_ms()), Some(dec("0.000011")));
+    // The second socket's stats can land while the first socket's book is
+    // still held, before the client has sent that socket's book subscribe:
+    // wait for the subscribe itself (a gate under load once read the log
+    // between the two).
+    let book_again = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(conn, text)| *conn == 1 && text.contains(r#""subscribe","channel":"order_book/0""#))
+    };
+    for _ in 0..150 {
+        if book_again() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let log = seen.lock().unwrap().clone();
     for id in [0, 1] {
         let on = |needle: &str| log.iter().any(|(conn, text)| *conn == id && text.contains(needle));
