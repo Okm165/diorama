@@ -11,6 +11,7 @@
 //! API key's token.
 //!
 //! - `GET  /api/v1/orderBookDetails?market_id=&filter=`
+//! - `GET  /api/v1/assetDetails?asset_id=`
 //! - `GET  /api/v1/orderBookOrders?market_id=&limit=`
 //! - `GET  /api/v1/account?by=index|l1_address&value=`
 //! - `GET  /api/v1/accountsByL1Address?l1_address=`
@@ -67,6 +68,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
     Router::new()
         .route("/", get(status))
         .route("/api/v1/orderBookDetails", get(order_book_details))
+        .route("/api/v1/assetDetails", get(asset_details))
         .route("/api/v1/orderBookOrders", get(order_book_orders))
         .route("/api/v1/account", get(account))
         .route("/api/v1/accountsByL1Address", get(accounts_by_l1_address))
@@ -114,6 +116,33 @@ fn market_filter(params: &BTreeMap<String, String>) -> Result<Option<u16>> {
 
 /// The source's perp documents, each quoted market's prices the plane's (a
 /// scenario's held price included).
+/// `GET /api/v1/assetDetails?asset_id=`: every margin asset the source
+/// states, or the one asked, each its own document with the plane's index
+/// price where the plane quotes the asset (by its symbol), else the source's.
+async fn asset_details(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<serde_json::Value>> {
+    let assets = venue.market.assets().ok_or(diorama_market::Error::Warming)?;
+    let only = match params.get("asset_id") {
+        None => None,
+        Some(_) => Some(parsed::<u16>(&params, "asset_id")?),
+    };
+    let mut details = Vec::new();
+    for asset in &assets.assets {
+        if only.is_some_and(|id| id != asset.detail.asset_id) {
+            continue;
+        }
+        let mut document = asset.document.clone();
+        let prices = venue.market.required_prices(&asset.detail.symbol);
+        if let (Some(prices), Some(fields)) = (prices, document.as_object_mut()) {
+            fields.insert("index_price".into(), text(prices.oracle, u32::from(asset.detail.price_decimals)));
+        }
+        details.push(document);
+    }
+    if only.is_some() && details.is_empty() {
+        return Err(Error::rejected_with(INVALID_PARAM, "asset_id"));
+    }
+    Ok(Json(serde_json::json!({ "code": 200, "asset_details": details })))
+}
+
 async fn order_book_details(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<serde_json::Value>> {
     let listing = venue.market.listing().ok_or(diorama_market::Error::Warming)?;
     let only = market_filter(&params)?;

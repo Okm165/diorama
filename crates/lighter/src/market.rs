@@ -13,6 +13,7 @@
 //!
 //! The owned values and the scenario journal persist in the venue's own file
 //! (the live values never do: a stale file would masquerade as fresh data).
+use crate::assets::Assets;
 use crate::error::Result;
 use crate::follow::RestSource;
 use crate::listing::{Listing, USDC, USDC_DECIMALS};
@@ -49,6 +50,9 @@ pub struct LighterMarket {
     /// Shared, never copied per read: the listing carries every listed perp
     /// with its verbatim document, and a book push or a served flush reads it.
     listing: RwLock<Option<(Arc<Listing>, Registry)>>,
+    /// The source's margin assets as last read, and when (ms), shared as
+    /// the listing is ([`crate::assets`]).
+    assets: RwLock<Option<(Arc<Assets>, u64)>>,
     /// The books always kept streamed: the unit's `markets`.
     kept: Vec<String>,
     /// Canonical names to Lighter's native symbols, from the unit's adapter
@@ -124,6 +128,7 @@ impl LighterMarket {
         Self {
             plane: PricePlane::default(),
             listing: RwLock::new(None),
+            assets: RwLock::new(None),
             kept,
             aliases,
             interest: Arc::default(),
@@ -158,6 +163,23 @@ impl LighterMarket {
         let coin = asset.rsplit_once(':').map_or(asset, |(_, coin)| coin);
         let native = self.aliases.get(coin).map_or(coin, String::as_str);
         listing.by_symbol(native).map(|listed| listed.detail.symbol.clone())
+    }
+
+    /// The source's margin assets, read at `now` (ms).
+    pub fn put_assets(&self, assets: Assets, now: u64) {
+        *self.assets.write().unwrap_or_else(PoisonError::into_inner) = Some((Arc::new(assets), now));
+    }
+
+    /// The source's margin assets as last read, if any were.
+    pub fn assets(&self) -> Option<Arc<Assets>> {
+        self.assets.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(assets, _)| Arc::clone(assets))
+    }
+
+    /// Whether the assets are older than [`crate::assets::ASSETS_EVERY_MS`]
+    /// at `now`, or were never read: the follower's cue to read them again.
+    pub fn assets_due(&self, now: u64) -> bool {
+        let held = self.assets.read().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref().is_none_or(|(_, at)| now.saturating_sub(*at) >= crate::assets::ASSETS_EVERY_MS)
     }
 
     /// A new listing from the source. A listed market whose fields the

@@ -322,6 +322,32 @@ async fn the_served_listing_carries_a_held_price() {
     assert_eq!(book["bids"][0]["price"], "79.92", "the book moved with the price");
 }
 
+/// Law: the served `assetDetails` is the source's own documents, every
+/// asset's terms as the venue states them, with the plane's index price
+/// where the plane quotes the asset at the asset's own decimals (a held ETH
+/// at 80 is `"80.000000"`), the source's otherwise; one asset asked is that
+/// one, and an asset the venue has not is refused. Mutation: the route not
+/// served, or the market's two price decimals used for the asset's six.
+#[tokio::test]
+async fn the_served_asset_details_are_the_sources_at_the_planes_price() {
+    let venue = funded();
+    venue.market.put_assets(crate::assets::tests::assets(), crate::now_ms());
+    venue.market.hold_moved("ETH", "80".parse().unwrap(), diorama_market::hold::Hold::owned("test", 1)).unwrap();
+    let (status, all) = get(&venue, "/api/v1/assetDetails").await;
+    assert_eq!((status, all["asset_details"].as_array().map(Vec::len)), (StatusCode::OK, Some(13)), "{all}");
+    let (_, one) = get(&venue, "/api/v1/assetDetails?asset_id=1").await;
+    let eth = &one["asset_details"][0];
+    assert_eq!(one["asset_details"].as_array().map(Vec::len), Some(1));
+    assert_eq!((eth["symbol"].clone(), eth["index_price"].clone()), (json!("ETH"), json!("80.000000")));
+    let terms = ["loan_to_value", "liquidation_threshold", "liquidation_factor", "liquidation_fee", "user_supply_cap"];
+    let stated = ["0.8000", "0.9000", "0.9500", "0.020000", "6000.00000000"];
+    assert_eq!(terms.map(|k| eth[k].clone()), stated.map(|v| json!(v)));
+    let (_, usdc) = get(&venue, "/api/v1/assetDetails?asset_id=3").await;
+    assert_eq!(usdc["asset_details"][0]["index_price"], "1.000000", "unquoted by the plane: the source's own");
+    let (status, _) = get(&venue, "/api/v1/assetDetails?asset_id=99").await;
+    assert_ne!(status, StatusCode::OK, "no such asset");
+}
+
 /// Every served resting order states an expiry in the future, about 28 days
 /// past the venue's clock, as the venue's own do: a consumer that reads only
 /// resting orders sees the book, never an order that lapsed at the epoch.

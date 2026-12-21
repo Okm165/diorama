@@ -39,6 +39,7 @@
 //! What Lighter's docs leave unsaid is named in `docs/market-core.md`
 //! (Lighter: what is simulated), never invented here.
 pub mod api;
+pub mod assets;
 pub mod control;
 #[cfg(test)]
 mod api_tests;

@@ -12,11 +12,15 @@
 //! - a wanted book (a kept market, or one someone needs) the stream has not
 //!   delivered within one pass is read once,
 //!   `GET /api/v1/orderBookOrders?market_id=&limit=` (its best resting orders,
-//!   aggregated into price levels).
+//!   aggregated into price levels);
+//! - the margin assets, `GET /api/v1/assetDetails` (each asset's terms), are
+//!   read again once they are older than [`crate::assets::ASSETS_EVERY_MS`],
+//!   not every pass.
 //!
 //! Every request spends from the upstream IP's one meter, as the follower
 //! ([`LIMITS`]). While the plane is stalled (the staleness drill) a pass
 //! writes nothing.
+use crate::assets::Assets;
 use crate::error::{Error, Result};
 use crate::listing::{Listing, MarketDetail};
 use crate::market::LighterMarket;
@@ -116,6 +120,12 @@ impl RestSource {
         Listing::parse(&details)
     }
 
+    /// The venue's margin assets and their terms. IO: one metered request.
+    pub async fn assets(&self) -> Result<Assets> {
+        let details: serde_json::Value = self.get("/api/v1/assetDetails", &[]).await?;
+        Assets::parse(&details)
+    }
+
     /// The rates the venue paid for `market_id` at each hour from `from_ms`
     /// to `to_ms` (`GET /api/v1/fundings`, resolution `1h`), as
     /// `(boundary_ms, rate)`: the venue's `rate` is percent an hour and
@@ -186,6 +196,10 @@ impl Follow {
     pub async fn pass(&self) -> Result<()> {
         let listing = self.source.listing().await?;
         self.land(listing, crate::now_ms());
+        if self.market.assets_due(crate::now_ms()) {
+            let assets = self.source.assets().await?;
+            self.market.put_assets(assets, crate::now_ms());
+        }
         let mut failure = None;
         for symbol in self.stale_books(crate::now_ms()) {
             let Some(listed) = self.market.listing().and_then(|l| l.by_symbol(&symbol).cloned()) else {
