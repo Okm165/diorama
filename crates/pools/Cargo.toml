@@ -27,3 +27,7 @@ tracing = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The print loop's first-pass law reads the lines it logs.
+tracing-subscriber = { workspace = true }

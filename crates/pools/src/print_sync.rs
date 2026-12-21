@@ -108,13 +108,18 @@ pub(crate) fn spawn(
         };
         let mut decimals: HashMap<Address, u32> = HashMap::new();
         let mut period = interval;
+        let mut first = true;
         loop {
             let started = tokio::time::Instant::now();
             let pass = Policy {
                 interval_secs: period.as_secs().max(1),
                 ..policy
             };
-            let prints = prints(&http, &url).await;
+            let prints = if std::mem::take(&mut first) {
+                first_prints(&http, &url, interval, FIRST_RETRY).await
+            } else {
+                prints(&http, &url).await
+            };
             let markets: Vec<VenueMarket> = prints
                 .iter()
                 .map(|(coin, _)| VenueMarket {
@@ -152,28 +157,79 @@ struct ListedFeed {
     target: String,
 }
 
-/// The prints the chain names, by coin, with their aggregators. An
-/// unreachable engine or an unreadable list is a pass with nothing to do
-/// (the next pass asks again).
-async fn prints(http: &reqwest::Client, url: &str) -> Vec<(String, Address)> {
-    let rows = match http.get(url).send().await {
-        Ok(response) => response.json::<Vec<ListedFeed>>().await,
-        Err(e) => {
-            tracing::warn!(error = %e.without_url(), "print_sync: the chain's feed list is unreachable");
-            return Vec::new();
-        }
-    };
-    match rows {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|row| row.kind == diorama_devnet::named_feeds::FeedKind::Print)
-            .filter_map(|row| Address::from_str(&row.target).ok().map(|a| (row.name, a)))
-            .collect(),
-        Err(e) => {
-            tracing::warn!(error = %e.without_url(), "print_sync: the chain's feed list did not parse");
-            Vec::new()
+/// How a read of the feed list missed.
+enum Missed {
+    /// No answer: the engine is not serving (down, or not up yet).
+    Unreachable(reqwest::Error),
+    /// An answer that is not the list.
+    Unparsed(reqwest::Error),
+}
+
+impl Missed {
+    fn warn(self) {
+        match self {
+            Missed::Unreachable(e) => {
+                tracing::warn!(error = %e.without_url(), "print_sync: the chain's feed list is unreachable");
+            }
+            Missed::Unparsed(e) => {
+                tracing::warn!(error = %e.without_url(), "print_sync: the chain's feed list did not parse");
+            }
         }
     }
+}
+
+/// The first pass's retry step while the engine is not serving yet.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+
+/// The prints the chain names, by coin, with their aggregators. An
+/// unreachable engine or an unreadable list is a warned pass with nothing to
+/// do (the next pass asks again): in a running loop one missed pass can carry
+/// a due heartbeat past the consumer's bound, so every miss is named.
+async fn prints(http: &reqwest::Client, url: &str) -> Vec<(String, Address)> {
+    read_prints(http, url).await.unwrap_or_else(|missed| {
+        missed.warn();
+        Vec::new()
+    })
+}
+
+/// The first pass's prints. A roll starts this loop and its chain engine
+/// together, and the first read can land before the engine listens (measured
+/// 2026-12-21 20:23:34Z: 3.2 s early). An engine that is not serving yet is
+/// asked again every `retry` (DEBUG) until `bound` (one pass interval: the
+/// cadence the loop keeps anyway) has passed; past it, the miss is warned as
+/// any pass's. An answer that is not the list is warned at once.
+async fn first_prints(http: &reqwest::Client, url: &str, bound: Duration, retry: Duration) -> Vec<(String, Address)> {
+    let started = tokio::time::Instant::now();
+    loop {
+        match read_prints(http, url).await {
+            Ok(prints) => return prints,
+            Err(Missed::Unreachable(e)) if started.elapsed() + retry <= bound => {
+                tracing::debug!(error = %e.without_url(), "print_sync: the chain's feed list is not served yet; asking again");
+                tokio::time::sleep(retry).await;
+            }
+            Err(missed @ Missed::Unreachable(_)) => {
+                // Past the bound: the miss is named when the bound is reached.
+                tokio::time::sleep_until(started + bound).await;
+                missed.warn();
+                return Vec::new();
+            }
+            Err(missed) => {
+                missed.warn();
+                return Vec::new();
+            }
+        }
+    }
+}
+
+/// One read of the chain engine's feed list: its prints, or how it missed.
+async fn read_prints(http: &reqwest::Client, url: &str) -> Result<Vec<(String, Address)>, Missed> {
+    let response = http.get(url).send().await.map_err(Missed::Unreachable)?;
+    let rows = response.json::<Vec<ListedFeed>>().await.map_err(Missed::Unparsed)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.kind == diorama_devnet::named_feeds::FeedKind::Print)
+        .filter_map(|row| Address::from_str(&row.target).ok().map(|a| (row.name, a)))
+        .collect())
 }
 
 /// The print pass's **start-to-start period**: the cadence is pinned at
@@ -324,6 +380,10 @@ async fn installed_print(
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "print_sync_first_tests.rs"]
+mod first_tests;
 
 #[cfg(test)]
 mod tests {
