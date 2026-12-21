@@ -37,12 +37,17 @@
 //! every request only on them: a node is admitted for a request when it
 //! serves the request's roles and its state read ([`StateRead`]: an archive
 //! read never reaches a latest-only node) and has budget left in its rate
-//! window. Among the admitted, the nodes with no stated rate are tried first
-//! (in weighted order), then the nodes with a stated rate, the one with the
-//! most of its minute left first: a rated node's minute is an IP's published
-//! budget, shared by every reader on it, so it serves only what no unrated
-//! node does (the master's routing decision of 2026-12-13, 2ed38a4), and no
-//! node is sent more than its own row allows. A need no node declares is refused at start
+//! window. Among the admitted, the **fastest measured node is tried first**
+//! (the owner's R153, 2026-12-21, which replaces the unrated-first rule of
+//! 2ed38a4): each node's answers keep an EWMA of its latency, a node not yet
+//! measured is tried first once (its probe), and equal speeds keep the old
+//! order (unrated first, then the rated with most of their minute left). A
+//! rated node is still never sent more than its own row allows: a spent one
+//! is not admitted, whatever its speed. Measured 2026-12-21 on HyperEVM: the
+//! unrated hyperlend archive answered in 485 ms (p50) against sentio's 230
+//! and dRPC's 247, and anvil-v mines nothing while it serves a cold fork
+//! read, so every cold read on the slowest archive stalled the chain twice
+//! as long. A need no node declares is refused at start
 //! ([`EndpointPool::require`]), never discovered at runtime.
 //!
 //! The pool is transport-free: it validates URL schemes and owns health, not
@@ -344,6 +349,9 @@ struct Health {
     bodies: std::sync::Mutex<VecDeque<(u64, u64)>>,
     /// This minute's counts, written out once the minute has passed.
     minute: std::sync::Mutex<MinuteTally>,
+    /// The EWMA (weight 1/8) of the node's answer latency, plus one ms so a
+    /// measured 0 ms differs from 0, "not measured yet".
+    latency_ewma: AtomicU64,
     /// Declared roles this endpoint has been measured **not** to serve, as a
     /// bitmask over its own `EndpointSpec::roles` (the set's iteration order
     /// is its `Ord` order, so bit `n` is stable for the process). A
@@ -376,6 +384,7 @@ impl Health {
             last_raise_ms: AtomicU64::new(0),
             bodies: std::sync::Mutex::new(VecDeque::new()),
             minute: std::sync::Mutex::new(MinuteTally::default()),
+            latency_ewma: AtomicU64::new(0),
             retired: AtomicU64::new(0),
             sent: std::sync::Mutex::new(VecDeque::new()),
             next_at_ms: AtomicU64::new(0),
@@ -442,6 +451,8 @@ pub struct EndpointSnapshot {
     /// before it refused for its own rate (`None`: never refused; a rated
     /// node keeps its row and never learns one).
     pub learned_per_minute: Option<u32>,
+    /// The EWMA of the node's answer latency, ms (`None`: not measured yet).
+    pub latency_ewma_ms: Option<u64>,
 }
 
 /// One call's admission decision. Healthy endpoints are returned in random
@@ -851,15 +862,12 @@ impl EndpointPool {
 
     /// The nodes to try for a request of `roles` reading `read`, in the
     /// multiplexer's order (the module docs): serving, healthy and with
-    /// budget; the unrated in weighted order first, then the rated, most of
-    /// their minute left first. A rated node's minute is the scarce one (an
-    /// IP's published budget, shared by every reader on it), so it serves
-    /// only what no unrated node does (the master's routing decision of
-    /// 2026-12-13: HyperEVM's official RPC gets only what the archive does
-    /// not serve). A rated node only waiting for its next paced slot (at most
-    /// [`PACE_WAIT_MS`] off) keeps its place: when it ranks first, the request
-    /// waits for that slot. None admitted: the earliest instant a cooldown or a
-    /// rate window frees one.
+    /// budget, the fastest measured first (an unmeasured node first, for its
+    /// probe; equal speeds: the unrated in weighted order, then the rated
+    /// with most of their minute left). A rated node only waiting for its
+    /// next paced slot (at most [`PACE_WAIT_MS`] off) keeps its place: when
+    /// it ranks first, the request waits for that slot. None admitted: the
+    /// earliest instant a cooldown or a rate window frees one.
     pub fn admit_for(&self, now_ms: u64, roles: &[&str], read: StateRead) -> Admission {
         self.admit_for_weighted(now_ms, roles, read, 1)
     }
@@ -876,9 +884,9 @@ impl EndpointPool {
             &self.endpoints,
             splitmix64(self.start.fetch_add(1, Ordering::Relaxed) ^ self.seed),
         );
-        // (index, minute share left, the instant its next paced slot opens).
-        let mut rated: Vec<(usize, u64, u64)> = Vec::new();
-        let mut unrated = Vec::with_capacity(indices.len());
+        // (index, tier: 0 unrated / 1 rated, minute share left, the instant
+        // its next paced slot opens).
+        let mut ranked: Vec<(usize, u8, u64, u64)> = Vec::with_capacity(indices.len());
         let mut cooling = Vec::with_capacity(indices.len());
         let mut spent_until = u64::MAX;
         for index in indices {
@@ -894,14 +902,15 @@ impl EndpointPool {
                 continue;
             }
             match self.budget_weighted(index, now_ms, body_calls) {
-                (None, _) => unrated.push(index),
+                (None, _) => ranked.push((index, 0, u64::MAX, now_ms)),
                 (Some(left), free_at) if u64::from(left) < body_calls || free_at > now_ms.saturating_add(PACE_WAIT_MS) => {
                     spent_until = spent_until.min(free_at);
                 }
-                (Some(left), free_at) => rated.push((index, self.minute_share(index, left), free_at)),
+                (Some(left), free_at) => ranked.push((index, 1, self.minute_share(index, left), free_at)),
             }
         }
-        rated.sort_by_key(|a| std::cmp::Reverse(a.1));
+        // Stable over the weighted random order: equal keys keep it.
+        ranked.sort_by_key(|&(index, tier, share, _)| (self.speed_rank(index), tier, std::cmp::Reverse(share)));
         // The rated node with most of its minute left is the one to spend,
         // even when its next paced slot is a moment away: the request waits
         // for that slot rather than spend a scarcer node's minute (measured
@@ -910,14 +919,13 @@ impl EndpointPool {
         // archive, paced at one call per 40 ms, used 31 of its 1,500; every
         // read sent inside the archive's slot gap went to the official node,
         // and the follow's system-transaction bodies waited a minute for room).
-        if unrated.is_empty() {
-            if let Some(&(_, _, ready_at)) = rated.first().filter(|(_, _, ready_at)| *ready_at > now_ms) {
-                return Admission { indices: Vec::new(), degraded: false, retry_after_ms: ready_at - now_ms, rate_spent: true };
-            }
+        if let Some(&(_, _, _, ready_at)) = ranked.first().filter(|(_, _, _, ready_at)| *ready_at > now_ms) {
+            return Admission { indices: Vec::new(), degraded: false, retry_after_ms: ready_at - now_ms, rate_spent: true };
         }
-        let healthy: Vec<usize> = unrated
+        let healthy: Vec<usize> = ranked
             .into_iter()
-            .chain(rated.into_iter().filter(|(_, _, ready_at)| *ready_at <= now_ms).map(|(index, _, _)| index))
+            .filter(|(_, _, _, ready_at)| *ready_at <= now_ms)
+            .map(|(index, _, _, _)| index)
             .collect();
         self.admission(now_ms, healthy, &cooling, spent_until)
     }
@@ -1329,6 +1337,26 @@ impl EndpointPool {
     /// 2026-12-21 (rpc.hyperlend.finance, 92% served, 503s in bursts of up to
     /// nine): zeroing on every success kept its cooldown at the base second.
     pub fn record_answer(&self, index: usize, sent_ms: u64, now_ms: u64) {
+        self.observe_latency(index, now_ms.saturating_sub(sent_ms));
+        self.record_served(index, sent_ms, now_ms);
+    }
+
+    /// A node's answer latency into its EWMA (the admission's speed).
+    fn observe_latency(&self, index: usize, latency_ms: u64) {
+        let sample = latency_ms.saturating_add(1);
+        let _ = self.health[index].latency_ewma.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some(if old == 0 { sample } else { (old.saturating_mul(7).saturating_add(sample)) / 8 })
+        });
+    }
+
+    /// The admission's speed key: 0 for a node not yet measured (its probe
+    /// comes first), else its latency EWMA (+1).
+    fn speed_rank(&self, index: usize) -> u64 {
+        self.health[index].latency_ewma.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::record_answer`]'s health half, with no latency sample.
+    fn record_served(&self, index: usize, sent_ms: u64, now_ms: u64) {
         let health = &self.health[index];
         health.last_ok_ms.fetch_max(now_ms, Ordering::Relaxed);
         self.tally(index, now_ms, |minute| minute.served += 1);
@@ -1398,8 +1426,10 @@ impl EndpointPool {
 
     /// A served answer to a request sent just now (a serial caller: one
     /// request in flight on the endpoint): [`Self::record_answer`].
+    /// It measures no latency: a serial caller's "success" (a websocket
+    /// session's first data) is not one request's round trip.
     pub fn record_success(&self, index: usize, now_ms: u64) {
-        self.record_answer(index, now_ms, now_ms);
+        self.record_served(index, now_ms, now_ms);
     }
 
     /// A fault: cool the endpoint down for an exponentially growing window.
@@ -1674,6 +1704,7 @@ impl EndpointPool {
                 last_ok_ms: health.last_ok_ms.load(Ordering::Relaxed),
                 throttles: health.throttles.load(Ordering::Relaxed),
                 learned_per_minute: Some(health.learned_per_minute.load(Ordering::Relaxed)).filter(|pace| *pace > 0),
+                latency_ewma_ms: health.latency_ewma.load(Ordering::Relaxed).checked_sub(1),
             })
             .collect()
     }
@@ -1966,8 +1997,9 @@ mod tests {
         assert!(pool.reserve_attempt(0, 1, open), "its slot is open");
         assert!(!pool.reserve_attempt(0, 1, open + 1), "the next waits its paced gap");
         assert_eq!(pool.spent_for(0, open + 1), Some(333), "60,000 / 180, rounded up, less the 1 ms gone");
+        pool.record_answer(1, open - 500, open);
         assert_eq!(pool.admit(open + 1, &[]).indices, vec![1], "the rated node serves meanwhile");
-        assert_eq!(pool.admit(open + 334, &[]).indices, vec![0, 1], "its slot open: it is first again");
+        assert_eq!(pool.admit(open + 334, &[]).indices, vec![0, 1], "its slot open: the faster is first again");
 
         let clean = cut + RATE_WINDOW_MS;
         pool.record_answer(0, clean, clean);
@@ -2065,6 +2097,45 @@ mod tests {
             "the next minute starts afresh"
         );
         assert_eq!(pool.minute_tally(0).level(), tracing::Level::DEBUG);
+    }
+
+    /// Law (OWNER R153, 2026-12-21: fastest measured first). Measured that day at the fork pin:
+    /// the unrated hyperlend archive answered in 485 ms (p50), dRPC in 247; under the old
+    /// unrated-first rule every cold read went to hyperlend, and anvil-v mined nothing while it
+    /// waited. When a slow and a fast node both qualify, the fast one takes the reads; an
+    /// unmeasured node is tried first once (its probe); a rated node is never sent past its row,
+    /// however fast, and no node is dropped from the order.
+    #[test]
+    fn the_fastest_measured_node_takes_the_reads() {
+        let pool = EndpointPool::from_specs(
+            [
+                node("https://slow.example", StateDepth::Archive, 1, None),
+                node("https://fast.example", StateDepth::Archive, 3, Some(2)),
+            ],
+            Scheme::Http,
+            PoolPolicy::default(),
+        )
+        .unwrap();
+        let read = StateRead::At(54_503_507);
+        let now = now_ms();
+        assert_eq!(pool.admit_for(now, &[], read).indices, vec![0, 1], "unmeasured: the old order");
+        pool.record_answer(0, now - 485, now);
+        assert_eq!(pool.admit_for(now, &[], read).indices, vec![1, 0], "the unmeasured node's probe first");
+        pool.record_answer(1, now - 247, now);
+        assert_eq!(pool.snapshot()[1].latency_ewma_ms, Some(247));
+        assert_eq!(pool.admit_for(now, &[], read).indices, vec![1, 0], "both qualify: the fast one first");
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let asked = Where(std::sync::Mutex::default());
+        let served = runtime.block_on(pool.execute_for(&asked, &[], read)).expect("served");
+        assert_eq!((served.index, asked.0.lock().unwrap().clone()), (1, vec![1]), "the fast one takes the read");
+
+        assert!(pool.reserve_attempt(1, 1, now_ms()), "its row's second call");
+        assert_eq!(
+            pool.admit_for(now_ms(), &[], read).indices,
+            vec![0],
+            "spent: the slow one serves, the fast one is never sent past its row"
+        );
     }
 
     #[test]
