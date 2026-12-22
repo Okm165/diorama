@@ -481,14 +481,14 @@ where
     let guard = Guard::new(&section.upstream, cap).map_err(|e| fault(e.to_string()))?;
     tracing::info!(cap, "endpoint guard starting");
     let addr = format!("{}:{}", section.addr, section.port);
-    serve_until(Arc::new(guard), addr, diorama_config::boot::shutdown_signal()).await
+    serve_until(Arc::new(guard), addr, (diorama_config::boot::shutdown_signal(), crate::engine::FORWARDER_DRAIN)).await
 }
 
-/// Serve `guard` at `addr` until `stop`, then close its clients' sockets
+/// Serve `guard` at `addr` until `stop` and its drain, then close its clients' sockets
 /// with 1001 going away (bounded by [`CLOSE_DRAIN`]) before it returns: a
 /// roll must read as a planned reconnect, not a reset (2026-12-21 21:45:02Z,
 /// daloc's indexer: 'Connection reset without closing handshake').
-pub async fn serve_until<E>(guard: Arc<Guard>, addr: String, stop: impl std::future::Future<Output = ()>) -> Result<(), E>
+pub async fn serve_until<E>(guard: Arc<Guard>, addr: String, stop: (impl std::future::Future<Output = ()>, Duration)) -> Result<(), E>
 where
     E: From<ShellFault>,
 {

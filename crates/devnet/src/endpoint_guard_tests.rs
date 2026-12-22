@@ -221,11 +221,16 @@ async fn the_guard_is_ready_only_while_its_node_answers() {
     assert_eq!(status(&format!("{orphan}/livez")).await, 200);
 }
 
-/// Law: a forwarder serves until its shutdown signal and then ends at once,
-/// its port closed. The guard (and the fork source) is its container's PID 1,
-/// which the kernel delivers no unhandled SIGTERM to: before this, a pod's
-/// stop waited out the 600 s grace with the guard alive (2026-12-10 11:42:03
-/// to 11:52:31Z) while anvil had written its dump in 1.8 s.
+/// Law: a forwarder serves until its shutdown signal, answers through its
+/// drain after it, and then ends, its port closed. The guard (and the fork
+/// source) is its container's PID 1, which the kernel delivers no unhandled
+/// SIGTERM to: before the signal was handled, a pod's stop waited out the
+/// 600 s grace with the guard alive (2026-12-10 11:42:03 to 11:52:31Z) while
+/// anvil had written its dump in 1.8 s. The drain (`FORWARDER_DRAIN`): at
+/// 02:35:49Z on 22 Dec anvil-t's reads were refused by a fork source that
+/// had stopped listening at its signal while the Service still routed to it.
+/// Mutation: no drain (the forwarder before) refuses the request sent 100 ms
+/// after the signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forwarder_serves_until_its_shutdown_signal_then_ends() {
     let (_node, node_url, _guard_url) = world().await;
@@ -237,9 +242,12 @@ async fn a_forwarder_serves_until_its_shutdown_signal_then_ends() {
         diorama_config::served::Requests::Forward,
         addr.clone(),
         served,
-        async move {
-            stopped.await.ok();
-        },
+        (
+            async move {
+                stopped.await.ok();
+            },
+            Duration::from_millis(600),
+        ),
     ));
     let livez = format!("http://{addr}/livez");
     let mut up = false;
@@ -254,6 +262,9 @@ async fn a_forwarder_serves_until_its_shutdown_signal_then_ends() {
     assert!(!serving.is_finished(), "it ended before its signal");
 
     stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(reqwest::get(&livez).await.is_ok(), "refused inside its drain");
+    assert!(!serving.is_finished(), "it ended before its drain");
     let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
     assert!(matches!(ended, Ok(Ok(Ok(())))), "it did not end on its signal: {ended:?}");
     assert!(reqwest::get(&livez).await.is_err(), "its port still answers");
@@ -292,9 +303,10 @@ async fn a_client_connected_at_shutdown_is_closed_1001_not_reset() {
     let node_url = listen(Router::new().route("/", axum::routing::post(node_rpc).get(node_ws)).with_state(node)).await;
     let addr = closed_port().await.trim_start_matches("http://").to_owned();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = tokio::spawn(serve_until::<ShellFault>(Arc::new(Guard::new(&node_url, CAP).unwrap()), addr.clone(), async move {
+    let stop_after = async move {
         stopped.await.ok();
-    }));
+    };
+    let serving = tokio::spawn(serve_until::<ShellFault>(Arc::new(Guard::new(&node_url, CAP).unwrap()), addr.clone(), (stop_after, Duration::ZERO)));
     let mut client = None;
     for _ in 0..50 {
         if let Ok((socket, _)) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await {

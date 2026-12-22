@@ -351,6 +351,7 @@ where
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(forwarder);
     let stop = diorama_config::boot::shutdown_signal();
+    let stop = (stop, crate::engine::FORWARDER_DRAIN);
     crate::engine::serve_router_until("fork source", diorama_config::served::Requests::Forward, addr, router, stop).await
 }
 
