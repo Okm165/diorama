@@ -329,6 +329,48 @@ fn endpoint_fault(status: reqwest::StatusCode, text: &str) -> bool {
         || (status.is_server_error() && serde_json::from_str::<serde_json::Value>(text).is_err())
 }
 
+/// What an endpoint fault's detail says of the answer: a batch's refused
+/// items, each by its id and error, and how many items it answered; any other
+/// body, its head. The head of a batch is its first items, so a refusal
+/// behind answered ones was cut away, from the log and from every reader of
+/// the detail (`Error::is_history_unavailable`). Measured 2026-12-22
+/// 02:35:49Z: anvil-t answered a diff batch's warm reads and refused its
+/// cold ones with `-32603` (its fork source was rolling), and the engine's
+/// ERROR showed only results.
+fn fault_detail(status: reqwest::StatusCode, text: &str) -> String {
+    const SHOWN: usize = 3;
+    let status = status.as_u16();
+    let trimmed = text.trim_start();
+    let items = trimmed
+        .starts_with('[')
+        .then(|| serde_json::from_str::<Vec<serde_json::Value>>(trimmed).ok())
+        .flatten();
+    let refused: Vec<String> = items
+        .iter()
+        .flatten()
+        .filter_map(|item| {
+            let error = item.get("error")?;
+            let id = item
+                .get("id")
+                .map_or_else(|| "none".to_owned(), ToString::to_string);
+            Some(format!("id {id}: {}", truncate(&error.to_string(), 300)))
+        })
+        .collect();
+    let Some(items) = items.filter(|_| !refused.is_empty()) else {
+        return format!("HTTP {status}: {}", truncate(text, 300));
+    };
+    let shown = refused.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("; ");
+    let more = match refused.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!("; and {more} more"),
+    };
+    format!(
+        "HTTP {status}: {} of {} items refused: {shown}{more}",
+        refused.len(),
+        items.len()
+    )
+}
+
 /// One HTTP client and a **read pool** of endpoints, cloned cheaply
 /// (reqwest's client and the pool are `Arc`-backed).
 ///
@@ -815,7 +857,7 @@ impl Rpc {
             return Err(Error::EndpointFault {
                 endpoint: endpoint.into(),
                 method: method.to_string(),
-                detail: format!("HTTP {}: {}", status.as_u16(), truncate(&text, 300)),
+                detail: fault_detail(status, &text),
                 throttle,
             });
         }
@@ -2901,6 +2943,37 @@ mod tests {
             .await
             .expect("the right chain is accepted");
         right_server.join().expect("the right server exits");
+    }
+
+    /// Law: an endpoint fault names the batch items it refused, wherever they
+    /// stand in the body. Measured 2026-12-22 02:35:49Z: anvil-t answered a
+    /// diff batch's warm reads and refused its cold ones (its fork source was
+    /// rolling); the engine's ERROR showed the body's first 300 characters,
+    /// all results. The detail is also what `is_history_unavailable` reads, so
+    /// a pruned-history refusal behind five answers was not one, and a single-
+    /// endpoint scan would retry it forever (the 2026-11-12 freeze).
+    /// Mutation: the body's head as the detail hides the sixth item.
+    #[tokio::test]
+    async fn an_endpoint_fault_names_the_batch_items_it_refused() {
+        const ANSWER: &str = concat!(
+            r#"[{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000140f2aceb"},"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":"0x0000000000000000000000000000000000000000000000000000000e82da8111"},"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":"0x00000000000000000000000000000000000000000000000000000002c0ffee00"},"#,
+            r#"{"jsonrpc":"2.0","id":4,"result":"0x0000000000000000000000000000000000000000000000000000000000000001"},"#,
+            r#"{"jsonrpc":"2.0","id":5,"result":"0x0000000000000000000000000000000000000000000000000000000000000002"},"#,
+            r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32000,"message":"pruned history unavailable: requested 26682983, earliest 26682990"}}]"#
+        );
+        let (url, server) = serve_once(ANSWER);
+        let rpc = Rpc::new(&url, Duration::from_secs(2)).expect("a valid client");
+        let calls: Vec<Call> = (0..6).map(|_| call("eth_chainId", NO_PARAMS).unwrap()).collect();
+        let error = rpc.batch(&calls).await.expect_err("a refused item is the endpoint's fault");
+        server.join().expect("the test server exits");
+        let Error::EndpointFault { detail, .. } = &error else {
+            panic!("an endpoint fault, not {error}");
+        };
+        assert!(detail.contains("1 of 6 items refused"), "{detail}");
+        assert!(detail.contains("pruned history unavailable"), "{detail}");
+        assert!(error.is_history_unavailable(), "{detail}");
     }
 
     /// A null system-tx answer is a fault, not an empty list: a block's
