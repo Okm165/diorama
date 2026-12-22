@@ -23,6 +23,7 @@ mod apply;
 mod ctx;
 mod driver;
 mod error;
+mod failing;
 mod feed;
 mod http;
 mod metrics;

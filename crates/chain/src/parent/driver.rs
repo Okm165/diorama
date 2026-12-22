@@ -466,6 +466,7 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
     let mut last_status = 0u64;
     let via = diorama_devnet::engine::source_set(&ctx.source_rpc.urls());
     let mut adoption = None;
+    let mut failing = crate::parent::failing::Failing::default();
     loop {
         // The follow's heartbeat (the configured cadence, the same shape on
         // both mirrors): the steady DEBUG line only speaks for an idle chain.
@@ -494,20 +495,39 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
             continue;
         }
         match next_block(&ctx).await {
-            Ok(Next::Apply(n)) => {
-                if let Err(e) = step(&ctx, n).await {
-                    tracing::error!(block = n, error = %e, "diff apply failed (will retry)");
-                    tokio::time::sleep(poll).await;
-                } else {
-                    wake_feed_if_near_head(&ctx, n);
-                }
-            }
+            Ok(Next::Apply(n)) => apply(&ctx, n, &mut failing, poll).await,
             Ok(Next::AtHead { head_ts }) => idle(&ctx, &mut adoption, at_head_wait(&ctx, poll, head_ts)).await,
             Ok(Next::Idle) => idle(&ctx, &mut adoption, poll).await,
             Err(e) => {
                 tracing::warn!(error = %e, "apply loop poll failed");
                 tokio::time::sleep(poll).await;
             }
+        }
+    }
+}
+
+/// One block's step, said by [`crate::parent::failing`]: a failure that the
+/// next steps clear is a WARN and an end line; one that lasts is an ERROR.
+async fn apply(ctx: &Ctx, n: u64, failing: &mut crate::parent::failing::Failing, poll: Duration) {
+    use crate::parent::failing::Say;
+    match step(ctx, n).await {
+        Ok(_) => {
+            if let Some(c) = failing.applied(std::time::Instant::now()) {
+                let lasted_ms = u64::try_from(c.lasted.as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(block = c.block, attempts = c.attempts, lasted_ms, "diff apply recovered");
+            }
+            wake_feed_if_near_head(ctx, n);
+        }
+        Err(e) => {
+            match failing.failed(n, std::time::Instant::now()) {
+                Say::Warn => tracing::warn!(block = n, error = %e, "diff apply failed (will retry)"),
+                Say::Quiet => tracing::debug!(block = n, error = %e, "diff apply failed (will retry)"),
+                Say::Stuck { attempts, failing } => {
+                    let failing_ms = u64::try_from(failing.as_millis()).unwrap_or(u64::MAX);
+                    tracing::error!(block = n, attempts, failing_ms, error = %e, "diff apply still failing");
+                }
+            }
+            tokio::time::sleep(poll).await;
         }
     }
 }
