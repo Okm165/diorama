@@ -68,6 +68,9 @@ impl Lags {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProbeOutcome {
     pub ok: usize,
+    /// Mismatches within the tolerated lag (`probe_lag_blocks`): the mirror
+    /// catching up, not a divergence.
+    pub lagged: usize,
     pub failed: usize,
     pub skipped: usize,
 }
@@ -109,13 +112,14 @@ pub async fn run_at<E: crate::engine::Engine>(ctx: &E, at: u64) -> crate::Result
 }
 
 pub fn report(plane: &crate::plane::Plane, chain: &'static str, at: u64, out: &ProbeOutcome) {
-    tracing::info!(
-        block = at,
-        ok = out.ok,
-        failed = out.failed,
-        skipped = out.skipped,
-        "probes complete"
-    );
+    if out.failed > 0 {
+        // each failed probe has its own line (name, block, both values)
+        tracing::warn!(block = at, ok = out.ok, lagged = out.lagged, failed = out.failed,
+            skipped = out.skipped, "probes complete");
+    } else {
+        tracing::info!(block = at, ok = out.ok, lagged = out.lagged, failed = out.failed,
+            skipped = out.skipped, "probes complete");
+    }
     plane.facts.publish(crate::facts::Fact::ProbesRun {
         chain,
         at,
@@ -215,10 +219,10 @@ impl<'a> ProbeRunner<'a> {
         for ((probe, source_answer), target_answer) in
             runnable.iter().zip(source_answers).zip(target_answers)
         {
-            if count_probe((probe, self.lags), at, source_answer, target_answer) {
-                out.ok += 1;
-            } else {
-                out.failed += 1;
+            match count_probe((probe, self.lags), at, source_answer, target_answer) {
+                Counted::Agrees => out.ok += 1,
+                Counted::Lags => out.lagged += 1,
+                Counted::Fails => out.failed += 1,
             }
         }
         Ok(out)
@@ -251,6 +255,23 @@ impl<'a> ProbeRunner<'a> {
     }
 }
 
+/// How one probe counts.
+///
+/// Decided 22 Dec 2026 (SIM, from ORCH's audit of k8s35's epoch: the engine's
+/// convergence failures read 7 while every mismatch was a 1-2 block lag of
+/// the mirrored Aave prices, the feed bridge writing a round after its block
+/// lands, k8s-7's lag): a mismatch within the tolerated lag counts as lagged,
+/// not failed, so a failure is a divergence. Rejected: a WARN for every
+/// mismatch (one per Chainlink round, several an hour, hiding a real one).
+/// Wrong if a lag within the tolerance can hurt a consumer: then the
+/// tolerance is lowered, not the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    Agrees,
+    Lags,
+    Fails,
+}
+
 /// Compare one probe: the source at `at` vs the target's latest. A read fault
 /// counts as a mismatch (the fault is logged here with its cause). One
 /// function per probe — the loop above is the tally.
@@ -262,7 +283,7 @@ fn count_probe<E: std::fmt::Display>(
     at: u64,
     source_answer: std::result::Result<Box<serde_json::value::RawValue>, E>,
     target_answer: std::result::Result<Box<serde_json::value::RawValue>, E>,
-) -> bool {
+) -> Counted {
     match (source_answer, target_answer) {
         (Ok(a), Ok(b)) => match (decode_call(&a), decode_call(&b)) {
             (Some(a), Some(b)) if a == b => {
@@ -270,22 +291,25 @@ fn count_probe<E: std::fmt::Display>(
                 if ended > 0 {
                     tracing::info!(block = at, probe = %probe.name, lag_blocks = ended, "probe agrees with its source again");
                 }
-                true
+                Counted::Agrees
             }
             (Some(a), Some(b)) => {
                 let judged = lags.map(|lags| lags.mismatch(&probe.name));
                 log_mismatch(probe, (at, judged), &a, &b);
-                false
+                match judged {
+                    Some((_, Mismatch::Lag)) => Counted::Lags,
+                    Some((_, Mismatch::Lasting)) | None => Counted::Fails,
+                }
             }
             _ => {
                 tracing::debug!(block = at, probe = %probe.name,
                     "probe read failed: an answer did not decode");
-                false
+                Counted::Fails
             }
         },
         (Err(e), _) | (_, Err(e)) => {
             tracing::debug!(block = at, probe = %probe.name, error = %e, "probe read failed");
-            false
+            Counted::Fails
         }
     }
 }
@@ -334,6 +358,31 @@ mod tests {
         assert_eq!(lags.mismatch("aave_weth_price"), (3, Mismatch::Lasting));
         assert_eq!(lags.mismatch("aave_wbtc_price"), (1, Mismatch::Lag), "each probe its own run");
         assert_eq!(lags.agree("usdc_total_supply"), 0);
+    }
+
+    /// Law (ORCH's k8s35 audit: 7 'convergence failures', each a 1-2 block
+    /// lag of a mirrored Aave price): a mismatch within the tolerated lag
+    /// counts lagged, one past it failed, and an agreeing block resets the
+    /// run. Mutation: every mismatch counted failed (the count before).
+    #[test]
+    fn a_tolerated_lag_counts_lagged_and_only_a_lasting_mismatch_fails() {
+        let probe = Probe {
+            name: "aave_weth_price".into(),
+            to: Address::ZERO,
+            data: Bytes::new(),
+        };
+        let lags = Lags::new(2);
+        let answer = |word: &str| -> std::result::Result<Box<serde_json::value::RawValue>, String> {
+            Ok(serde_json::value::RawValue::from_string(format!("\"{word}\"")).unwrap())
+        };
+        let count = |source: &str, target: &str| count_probe((&probe, Some(&lags)), 7, answer(source), answer(target));
+        assert_eq!(count("0x01", "0x00"), Counted::Lags, "one block behind: a lag");
+        assert_eq!(count("0x01", "0x01"), Counted::Agrees, "caught up");
+        assert_eq!(count("0x02", "0x01"), Counted::Lags, "a new run");
+        assert_eq!(count("0x02", "0x01"), Counted::Lags, "two blocks: still the tolerance");
+        assert_eq!(count("0x02", "0x01"), Counted::Fails, "three: a divergence");
+        assert_eq!(count_probe((&probe, None), 7, answer("0x02"), answer("0x01")), Counted::Fails, "no tolerance: fails");
+        assert_eq!(count_probe((&probe, Some(&lags)), 7, answer("0x02"), Err("down".into())), Counted::Fails, "a read fault fails");
     }
 
     /// The offset clock skips every probe, counted, before any read: the
