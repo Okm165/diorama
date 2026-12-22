@@ -277,8 +277,13 @@ impl Guard {
         let (mut client_tx, mut client_rx) = client.split();
         let (to_client, mut outbox) = tokio::sync::mpsc::channel::<ClientMessage>(WS_OUTBOX);
         let answers = to_client.clone();
+        // The node's Close is not passed on as it came: the client is closed
+        // below with 1001, which says the node went away.
         let from_node = async move {
             while let Some(Ok(frame)) = node_rx.next().await {
+                if matches!(frame, NodeMessage::Close(_)) {
+                    break;
+                }
                 let Some(frame) = to_client_frame(frame) else { continue };
                 if to_client.send(frame).await.is_err() {
                     break;
@@ -296,20 +301,19 @@ impl Guard {
         let stopping = async {
             let _ = closing.wait_for(|closing| *closing).await;
         };
-        let stopped = tokio::select! {
-            () = from_node => false,
-            () = from_client => false,
-            () = to_client => false,
-            () = stopping => true,
+        // Why the client's socket is closed with 1001 (`None`: the client
+        // went, and there is no one to tell).
+        let away = tokio::select! {
+            () = from_node => Some(NODE_WENT_AWAY),
+            () = from_client => None,
+            () = to_client => None,
+            () = stopping => Some(GUARD_STOPPING),
         };
-        if stopped {
-            // What the node already sent goes first, then the planned close.
-            while let Ok(frame) = outbox.try_recv() {
-                if client_tx.send(frame).await.is_err() {
-                    return;
-                }
+        if let Some(reason) = away {
+            if reason == NODE_WENT_AWAY {
+                tracing::info!("endpoint guard: the node ended a socket; its client is closed with 1001 going away");
             }
-            close_client(&mut client_tx, &mut client_rx).await;
+            drain_then_close(&mut outbox, &mut client_tx, &mut client_rx, reason).await;
             let _ = node_tx.close().await;
         }
     }
@@ -494,16 +498,44 @@ where
     Ok(())
 }
 
-/// Close a client's socket with 1001 going away, then wait (bounded by
-/// [`CLOSE_REPLY`]) for its Close, which completes the closing handshake.
+/// The Close reason when the guard stops ([`Guard::close_sockets`]).
+const GUARD_STOPPING: &str = "the endpoint guard is stopping";
+
+/// The Close reason when the node ends the socket the client's is spliced
+/// to (its own Close, or its end without one: an anvil's restart). Decided
+/// 22 Dec 2026 (ORCH): the client is told 1001 going away, as at the guard's
+/// own stop, never a reset (the splice dropped the client's socket) or a
+/// Close with no code (the node's Close passed on bare). Rejected: keeping
+/// the client's socket and reopening the node's (its subscriptions are the
+/// node's, and lost with it). Wrong if a client must tell a node's restart
+/// from the guard's: then the reason names it, as it does.
+const NODE_WENT_AWAY: &str = "the node went away";
+
+/// What the node already sent goes to the client first, then the planned
+/// close ([`close_client`]); nothing more if the client is gone meanwhile.
+async fn drain_then_close(
+    outbox: &mut tokio::sync::mpsc::Receiver<ClientMessage>,
+    tx: &mut futures_util::stream::SplitSink<WebSocket, ClientMessage>,
+    rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    reason: &'static str,
+) {
+    while let Ok(frame) = outbox.try_recv() {
+        if tx.send(frame).await.is_err() {
+            return;
+        }
+    }
+    close_client(tx, rx, reason).await;
+}
+
+/// Close a client's socket with 1001 going away, saying `reason`, then wait
+/// (bounded by [`CLOSE_REPLY`]) for its Close, which completes the closing
+/// handshake.
 async fn close_client(
     tx: &mut futures_util::stream::SplitSink<WebSocket, ClientMessage>,
     rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    reason: &'static str,
 ) {
-    let frame = axum::extract::ws::CloseFrame {
-        code: axum::extract::ws::close_code::AWAY,
-        reason: "the endpoint guard is stopping".into(),
-    };
+    let frame = axum::extract::ws::CloseFrame { code: axum::extract::ws::close_code::AWAY, reason: reason.into() };
     if tx.send(ClientMessage::Close(Some(frame))).await.is_err() {
         return;
     }

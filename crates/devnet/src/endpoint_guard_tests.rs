@@ -314,3 +314,36 @@ async fn a_client_connected_at_shutdown_is_closed_1001_not_reset() {
     let ended = tokio::time::timeout(Duration::from_secs(5), serving).await;
     assert!(matches!(ended, Ok(Ok(Ok(())))), "the guard did not end: {ended:?}");
 }
+
+/// A node whose socket ends `after` it opened, with no Close (an anvil's
+/// restart).
+async fn node_ws_ending(upgrade: axum::extract::ws::WebSocketUpgrade) -> axum::response::Response {
+    upgrade.on_upgrade(|socket| async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(socket);
+    })
+}
+
+/// Law (ORCH, 22 Dec 2026): when the node ends the socket a client's is
+/// spliced to (an anvil's restart: its socket ends with no Close), the guard
+/// closes the client's with a Close frame, 1001 going away, saying the node
+/// went away, never a reset. Mutation: the splice that ends without closing
+/// the client (the guard before) leaves the client a reset, not a Close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_whose_node_went_away_is_closed_1001_not_reset() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::Message;
+    let node = Arc::new(Node::default());
+    let node_url = listen(Router::new().route("/", axum::routing::post(node_rpc).get(node_ws_ending)).with_state(node)).await;
+    let guard = listen(router(Arc::new(Guard::new(&node_url, CAP).unwrap()))).await;
+    let (mut client, _) = tokio_tungstenite::connect_async(guard.replace("http://", "ws://")).await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(5), client.next()).await {
+        Ok(Some(Ok(Message::Close(Some(close))))) => {
+            assert_eq!(close.code, CloseCode::Away, "1001 going away");
+            assert_eq!(close.reason.as_str(), "the node went away");
+        }
+        other => panic!("the client was not closed with 1001: {other:?}"),
+    }
+}
+
