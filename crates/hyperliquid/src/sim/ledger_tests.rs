@@ -396,14 +396,13 @@ fn the_ledger_is_bounded() {
     assert_eq!(account.fundings.front().unwrap().time, 6 * 3_600_000);
 }
 
-/// A state file written before the ledger existed still loads (with an
-/// empty ledger), and a ledger round-trips through the file.
+/// A state file with no fill or funding ledger loads (with an empty ledger),
+/// and a ledger round-trips through the file.
 #[test]
 fn an_old_state_file_loads_and_the_ledger_round_trips() {
     let old = r#"{"epoch": 2, "next_oid": 5, "accounts": {
-        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"perp_balance": "12"}}}"#;
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"perps": {"": {"balance": "12"}}}}}"#;
     let mut state: crate::sim::SimState = serde_json::from_str(old).unwrap();
-    // The load folds the legacy single balance and marks the account known.
     state.migrate();
     let a = Address::repeat_byte(0xaa);
     assert_eq!(state.next_tid, 0);

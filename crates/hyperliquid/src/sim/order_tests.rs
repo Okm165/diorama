@@ -2579,7 +2579,7 @@ fn a_new_position_opens_in_the_default_or_set_margin_mode() {
 #[allow(clippy::too_many_lines)] // one persistence round trip: splitting it would hide the field-to-line mapping
 fn an_old_state_file_loads_without_the_builder_fields() {
     let old = r#"{"accounts": {
-        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"perp_balance": "12"}}}"#;
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"perps": {"": {"balance": "12"}}}}}"#;
     let mut state: crate::sim::SimState = serde_json::from_str(old).unwrap();
     state.migrate();
     let a = Address::repeat_byte(0xaa);

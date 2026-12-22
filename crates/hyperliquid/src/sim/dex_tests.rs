@@ -343,18 +343,26 @@ fn a_unified_account_pools_spot_collateral_across_dexes_sharing_a_token() {
     );
 }
 
-/// A state file written before the per-dex ledgers (a single `perp_balance`
-/// and `funded_at_ms` per account, bare-address waterfall keys) loads as the
-/// default dex's entries and is written back in the new shape.
+/// Law (audit X4 item 9: the single `perp_balance` / `funded_at_ms` of a
+/// file from before the per-dex ledgers is no longer folded): such a file is
+/// refused naming the keys, never read as accounts with no balance. Today's
+/// shape: the default dex's ledger, and a bare address waterfall key is the
+/// default dex's. Mutation: the fields deleted with no refusal read the old
+/// file with every balance 0.
 #[test]
-fn an_old_state_file_loads_into_the_default_dex_ledger() {
-    let old = r#"{"epoch": 1, "next_oid": 3, "accounts": {
+fn an_old_single_balance_file_is_refused_and_bare_keys_are_the_default_dex() {
+    for old in [r#"{"accounts": {"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"perp_balance": "12.5"}}}"#,
+        r#"{"accounts": {"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"funded_at_ms": 3600000}}}"#] {
+        let refused = serde_json::from_str::<SimState>(old).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("perp_balance / funded_at_ms"), "refused by name: {refused}");
+    }
+    let today = r#"{"epoch": 1, "next_oid": 3, "accounts": {
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":
-            {"perp_balance": "12.5", "funded_at_ms": 3600000},
-        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {"perp_balance": "-3"}},
+            {"perps": {"": {"balance": "12.5", "funded_at_ms": 3600000}}},
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {"perps": {"": {"balance": "-3"}}}},
         "liq_cooldown_until": {"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 99},
         "waterfall_retry_after": {"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": 7}}"#;
-    let mut state: SimState = serde_json::from_str(old).unwrap();
+    let mut state: SimState = serde_json::from_str(today).unwrap();
     state.migrate();
     let a = Address::repeat_byte(0xaa);
     let b = Address::repeat_byte(0xbb);
@@ -364,7 +372,7 @@ fn an_old_state_file_loads_into_the_default_dex_ledger() {
     assert_eq!(state.liq_cooldown_until[&ScopeKey::new(a, "")], 99);
     assert_eq!(state.waterfall_retry_after[&ScopeKey::new(b, "")], 7);
 
-    // Migrating again is a no-op, and the legacy keys are not written back.
+    // Migrating again is a no-op, and no retired key is written.
     let mut again = state.clone();
     again.migrate();
     assert_eq!(again, state);

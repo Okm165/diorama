@@ -142,15 +142,11 @@ pub struct SimState {
 }
 
 impl SimState {
-    /// Fold what an older state file carries into the current shape: every
-    /// account's single `perp_balance` and `funded_at_ms` become its default
-    /// dex's ledger (the waterfall maps need no fold: a bare address key
-    /// already reads as the default dex, see [`ScopeKey`]). Every account a
-    /// saved state carries exists: only accounts created from now on can owe
-    /// an activation.
+    /// Resume a saved state: each account's agent rows fold to the last
+    /// binding per name, and every account a saved state carries exists (only
+    /// accounts created from now on can owe an activation).
     pub fn migrate(&mut self) {
         for account in self.accounts.values_mut() {
-            account.migrate_legacy();
             account.normalize_agent_bindings();
         }
         let known: Vec<AccountId> = self.accounts.keys().copied().collect();

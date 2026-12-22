@@ -67,14 +67,14 @@ pub struct Account {
     /// dex's positions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub perps: BTreeMap<Scope, DexLedger>,
-    /// The single USDC balance a state file written before the per-dex
-    /// ledgers carries. Read on load and folded into `perps[""]` by
-    /// [`Account::migrate_legacy`]; never written back.
-    #[serde(default, rename = "perp_balance", skip_serializing)]
-    pub legacy_perp_balance: Option<Decimal>,
-    /// The single funding stamp of the same older files (see above).
-    #[serde(default, rename = "funded_at_ms", skip_serializing)]
-    pub legacy_funded_at_ms: Option<u64>,
+    /// The single USDC balance and funding stamp of a file from before the
+    /// per-dex ledgers: retired keys (audit X4 item 9). No writer since epoch
+    /// a7def46 writes them; a file that still carries one is refused by name,
+    /// never read as an account with no balance.
+    #[serde(default, rename = "perp_balance", skip_serializing, deserialize_with = "retired_key")]
+    pub retired_perp_balance: RetiredKey,
+    #[serde(default, rename = "funded_at_ms", skip_serializing, deserialize_with = "retired_key")]
+    pub retired_funded_at_ms: RetiredKey,
     #[serde(default)]
     pub positions: BTreeMap<String, Position>,
     /// Spot balances by token index (USDC = 0).
@@ -175,29 +175,19 @@ pub fn default_perps(balance: Decimal, funded_at_ms: u64) -> BTreeMap<Scope, Dex
     )])
 }
 
-impl Account {
-    /// Fold the legacy single balance and funding stamp (a state file written
-    /// before the per-dex ledgers) into the default dex's ledger. Idempotent:
-    /// the legacy fields are consumed, and a ledger the file already carries
-    /// wins over them.
-    pub fn migrate_legacy(&mut self) {
-        let balance = self.legacy_perp_balance.take();
-        let stamp = self.legacy_funded_at_ms.take();
-        if balance.is_none() && stamp.is_none() {
-            return;
-        }
-        if self.perps.contains_key("") {
-            return;
-        }
-        self.perps.insert(
-            Scope::DEFAULT,
-            DexLedger {
-                balance: balance.unwrap_or_default(),
-                funded_at_ms: stamp.unwrap_or_default(),
-            },
-        );
-    }
+/// An account key no current writer writes: present, it refuses the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetiredKey;
 
+/// Refuse a retired account key by name (see [`Account::retired_perp_balance`]).
+fn retired_key<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Result<RetiredKey, D::Error> {
+    Err(serde::de::Error::custom(
+        "an account key retired with the per-dex ledgers (perp_balance / funded_at_ms): \
+         a state file from before epoch a7def46; start a new epoch",
+    ))
+}
+
+impl Account {
     /// Fold the agent list a wallet-dedup era wrote into the slot-binding
     /// shape: **the last row per slot wins** (the rows were appended in
     /// approval order, so the last is the newest binding — a revocation's
