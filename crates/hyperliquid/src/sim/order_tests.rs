@@ -1124,6 +1124,31 @@ fn a_resting_order_reserves_its_margin() {
     );
 }
 
+/// Law (E2-LEV-01, 22 Dec 2026): a post-only order is margined like any order
+/// that rests. The venues refuse one the account cannot carry (HL:
+/// "Insufficient margin to place order."; Lighter: 21739 at send) and rest
+/// one it can. Mutation: the post-only path that only checked the cross
+/// rested the $500 order on a $5 account.
+#[test]
+fn a_post_only_order_reserves_its_margin_like_any_resting_order() {
+    let feed = feed_with_book(
+        book("ETH", &[("100", "5")], &[("101", "5")]),
+        meta_with("ETH", 10),
+    );
+    let (sim, a) = funded_sim(&feed, "5");
+    // $500 notional at 10x needs $50: the thin account cannot rest it.
+    let mut rest = ioc(Side::Buy, "5");
+    rest.tif = Tif::Alo;
+    rest.limit_px = Some("100".parse().unwrap());
+    let err = sim.place(&feed, a, &rest).unwrap_err();
+    assert!(format!("{err}").contains("Insufficient margin to place order."), "{err}");
+    assert_eq!(err.refusal(), Some(diorama_market::Refusal::Margin));
+    assert!(sim.resting_orders(Some(a.into())).unwrap().is_empty(), "nothing rests");
+    // $40 at 10x needs $4: it rests.
+    rest.size = "0.4".parse().unwrap();
+    assert!(sim.place(&feed, a, &rest).is_ok(), "a post-only order the account can carry rests");
+}
+
 /// The venue's reduce-only placement rule (docs' error responses, `Order /
 /// ReduceOnly`): an order that cannot reduce the position it names is
 /// refused now, with the venue's string — never a resting order that can

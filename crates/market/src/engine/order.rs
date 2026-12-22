@@ -1546,7 +1546,8 @@ impl Sim {
     }
 
     /// A post-only placement: refuses with the venue's own string (and the
-    /// bbo) when it would cross, else rests.
+    /// bbo) when it would cross, or when the account cannot margin it
+    /// (`require_order_margin`), else rests.
     fn place_alo(&self, feed: &dyn Market, placer: Placer, req: &Order) -> Result<u64> {
         let Some(px) = req.limit_px else {
             return Err(Error::refused(Refusal::PostOnly, POST_ONLY_NEEDS_LIMIT));
@@ -1561,6 +1562,8 @@ impl Sim {
                 "Post only order would have immediately matched, bbo was {bbo}."
             )));
         }
+        // It rests, so it reserves its initial margin like any resting order.
+        self.require_order_margin(feed, placer.address, req, (px, req.size))?;
         self.rest_order(placer, req, (px, req.size))
     }
 
