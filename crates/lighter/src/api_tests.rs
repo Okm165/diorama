@@ -1076,13 +1076,17 @@ async fn a_stale_feed_is_answered_in_the_data_and_the_venue_stays_up() {
 /// Law (LIGHTER's E1 via ORCH, 22 Dec 2026: the mirror serves `account_all`
 /// as the venue does; RISK: it must push EVERY change): a subscription is
 /// answered by its snapshot (`subscribed/account_all`, the account's assets
-/// and no position yet), then nothing while nothing changes; a fill is one
-/// update carrying the new trade under its market and the opened position;
-/// funding paid over three hour boundaries is one update carrying the three
-/// payments under the market; a mark move is an update of the position alone
-/// (`assets` null, no trade, no funding); an account the venue does not know
-/// is `30005 Invalid Channel`. Mutation: without the channel every
-/// subscription is `30005`.
+/// and no position yet), then nothing while nothing changes; a fill is TWO
+/// updates, as the venue splits them (SIM's captures, 22 Dec 2026: the LLP's
+/// 53,106 updates and two accounts' 23:00Z funding never mix kinds): first
+/// the state (the opened position, with `transaction_time`), then the trade
+/// under its market (no `transaction_time`, `positions` empty, `assets`
+/// null); funding paid over three hour boundaries is one funding-only update
+/// carrying the three payments under the market, without `transaction_time`;
+/// a mark move is a state update of the position alone (`assets` null, no
+/// trade, no funding); an account the venue does not know is `30005 Invalid
+/// Channel`. Mutations: without the channel every subscription is `30005`;
+/// one merged update per tick carries the trade beside the position.
 #[tokio::test]
 async fn account_all_sends_a_snapshot_then_every_change() {
     use diorama_follow::serve::Served as _;
@@ -1106,11 +1110,15 @@ async fn account_all_sends_a_snapshot_then_every_change() {
     let (status, sent) = send(&venue, 14, &create_order(1, (42, 10_000, 10_100), (1, 0, 0))).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let fill = frames(&mut subs);
-    assert_eq!(fill.len(), 1, "{fill:?}");
-    assert_eq!(fill[0]["type"], "update/account_all");
-    assert_eq!(fill[0]["trades"]["0"].as_array().map(Vec::len), Some(1), "{}", fill[0]);
-    assert_eq!(fill[0]["trades"]["0"][0]["bid_account_id"], json!(700));
+    assert_eq!(fill.len(), 2, "the state, then the trade: {fill:?}");
+    assert!(fill.iter().all(|f| f["type"] == "update/account_all"));
     assert_eq!(fill[0]["positions"]["0"]["position"], "1.0000");
+    assert!(fill[0]["transaction_time"].is_u64(), "a state update is stamped: {}", fill[0]);
+    assert_eq!((fill[0]["trades"].clone(), fill[0]["funding_histories"].clone()), (json!({}), json!({})));
+    assert_eq!(fill[1]["trades"]["0"].as_array().map(Vec::len), Some(1), "{}", fill[1]);
+    assert_eq!(fill[1]["trades"]["0"][0]["bid_account_id"], json!(700));
+    assert_eq!((fill[1]["positions"].clone(), fill[1]["assets"].clone()), (json!({}), Value::Null));
+    assert!(fill[1].get("transaction_time").is_none(), "a trades update is not stamped: {}", fill[1]);
     assert!(frames(&mut subs).is_empty(), "each change once");
 
     let now = crate::now_ms();
@@ -1119,10 +1127,15 @@ async fn account_all_sends_a_snapshot_then_every_change() {
     venue.sim.accrue_all(&*venue.market, now).unwrap();
     venue.sim.accrue_all(&*venue.market, now + 3 * 3_600_000).unwrap();
     let funded = frames(&mut subs);
+    // The payment also moves the position's funding total, so the mirror sends
+    // a state update beside it; whether the venue does is not yet measured
+    // (the 23:00Z capture's positions were equity perps after hours).
+    let funded: Vec<Value> = funded.into_iter().filter(|f| f["funding_histories"] != json!({})).collect();
     assert_eq!(funded.len(), 1, "{funded:?}");
     assert_eq!(funded[0]["funding_histories"]["0"].as_array().map(Vec::len), Some(3), "{}", funded[0]);
     assert_eq!(funded[0]["funding_histories"]["0"][0]["position_side"], "long");
-    assert_eq!(funded[0]["trades"], json!({}));
+    assert_eq!((funded[0]["trades"].clone(), funded[0]["positions"].clone(), funded[0]["assets"].clone()), (json!({}), json!({}), Value::Null));
+    assert!(funded[0].get("transaction_time").is_none(), "a funding update is not stamped: {}", funded[0]);
     assert!(frames(&mut subs).is_empty(), "each payment once");
 
     let moved = diorama_market::plane::Quote { mark: Decimal::from(110), oracle: Decimal::from(110), funding: "0.0001".parse().unwrap() };
@@ -1130,6 +1143,7 @@ async fn account_all_sends_a_snapshot_then_every_change() {
     let marked = frames(&mut subs);
     assert_eq!(marked.len(), 1, "{marked:?}");
     assert_ne!(marked[0]["positions"]["0"]["unrealized_pnl"], fill[0]["positions"]["0"]["unrealized_pnl"], "the mark moved the position's figures");
+    assert!(marked[0]["transaction_time"].is_u64());
     assert_eq!((marked[0]["trades"].clone(), marked[0]["funding_histories"].clone()), (json!({}), json!({})));
 }
 

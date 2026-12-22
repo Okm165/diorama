@@ -11,12 +11,19 @@
 //! `trades` keyed by market id holding recent trades; every update carries
 //! `account`, `assets` (`null` unless changed), `bo_positions`, `channel`,
 //! `funding_histories`, `positions` (only the markets whose entry changed,
-//! a mark move included), `shares`, `trades` (only the new ones),
-//! `transaction_time` and `type`, empty maps where nothing is new. Two idle
-//! accounts holding positions (751568, 172913; 20:58Z) sent their snapshot
-//! and then nothing for 30 s: no periodic frame, only changes. The shape of
-//! a funding update is the docs' (`funding_histories` by market id, each a
-//! `PositionFunding`); SIM's capture of the 22:00Z payment checks it.
+//! a mark move included), `shares`, `trades` (only the new ones) and
+//! `type`, empty maps where nothing is new. An update is of ONE kind, never
+//! mixed: a state update (positions and/or assets; 52,803 of them) carries
+//! `transaction_time`, a trades update (300) does not; 294 of the 300 follow
+//! a state update of the same market, so a tick sends the state first. Two
+//! idle accounts holding positions (751568, 172913; 20:58Z) sent their
+//! snapshot and then nothing for 30 s: no periodic frame, only changes.
+//! Their 23:00Z funding (captured 22:58-23:04Z) was one funding-only update
+//! each, without `transaction_time` (`funding_histories` by market id, each
+//! a `PositionFunding` of the docs' shape, field for field), and no state
+//! update with it. It arrived at 23:02:07Z, 127 s after the payment's own
+//! `timestamp` (one hour, both accounts within 10 ms): stated, not yet
+//! mirrored (one sample).
 //!
 //! Served from the same sources as the REST reads: the positions and assets
 //! of `GET /api/v1/account`, the account's trades of `GET /api/v1/trades`
@@ -129,8 +136,8 @@ fn statistics(venue: &Venue, account: u64, now_ms: u64) -> Map<String, Value> {
     out
 }
 
-/// The frame the subscription pushes at `now_ms`: the snapshot first, then an
-/// update whenever anything changed, else nothing.
+/// The frames the subscription pushes at `now_ms`: the snapshot first, then
+/// the updates of whatever changed (one per kind), else nothing.
 #[must_use]
 pub fn frames(venue: &Venue, account: u64, sent: &mut Option<Sent>, now_ms: u64) -> Vec<String> {
     if venue.market.listing().is_none() {
@@ -145,7 +152,7 @@ pub fn frames(venue: &Venue, account: u64, sent: &mut Option<Sent>, now_ms: u64)
             *sent = Some(first);
             vec![frame]
         }
-        Some(last) => update(venue, account, (positions, assets), last, now_ms).into_iter().collect(),
+        Some(last) => update(venue, account, (positions, assets), last, now_ms),
     }
 }
 
@@ -173,7 +180,7 @@ fn snapshot(venue: &Venue, account: u64, (positions, assets): (BTreeMap<u16, Val
 
 /// The `update/account_all` frame of what changed since `last` (`None`:
 /// nothing did), and `last` moved to it.
-fn update(venue: &Venue, account: u64, (positions, assets): (BTreeMap<u16, Value>, Value), last: &mut Sent, now_ms: u64) -> Option<String> {
+fn update(venue: &Venue, account: u64, (positions, assets): (BTreeMap<u16, Value>, Value), last: &mut Sent, now_ms: u64) -> Vec<String> {
     let mut changed: BTreeMap<u16, Value> = positions.iter().filter(|(id, p)| last.positions.get(id) != Some(p)).map(|(id, p)| (*id, p.clone())).collect();
     // A position the account no longer holds is sent once more, closed.
     for (id, was) in last.positions.iter().filter(|(id, _)| !positions.contains_key(id)) {
@@ -182,26 +189,41 @@ fn update(venue: &Venue, account: u64, (positions, assets): (BTreeMap<u16, Value
     let trades = crate::trades::account_trades(venue, account, last.trade_id);
     let (funding, funding_ms) = fundings(venue, account, last.funding_ms);
     let assets_changed = assets != last.assets;
-    if changed.is_empty() && trades.is_empty() && funding_ms == last.funding_ms && !assets_changed {
-        return None;
-    }
-    let frame = json!({
+    let empty = json!({
         "account": account,
-        "assets": if assets_changed { assets.clone() } else { Value::Null },
+        "assets": Value::Null,
         "bo_positions": {},
         "channel": channel(account),
-        "funding_histories": funding,
-        "positions": keyed(&changed),
+        "funding_histories": {},
+        "positions": {},
         "shares": [],
-        "trades": by_market(&trades),
-        "transaction_time": now_ms.saturating_mul(1000),
+        "trades": {},
         "type": "update/account_all",
     });
+    // One update per kind, never mixed, the state first (see the module doc).
+    let mut out = Vec::new();
+    if !changed.is_empty() || assets_changed {
+        let mut state = empty.clone();
+        state["assets"] = if assets_changed { assets.clone() } else { Value::Null };
+        state["positions"] = keyed(&changed);
+        state["transaction_time"] = json!(now_ms.saturating_mul(1000));
+        out.push(state.to_string());
+    }
+    if !trades.is_empty() {
+        let mut new_trades = empty.clone();
+        new_trades["trades"] = by_market(&trades);
+        out.push(new_trades.to_string());
+    }
+    if funding_ms != last.funding_ms {
+        let mut paid = empty;
+        paid["funding_histories"] = funding;
+        out.push(paid.to_string());
+    }
     last.positions = positions;
     last.assets = assets;
     last.trade_id = trades.last().map_or(last.trade_id, |t| t.trade_id);
     last.funding_ms = funding_ms;
-    Some(frame.to_string())
+    out
 }
 
 /// Positions keyed by market id text, as the channel carries them.
