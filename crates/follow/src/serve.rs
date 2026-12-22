@@ -13,7 +13,10 @@
 //! a quiet market is still read). A channel that has nothing new sends
 //! nothing. The socket ends when the client goes, a send fails, or a send
 //! does not complete inside the venue's bound for a reader that does not
-//! keep up ([`Served::send_within`]).
+//! keep up ([`Served::send_within`]). Its end is logged once, at INFO, with
+//! why ([`Ended`]): the client sees a dropped socket with no Close frame on
+//! a slow read, and only this line says so (22 Dec 2026, ROLL-OUTAGE-01:
+//! daloc's streams ended ~4 s in after a restart and nothing said why).
 //!
 //! **A reader that never reads is bounded in time, and never in memory.**
 //! Nothing is queued for a client: a frame is composed when it is due and
@@ -147,19 +150,60 @@ async fn going_away(socket: &mut WebSocket) {
 
 /// Serve one client's socket until it goes or the venue stops (see the
 /// module docs).
-pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket, sessions: Sessions) {
+pub async fn session<S: Served>(served: Arc<S>, socket: WebSocket, sessions: Sessions) {
     let _seat = sessions.seat();
+    let opened = Instant::now();
+    let mut subs: Vec<S::Live> = Vec::new();
+    let ended = run(&*served, socket, &sessions, &mut subs).await;
+    let (reason, detail) = ended.named();
+    tracing::info!(reason, detail, subscriptions = subs.len(), lived_ms = opened.elapsed().as_millis() as u64, "served websocket ended");
+}
+
+/// Why a served session ended (logged once by [`session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// The venue is stopping: the client was sent Close 1001.
+    Stopping,
+    /// The client's Close frame, with its code if it sent one.
+    ClientClosed(Option<u16>),
+    /// The client's socket ended without a Close frame, or failed to read.
+    ClientGone(String),
+    /// One frame's write did not complete within the venue's bound (ms):
+    /// the socket is dropped with no Close frame, as the venue does.
+    SlowReader(u64),
+    /// One frame's write failed.
+    WriteFailed(String),
+    /// The venue's market stopped publishing changes.
+    MarketGone,
+}
+
+impl Ended {
+    /// The reason's name and its detail, for the one line. Pure.
+    #[must_use]
+    pub fn named(&self) -> (&'static str, String) {
+        match self {
+            Ended::Stopping => ("stopping", "sent Close 1001".into()),
+            Ended::ClientClosed(code) => ("client closed", code.map_or_else(|| "no code".into(), |code| format!("code {code}"))),
+            Ended::ClientGone(why) => ("client gone", why.clone()),
+            Ended::SlowReader(ms) => ("slow reader", format!("a frame not written within {ms} ms; dropped without a Close frame")),
+            Ended::WriteFailed(why) => ("write failed", why.clone()),
+            Ended::MarketGone => ("market gone", "the market's change feed ended".into()),
+        }
+    }
+}
+
+/// The session's loop, until it ends: why ([`Ended`]).
+pub async fn run<S: Served>(served: &S, mut socket: WebSocket, sessions: &Sessions, subs: &mut Vec<S::Live>) -> Ended {
     let mut closing = sessions.closing.subscribe();
     let stopping = async move {
         let _ = closing.wait_for(|closing| *closing).await;
     };
     tokio::pin!(stopping);
     if let Some(greeting) = served.greeting() {
-        if !send(&mut socket, &*served, greeting).await {
-            return;
+        if let Err(ended) = send(&mut socket, served, greeting).await {
+            return ended;
         }
     }
-    let mut subs: Vec<S::Live> = Vec::new();
     let mut tick = tokio::time::interval(served.push_every());
     // The first tick fires at once, before any subscription exists: consumed
     // here, so the next one is a tick away.
@@ -169,39 +213,48 @@ pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket, sessions:
     // burst, cleared by the flush that composes it.
     let mut flush_at: Option<Instant> = None;
     loop {
-        let open = tokio::select! {
+        let step = tokio::select! {
             () = &mut stopping => {
                 going_away(&mut socket).await;
-                false
+                Err(Ended::Stopping)
             }
-            _ = tick.tick() => push(&mut socket, &mut subs, &*served, false).await && push(&mut socket, &mut subs, &*served, true).await,
+            _ = tick.tick() => match push(&mut socket, subs, served, false).await {
+                Ok(()) => push(&mut socket, subs, served, true).await,
+                ended => ended,
+            },
             signal = changes.changed() => {
                 if flush_at.is_none() {
                     flush_at = Some(Instant::now() + served.coalesce());
                 }
-                signal.is_ok()
+                signal.map_err(|_| Ended::MarketGone)
             }
             () = flushed(flush_at) => {
                 flush_at = None;
-                push(&mut socket, &mut subs, &*served, true).await
+                push(&mut socket, subs, served, true).await
             }
             read = socket.recv() => match read {
-                Some(Ok(Message::Text(text))) => answer(&mut socket, &mut subs, &*served, &text).await,
-                Some(Ok(_)) => true,
-                None | Some(Err(_)) => false,
+                Some(Ok(Message::Text(text))) => answer(&mut socket, subs, served, &text).await,
+                Some(Ok(Message::Close(frame))) => Err(Ended::ClientClosed(frame.map(|frame| frame.code))),
+                Some(Ok(_)) => Ok(()),
+                Some(Err(e)) => Err(Ended::ClientGone(e.to_string())),
+                None => Err(Ended::ClientGone("the socket ended with no Close frame".into())),
             },
         };
-        if !open {
-            return;
+        if let Err(ended) = step {
+            return ended;
         }
     }
 }
 
-/// Write one frame, inside the venue's bound. `false` when the socket is
+/// Write one frame, inside the venue's bound. An error when the socket is
 /// gone or the reader let the bound pass: the session ends either way, and
 /// the frame is never kept for later.
-async fn send<S: Served>(socket: &mut WebSocket, served: &S, frame: String) -> bool {
-    matches!(tokio::time::timeout(served.send_within(), socket.send(Message::Text(frame.into()))).await, Ok(Ok(())))
+async fn send<S: Served>(socket: &mut WebSocket, served: &S, frame: String) -> Result<(), Ended> {
+    match tokio::time::timeout(served.send_within(), socket.send(Message::Text(frame.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(Ended::WriteFailed(e.to_string())),
+        Err(_) => Err(Ended::SlowReader(served.send_within().as_millis() as u64)),
+    }
 }
 
 /// When the pending flush is due; never when none is.
@@ -212,43 +265,37 @@ async fn flushed(at: Option<Instant>) {
     }
 }
 
-/// Answer one request, and push a subscription it admitted at once.
-/// `false` when the socket is gone.
-async fn answer<S: Served>(socket: &mut WebSocket, subs: &mut Vec<S::Live>, served: &S, text: &str) -> bool {
+/// Answer one request, and push a subscription it admitted at once. An
+/// error when the session ends.
+async fn answer<S: Served>(socket: &mut WebSocket, subs: &mut Vec<S::Live>, served: &S, text: &str) -> Result<(), Ended> {
     served.warm(text).await;
     let before = subs.len();
     if let Some(reply) = served.request(text, subs) {
-        if !send(socket, served, reply).await {
-            return false;
-        }
+        send(socket, served, reply).await?;
     }
     if subs.len() > before {
         if let Some(live) = subs.last_mut() {
             for frame in served.pushes(live, diorama_anvil::now_ms()) {
-                if !send(socket, served, frame).await {
-                    return false;
-                }
+                send(socket, served, frame).await?;
             }
         }
     }
-    true
+    Ok(())
 }
 
 /// Push every live subscription of one kind (market or not) at one instant.
-/// `false` when the socket is gone.
-async fn push<S: Served>(socket: &mut WebSocket, subs: &mut [S::Live], served: &S, market: bool) -> bool {
+/// An error when the session ends.
+async fn push<S: Served>(socket: &mut WebSocket, subs: &mut [S::Live], served: &S, market: bool) -> Result<(), Ended> {
     let now = diorama_anvil::now_ms();
     for live in subs.iter_mut() {
         if served.is_market(live) != market {
             continue;
         }
         for frame in served.pushes(live, now) {
-            if !send(socket, served, frame).await {
-                return false;
-            }
+            send(socket, served, frame).await?;
         }
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]

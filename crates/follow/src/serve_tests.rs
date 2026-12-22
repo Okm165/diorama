@@ -242,3 +242,65 @@ async fn a_stopping_venue_closes_every_socket_with_1001() {
     }
     assert_eq!(close(first), CloseCode::Away, "a session opened after the stop is closed at once");
 }
+
+/// The toy venue's `/stream`, each session's end reported on `ended`: its URL.
+async fn serve_toy_reporting(toy: Arc<Toy>, ended: tokio::sync::mpsc::UnboundedSender<Ended>) -> String {
+    let app = axum::Router::new().route(
+        "/stream",
+        axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+            let (served, ended) = (toy.clone(), ended.clone());
+            async move {
+                upgrade.on_upgrade(move |socket| async move {
+                    let mut subs = Vec::new();
+                    let _ = ended.send(run(&*served, socket, &Sessions::default(), &mut subs).await);
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/stream", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// Law (22 Dec 2026, ROLL-OUTAGE-01: daloc's Lighter streams ended ~4 s in
+/// after a restart, and neither side's log said why): a served session's end
+/// names its reason. A reader that never reads is a slow reader (the venue's
+/// bound, dropped with no Close frame); a client's Close carries its code; a
+/// client that drops its socket is gone. Mutation: a write timeout reported
+/// as a failed write (the reasons not told apart) fails the first case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_session_names_why_it_ended() {
+    let wait = Duration::from_secs(5);
+    let (tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let heavy = Arc::new(Toy { version: watch::channel(0).0, padding: 1 << 20, held: Arc::default() });
+    let url = serve_toy_reporting(heavy.clone(), tx.clone()).await;
+    let (mut silent, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    assert_eq!(next(&mut silent, wait).await.as_deref(), Some("hello"));
+    silent.send(Client::Text("sub".into())).await.unwrap();
+    assert_eq!(next(&mut silent, wait).await.as_deref(), Some("ok"));
+    let mut why = None;
+    for version in 1..=400u64 {
+        heavy.version.send_replace(version);
+        if let Ok(Some(reason)) = tokio::time::timeout(Duration::from_millis(25), ended.recv()).await {
+            why = Some(reason);
+            break;
+        }
+    }
+    let ms = toy().send_within().as_millis() as u64;
+    assert_eq!(why, Some(Ended::SlowReader(ms)), "a reader that never reads");
+    assert!(Ended::SlowReader(ms).named().1.contains("without a Close frame"));
+    drop(silent);
+
+    let url = serve_toy_reporting(toy(), tx).await;
+    let (mut closing, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    assert_eq!(next(&mut closing, wait).await.as_deref(), Some("hello"));
+    closing.close(None).await.unwrap();
+    let reason = tokio::time::timeout(wait, ended.recv()).await.unwrap().unwrap();
+    assert!(matches!(reason, Ended::ClientClosed(_)), "a client's Close: {reason:?}");
+    let (mut dropping, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    assert_eq!(next(&mut dropping, wait).await.as_deref(), Some("hello"));
+    drop(dropping);
+    let reason = tokio::time::timeout(wait, ended.recv()).await.unwrap().unwrap();
+    assert!(matches!(reason, Ended::ClientGone(_)), "a client that dropped its socket: {reason:?}");
+}
