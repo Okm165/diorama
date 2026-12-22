@@ -408,6 +408,8 @@ enum Mem {
     /// a push every tick stamped now (it would vouch for a book nobody read). Wrong
     /// if the venue is measured to hold back an unchanged `l2Book`.
     Dedup(Option<String>),
+    /// `l2Book` (not `fast`): the last frame sent and when (see [`L2_ROUND_MS`]).
+    Round(Option<String>, u64),
     /// `activeAssetCtx`: the last frame sent and when (see [`CTX_EVERY_MS`]).
     Ctx(Option<String>, u64),
     /// Nothing pushed yet on a diffing channel.
@@ -655,7 +657,7 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
         } => {
             super::info::book_params_ok(*n_sig_figs, *mantissa).map_err(|_| Refusal::Invalid)?;
             has_book(coin)?;
-            Ok(Mem::Dedup(None))
+            Ok(if matches!(sub, Subscription::L2Book { fast: true, .. }) { Mem::Dedup(None) } else { Mem::Round(None, 0) })
         }
         Subscription::L2 { c, s, m } => {
             super::info::book_params_ok(*s, *m).map_err(|_| Refusal::Invalid)?;
@@ -817,6 +819,7 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
         }
         (Subscription::Bbo { coin }, Mem::Bbo(last)) => bbo_push(state, coin, last, now_ms),
         (sub @ Subscription::ActiveAssetCtx { coin }, Mem::Ctx(last, sent)) => ctx_push(sub, coin, state, (last, sent), now_ms),
+        (sub @ Subscription::L2Book { coin, .. }, Mem::Round(last, sent)) => round_push(sub, coin, state, (last, sent), now_ms),
         (Subscription::Trades { coin }, Mem::Trades(cursor)) => {
             let fresh = state.feed.market_trades_since(coin, *cursor);
             let Some(newest) = fresh.last().map(|trade| trade.seq) else {
@@ -1128,6 +1131,46 @@ fn user_fundings_push(
         data["isSnapshot"] = serde_json::Value::Bool(true);
     }
     encode(&WsPush::UserFundings { data })
+}
+
+/// The venue's `l2Book` round: every subscribed book is pushed once a round,
+/// its levels changed or not, and not between rounds. Measured on the real
+/// venue (SIM, wss://api.hyperliquid.xyz/ws, read-only, 2026-12-22 18:25-19:02Z,
+/// two independent clients, one and three books a socket: gaps p50 18.3 s, p90
+/// 18.66 s, the venue's own `time` stepping the same; raw rows kept by SIM). The
+/// docs say "on each block that is at least 0.5 s since last push"; where they
+/// differ the mirror follows the measured venue (ORCH, 22 Dec 2026). Not known:
+/// whether the venue paces one IP so or every client (one vantage point).
+/// Falsifier: a measurement from another egress at the docs' cadence. A test
+/// build uses a short round so the law runs in seconds; the rule is the same.
+#[cfg(not(test))]
+pub(super) const L2_ROUND_MS: u64 = 18_300;
+#[cfg(test)]
+pub(super) const L2_ROUND_MS: u64 = 6_000;
+
+/// The `l2Book` frame of a round: the first at once, then one every
+/// [`L2_ROUND_MS`], each the newest observation the mirror holds, stamped with
+/// that observation's own `time` (never now: C13's rule, a frame vouches for
+/// no read nobody made), unchanged or not, as the venue re-pushes unchanged
+/// books. A HELD book (the scenario owns it) keeps C13's rule instead: pushed
+/// whenever its frame changes, which is every tick since it is stamped at each
+/// read (RISK's risk-hype-1 law, at least once a second), until RISK releases
+/// it (SIM's ASK, 22 Dec 2026).
+fn round_push(sub: &Subscription, coin: &str, state: &ApiState, (last, sent): (&mut Option<String>, &mut u64), now_ms: u64) -> Vec<String> {
+    let held = state.feed.market_is_owned(coin);
+    let due = *sent == 0 || now_ms.saturating_sub(*sent) + CTX_SLACK_MS >= L2_ROUND_MS;
+    if !held && !due {
+        return Vec::new();
+    }
+    let Some(frame) = push_frame(sub, state, now_ms) else {
+        return Vec::new();
+    };
+    if held && !due && last.as_deref() == Some(frame.as_str()) {
+        return Vec::new();
+    }
+    *last = Some(frame.clone());
+    *sent = now_ms;
+    vec![frame]
 }
 
 /// How often the venue pushes `activeAssetCtx`, unchanged contexts included:
@@ -2147,11 +2190,29 @@ mod tests {
         server.abort();
     }
 
+    /// Law (ORCH 22 Dec 2026, fidelity to the MEASURED venue: `l2Book` comes in
+    /// rounds, every subscribed book each round, unchanged included): a live
+    /// book's first frame comes at once, then nothing until the round, then one
+    /// frame with its levels unchanged, stamped with the observation's own time
+    /// (never now). Mutation: the per-observation rule (C13's Dedup) sends no
+    /// frame at the round for an unchanged, unobserved book.
+    #[tokio::test]
+    async fn a_book_is_pushed_once_a_round() {
+        let (state, _feed, _) = market_world();
+        let (server, mut sockets) = serve_and_connect(state, 1).await;
+        let socket = &mut sockets[0];
+        subscribe_raw(socket, r#"{"type":"l2Book","coin":"BTC"}"#).await;
+        let first = frames_within(socket, Duration::from_millis(L2_ROUND_MS - 1_000)).await;
+        assert_eq!(count(&first, "l2Book"), 1, "the first frame at once, then nothing before the round");
+        let round = frames_within(socket, Duration::from_millis(2_500)).await;
+        assert_eq!(count(&round, "l2Book"), 1, "one frame at the round, the book unchanged: {round:?}");
+        server.abort();
+    }
+
     /// The market channels send the first frame at once and then nothing while
-    /// nothing changes or is observed again (no frame on a clock), and the
-    /// account channel keeps its 1 s tick; a book observed again with its levels
-    /// unchanged is pushed once per book subscription, as the venue pushes
-    /// `l2Book` changed or not (C13), and the same observation put again is not.
+    /// nothing changes (no frame on a clock), and the account channel keeps its
+    /// 1 s tick; a book observed again between rounds waits for the round (the
+    /// measured venue pushes `l2Book` once a round: `a_book_is_pushed_once_a_round`).
     #[tokio::test]
     async fn an_unchanged_market_sends_nothing_and_the_account_tick_is_kept() {
         let (state, feed, user) = market_world();
@@ -2187,8 +2248,8 @@ mod tests {
         let frames = frames_within(socket, Duration::from_millis(400)).await;
         assert_eq!(
             (count(&frames, "l2Book"), count(&frames, "bbo")),
-            (2, 0),
-            "{frames:?}"
+            (0, 0),
+            "a live book observed again waits for its round: {frames:?}"
         );
         // The same observation put again is not.
         feed.put_book(test_book("BTC", "100"), again);
@@ -2223,7 +2284,9 @@ mod tests {
 
     /// A change reaches the subscriber within a coalescing window, not a tick;
     /// a burst of writes is one frame; every subscription on the coin (and on
-    /// other connections) gets it.
+    /// other connections) gets it. `l2Book` is not among them: the measured
+    /// venue pushes it once a round (`a_book_is_pushed_once_a_round`), and a
+    /// change of the touch reaches the subscriber at once through `bbo`.
     #[tokio::test]
     async fn a_change_is_pushed_at_once_and_a_burst_is_one_frame() {
         let (state, feed, _user) = market_world();
@@ -2253,7 +2316,7 @@ mod tests {
         )
         .await;
         for frames in all {
-            for channel in ["l2Book", "bbo", "l2"] {
+            for channel in ["bbo", "l2"] {
                 let at = frames
                     .iter()
                     .find(|(c, _)| c == channel)
@@ -2266,13 +2329,13 @@ mod tests {
                 );
             }
         }
-        // A burst of ten writes with no await between them: one frame each.
+        // A burst of ten writes with no await between them: one bbo frame.
         for step in 0..10u32 {
             feed.put_book(test_book("BTC", &(102 + step).to_string()), crate::now_ms());
         }
         for socket in &mut sockets {
             let frames = frames_within(socket, Duration::from_millis(400)).await;
-            assert_eq!(count(&frames, "l2Book"), 1, "{frames:?}");
+            assert_eq!(count(&frames, "l2Book"), 0, "l2Book waits for its round: {frames:?}");
             assert_eq!(count(&frames, "bbo"), 1, "{frames:?}");
         }
         server.abort();

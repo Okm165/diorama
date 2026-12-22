@@ -1453,40 +1453,40 @@ fn websocket_acks_and_frames_have_the_venues_shapes() {
     }
 }
 
-/// Law (C13, 21 Dec 2026): `l2Book` is the venue's snapshot channel, "pushed
-/// on each block that is at least 0.5 s since last push", changed or not
-/// (its subscriptions page). The sim pushes a book again for each new
-/// observation of it: a re-read with the same levels and a newer `time` is
-/// pushed, and only the same observation (time and levels) is held back. A
-/// book with the same `time` is never pushed twice, so a quiet coin is
-/// vouched for only as often as it is really read. Mutation: dedup on the
-/// levels alone (since f9ad764) kept a quiet book (para:BTCD on k8s34) from
-/// being pushed again after its first frame, so its subscriber aged it out.
+/// Law (ORCH 22 Dec 2026, fidelity to the MEASURED venue, superseding C13's
+/// push per observation): a live `l2Book` comes once a round
+/// (`ws::L2_ROUND_MS`, the venue's measured ~18.3 s), the book unchanged or
+/// not, each frame the newest observation the mirror holds, stamped with that
+/// observation's own `time` (C13's honesty kept: never now). Between rounds
+/// nothing is pushed, not even a new observation. Mutation: C13's per
+/// observation rule pushes the new observation before the round, and nothing
+/// at the round for the unchanged one.
 #[test]
-fn l2book_pushes_each_new_observation_of_a_book_even_with_its_levels_unchanged() {
+fn l2book_is_pushed_once_a_round_with_its_observations_own_time() {
     let (state, _) = world();
     let observed = crate::now_ms() - 5_000;
     let mut first = book("ETH");
     first.time = observed;
     state.feed.put_book(first.clone(), observed);
+    let t0 = crate::now_ms();
     let (_, frames, mut live) = subscribe(&state, &serde_json::json!({"type": "l2Book", "coin": "ETH"}));
     assert_eq!(frames.len(), 1, "the book first");
     assert_eq!(frames[0]["data"]["time"], observed);
-    assert!(
-        pushes(&mut live, &state, crate::now_ms()).is_empty(),
-        "the same observation is not pushed twice"
-    );
+    let round = super::ws::L2_ROUND_MS;
+    assert!(pushes(&mut live, &state, t0 + round / 2).is_empty(), "nothing between rounds");
     let mut again = first;
     again.time = observed + 4_000;
     state.feed.put_book(again, observed + 4_000);
-    let frames = pushes(&mut live, &state, crate::now_ms());
-    assert_eq!(frames.len(), 1, "a new observation, its levels unchanged, is pushed");
+    assert!(pushes(&mut live, &state, t0 + round / 2 + 1).is_empty(), "a new observation waits for the round");
+    let frames = pushes(&mut live, &state, t0 + round + 100);
+    assert_eq!(frames.len(), 1, "the round: the newest observation, its levels unchanged");
+    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(frame["data"]["time"], observed + 4_000, "stamped with the observation, never now");
+    assert!(pushes(&mut live, &state, t0 + round + 200).is_empty(), "once a round");
+    let frames = pushes(&mut live, &state, t0 + 2 * round + 300);
+    assert_eq!(frames.len(), 1, "the next round, nothing new observed: the same book again");
     let frame: Value = serde_json::from_str(&frames[0]).unwrap();
     assert_eq!(frame["data"]["time"], observed + 4_000);
-    assert!(
-        pushes(&mut live, &state, crate::now_ms()).is_empty(),
-        "and once"
-    );
 }
 
 /// A diffing channel pushes the change and nothing while nothing changes.
