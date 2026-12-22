@@ -59,6 +59,41 @@ pub fn load<T: DeserializeOwned>(path: &Path, what: &'static str) -> Result<Opti
     Ok(Some(value))
 }
 
+/// The top-level keys a state shape no longer has, and since when: what
+/// [`load_current`] refuses by name.
+#[derive(Debug, Clone, Copy)]
+pub struct Retired {
+    pub keys: &'static [&'static str],
+    /// When the shape changed (the refusal names it).
+    pub since: &'static str,
+}
+
+/// [`load`], refusing a file that carries any `retired` key: a retired shape
+/// read by today's struct would drop the key's value silently (every field
+/// defaults), so it dies here with the key and the path named. Unknown keys
+/// that are not retired still load (a newer writer's file, read by a
+/// rolled-back reader).
+///
+/// Decided 22 Dec 2026 (SIM, audit X4 item 9: the read-compat of shapes the
+/// fresh epochs no longer contain is deleted): a deleted alias must not turn
+/// an old file into an empty state. Rejected: `deny_unknown_fields` (it also
+/// refuses a newer writer's file on a rollback); keeping the aliases (the
+/// audit's dead code).
+pub fn load_current<T: DeserializeOwned>(path: &Path, what: &'static str, retired: Retired) -> Result<Option<T>> {
+    let Some(value) = load::<serde_json::Value>(path, what)? else {
+        return Ok(None);
+    };
+    if let Some(key) = retired.keys.iter().find(|key| value.get(**key).is_some()) {
+        return Err(Error::Retired { what, path: path.to_path_buf(), key, retired: retired.since });
+    }
+    let value = serde_json::from_value(value).map_err(|source| Error::Corrupt {
+        what,
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(Some(value))
+}
+
 /// Save a JSON state file atomically: [`save_bytes`] over the pretty-printed
 /// value. `what` names the state in the errors.
 pub fn save<T: Serialize>(path: &Path, value: &T, what: &'static str) -> Result<()> {

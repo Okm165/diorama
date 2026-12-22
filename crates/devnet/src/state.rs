@@ -28,16 +28,16 @@ pub struct ChainCursor {
 pub struct Persisted {
     /// The devnet chain's cursor: T on the mainnet profile, V on the venue
     /// profile. One field, both profiles — the chain is the profile's, the
-    /// cursor's meaning is the same. (`alias = "t"`: pre-rename state files.)
-    #[serde(default, alias = "t")]
+    /// cursor's meaning is the same.
+    #[serde(default)]
     pub devnet: Option<ChainCursor>,
     /// Hash of the last processed source block (the reorg continuity check on
     /// both mirrors: the mainnet applier's parent hash, the venue's follow
-    /// window). `alias`: pre-rename state files spelled this `reth_last_hash`.
-    #[serde(default, alias = "reth_last_hash")]
+    /// window).
+    #[serde(default)]
     pub source_last_hash: Option<B256>,
     /// Height of the last processed source block (continuity check guard).
-    #[serde(default, alias = "reth_last_block")]
+    #[serde(default)]
     pub source_last_block: Option<u64>,
     /// That block's own timestamp (seconds): the moment the devnet has
     /// applied. The venue sims hold their real venues' values to the oldest
@@ -74,6 +74,13 @@ pub struct Persisted {
     pub covered: Option<BTreeSet<Address>>,
 }
 
+/// The cursor file's pre-rename keys (`t`, `reth_last_hash`,
+/// `reth_last_block`): no state file since epoch a7def46 carries them.
+const RETIRED: store::Retired = store::Retired {
+    keys: &["t", "reth_last_hash", "reth_last_block"],
+    since: "the cursor's 2026 rename (epoch a7def46 wrote none)",
+};
+
 pub struct StateFile {
     path: PathBuf,
     pub data: Persisted,
@@ -86,7 +93,7 @@ impl StateFile {
     /// here, with the path named, because a silently defaulted cursor would
     /// re-run or skip blocks with no trace of why).
     pub fn open(path: PathBuf) -> Result<Self> {
-        let data = store::load(&path, crate::CURSOR_ARTIFACT)?.unwrap_or_default();
+        let data = store::load_current(&path, crate::CURSOR_ARTIFACT, RETIRED)?.unwrap_or_default();
         Ok(Self { path, data })
     }
 }
@@ -313,6 +320,32 @@ pub enum Start {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Law (audit X4 item 9: the cursor's pre-rename aliases are deleted): a
+    /// cursor file still spelled `t` is refused naming the key, never read as
+    /// an empty cursor (which would rebase or re-run blocks with no trace); a
+    /// current file loads; a newer writer's unknown key still loads (a
+    /// rollback). Mutation: the aliases deleted with a plain load reads the
+    /// old file as `devnet: None`.
+    #[test]
+    fn a_cursor_file_in_the_retired_shape_is_refused_by_name() {
+        let dir = crate::test_dir("retired-cursor");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let cursor = r#"{"block": 7, "hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "first_block": 1}"#;
+        let old = file("old.json", &format!(r#"{{"t": {cursor}, "reth_last_block": 6}}"#));
+        let err = StateFile::open(old).err().expect("the retired shape is refused");
+        assert!(matches!(err, crate::Error::Retired { key: "t", .. }), "{err}");
+        let current = file("current.json", &format!(r#"{{"devnet": {cursor}, "source_last_block": 6}}"#));
+        assert_eq!(StateFile::open(current).unwrap().data.devnet.map(|c| c.block), Some(7));
+        let newer = file("newer.json", &format!(r#"{{"devnet": {cursor}, "a_later_field": 1}}"#));
+        assert_eq!(StateFile::open(newer).unwrap().data.devnet.map(|c| c.block), Some(7), "a rollback reads on");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn resume_is_contiguous() {

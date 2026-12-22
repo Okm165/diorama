@@ -32,6 +32,17 @@ pub enum Error {
         source: serde_json::Error,
     },
 
+    /// A state file in a retired shape (a key no current writer writes):
+    /// refused by name, never read as an empty state. A new epoch writes the
+    /// current shape.
+    #[error("{what}: {path}: the retired key `{key}` (a state file from before {retired}); start a new epoch")]
+    Retired {
+        what: &'static str,
+        path: PathBuf,
+        key: &'static str,
+        retired: &'static str,
+    },
+
     #[error("encoding {what}")]
     Encode {
         what: &'static str,
