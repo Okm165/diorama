@@ -35,6 +35,12 @@
 //!   and liquidation trades on subscribe, then each new batch. The sim's own
 //!   executions are its `GET /api/v1/trades`, not this tape.
 //!
+//! - `account_all/{account}`: one account's state (`crate::account_all`):
+//!   a snapshot, then what changed, at the session's tick (not the market's
+//!   change signal). Served only where the server holds the venue
+//!   ([`StreamServer::with_venue`]); an account the venue does not know is
+//!   `30005 Invalid Channel` (not measured).
+//!
 //! A book or tape subscription leases its market, so the follower streams
 //! it while a client watches (`diorama_follow::interest`). Pure but for the
 //! socket's session and a book's warm read.
@@ -58,8 +64,8 @@ pub const RECENT: usize = 50;
 /// `order_book` batching (docs: "every 50ms").
 const COALESCE: Duration = Duration::from_millis(50);
 
-/// The push tick (every channel is a market channel; the tick only reads a
-/// quiet market again).
+/// The push tick: a market channel's read of a quiet market, and the account
+/// channel's cadence (a change reaches its subscriber within a tick).
 const PUSH_EVERY: Duration = Duration::from_secs(1);
 
 /// How long one frame's write may take: the venue's own bound for a reader
@@ -74,6 +80,8 @@ pub enum Sub {
     /// One market's, or `all` (`None`).
     Stats(Option<u16>),
     Trades(u16),
+    /// One account's `account_all`.
+    Account(u64),
 }
 
 impl Sub {
@@ -85,6 +93,7 @@ impl Sub {
             Self::Stats(None) => "market_stats:all".into(),
             Self::Stats(Some(id)) => format!("market_stats:{id}"),
             Self::Trades(id) => format!("trade:{id}"),
+            Self::Account(account) => crate::account_all::channel(*account),
         }
     }
 
@@ -92,7 +101,7 @@ impl Sub {
     fn market(&self) -> Option<u16> {
         match self {
             Self::Book(id) | Self::Trades(id) | Self::Stats(Some(id)) => Some(*id),
-            Self::Stats(None) => None,
+            Self::Stats(None) | Self::Account(_) => None,
         }
     }
 }
@@ -115,6 +124,8 @@ enum Mem {
     Stats(Option<BTreeMap<u16, Value>>),
     /// The tape number last sent; `None` before the first frame.
     Trades(Option<u64>),
+    /// What the account's channel last sent; `None` before the snapshot.
+    Account(Option<crate::account_all::Sent>),
 }
 
 /// One live subscription.
@@ -128,6 +139,8 @@ pub struct Live {
 /// The served stream over the venue's market.
 pub struct StreamServer {
     market: Arc<LighterMarket>,
+    /// The venue, for the account channels (`None`: market channels only).
+    venue: Option<Arc<crate::venue::Venue>>,
 }
 
 /// Lighter's error frame. Pure.
@@ -144,7 +157,14 @@ fn session_id() -> String {
 impl StreamServer {
     #[must_use]
     pub fn new(market: Arc<LighterMarket>) -> Self {
-        Self { market }
+        Self { market, venue: None }
+    }
+
+    /// The same server, serving the account channels from `venue`.
+    #[must_use]
+    pub fn with_venue(mut self, venue: Arc<crate::venue::Venue>) -> Self {
+        self.venue = Some(venue);
+        self
     }
 
     /// The listed market `id`'s details.
@@ -157,6 +177,11 @@ impl StreamServer {
         let (kind, rest) = channel.split_once('/').ok_or(Refused::Channel)?;
         if kind == "market_stats" && rest == "all" {
             return Ok(Sub::Stats(None));
+        }
+        if kind == "account_all" {
+            let venue = self.venue.as_ref().ok_or(Refused::Channel)?;
+            let account: u64 = rest.parse().map_err(|_| Refused::Channel)?;
+            return crate::account_all::known(venue, account).then_some(Sub::Account(account)).ok_or(Refused::Channel);
         }
         let make: fn(u16) -> Sub = match kind {
             "order_book" => Sub::Book,
@@ -180,12 +205,13 @@ impl StreamServer {
         }
         let lease = match sub {
             Sub::Book(id) | Sub::Trades(id) => self.detail(id).and_then(|d| self.market.lease(&d.symbol)),
-            Sub::Stats(_) => None,
+            Sub::Stats(_) | Sub::Account(_) => None,
         };
         let mem = match sub {
             Sub::Book(_) => Mem::Book(None),
             Sub::Stats(_) => Mem::Stats(None),
             Sub::Trades(_) => Mem::Trades(None),
+            Sub::Account(_) => Mem::Account(None),
         };
         subs.push(Live { sub, mem, _lease: lease });
         None
@@ -406,12 +432,18 @@ impl Served for StreamServer {
             (Sub::Book(id), Mem::Book(mem)) => self.book_frames(*id, mem, now_ms),
             (Sub::Stats(scope), Mem::Stats(mem)) => self.stats_frames(*scope, mem, now_ms),
             (Sub::Trades(id), Mem::Trades(mem)) => self.trade_frames(*id, mem),
+            (Sub::Account(account), Mem::Account(sent)) => match &self.venue {
+                Some(venue) => crate::account_all::frames(venue, *account, sent, now_ms),
+                None => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
 
-    fn is_market(&self, _live: &Live) -> bool {
-        true
+    /// The market channels ride the market's change signal; an account's
+    /// rides the session's tick.
+    fn is_market(&self, live: &Live) -> bool {
+        !matches!(live.sub, Sub::Account(_))
     }
 }
 

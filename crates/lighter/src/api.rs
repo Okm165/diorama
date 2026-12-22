@@ -751,7 +751,7 @@ async fn tokens_revoke(State(venue): State<Arc<Venue>>, headers: HeaderMap, Form
 
 /// `GET /stream`: the venue's websocket, on the session both sims share.
 async fn stream(State(venue): State<Arc<Venue>>, upgrade: axum::extract::ws::WebSocketUpgrade) -> axum::response::Response {
-    let server = Arc::new(crate::serve::StreamServer::new(venue.market.clone()));
+    let server = Arc::new(crate::serve::StreamServer::new(venue.market.clone()).with_venue(venue.clone()));
     let sessions = venue.sessions.clone();
     upgrade.on_upgrade(move |socket| diorama_follow::serve::session(server, socket, sessions))
 }

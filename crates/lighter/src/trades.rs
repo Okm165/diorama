@@ -204,6 +204,29 @@ fn kind_filter(params: &Params) -> Result<Option<String>> {
     }
 }
 
+/// `account`'s trades after trade id `after`, oldest first, in the shape
+/// `GET /api/v1/trades` serves them (`account_all`'s trades). A fill in a
+/// market the listing no longer carries is left out, as the REST read does.
+pub(crate) fn account_trades(venue: &Venue, account: u64, after: u64) -> Vec<Trade> {
+    let Some(listing) = venue.market.listing() else {
+        return Vec::new();
+    };
+    let owns = own_sides(venue, account);
+    let mut out: Vec<Trade> = venue
+        .sim
+        .user_fills(AccountId::Index(account))
+        .unwrap_or_default()
+        .iter()
+        .filter(|fill| fill.tid > after)
+        .filter_map(|fill| {
+            let listed = listing.by_symbol(&fill.coin)?;
+            Some(trade(fill, &listed.detail, &owns(fill), counterparty(account, fill, venue.settings.llp)))
+        })
+        .collect();
+    out.sort_by_key(|t| t.trade_id);
+    out
+}
+
 /// Every row the query selects, with its fill's time, unsorted.
 fn rows(venue: &Venue, asked: &Asked) -> Result<Vec<(Trade, u64)>> {
     if !asked.perps || asked.integrator {
