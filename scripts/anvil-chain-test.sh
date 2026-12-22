@@ -21,6 +21,20 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 PATH="$PATH:$HOME/.foundry/bin"
 
 fail() { echo "anvil-chain: FAIL: $*" >&2; exit 1; }
+# listening <url> <pid>: wait until the anvil at <url> answers, up to 60 s; fail
+# naming it if it exits first (a port already taken) or never answers. Was 5 s
+# and then on regardless: on a loaded host (the gate of 1a8dae4, 22 Dec) the
+# next call met a closed port, 'Connection refused', and the step failed for
+# no fault of what it checks.
+listening() {
+  local _
+  for _ in $(seq 600); do
+    cast chain-id --rpc-url "$1" >/dev/null 2>&1 && return 0
+    kill -0 "$2" 2>/dev/null || fail "the stand-in anvil at $1 exited before it answered (its port taken?)"
+    sleep 0.1
+  done
+  fail "the stand-in anvil at $1 did not answer within 60 s"
+}
 command -v anvil >/dev/null && command -v cast >/dev/null || fail "anvil and cast are needed"
 
 script=$(kubectl kustomize k8s/overlays/diorama-venue | python3 -I -c '
@@ -39,7 +53,7 @@ anvil --port "$port" --silent --no-mining >/dev/null 2>&1 &
 source_pid=$!
 trap 'kill "$source_pid" 2>/dev/null || true' EXIT
 url="http://127.0.0.1:$port"
-for _ in $(seq 50); do cast chain-id --rpc-url "$url" >/dev/null 2>&1 && break; sleep 0.1; done
+listening "$url" "$source_pid"
 # 100 blocks: small blocks, one big one 40 blocks before the head.
 cast rpc --rpc-url "$url" anvil_setBlockGasLimit 0x2dc6c0 >/dev/null
 cast rpc --rpc-url "$url" anvil_mine 0x3c >/dev/null
@@ -71,7 +85,7 @@ anvil --port "$final_port" --silent --no-mining --slots-in-an-epoch "$slots" >/d
 final_pid=$!
 trap 'kill "$source_pid" "$final_pid" 2>/dev/null || true' EXIT
 final="http://127.0.0.1:$final_port"
-for _ in $(seq 50); do cast chain-id --rpc-url "$final" >/dev/null 2>&1 && break; sleep 0.1; done
+listening "$final" "$final_pid"
 cast rpc --rpc-url "$final" anvil_mine 0x5 >/dev/null
 tags="$(cast block latest --field number --rpc-url "$final") $(cast block safe --field number --rpc-url "$final") $(cast block finalized --field number --rpc-url "$final")"
 [ "$tags" = "5 5 5" ] || fail "latest, safe, finalized read $tags with --slots-in-an-epoch $slots: HyperEVM is final at its head"
