@@ -58,8 +58,8 @@ pub(crate) struct MessageRecord {
     /// The source log's index inside its transaction. A transaction can emit
     /// more than one `MessageSent`; the pair `(burn_tx, burn_log_index)` is
     /// the burn's identity, while `nonce` is the attester-filled value the
-    /// destination consumes.
-    #[serde(default)]
+    /// destination consumes. Required: a record from before it (audit X4
+    /// item 9) is refused, never read as log 0.
     pub burn_log_index: u64,
     pub burn_block: u64,
     /// The raw `MessageSent` payload: `EMPTY_NONCE` and
@@ -320,10 +320,9 @@ impl Store {
         let source_domain = record.source_domain;
         let (burn_tx, burn_log_index) = (record.burn_tx, record.burn_log_index);
         self.with(move |state| {
-            // Match the new identity first. Legacy records (written before
-            // `burn_log_index` existed) deserialize with index 0 and a nonce
-            // equal to the burn transaction; matching by `(tx, log index)`
-            // keeps a restart's re-scan idempotent across the nonce change.
+            // The burn's identity `(tx, log index)` first (a restart's
+            // re-scan), then its nonce on its source domain: another burn
+            // under a known nonce is a collision.
             let by_log = state
                 .messages
                 .iter()
@@ -401,6 +400,19 @@ mod tests {
             Default::default(),
             Default::default(),
         )
+    }
+
+    /// Law (audit X4 item 9: a record without `burn_log_index` no longer
+    /// reads as log 0): such a record is refused; today's round-trips.
+    /// Mutation: `#[serde(default)]` back reads it as log 0.
+    #[test]
+    fn a_record_without_its_log_index_is_refused() {
+        let record = sample_record();
+        let mut json = serde_json::to_value(&record).unwrap();
+        assert_eq!(serde_json::from_value::<MessageRecord>(json.clone()).unwrap(), record);
+        json.as_object_mut().unwrap().remove("burn_log_index");
+        let refused = serde_json::from_value::<MessageRecord>(json).unwrap_err().to_string();
+        assert!(refused.contains("burn_log_index"), "refused by name: {refused}");
     }
 
     fn sample_record() -> MessageRecord {
