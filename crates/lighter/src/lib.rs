@@ -40,6 +40,7 @@
 //! (Lighter: what is simulated), never invented here.
 pub mod api;
 pub mod account_all;
+pub mod enforce;
 pub mod assets;
 pub mod control;
 #[cfg(test)]

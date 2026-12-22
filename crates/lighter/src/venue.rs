@@ -39,6 +39,9 @@ pub struct Settings {
     pub terminal_orders: usize,
     /// Whether and at which chain id signatures are verified.
     pub signatures: Signatures,
+    /// The venue's published limits, enforced on the mirror's own clients
+    /// (`crate::enforce`): the unit's `[venue.adapter.limits]`.
+    pub served: diorama_market::meter::UpstreamLimits,
 }
 
 /// How the venue checks what its clients sign (`crate::signature`).
@@ -89,6 +92,8 @@ pub struct Venue {
     /// The venue websocket's sessions, closed with 1001 when the venue stops
     /// (`diorama_follow::serve::Sessions`).
     pub sessions: diorama_follow::serve::Sessions,
+    /// The deployment's request and message budgets (`crate::enforce`).
+    pub enforcer: crate::enforce::Enforcer,
 }
 
 /// `lighter.json`'s key for the gateway's cursor before the engine's file
@@ -126,6 +131,7 @@ impl Venue {
             cursor: engine.cursor,
             state: Mutex::new(state),
             store,
+            enforcer: crate::enforce::Enforcer::new(settings.served),
             settings,
             sessions: diorama_follow::serve::Sessions::default(),
         }
@@ -370,6 +376,7 @@ pub(crate) mod tests {
             withdrawal_delay_ms: 60_000,
             terminal_orders: 1024,
             signatures,
+            served: crate::follow::unit_limits(),
         }
     }
 

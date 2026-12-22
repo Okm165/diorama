@@ -106,7 +106,7 @@ impl Relay {
 }
 
 /// Lighter's answer to an IP over its budget.
-fn too_many() -> Response {
+pub(crate) fn too_many() -> Response {
     let body = serde_json::json!({"code": 429, "message": "Too Many Requests"});
     (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response()
 }

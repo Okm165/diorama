@@ -67,6 +67,7 @@ const MAX_FUNDINGS: usize = 100;
 
 /// The router over `venue`.
 pub fn router(venue: Arc<Venue>) -> Router {
+    let budget = axum::middleware::from_fn_with_state(venue.clone(), enforce);
     Router::new()
         .route("/", get(status))
         .route("/api/v1/orderBookDetails", get(order_book_details))
@@ -91,7 +92,17 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/tokens/create", post(tokens_create))
         .route("/api/v1/tokens/revoke", post(tokens_revoke))
         .route("/stream", get(stream))
+        .layer(budget)
         .with_state(venue)
+}
+
+/// Every request on the API port spends from the deployment's one minute
+/// (`crate::enforce`); past it Lighter's 429, and the request is not served.
+async fn enforce(State(venue): State<Arc<Venue>>, request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if !venue.enforcer.request(crate::now_ms()) {
+        return crate::relay::too_many();
+    }
+    next.run(request).await
 }
 
 /// A required parameter, or Lighter's refusal.

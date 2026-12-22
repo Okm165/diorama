@@ -127,6 +127,7 @@ fn settings(params: &LighterParams, row: &VenueSection) -> Settings {
             verify: row.verify_signatures,
             chain_id: params.chain_id,
         },
+        served: crate::follow::limits(params),
     }
 }
 

@@ -415,6 +415,11 @@ impl Served for StreamServer {
     }
 
     fn request(&self, text: &str, subs: &mut Vec<Live>) -> Option<String> {
+        // Every client message spends from the deployment's minute
+        // (`crate::enforce`); past it the venue's 30009, and nothing is done.
+        if self.venue.as_ref().is_some_and(|venue| !venue.enforcer.message(crate::now_ms())) {
+            return Some(error(30_009, "Too Many Websocket Messages!"));
+        }
         let Ok(request) = serde_json::from_str::<Value>(text) else {
             return Some(error(30_000, "Invalid Json"));
         };

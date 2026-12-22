@@ -1132,3 +1132,34 @@ async fn account_all_sends_a_snapshot_then_every_change() {
     assert_ne!(marked[0]["positions"]["0"]["unrealized_pnl"], fill[0]["positions"]["0"]["unrealized_pnl"], "the mark moved the position's figures");
     assert_eq!((marked[0]["trades"].clone(), marked[0]["funding_histories"].clone()), (json!({}), json!({})));
 }
+
+/// Law (ORCH 22 Dec 2026, the lighter enforcer: DALOC's strict reading of
+/// Lighter's limits, from the unit): every request on the API port spends
+/// from the deployment's one minute of 60, `sendTx`, reads and the status
+/// alike, so the 61st in a minute is Lighter's 429 and is not served; the
+/// stream's client messages share one minute of 200, so the 201st is 30009
+/// and a subscription it asks for is not made. Mutation: without the
+/// enforcer the 61st request is served and the 201st message answered.
+#[tokio::test]
+async fn the_deployment_spends_one_minute_of_requests_and_one_of_messages() {
+    use diorama_follow::serve::Served as _;
+    let venue = funded();
+    let limits = crate::follow::unit_limits();
+    for i in 0..limits.rest_per_minute {
+        let (status, body) = if i % 2 == 0 { get(&venue, "/").await } else { get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await };
+        assert_eq!(status, StatusCode::OK, "request {i}: {body}");
+    }
+    let (status, body) = get(&venue, "/api/v1/nextNonce?account_index=700&api_key_index=3").await;
+    assert_eq!((status, body), (StatusCode::TOO_MANY_REQUESTS, json!({"code": 429, "message": "Too Many Requests"})), "the 61st in the minute");
+    let (status, _) = send(&venue, 14, &create_order(1, (42, 10_000, 10_100), (1, 0, 0))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "sendTx spends from the same minute");
+
+    let server = crate::serve::StreamServer::new(venue.market.clone()).with_venue(venue.clone());
+    let mut subs = Vec::new();
+    for i in 0..limits.ws_messages_per_minute {
+        assert_eq!(server.request(r#"{"type":"ping"}"#, &mut subs).as_deref(), Some(r#"{"type":"pong"}"#), "message {i}");
+    }
+    let refused = server.request(r#"{"type":"subscribe","channel":"account_all/700"}"#, &mut subs);
+    assert_eq!(refused.map(|t| serde_json::from_str::<Value>(&t).unwrap()), Some(json!({"error": {"code": 30009, "message": "Too Many Websocket Messages!"}})));
+    assert!(subs.is_empty(), "the refused subscribe made nothing");
+}

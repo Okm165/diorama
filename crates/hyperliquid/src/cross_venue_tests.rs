@@ -102,6 +102,12 @@ fn lighter() -> Arc<Venue> {
         terminal_orders: 1024,
         // The keyless shape: this law is about the two venues' rules.
         signatures: diorama_lighter::venue::Signatures::unverified(),
+        // The tracked unit's limits: the ones a deployment enforces.
+        served: {
+            let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/lighter/unit.toml");
+            let (cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
+            diorama_lighter::follow::limits(&cfg.venue.unwrap().adapter(&cfg.unit.name).unwrap())
+        },
     };
     let venue = Arc::new(Venue::memory(market, settings).unwrap());
     venue
