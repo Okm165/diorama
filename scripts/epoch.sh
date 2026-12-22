@@ -67,7 +67,8 @@ V_PIN_OFFSET="${V_PIN_OFFSET:-20}"
 # The engine replays a fresh pin up to the source's state window (10,064
 # blocks, `RETH_STATE_WINDOW_BLOCKS`); past it the engine pauses for good.
 T_PIN_MAX_AGE="${T_PIN_MAX_AGE:-9000}"
-# The follow's steady state is the 2-block margin plus the block in flight.
+# The follow's steady state is its margin (Ethereum's follow_margin_blocks:
+# 1) plus the block in flight; LAG_MAX is the falling-behind alarm, not a target.
 LAG_MAX="${LAG_MAX:-8}"
 LAG_WAIT_SECS="${LAG_WAIT_SECS:-900}"
 # A cold read through a node answers in a fraction of a second when its fork

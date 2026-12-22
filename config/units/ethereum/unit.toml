@@ -15,11 +15,19 @@ source = "@evm"
 # The pool the fork reads through its `fork-source` forwarder: the same node.
 fork = "@evm"
 follow = "latest"
-# Replay this many blocks behind the follow head. Blob sidecars for the
-# newest block are not in the beacon yet (measured: >15 s of retries on
-# ~every blob block), so the applier would hold the fork and retry on every
-# blob block. A 2-block margin costs ~24 s of lag and removes the stall.
-follow_margin_blocks = 2
+# Replay this many blocks behind the follow head: 1, so a block is applied
+# once it has a child (a depth-1 reorg never reaches the fork; at 0 an
+# orphaned block's own writes would stay until mainnet wrote the key again).
+# Its bound: the replay must fit the 24 s of feed lateness DALOC's oracle
+# margin leaves the environment (Aave's 150 s margin allows 120 s; mainnet's
+# worst measured is 96 s; ORCH's ARCH REVIEW, 22 Dec 2026). 1 slot (12 s) plus
+# the pipeline after the releasing block (p99 7.9 s, max 9.3 s; SIM, k8s35,
+# 19:15-20:02Z 22 Dec 2026, 235 blocks) replays at p50 ~15.4 s, max ~28 s on a
+# missed slot; 2 measured p50 27.5 s, max 40.2 s. The law:
+# the_ethereum_replay_fits_the_lateness_budget_and_waits_for_a_child. (The
+# old reason for 2, blob sidecars not yet in the beacon, went with the M
+# replay chain in 16fddc0: nothing fetches blobs since.)
+follow_margin_blocks = 1
 # Ethereum's slot: 12 s (the consensus specs' SECONDS_PER_SLOT); a follow
 # at its head sleeps until the next block is due instead of polling every
 # second (measured 2026-12-13 on the running T: 54.7 head polls a minute

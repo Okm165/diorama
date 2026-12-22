@@ -167,6 +167,34 @@ ws_subscriptions = 1000
 ws_messages_per_minute = 200
 "#;
 
+/// Law (ORCH's ARCH REVIEW 19:45Z, ENV; POLICY-REAL FINDING 3): the Ethereum
+/// fork replays mainnet within the lateness DALOC's oracle margin leaves the
+/// environment, and never applies a block before it has a child.
+/// - Budget 24 s: Aave's margin of 150 s allows 120 s of feed lateness (DALOC
+///   config/policy ethereum.toml:123-129), and mainnet's worst measured
+///   lateness is 96 s (ORACLE, 22 Dec 2026). DALOC's margin is derived from
+///   mainnet and is never raised to absorb the mirror.
+/// - The replay is `follow_margin_blocks` slots of waiting for the chain, plus
+///   the pipeline after the releasing block: p99 7.9 s, max 9.3 s (SIM, k8s35,
+///   19:15-20:02Z 22 Dec 2026, 235 blocks: the engine's 'parent diffs applied'
+///   time minus the source's own block timestamp).
+/// - At least 1: with 0 a depth-1 reorg applies an orphaned block, and its
+///   orphan-only writes (an oracle round) stay on the fork until mainnet
+///   writes the key again (`driver.rs` reorg_continuity's stated tradeoff).
+///
+/// Mutation: the old 2 (24 s + 7.9 s past 24 s) and 0 both fail.
+#[test]
+fn the_ethereum_replay_fits_the_lateness_budget_and_waits_for_a_child() {
+    const BUDGET_MS: u64 = 120_000 - 96_000;
+    const PIPELINE_P99_MS: u64 = 7_900;
+    let mut unit = tracked_with_template("ethereum");
+    let chain = unit.take_chain().unwrap().chain;
+    let slot = chain.block_time_ms.expect("Ethereum states its slot");
+    let replay = chain.follow_margin_blocks * slot + PIPELINE_P99_MS;
+    assert!(replay <= BUDGET_MS, "margin {} replays at p99 {replay} ms, past the {BUDGET_MS} ms budget", chain.follow_margin_blocks);
+    assert!(chain.follow_margin_blocks >= 1, "margin 0 applies a block before it has a child (a depth-1 reorg leaves its writes)");
+}
+
 /// Every tracked unit loads over its host template, checks, and moves its
 /// own kind's sections out for its run path.
 #[test]
