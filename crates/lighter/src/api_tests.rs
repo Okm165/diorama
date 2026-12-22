@@ -1163,3 +1163,29 @@ async fn the_deployment_spends_one_minute_of_requests_and_one_of_messages() {
     assert_eq!(refused.map(|t| serde_json::from_str::<Value>(&t).unwrap()), Some(json!({"error": {"code": 30009, "message": "Too Many Websocket Messages!"}})));
     assert!(subs.is_empty(), "the refused subscribe made nothing");
 }
+
+/// Law (E2-LEV-01, ORCH 22 Dec 2026; Lighter's core concepts, "When a rejected
+/// transaction consumes its nonce"): a RESTING order (GTT or post-only, not
+/// IOC) the account cannot margin is refused at `sendTx` with `21739 not
+/// enough margin to create the order`, and spends no nonce and records no
+/// order; a TAKER order the account cannot margin still executes and is
+/// canceled by matching (`each_engine_refusal_reads_back_as_its_lighter_status`).
+/// Mutation: the engine's refusal recorded as the order's
+/// `canceled-margin-not-allowed` answers 200 and spends the nonce.
+#[tokio::test]
+async fn a_resting_order_the_account_cannot_margin_is_refused_at_send() {
+    let venue = funded();
+    // 1000 ETH at 99.00 needs 99,000 x 5 % = 4,950 of initial margin; 1000 USDC is held.
+    for (client, tif) in [(61, 1), (62, 2)] {
+        let (status, refused) = send(&venue, 14, &create_order(1, (client, 10_000_000, 9_900), (0, tif, 0))).await;
+        assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(21_739)), "time in force {tif}: {refused}");
+        assert_eq!(refused["message"], "not enough margin to create the order");
+        assert_eq!(next_nonce(&venue).await, 1, "the refusal spends no nonce");
+        let (_, orders) = get(&venue, &format!("/api/v1/accountOrders?account_index=700&client_order_indexes={client}")).await;
+        assert_eq!(orders["orders"].as_array().map(Vec::len).unwrap_or(0), 0, "no order recorded: {orders}");
+    }
+    // The same account rests an order it can margin: 1 ETH at 99.00.
+    let (status, sent) = send(&venue, 14, &create_order(1, (63, 10_000, 9_900), (0, 1, 0))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(next_nonce(&venue).await, 2);
+}

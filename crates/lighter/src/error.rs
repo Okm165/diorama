@@ -62,6 +62,9 @@ pub const WITHDRAWAL_TOO_HIGH: Code = Code::new(21_117, "withdrawal amount is to
 pub const RESTRICTED_WITHDRAWAL: Code = Code::new(21_137, "Withdrawals are restricted for this asset");
 /// `AppErrInvalidOrderAmount`.
 pub const INVALID_ORDER_AMOUNT: Code = Code::new(21_706, "invalid order base or quote amount");
+/// `AppErrNotEnoughOrderMargin`: a resting order the account cannot margin,
+/// refused at the API (no nonce spent).
+pub const NOT_ENOUGH_ORDER_MARGIN: Code = Code::new(21_739, "not enough margin to create the order");
 /// `AppErrFatFingerPrice`.
 pub const FAT_FINGER_PRICE: Code = Code::new(21_733, "order price flagged as an accidental price");
 /// `AppErrTxNotFound`.

@@ -19,10 +19,12 @@
 //! owner's (`21504`), before its nonce is spent. An admitted transaction executes
 //! at once and is final: its record serves status 2 (executed), its nonce is
 //! spent, and an order the engine refuses is the order's own `canceled-…`
-//! status, not a refused transaction.
+//! status, not a refused transaction, but for a resting order the account
+//! cannot margin: the venue checks that at the API, so it is `21739` and
+//! spends no nonce.
 use crate::error::{
     Error, Result, FAT_FINGER_PRICE, INACTIVE_ORDER_BOOK, INVALID_EXPIRE_TIME, INVALID_NONCE, INVALID_ORDER_AMOUNT,
-    INVALID_PUB_KEY, INVALID_TX_INFO, PRE_LIQUIDATION, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH,
+    INVALID_PUB_KEY, INVALID_TX_INFO, NOT_ENOUGH_ORDER_MARGIN, PRE_LIQUIDATION, RESTRICTED_WITHDRAWAL, UNSUPPORTED_TX_TYPE, WITHDRAWAL_TOO_HIGH,
     WITHDRAWAL_TOO_LOW,
 };
 use crate::listing::{MarketDetail, USDC};
@@ -394,6 +396,13 @@ impl Venue {
         self.sim.admit(&*self.market, &order, priced).map_err(admission_refusal)?;
         self.pre_liquidation(account, &order)?;
         let outcome = self.place(account, &order, tx.time_in_force);
+        // A resting order is margin-checked before it is placed: the venue
+        // refuses it at the API (`21739`) and spends no nonce. A taker (IOC)
+        // is not; matching cancels it (`canceled-margin-not-allowed`). Lighter
+        // Core Concepts, "When a rejected transaction consumes its nonce".
+        if tx.time_in_force != IOC && matches!(outcome, Outcome::Refused(Some(Refusal::Margin))) {
+            return Err(Error::rejected(NOT_ENOUGH_ORDER_MARGIN));
+        }
         let now = crate::now_ms();
         let record = self.with_state(|s| {
             let order_index = MIN_ORDER_INDEX + i64::try_from(s.next_sequence()).unwrap_or(i64::MAX - MIN_ORDER_INDEX);
