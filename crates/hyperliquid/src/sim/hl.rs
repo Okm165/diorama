@@ -134,9 +134,6 @@ pub(crate) trait HyperliquidSim {
     /// balance patch is cleared with [`Self::clear_account`] and re-funded.
     fn clear_control_fixture(&self, address: impl Into<AccountId>) -> Result<bool>;
 
-    /// The account's control fixture (the merged patch), when set.
-    fn control_fixture(&self, address: impl Into<AccountId>) -> Result<Option<AccountSeed>>;
-
     /// Credit a spot token (creates the account on first touch): the tests'
     /// funding helper. The bridge's EVM→Core credit is
     /// [`Sim::credit_evm_deposit`] (it owes the activation and writes the
@@ -390,15 +387,6 @@ impl HyperliquidSim for Sim {
             self.mark_dirty()?;
         }
         Ok(cleared)
-    }
-
-    fn control_fixture(&self, address: impl Into<AccountId>) -> Result<Option<AccountSeed>> {
-        let address: AccountId = address.into();
-        Ok(self
-            .lock_state()?
-            .accounts
-            .get(&address)
-            .and_then(|a| seed::fixture_of(a.control.clone())))
     }
 
     #[cfg(test)]

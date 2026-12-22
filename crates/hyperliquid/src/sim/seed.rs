@@ -1,13 +1,11 @@
-//! The seed patch (`set_account`/`/control/state`): the venue's served
-//! clearinghouse shape applied as a *patch* — a named field replaces, an
-//! unnamed one keeps (hl_mock's rule; a perp-only seed must not wipe spot
-//! balances), and the patch is remembered as the control fixture so
-//! `/control/state` reads back what was set. The measured divergences fixed
-//! 2026-10-23 live here.
-use super::account::{add, refuse_unmodeled_mode, sub, view, Account, Position, SpotEntry, COST_BASIS};
+//! The seed patch (`set_account`): the venue's served clearinghouse shape
+//! applied as a *patch* — a named field replaces, an unnamed one keeps
+//! (hl_mock's rule; a perp-only seed must not wipe spot balances), and the
+//! patch is remembered as the control fixture, the account's scripted fields
+//! (`sim/mod.rs`). The measured divergences fixed 2026-10-23 live here.
+use super::account::{add, refuse_unmodeled_mode, sub, Account, Position, SpotEntry, COST_BASIS};
 use diorama_market::{Error, Result};
 use diorama_market::scope::scope_of;
-use crate::feed::MarketFeed;
 use crate::wire::{AssetPosition, LeverageType, MarginSummary, SpotBalance, UserAbstraction};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -19,10 +17,9 @@ use serde::{Deserialize, Serialize};
 /// the fields the sim does not read (`crossMarginSummary`,
 /// `crossMaintenanceMarginUsed`, `withdrawable`,
 /// `tokenToAvailableAfterMaintenance`, `spotToken`, `dex`) are kept verbatim
-/// from the seed and served back by `/control/state` — the control surface is
-/// "what the scenario set" (the consumer's `resolved_equity` assertions read it; live
-/// marks must not move a fixture read), while `/info` is the simulator's live
-/// view.
+/// from the seed in the fixture; `/info` serves the simulator's live view.
+/// (hl_mock's read-back of the fixture, `/control/state`, had no caller and is
+/// gone: audit X4, 22 Dec 2026.)
 ///
 /// **Patch semantics** (their `venue_mock::set_venue_account` contract, and
 /// their mock's own `AccountState::apply`): a field the caller does not name
@@ -339,50 +336,6 @@ fn signed_seed_value(positions: &[AssetPosition]) -> Result<Decimal> {
     Ok(signed)
 }
 
-/// The `/control/state` view: the fixture's fields where the scenario owns
-/// them, the sim's derivation where it does not — so a patched account reads
-/// back exactly what the harness set (the consumer's `resolved_equity` assertions
-/// read this; live marks must not move a fixture read), while a never-patched
-/// account still reads sensibly. `/info` is unaffected: it always serves the
-/// live view.
-pub(crate) fn control_view(
-    fixture: Option<&AccountSeed>,
-    account: &Account,
-    feed: &MarketFeed,
-    rules: &super::rules::Rules,
-) -> Result<AccountSeed> {
-    let f = fixture.cloned().unwrap_or_default();
-    // The fixture names the dex it is the state of (the default dex when it
-    // does not): the read-back derives that dex's clearinghouse.
-    let dex = f.dex.clone().unwrap_or_default();
-    let v = view(account, feed, rules, &dex)?;
-    // hl_mock's `effective`: an unnamed cross view mirrors the margin summary.
-    let mirror = f.margin_summary.clone();
-    Ok(AccountSeed {
-        user_abstraction: f.user_abstraction.or(Some(account.mode)),
-        margin_summary: f
-            .margin_summary
-            .or(Some(crate::render::margin_summary(&v.margin_summary))),
-        cross_margin_summary: f
-            .cross_margin_summary
-            .or(mirror)
-            .or(Some(crate::render::margin_summary(&v.cross_margin_summary))),
-        cross_maintenance_margin_used: f
-            .cross_maintenance_margin_used
-            .or(Some(v.cross_maintenance_margin_used)),
-        withdrawable: f.withdrawable.or(Some(v.withdrawable)),
-        asset_positions: f.asset_positions.or_else(|| {
-            Some(v.asset_positions.into_iter().map(crate::render::asset_position).collect())
-        }),
-        spot_balances: f.spot_balances.or_else(|| Some(crate::render::spot_balances(account))),
-        token_to_available_after_maintenance: f
-            .token_to_available_after_maintenance
-            .or(Some(crate::render::available_after_maintenance(account, feed, rules)?)),
-        spot_token: f.spot_token.or(Some(feed.collateral_token_of(&dex))),
-        dex: f.dex,
-    })
-}
-
 /// Replace the account's positions from the seed's rows. A non-flat row
 /// without an entry price cannot reconstruct the raw base
 /// (`perp_balance = totalRawUsd + Σ szi·entryPx`): refused loudly, never a
@@ -470,7 +423,7 @@ fn apply_positions(account: &mut Account, positions: &[AssetPosition], dex: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::account::COLLATERAL_TOKEN;
+    use crate::sim::account::{view, COLLATERAL_TOKEN};
     use crate::sim::{feed_with, feed_with_meta};
     use crate::sim::meta_with;
     use crate::sim::meta_with_table;
@@ -883,13 +836,10 @@ mod tests {
     /// The hl_mock control patch shape — the consumer's `standard_cross` output: no
     /// `maxLeverage`, no `returnOnEquity`, `entryPx: "0.0"`, a cross short, and
     /// the fields kept verbatim from the seed, which the info surface never
-    /// reads. It must parse (the
-    /// parser is a superset), apply (the raw base round-trips), and read back
-    /// through `/control/state` *exactly as set* while the live view follows the
-    /// mark — the two surfaces are deliberately different.
+    /// reads. It must parse (the parser is a superset), apply (the raw base
+    /// round-trips), and the live view follows the mark.
     #[test]
-    #[allow(clippy::too_many_lines)] // one fixture: splitting it would hide the round-trip
-    fn hl_mock_patch_parses_and_reads_back_as_the_fixture() {
+    fn hl_mock_patch_parses_and_the_live_view_follows_the_mark() {
         let seed: AccountSeed = serde_json::from_str(
             r#"{
                 "userAbstraction": "disabled",
@@ -917,11 +867,6 @@ mod tests {
         );
 
         let feed = feed_with_meta(&[("HYPE", "300", "300")], meta_with("HYPE", 10));
-        let before = control_view(Some(&seed), &account, &feed, &crate::sim::hl()).unwrap();
-        assert_eq!(
-            before.margin_summary.unwrap().account_value,
-            Decimal::from(50_000)
-        );
         let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(
             live.margin_summary.account_value,
@@ -930,12 +875,6 @@ mod tests {
         );
 
         feed.put_ctx("HYPE".into(), crate::wire::test_ctx("310", "310"), 2);
-        let after = control_view(Some(&seed), &account, &feed, &crate::sim::hl()).unwrap();
-        assert_eq!(
-            after.margin_summary.unwrap().account_value,
-            Decimal::from(50_000),
-            "the fixture read must not move with the mark"
-        );
         let live = view(&account, &feed, &crate::sim::hl(), "").unwrap();
         assert_eq!(
             live.margin_summary.account_value,

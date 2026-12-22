@@ -237,8 +237,7 @@ pub fn info_router(state: Arc<ApiState>) -> Router {
 pub fn control_router(state: Arc<ApiState>, controls: bool) -> Router {
     use axum::routing::get;
     let reads = Router::new()
-        .route("/control/clock", get(control::get_clock))
-        .route("/control/state/{address}", get(control::get_state));
+        .route("/control/clock", get(control::get_clock));
     if !controls {
         return reads.with_state(state);
     }
@@ -265,7 +264,6 @@ fn control_writes(reads: Router<Arc<ApiState>>) -> Router<Arc<ApiState>> {
             "/control/clear_fixture/{address}",
             post(control::clear_fixture),
         )
-        .route("/control/state/{address}", post(control::post_state))
 }
 
 /// Serve one router on one listener (the bin's two ports): the spine's

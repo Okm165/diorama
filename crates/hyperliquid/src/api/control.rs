@@ -11,8 +11,7 @@ use crate::sim::HyperliquidSim as _;
 use super::ApiState;
 use crate::error::{Error, Result};
 use diorama_devnet::confirm::ConfirmRequest;
-use crate::sim::account::Account;
-use crate::sim::seed::{control_view, AccountSeed};
+use crate::sim::seed::AccountSeed;
 use crate::sim::DealClass;
 use crate::wire::{ClearinghouseState, L2Book, Level, SpotBalance, UserAbstraction};
 use alloy_primitives::Address;
@@ -625,46 +624,5 @@ pub(crate) async fn agent(
         name: req.name,
         agents,
     }))
-}
-
-/// hl_mock's `POST /control/state/{address}`: the body is the state patch; the
-/// answer is the resolved **control view** (the fixture where the scenario owns
-/// it, the sim's derivation where it does not). `/info` keeps serving the live
-/// view — the two are deliberately different: the control read is "what the
-/// scenario set" (the consumer's `resolved_equity` assertions read it), the info read
-/// is the venue's live report.
-pub(crate) async fn post_state(
-    State(state): State<Arc<ApiState>>,
-    Path(address): Path<Address>,
-    Json(seed): Json<AccountSeed>,
-) -> Result<Json<AccountSeed>> {
-    state.sim.set_account(address, seed)?;
-    control_state(&state, address).map(Json)
-}
-
-/// hl_mock's `GET /control/state/{address}`: the resolved control view. An
-/// address the sim has never seen answers hl_mock's default (mode `disabled`,
-/// the empty account) — a 404 would break the read-back pattern the harness
-/// uses (`venue_account()` asserts success).
-pub(crate) async fn get_state(
-    State(state): State<Arc<ApiState>>,
-    Path(address): Path<Address>,
-) -> Result<Json<AccountSeed>> {
-    control_state(&state, address).map(Json)
-}
-
-/// The resolved control view for `address` — `/control/state`'s one builder.
-/// Read-time evaluation runs first, like every account-scoped read.
-fn control_state(state: &ApiState, address: Address) -> Result<AccountSeed> {
-    state.sim.evaluate(&state.feed)?;
-    let Some(account) = state.sim.account(address)? else {
-        let empty = Account {
-            mode: UserAbstraction::Disabled,
-            ..Default::default()
-        };
-        return Ok(control_view(None, &empty, &state.feed, state.sim.rules())?);
-    };
-    let fixture = state.sim.control_fixture(address)?;
-    Ok(control_view(fixture.as_ref(), &account, &state.feed, state.sim.rules())?)
 }
 

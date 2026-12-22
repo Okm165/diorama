@@ -42,6 +42,23 @@ async fn the_sims_writes_are_served_only_when_the_unit_says_so() {
     assert_eq!(status_of(control_router(state(), false), Method::GET, "/control/clock").await, 200, "the clock is read");
 }
 
+/// Law (audit X4 item 11): hl_mock's account read-back, `/control/state/{address}`,
+/// is not served, controls on or off: no harness reads it (daloc, the front end,
+/// QA and this repo's own tests and scripts), and an account fixture is set by
+/// `/control/set_account` and read where the venue serves it, `/info`. Mutation:
+/// the routes kept answer the read with 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hl_mocks_account_read_back_is_not_served() {
+    use reqwest::Method;
+    let path = "/control/state/0x0000000000000000000000000000000000000000";
+    for controls in [false, true] {
+        for method in [Method::GET, Method::POST] {
+            let status = status_of(control_router(state(), controls), method.clone(), path).await;
+            assert_eq!(status, 404, "{method} {path} served with controls {controls}");
+        }
+    }
+}
+
 /// D03. Law: a pass-through read (an info type the sim relays from the venue,
 /// here `recentTrades`) spends from the upstream IP's meter as a relay; past
 /// the relays' share it answers the venue's 429 and sends nothing, so no

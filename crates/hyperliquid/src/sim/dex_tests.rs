@@ -404,17 +404,6 @@ fn a_seed_with_a_dex_sets_that_dexs_clearinghouse() {
         dec("100"),
         "the default dex stays"
     );
-
-    // The read-back is that dex's state.
-    let fixture = sim.control_fixture(a).unwrap();
-    let served =
-        super::seed::control_view(fixture.as_ref(), &account, &feed, &crate::sim::hl()).unwrap();
-    assert_eq!(served.dex.as_deref(), Some("flx"));
-    assert_eq!(
-        served.margin_summary.unwrap().total_raw_usd,
-        dec("50"),
-        "the flx raw, not the default dex's"
-    );
 }
 
 /// `/control/deal` takes the dex; the strict body still refuses unknown keys.

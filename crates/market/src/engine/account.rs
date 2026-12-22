@@ -131,7 +131,8 @@ pub struct Account {
     #[serde(default)]
     pub leverage_settings: BTreeMap<String, LeverageSetting>,
     /// The control fixture: the adapter's scenario patch (Hyperliquid's
-    /// merged `/control/state`), kept verbatim for the adapter to read back.
+    /// merged `set_account` patches), kept verbatim for the adapter, which
+    /// derives [`Self::scripted`] from it.
     /// The engine never interprets it: [`Self::scripted`] is what it reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<serde_json::Value>,
