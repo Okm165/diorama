@@ -391,6 +391,10 @@ bash scripts/anvil-chain-test.sh || fail=1
 #     source, the last one the source (price-reset's walk back).
 bash scripts/price-ramp-test.sh || fail=1
 
+# 13a. A recovery's epoch deploys, never compiles: with NO_BUILD=1 every local
+#      image at TAG must be in k3s, else it stops naming the missing one (F33).
+bash scripts/images-ready-test.sh || fail=1
+
 # 13b. The path verb: every tracked path keeps its real fall's shape in steps
 #      under its cap, and a step writes only its file's feeds, then waits for
 #      chain 1's next block, then moves the venues.

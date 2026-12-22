@@ -321,8 +321,8 @@ secrets: ## Create the namespace (idempotent)
 # and journals; both simulators' and the bridge's state), both anvils fork again
 # at the given pins, and the run ends with assertions - it exits 0 only when
 # they all hold. No prompt: the pins are the confirmation. See scripts/epoch.sh.
-epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
-	@KUBECTL="$(KUBECTL)" MAKE="$(MAKE)" TAG="$(TAG)" ./scripts/epoch.sh "$(T_PIN)" "$(V_PIN)"
+epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>] [NO_BUILD=1]
+	@KUBECTL="$(KUBECTL)" MAKE="$(MAKE)" TAG="$(TAG)" NO_BUILD="$(NO_BUILD)" ./scripts/epoch.sh "$(T_PIN)" "$(V_PIN)"
 
 prewarm-v: ## Replay daloc's HyperEVM reads on anvil-v so its next start reads warm state: make prewarm-v PLACE=<daloc chains/hyperevm.toml>
 	@KUBECTL="$(KUBECTL)" ./scripts/prewarm-v.sh "$(PLACE)"

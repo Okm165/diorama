@@ -10,6 +10,8 @@
 # It exits 0 only when every assertion holds.
 #
 # Inputs
+#   NO_BUILD  (environment, optional) 1: compile nothing; every local image at TAG must already be in k3s
+#           (built when TAG landed, F33), else the epoch stops before anything is stopped.
 #   TAG     the commit the images are built from, stated by whoever runs the
 #           epoch from a tree clean at it (the script reads no repository
 #           state). The build tags the images with it and the apply sets it
@@ -207,10 +209,17 @@ echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
 
 # ---- 0b. images, then the venue pin again, before the stop ---------------
 
-step "build the images (one at a time)"
-for i in "$T_NS" "$V_NS" "$C_NS"; do
-  $MAKE --no-print-directory build INSTANCE="$i" TAG="$TAG"
-done
+if [ "${NO_BUILD:-}" = 1 ]; then
+  # A recovery deploys the images built when TAG landed (F33, 22 Dec 2026: compiling them one at a time under
+  # load ~45 took ~18 min of the crash's critical path); a missing one stops here, before anything is stopped.
+  step "the images, built when TAG landed (NO_BUILD=1: nothing is compiled)"
+  bash scripts/images-ready.sh "$TAG" || die "NO_BUILD=1 and an image at $TAG is not in k3s (nothing was stopped)"
+else
+  step "build the images (one at a time)"
+  for i in "$T_NS" "$V_NS" "$C_NS"; do
+    $MAKE --no-print-directory build INSTANCE="$i" TAG="$TAG"
+  done
+fi
 IMAGES=$(grep -rhoE 'image: localhost/[^ ]+' k8s/base k8s/kinds --include='*.yaml' | awk -v tag="$TAG" '{print $2 ":" tag}' | sort -u | tr '\n' ' ')
 echo "images: $IMAGES"
 
