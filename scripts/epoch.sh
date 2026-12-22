@@ -471,10 +471,12 @@ else
   check ok "chain-999 prewarm" "skipped: DALOC_PLACE unset"
 fi
 
-# The clocks. T's blocks carry the source's block timestamps (the follow
-# margin behind its head, so tens of seconds behind the wall clock); V's carry
-# the wall clock itself.
-clock_lag() { echo $(( $(date -u +%s) - $("$1" block latest --field timestamp) )); }
+# The clocks. T stamps each block with the wall clock, clamped to parent+1
+# (crates/chain/src/parent/apply/mod.rs slot_timestamp), so it runs behind the
+# clock by its follow lag; V's blocks carry the wall clock itself. The block is
+# read FIRST and the clock after: read the other way round, a slow RPC (an
+# IO-bound host) shows as a block ahead of the clock (06:41Z 22 Dec, -14 s).
+clock_lag() { local ts; ts=$("$1" block latest --field timestamp) || ts=0; echo $(( $(date -u +%s) - ts )); }
 within() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 got=$(clock_lag t_cast); expect "chain-1 clock" "latest block is ${got}s behind the wall clock (bound 120)" within "$got" 0 120
 got=$(clock_lag v_cast); expect "chain-999 clock" "latest block is ${got}s behind the wall clock (bound 5)" within "$got" -1 5
