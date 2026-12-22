@@ -19,7 +19,7 @@ fn lane() -> MarketStream {
 }
 
 fn meter() -> Meter {
-    Meter::new(crate::follow::LIMITS, 50)
+    Meter::new(crate::follow::unit_limits(), 50)
 }
 
 fn snapshot(nonce: u64) -> String {

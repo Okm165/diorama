@@ -63,7 +63,7 @@ async fn fake_lighter_by_window() -> (String, Seen) {
 fn relay(url: &str) -> Arc<Relay> {
     let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
     market.put_listing(crate::listing::tests::listing());
-    let meter = Arc::new(Meter::new(crate::follow::LIMITS, 50));
+    let meter = Arc::new(Meter::new(crate::follow::unit_limits(), 50));
     Arc::new(Relay::new(market, url, meter, Duration::from_secs(5)).unwrap())
 }
 
@@ -238,7 +238,7 @@ async fn a_burst_of_candle_requests_never_spends_the_follows_share() {
     let sent = seen.lock().unwrap().len();
     assert_eq!(relay.meter.relay_share(), 10);
     assert!(sent <= 10, "the relay sent the venue {sent} requests in a minute, over its share of 10");
-    assert_eq!(sent as u64 + 50, crate::follow::LIMITS.rest_per_minute, "the relay used its share, and the follow's 50 remain");
+    assert_eq!(sent as u64 + 50, crate::follow::unit_limits().rest_per_minute, "the relay used its share, and the follow's 50 remain");
 }
 
 /// Law: mark-price candles are relayed as the trade candles are: the venue's
@@ -340,7 +340,7 @@ async fn a_seconds_window_and_a_milliseconds_window_are_forwarded_as_written_and
     btc.detail.market_id = 1;
     listing.markets.push(btc);
     market.put_listing(listing);
-    let relay = Arc::new(Relay::new(market, &url, Arc::new(Meter::new(crate::follow::LIMITS, 50)), Duration::from_secs(5)).unwrap());
+    let relay = Arc::new(Relay::new(market, &url, Arc::new(Meter::new(crate::follow::unit_limits(), 50)), Duration::from_secs(5)).unwrap());
     let asked = |start: u64, end: u64| pairs(&format!("market_id=1&resolution=1m&start_timestamp={start}&end_timestamp={end}&count_back=3"));
     let (_, seconds, in_seconds) = read(candle_history(&relay, "/api/v1/candles", asked(1_796_947_200, 1_796_947_380), NOW_MS).await).await;
     let (_, millis, in_millis) = read(candle_history(&relay, "/api/v1/candles", asked(1_796_947_200_000, 1_796_947_380_000), NOW_MS).await).await;

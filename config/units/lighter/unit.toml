@@ -101,6 +101,20 @@ aliases = { XYZ100 = "US100", GOLD = "XAU", SILVER = "XAG", CL = "WTI", SP500 = 
 # takeover.
 llp_account_index = 281474976710654
 llp_collateral_usd = 10000000
+# Lighter's per-IP limits for a Standard (unauthenticated) client, as the venue
+# publishes them (https://docs.lighter.xyz/developers/reference/rate-limits,
+# read 2026-12-11): 60 REST requests a rolling minute, unweighted; at most 50
+# websocket connections, 1,000 subscriptions and 200 client messages a minute;
+# opening /stream counts against the REST limit (no per-minute connection
+# limit: 0). The one source for the upstream meter and for what the mirror
+# enforces on its own clients. DALOC's config/venues/lighter.toml states the
+# same 60 and 200.
+[venue.adapter.limits]
+rest_per_minute = 60
+ws_connections = 50
+ws_connects_per_minute = 0
+ws_subscriptions = 1000
+ws_messages_per_minute = 200
 
 # Extra client-facing env values rendered by
 # `diorama-config export-env --section client`. The generated endpoint block

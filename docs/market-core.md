@@ -393,7 +393,9 @@ chain its cash moves through, a `[chains]` row: `ethereum`),
 venue's `/stream`, `poll_interval_ms`, `timeout_secs`, `reserve_per_minute`,
 `markets`: the books always kept streamed, `spot_markets`) — and its
 `adapter` table: `chain_id`, `book_depth`, `zklighter`,
-`withdrawal_delay_secs`, `llp_account_index`, `llp_collateral_usd`. The
+`withdrawal_delay_secs`, `llp_account_index`, `llp_collateral_usd`, and
+`limits` (the venue's published per-IP limits: the meter's and the
+enforcer's one source; required). The
 venue's files live in its own `state_dir` (its claim, `lighter-state`): `lighter.json` (accounts,
 nonces, transactions, orders, withdrawals, the credited deposit logs),
 `lighter-sim.json` (the engine, with the gateway's cursor saved in the

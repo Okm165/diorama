@@ -25,7 +25,7 @@
 //! with its age, CloudFront's headers) is the one both sims share
 //! (`diorama_follow::relay`): Lighter's relays get what the unit's follower
 //! reserve (`[venue.source] reserve_per_minute`) leaves of the venue's
-//! minute (`crate::follow::LIMITS`). What is Lighter's here: which markets
+//! minute (`crate::follow::limits`, the unit's). What is Lighter's here: which markets
 //! are relayed, which parameters a read must carry, which window the venue
 //! itself refuses ([`runs_forward`]), the cache key ([`key`]: the URL the
 //! read is forwarded as), how long an answer stays fresh (one period of its

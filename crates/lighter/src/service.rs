@@ -45,7 +45,8 @@ impl Running {
 pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     let params: LighterParams = row.adapter(&cfg.unit.name).map_err(|reason| crate::Error::Config { reason })?;
     let gateway = cfg.chain_row(&row.gateway).map_err(|e| crate::Error::Config { reason: e.to_string() })?;
-    crate::follow::LIMITS.check_reserve(row.source.reserve_per_minute).map_err(|reason| crate::Error::Config { reason })?;
+    let limits = crate::follow::limits(&params);
+    limits.check_reserve(row.source.reserve_per_minute).map_err(|reason| crate::Error::Config { reason })?;
     let market = Arc::new(LighterMarket::load_with(row.state_dir.join("lighter-feed.json"), row.source.markets.clone(), params.aliases.clone())?);
     // The mirror moment (`[venue] clock`): from the first write on, the real
     // venue's live values wait until the followed chains have applied their
@@ -60,7 +61,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     // One meter for the upstream IP: the stream, the REST listing and
     // reconciliation, the delay read and the relays all spend from it
     // (`diorama_market::meter`).
-    let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, row.source.reserve_per_minute));
+    let meter = Arc::new(diorama_market::meter::Meter::new(limits, row.source.reserve_per_minute));
     let timeout = Duration::from_secs(row.source.timeout_secs);
     let source = Arc::new(RestSource::new(row.source.rest.primary(), timeout, meter.clone(), params.book_depth)?);
     market.attach_rest(source.clone());
@@ -211,10 +212,31 @@ mod tests {
         let (cfg, _) = Unit::inspect(&unit).unwrap();
         let mut row = cfg.venue.clone().unwrap();
         row.state_dir = std::env::temp_dir().join(format!("diorama-lighter-refused-{}", std::process::id()));
-        let limit = crate::follow::LIMITS.rest_per_minute;
+        let limit = crate::follow::unit_limits().rest_per_minute;
         row.source.reserve_per_minute = limit + 1;
         let refused = start(&cfg, &row).err().expect("a reserve past the limit does not boot").to_string();
         assert!(refused.contains(&format!("reserve_per_minute = {} exceeds the venue's REST limit of {limit} a minute", limit + 1)), "{refused}");
         assert!(!row.state_dir.exists(), "refused before any state was opened");
+    }
+
+    /// Law (ORCH 22 Dec 2026: the limits come from the venue's policy file,
+    /// never a literal): the meter is built from the unit's
+    /// `[venue.adapter.limits]`. A unit stating a 40-request minute refuses a
+    /// reserve of 41, which Lighter's published 60 would hold; a unit without
+    /// the table does not boot. Mutation: the compiled 60 boots the first.
+    #[test]
+    fn the_meter_spends_from_the_units_limits() {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/lighter/unit.toml");
+        let (cfg, _) = Unit::inspect(&unit).unwrap();
+        let mut row = cfg.venue.clone().unwrap();
+        row.state_dir = std::env::temp_dir().join(format!("diorama-lighter-limits-{}", std::process::id()));
+        row.adapter["limits"]["rest_per_minute"] = toml::Value::Integer(40);
+        row.source.reserve_per_minute = 41;
+        let refused = start(&cfg, &row).err().expect("the unit's 40 is the limit").to_string();
+        assert!(refused.contains("exceeds the venue's REST limit of 40 a minute"), "{refused}");
+        let mut row = cfg.venue.clone().unwrap();
+        row.adapter.remove("limits");
+        let refused = start(&cfg, &row).err().expect("no limits, no boot").to_string();
+        assert!(refused.contains("limits"), "{refused}");
     }
 }

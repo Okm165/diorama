@@ -104,7 +104,7 @@ mod tests {
     fn the_metrics_export_the_followers_series() {
         let venue = crate::venue::tests::venue();
         assert_eq!(venue.metrics(), "", "nothing before the source is attached");
-        let meter = std::sync::Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, 50));
+        let meter = std::sync::Arc::new(diorama_market::meter::Meter::new(crate::follow::unit_limits(), 50));
         let source = crate::follow::RestSource::new("http://127.0.0.1:1", std::time::Duration::from_secs(1), meter, 250).unwrap();
         venue.market.attach_rest(std::sync::Arc::new(source));
         let text = venue.metrics();

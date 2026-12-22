@@ -102,7 +102,7 @@ mod tests {
     async fn a_failed_read_keeps_the_last_value() {
         let venue = crate::venue::tests::venue();
         venue.read_withdrawal_delay(parse(RECORDED).unwrap(), 1).unwrap();
-        let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::LIMITS, 50));
+        let meter = Arc::new(diorama_market::meter::Meter::new(crate::follow::unit_limits(), 50));
         let unreachable = DelaySource::new("http://127.0.0.1:1", Duration::from_millis(200), meter).unwrap();
         assert!(refresh(&venue, &unreachable).await.is_err());
         assert_eq!(venue.withdrawal_delay_ms(), 1_537_000);

@@ -159,6 +159,12 @@ zklighter = "0x3B4D794a66304F130a4Db8F2551B0070dfCf5ca7"
 withdrawal_delay_secs = 1537
 llp_account_index = 1
 llp_collateral_usd = 1
+[venue.adapter.limits]
+rest_per_minute = 60
+ws_connections = 50
+ws_connects_per_minute = 0
+ws_subscriptions = 1000
+ws_messages_per_minute = 200
 "#;
 
 /// Every tracked unit loads over its host template, checks, and moves its

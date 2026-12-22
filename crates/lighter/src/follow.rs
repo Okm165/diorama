@@ -18,7 +18,7 @@
 //!   not every pass.
 //!
 //! Every request spends from the upstream IP's one meter, as the follower
-//! ([`LIMITS`]). While the plane is stalled (the staleness drill) a pass
+//! ([`limits`]). While the plane is stalled (the staleness drill) a pass
 //! writes nothing.
 use crate::assets::Assets;
 use crate::error::{Error, Result};
@@ -35,20 +35,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Lighter's per-IP limits for a Standard (unauthenticated) client, as the
-/// venue publishes them (<https://docs.lighter.xyz/developers/reference/rate-limits>,
-/// read 2026-12-11): 60 REST requests a rolling minute, unweighted; at most 50
-/// websocket connections, 1,000 subscriptions and 200 client messages a
-/// minute; opening `/stream` counts against the REST limit (no separate
-/// per-minute connection limit). Every read the sim sends the venue spends
-/// from one `diorama_market::meter::Meter` built from these; the follower's
-/// reserved share is the unit's (`[venue.source] reserve_per_minute`).
-pub const LIMITS: diorama_market::meter::UpstreamLimits = diorama_market::meter::UpstreamLimits {
-    rest_per_minute: 60,
-    ws_connections: 50,
-    ws_connects_per_minute: 0,
-    ws_subscriptions: 1_000,
-    ws_messages_per_minute: 200,
-};
+/// unit states them (`[venue.adapter.limits]`, with the venue's page and the
+/// date read): one source for the upstream meter and for what the mirror
+/// enforces. Every read the sim sends the venue spends from one
+/// `diorama_market::meter::Meter` built from these; the follower's reserved
+/// share is the unit's (`[venue.source] reserve_per_minute`). Pure.
+pub fn limits(params: &diorama_config::adapters::LighterParams) -> diorama_market::meter::UpstreamLimits {
+    let l = params.limits;
+    diorama_market::meter::UpstreamLimits {
+        rest_per_minute: l.rest_per_minute,
+        ws_connections: l.ws_connections,
+        ws_connects_per_minute: l.ws_connects_per_minute,
+        ws_subscriptions: l.ws_subscriptions,
+        ws_messages_per_minute: l.ws_messages_per_minute,
+    }
+}
+
+/// The tracked unit's limits (`config/units/lighter/unit.toml`), so a test
+/// spends from the very figures a deployment boots with, never a copy.
+#[cfg(test)]
+pub(crate) fn unit_limits() -> diorama_market::meter::UpstreamLimits {
+    let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/lighter/unit.toml");
+    let (cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
+    let params = cfg.venue.unwrap().adapter(&cfg.unit.name).unwrap();
+    limits(&params)
+}
 
 /// The venue's REST reads, each metered as the follower.
 pub struct RestSource {
@@ -308,7 +319,7 @@ mod tests {
 
     fn follow() -> Follow {
         let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
-        let meter = Arc::new(Meter::new(LIMITS, 50));
+        let meter = Arc::new(Meter::new(unit_limits(), 50));
         let source = Arc::new(RestSource::new("http://127.0.0.1:1", Duration::from_secs(1), meter, 250).unwrap());
         Follow::new(market, source, Duration::from_secs(8))
     }
@@ -319,8 +330,8 @@ mod tests {
     fn the_units_reserve_fits_lighters_minute() {
         let unit: toml::Value = toml::from_str(include_str!("../../../config/units/lighter/unit.toml")).unwrap();
         let reserve = unit["venue"]["source"]["reserve_per_minute"].as_integer().map(u64::try_from).unwrap().unwrap();
-        assert_eq!(LIMITS.check_reserve(reserve), Ok(()));
-        assert_eq!(Meter::new(LIMITS, reserve).relay_share(), LIMITS.rest_per_minute - reserve);
+        assert_eq!(unit_limits().check_reserve(reserve), Ok(()));
+        assert_eq!(Meter::new(unit_limits(), reserve).relay_share(), unit_limits().rest_per_minute - reserve);
     }
 
     /// Law: Lighter's paid funding reads as a signed fraction an hour at its

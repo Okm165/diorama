@@ -74,6 +74,29 @@ pub struct LighterParams {
     /// row and not a rebuild.
     #[serde(default)]
     pub aliases: std::collections::BTreeMap<String, String>,
+    /// The venue's published per-IP limits for an unauthenticated client
+    /// (`[venue.adapter.limits]`): the one source for the meter the mirror
+    /// spends its upstream reads from and for what it enforces on its own
+    /// clients. Required: a unit without them does not boot.
+    pub limits: VenueLimits,
+}
+
+/// A venue's published per-IP limits (`diorama_market::meter::UpstreamLimits`,
+/// field for field), as its unit states them with the source and the date read.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VenueLimits {
+    /// REST requests (or weight) a rolling minute.
+    pub rest_per_minute: u64,
+    /// Websocket connections open at once.
+    pub ws_connections: u32,
+    /// New websocket connections a rolling minute (0: none stated; the venue
+    /// charges a connection as a REST request instead).
+    pub ws_connects_per_minute: u32,
+    /// Websocket subscriptions held at once.
+    pub ws_subscriptions: u32,
+    /// Client messages a rolling minute, across every connection.
+    pub ws_messages_per_minute: u32,
 }
 
 impl LighterParams {
