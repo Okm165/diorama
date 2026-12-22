@@ -278,6 +278,34 @@ enum Due {
 /// two rounds, and the venue's weight, not this, is what the meter bounds.
 const BOOK_READS_IN_FLIGHT: usize = 8;
 
+/// The books a pass reads, oldest first: a book never read, then the stalest;
+/// a fresh or scripted book is not read. Ties keep their order.
+///
+/// Decided 22 Dec 2026 (SIM, from audit G5 and the k8s34 follower logs: the
+/// pass walked the configured order and stopped at the meter's first refusal,
+/// so the books at the end of the list were the ones cut every pass:
+/// para:BTCD 16 and para:OTHERS 11 of daloc's steady-state 'no fresh book'
+/// WARNs). Read oldest first, a refusal cuts the books read most recently,
+/// and every book is read within as many passes as the budget needs to cover
+/// them. Rejected: a rotating start (a book's turn then depends on where the
+/// rotation stands, not on its age); reading past a refusal (every l2Book
+/// read weighs the same on one meter, so the next is refused too). Wrong if
+/// some books must be read first whatever their age: then they get their own
+/// share of the meter.
+fn by_staleness(ages: Vec<(String, crate::feed::BookAge)>) -> Vec<String> {
+    use crate::feed::BookAge;
+    let mut due: Vec<(u64, String)> = ages
+        .into_iter()
+        .filter_map(|(coin, age)| match age {
+            BookAge::Warming => Some((u64::MAX, coin)),
+            BookAge::Stale(age) => Some((age, coin)),
+            BookAge::Fresh | BookAge::Scripted => None,
+        })
+        .collect();
+    due.sort_by_key(|(age, _)| std::cmp::Reverse(*age));
+    due.into_iter().map(|(_, coin)| coin).collect()
+}
+
 /// The heavy reads a warm pass spends (see [`plan`]).
 const HEAVY_PER_PASS: usize = 2;
 
@@ -528,19 +556,17 @@ impl Poller {
                 coins.push(coin);
             }
         }
+        // WSS primary, REST gap reconciliation: a book the socket updated
+        // within one poll interval is not re-read; a scripted book owns the
+        // coin and is never polled; the rest are read oldest first.
+        let ages = coins.into_iter().map(|coin| {
+            let age = self.feed.book_age(&coin, now, window);
+            (coin, age)
+        });
         let mut reads = Vec::new();
-        for coin in &coins {
-            // WSS primary, REST gap reconciliation: a book the socket updated
-            // within one poll interval is not re-read. A scripted book owns the
-            // coin and is never polled; a warming or stale one is.
-            if matches!(
-                self.feed.book_age(coin, now, window),
-                crate::feed::BookAge::Fresh | crate::feed::BookAge::Scripted
-            ) {
-                continue;
-            }
+        for coin in by_staleness(ages.collect()) {
             let req = InfoRequest::L2Book {
-                coin: coin.clone(),
+                coin,
                 n_sig_figs: None,
                 mantissa: None,
             };
@@ -624,7 +650,9 @@ impl Poller {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan, venue_method_refusal, Due, Heavy, Poller, RestClient, HEAVY_PER_PASS};
+    use super::{
+        by_staleness, plan, venue_method_refusal, Due, Heavy, Poller, RestClient, HEAVY_PER_PASS,
+    };
     use crate::feed::limits::weight::{HEAVY, LIGHT};
     use crate::feed::MarketFeed;
     use reqwest::StatusCode;
@@ -853,6 +881,42 @@ mod tests {
         let held = coins.iter().filter(|c| feed.book(c, now).is_some()).count();
         assert_eq!(held, 16, "every silent book read");
         assert!(took < Duration::from_millis(800), "read together: {took:?}");
+    }
+
+    /// Law (audit G5; k8s34 follower logs: para:BTCD and para:OTHERS, the
+    /// list's last books, were cut every pass by the meter's first refusal):
+    /// six books silent on the socket, a meter that admits two reads a pass;
+    /// in three passes every book is read once, oldest first. Mutation: the
+    /// configured order (the pass before) reads the first two books every pass
+    /// and the last four never.
+    #[test]
+    fn a_budget_refusal_never_cuts_the_same_books_every_pass() {
+        use crate::feed::BookAge;
+        let coins = ["BTC", "ETH", "xyz:GOLD", "para:TOTAL2", "para:OTHERS", "para:BTCD"];
+        let mut read_at: Vec<Option<u64>> = vec![None; coins.len()];
+        let mut reads = vec![0u32; coins.len()];
+        for pass in 0..3u64 {
+            let now = 10_000 + pass * 1_000;
+            let ages = coins.iter().zip(&read_at).map(|(coin, at)| {
+                let age = at.map_or(BookAge::Warming, |at| BookAge::Stale(now - at));
+                ((*coin).to_owned(), age)
+            });
+            for coin in by_staleness(ages.collect()).into_iter().take(2) {
+                let i = coins.iter().position(|c| *c == coin).unwrap();
+                read_at[i] = Some(now);
+                reads[i] += 1;
+            }
+        }
+        assert_eq!(reads, vec![1; 6], "every book read once in three passes");
+        let ages = vec![
+            ("a".to_owned(), BookAge::Fresh),
+            ("b".to_owned(), BookAge::Stale(5)),
+            ("c".to_owned(), BookAge::Scripted),
+            ("d".to_owned(), BookAge::Stale(9)),
+            ("e".to_owned(), BookAge::Warming),
+        ];
+        let order = by_staleness(ages);
+        assert_eq!(order, vec!["e", "d", "b"], "never read, then the stalest; not fresh or scripted");
     }
 
     /// A bad request is the venue's answer; an endpoint wall is a failover.
