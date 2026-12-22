@@ -408,6 +408,8 @@ enum Mem {
     /// a push every tick stamped now (it would vouch for a book nobody read). Wrong
     /// if the venue is measured to hold back an unchanged `l2Book`.
     Dedup(Option<String>),
+    /// `activeAssetCtx`: the last frame sent and when (see [`CTX_EVERY_MS`]).
+    Ctx(Option<String>, u64),
     /// Nothing pushed yet on a diffing channel.
     Fresh,
     Fast(BTreeMap<String, FastCtx>),
@@ -642,7 +644,7 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
         Subscription::ActiveAssetCtx { coin }
             if feed.mark(coin).is_some() || feed.meta_for_coin(coin).is_some() =>
         {
-            Ok(Mem::Dedup(None))
+            Ok(Mem::Ctx(None, 0))
         }
         Subscription::ActiveAssetCtx { .. } => Err(Refusal::Invalid),
         Subscription::L2Book {
@@ -814,6 +816,7 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
             user_fundings_push(state, *user, cursor)
         }
         (Subscription::Bbo { coin }, Mem::Bbo(last)) => bbo_push(state, coin, last, now_ms),
+        (sub @ Subscription::ActiveAssetCtx { coin }, Mem::Ctx(last, sent)) => ctx_push(sub, coin, state, (last, sent), now_ms),
         (Subscription::Trades { coin }, Mem::Trades(cursor)) => {
             let fresh = state.feed.market_trades_since(coin, *cursor);
             let Some(newest) = fresh.last().map(|trade| trade.seq) else {
@@ -1125,6 +1128,44 @@ fn user_fundings_push(
         data["isSnapshot"] = serde_json::Value::Bool(true);
     }
     encode(&WsPush::UserFundings { data })
+}
+
+/// How often the venue pushes `activeAssetCtx`, unchanged contexts included:
+/// measured on the real venue (MKT, wss://api.hyperliquid.xyz/ws, read-only,
+/// 2026-12-22 18:46:55-18:56:59Z: gaps p50 1.02 s, max 6.02 s; the docs say
+/// only "approximately once every 3 seconds" for the oracle and mark). Where
+/// the docs and the venue differ the mirror follows the measured venue (ORCH,
+/// 22 Dec 2026). The session's tick (1 s) carries it: a re-push is due once
+/// this has passed since the last frame, less [`CTX_SLACK_MS`] of timer slack.
+const CTX_EVERY_MS: u64 = 1_000;
+/// The tick's own jitter, so a re-push due "now" is not put off a whole tick.
+const CTX_SLACK_MS: u64 = 50;
+/// How old the mirror's own observation of a context may be and still be
+/// re-pushed unchanged: Hyperliquid's own stale-mark rule ("Stale mark prices
+/// will be updated to the local mark price after 10 seconds of no updates",
+/// for-developers/api/hip-3-deployer-actions). Past it the mirror stops
+/// vouching: the channel goes quiet (a changed context still pushes), so a
+/// consumer sees the gap a stalled source leaves, never a fabricated beat.
+const CTX_OBSERVED_WITHIN_MS: u64 = 10_000;
+
+/// The `activeAssetCtx` frame: pushed at once when the context changed, and
+/// re-pushed unchanged every [`CTX_EVERY_MS`] as the venue does, while the
+/// mirror's own observation of it is within [`CTX_OBSERVED_WITHIN_MS`] (a
+/// scripted price is the scenario's present, always current).
+fn ctx_push(sub: &Subscription, coin: &str, state: &ApiState, (last, sent): (&mut Option<String>, &mut u64), now_ms: u64) -> Vec<String> {
+    let Some(frame) = push_frame(sub, state, now_ms) else {
+        return Vec::new();
+    };
+    let changed = last.as_deref() != Some(frame.as_str());
+    let due = now_ms.saturating_sub(*sent) + CTX_SLACK_MS >= CTX_EVERY_MS;
+    let observed = state.feed.market_is_owned(coin)
+        || diorama_market::market::Market::plane(&*state.feed).last_quote_at(coin).is_some_and(|at| now_ms.saturating_sub(at) <= CTX_OBSERVED_WITHIN_MS);
+    if !changed && !(due && observed) {
+        return Vec::new();
+    }
+    *last = Some(frame.clone());
+    *sent = now_ms;
+    vec![frame]
 }
 
 /// The `bbo` frame: the book's best bid and ask (`null` for an empty side),
@@ -2078,6 +2119,32 @@ mod tests {
         let user = Address::repeat_byte(0xaa);
         fund_perp(&state, &feed, user);
         (state, feed, user)
+    }
+
+    /// Law (ORCH 22 Dec 2026, fidelity to the MEASURED venue: activeAssetCtx is
+    /// pushed about every 1.02 s, unchanged contexts included): a context the
+    /// mirror observed within Hyperliquid's own 10 s stale-mark rule is re-pushed
+    /// unchanged about once a second; one observed longer ago sends its first
+    /// frame and then nothing (no fabricated beat); a changed one is pushed at
+    /// once. Mutation: the old rule (pushed again only when the frame changed)
+    /// sends one frame in 3.3 s for the fresh context.
+    #[tokio::test]
+    async fn an_observed_context_is_re_pushed_each_second_and_a_stale_one_is_not() {
+        let (state, feed, _) = market_world();
+        let (server, mut sockets) = serve_and_connect(state, 2).await;
+        feed.put_ctx("BTC".into(), test_ctx("100", "101"), crate::now_ms());
+        subscribe_raw(&mut sockets[0], r#"{"type":"activeAssetCtx","coin":"BTC"}"#).await;
+        let fresh = frames_within(&mut sockets[0], Duration::from_millis(3_300)).await;
+        let n = count(&fresh, "activeAssetCtx");
+        assert!((3..=5).contains(&n), "a fresh, unchanged context about each second: {n} in 3.3 s");
+        feed.put_ctx("BTC".into(), test_ctx("100", "101"), crate::now_ms() - 11_000);
+        subscribe_raw(&mut sockets[1], r#"{"type":"activeAssetCtx","coin":"BTC"}"#).await;
+        let aged = frames_within(&mut sockets[1], Duration::from_millis(2_300)).await;
+        assert_eq!(count(&aged, "activeAssetCtx"), 1, "observed 11 s ago: the first frame, then quiet");
+        feed.put_ctx("BTC".into(), test_ctx("120", "121"), crate::now_ms() - 11_000);
+        let moved = frames_within(&mut sockets[1], Duration::from_millis(400)).await;
+        assert_eq!(count(&moved, "activeAssetCtx"), 1, "a changed context is pushed at once");
+        server.abort();
     }
 
     /// The market channels send the first frame at once and then nothing while
