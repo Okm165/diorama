@@ -43,6 +43,16 @@ pub enum Error {
         retired: &'static str,
     },
 
+    /// A state file in a retired layout (a whole shape no current writer
+    /// writes, not one key): refused by name, like [`Error::Retired`].
+    #[error("{what}: {path}: {layout} (a state file from before {retired}); start a new epoch")]
+    RetiredLayout {
+        what: &'static str,
+        path: PathBuf,
+        layout: &'static str,
+        retired: &'static str,
+    },
+
     #[error("encoding {what}")]
     Encode {
         what: &'static str,

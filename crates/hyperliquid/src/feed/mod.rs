@@ -244,10 +244,8 @@ pub struct MarketFeed {
 impl MarketFeed {
     /// Load the persisted overrides beside the live cache.
     pub fn load(path: PathBuf, markets: Vec<String>) -> Result<Self> {
-        // One file of the overrides and the journal (every venue's shape); a
-        // state written in the two-file layout reads, and is rewritten whole.
-        let journal = journal_path(&path);
-        let file = PlaneFile::new(Some(path), PLANE).reading_legacy_journal(journal);
+        // One file of the overrides and the journal (every venue's shape).
+        let file = PlaneFile::new(Some(path), PLANE);
         Ok(Self {
             cache: RwLock::new(Cache::default()),
             plane: file.load()?,
@@ -1552,13 +1550,6 @@ impl MarketFeed {
 
 /// The plane file's name in faults.
 const PLANE: &str = "feed held prices";
-
-/// Where the two-file layout kept the scenario journal: beside the
-/// overrides' (`feed.json` → `scenario-journal.json`); read once, never
-/// written.
-fn journal_path(overrides: &std::path::Path) -> PathBuf {
-    overrides.with_file_name("scenario-journal.json")
-}
 
 
 /// The quote the price plane keeps from a live context: its mark, oracle and

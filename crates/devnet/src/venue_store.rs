@@ -63,10 +63,14 @@ pub async fn stop_then_save<E>(mut tasks: tokio::task::JoinSet<()>, venue: &str,
 
 /// The engine file's name in faults.
 const ENGINE: &str = "venue engine state";
-/// The cursor's key in the engine file, and the key it was written under
-/// while the engine held it.
+/// The cursor's key in the engine file.
 const CURSOR: &str = "chain_cursor";
-const LEGACY_CURSOR: &str = "bridge_cursor";
+/// The key the cursor was written under while the engine held it: no engine
+/// file since epoch a7def46 carries it (audit X4 item 9).
+const RETIRED: store::Retired = store::Retired {
+    keys: &["bridge_cursor"],
+    since: "the cursor moved beside the engine (epoch a7def46 wrote none)",
+};
 
 /// A chain boundary's scan cursor: the last block whose effects the engine
 /// holds (0: not anchored yet). Shared by the boundary that moves it and the
@@ -120,14 +124,10 @@ pub fn open_engine(
 
 /// The engine's state and the cursor written beside it.
 fn read_engine(path: &Path) -> Result<(SimState, u64)> {
-    let Some(mut document) = store::load::<serde_json::Map<String, serde_json::Value>>(path, ENGINE)? else {
+    let Some(mut document) = store::load_current::<serde_json::Map<String, serde_json::Value>>(path, ENGINE, RETIRED)? else {
         return Ok((SimState::default(), 0));
     };
-    let cursor = [CURSOR, LEGACY_CURSOR]
-        .iter()
-        .filter_map(|key| document.remove(*key))
-        .find_map(|value| value.as_u64())
-        .unwrap_or_default();
+    let cursor = document.remove(CURSOR).and_then(|value| value.as_u64()).unwrap_or_default();
     let state = serde_json::from_value(serde_json::Value::Object(document)).map_err(|e| Error::Corrupt {
         what: ENGINE,
         path: path.to_path_buf(),
@@ -167,9 +167,6 @@ struct Held {
 pub struct PlaneFile {
     path: Option<PathBuf>,
     what: &'static str,
-    /// Where a file written before the plane had one file kept its journal
-    /// (the overrides then stood alone at `path`).
-    legacy_journal: Option<PathBuf>,
     serial: Mutex<()>,
 }
 
@@ -180,21 +177,14 @@ impl PlaneFile {
         Self {
             path,
             what,
-            legacy_journal: None,
             serial: Mutex::new(()),
         }
     }
 
-    /// Read a file written in the older two-file layout: the overrides alone
-    /// at `path`, the journal at `journal`. The next write is the one file.
-    #[must_use]
-    pub fn reading_legacy_journal(mut self, journal: PathBuf) -> Self {
-        self.legacy_journal = Some(journal);
-        self
-    }
-
     /// The plane resuming what the file holds (an empty plane when it is
-    /// absent).
+    /// absent). A file in the two-file layout (the overrides alone, without
+    /// `overrides` or `journal`: every write since the one file names both)
+    /// is refused by name, never read as an empty plane (audit X4 item 9).
     pub fn load(&self) -> Result<PricePlane> {
         let Some(path) = &self.path else {
             return Ok(PricePlane::default());
@@ -209,13 +199,17 @@ impl PlaneFile {
             path: path.clone(),
             source,
         };
-        let held = match (document, &self.legacy_journal) {
-            (Some(document), _) if one_file => serde_json::from_value::<Held>(document).map_err(corrupt)?,
-            (document, Some(journal)) => Held {
-                overrides: document.map(serde_json::from_value).transpose().map_err(corrupt)?.unwrap_or_default(),
-                journal: store::load(journal, self.what)?.unwrap_or_default(),
-            },
-            (document, None) => document.map(serde_json::from_value).transpose().map_err(corrupt)?.unwrap_or_default(),
+        let held = match document {
+            None => Held::default(),
+            Some(_) if !one_file => {
+                return Err(Error::RetiredLayout {
+                    what: self.what,
+                    path: path.clone(),
+                    layout: "the two-file layout's overrides alone",
+                    retired: "the plane's one file (epoch a7def46 wrote none)",
+                })
+            }
+            Some(document) => serde_json::from_value::<Held>(document).map_err(corrupt)?,
         };
         Ok(PricePlane::new(held.overrides, held.journal))
     }
@@ -276,11 +270,11 @@ mod tests {
         }
     }
 
-    /// The cursor lands in the engine's own write and resumes with it; a
-    /// file written while the engine held it (`bridge_cursor`) reads the
-    /// same, and the engine's state round-trips beside it.
+    /// The cursor lands in the engine's own write and resumes with it, and the
+    /// engine's state round-trips beside it (a file in the cursor's old key is
+    /// refused: `a_venue_file_in_a_retired_shape_is_refused_by_name`).
     #[test]
-    fn the_cursor_is_written_with_the_engine_and_an_old_file_reads() {
+    fn the_cursor_is_written_with_the_engine() {
         let dir = std::env::temp_dir().join(format!("diorama-venue-store-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sim.json");
@@ -291,36 +285,39 @@ mod tests {
         let resumed = open_engine(Some(path.clone()), (16, rules()), || 1, |_| {}).unwrap();
         assert_eq!(resumed.cursor.get(), 4242);
         assert!(resumed.sim.account(diorama_market::id::AccountId::Index(7)).unwrap().is_some());
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace("\"chain_cursor\"", "\"bridge_cursor\"")).unwrap();
-        let old = open_engine(Some(path), (16, rules()), || 1, |_| {}).unwrap();
-        assert_eq!(old.cursor.get(), 4242, "the engine's old key");
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A plane written in the two-file layout (the overrides alone, the
-    /// journal beside them) reads whole, and the next write is the one file,
-    /// which reads back without the old journal file.
+    /// Law (audit X4 item 9: the two-file plane layout and the engine file's
+    /// `bridge_cursor` are no longer read): a plane file holding the overrides
+    /// alone is refused by name, never read as an empty plane; one written by
+    /// today's writer, even empty, reads back; an engine file still carrying
+    /// `bridge_cursor` is refused by name. Mutation: the deletion with no
+    /// refusal reads both as empty state.
     #[test]
-    fn a_two_file_plane_reads_and_is_rewritten_as_one() {
+    fn a_venue_file_in_a_retired_shape_is_refused_by_name() {
         use diorama_market::hold::Hold;
         use diorama_market::plane::PriceOverride;
-        let dir = std::env::temp_dir().join(format!("diorama-plane-file-{}", std::process::id()));
+        let dir = crate::test_dir("retired-venue");
         std::fs::create_dir_all(&dir).unwrap();
-        let (path, journal) = (dir.join("feed.json"), dir.join("scenario-journal.json"));
+        let path = dir.join("feed.json");
         let plane = PricePlane::default();
         let price = PriceOverride { mark: 80.into(), oracle: 80.into() };
-        let entry = plane.hold_price("ETH", price, Hold::owned("test", 1), 1);
-        let entries = plane.record(entry);
+        plane.record(plane.hold_price("ETH", price, Hold::owned("test", 1), 1));
         store::save(&path, &plane.overrides(), "old overrides").unwrap();
-        store::save(&journal, &entries, "old journal").unwrap();
-        let file = PlaneFile::new(Some(path.clone()), "plane").reading_legacy_journal(journal.clone());
-        let read = file.load().unwrap();
-        assert_eq!((read.overrides(), read.journal().len()), (plane.overrides(), 1));
-        file.persist(&read).unwrap();
-        std::fs::remove_file(&journal).unwrap();
-        let again = PlaneFile::new(Some(path), "plane").load().unwrap();
-        assert_eq!((again.overrides(), again.journal().len()), (plane.overrides(), 1));
+        let file = PlaneFile::new(Some(path.clone()), "plane");
+        assert!(matches!(file.load(), Err(Error::RetiredLayout { .. })), "the overrides alone are refused");
+        store::save(&path, &serde_json::json!({}), "old, empty").unwrap();
+        assert!(matches!(file.load(), Err(Error::RetiredLayout { .. })), "an empty old file too");
+        file.persist(&PricePlane::default()).unwrap();
+        assert_eq!(file.load().unwrap().journal().len(), 0, "today's empty plane reads back");
+        file.persist(&plane).unwrap();
+        assert_eq!(file.load().unwrap().overrides(), plane.overrides(), "and a held one");
+        let engine = dir.join("engine.json");
+        store::save(&engine, &serde_json::json!({"bridge_cursor": 7}), "old engine").unwrap();
+        assert!(matches!(read_engine(&engine), Err(Error::Retired { key: "bridge_cursor", .. })));
+        store::save(&engine, &serde_json::json!({"chain_cursor": 7}), "engine").unwrap();
+        assert_eq!(read_engine(&engine).unwrap().1, 7, "today's cursor reads");
         std::fs::remove_dir_all(&dir).ok();
     }
 
