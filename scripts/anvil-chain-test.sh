@@ -21,19 +21,36 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 PATH="$PATH:$HOME/.foundry/bin"
 
 fail() { echo "anvil-chain: FAIL: $*" >&2; exit 1; }
-# listening <url> <pid>: wait until the anvil at <url> answers, up to 60 s; fail
-# naming it if it exits first (a port already taken) or never answers. Was 5 s
-# and then on regardless: on a loaded host (the gate of 1a8dae4, 22 Dec) the
-# next call met a closed port, 'Connection refused', and the step failed for
-# no fault of what it checks.
-listening() {
-  local _
-  for _ in $(seq 600); do
-    cast chain-id --rpc-url "$1" >/dev/null 2>&1 && return 0
-    kill -0 "$2" 2>/dev/null || fail "the stand-in anvil at $1 exited before it answered (its port taken?)"
-    sleep 0.1
+# stand_in <anvil args...>: start a stand-in anvil and wait until it answers,
+# setting anvil_url and anvil_pid. Its port is one the kernel reports free (a
+# bind to port 0), never a random guess: a guessed port met another process
+# (the gate of cabaedb, 22 Dec: 'exited before it answered'). An anvil that
+# exits before it answers lost a race for its port, so another free port is
+# tried, 8 times. An answer counts only if this anvil is still alive after
+# it, so another process on the port is never taken for it. Waits up to 60 s
+# for each anvil to listen (it was 5 s, then on regardless: the gate of
+# 1a8dae4).
+pids=""
+trap 'kill $pids 2>/dev/null || true' EXIT
+stand_in() {
+  local _try _ port
+  for _try in $(seq 8); do
+    port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    anvil --port "$port" --silent --no-mining "$@" >/dev/null 2>&1 &
+    anvil_pid=$! anvil_url="http://127.0.0.1:$port"
+    pids="$pids $anvil_pid"
+    for _ in $(seq 600); do
+      kill -0 "$anvil_pid" 2>/dev/null || continue 2
+      if cast chain-id --rpc-url "$anvil_url" >/dev/null 2>&1; then
+        sleep 0.2
+        kill -0 "$anvil_pid" 2>/dev/null && return 0
+        continue 2
+      fi
+      sleep 0.1
+    done
+    fail "the stand-in anvil at $anvil_url did not answer within 60 s"
   done
-  fail "the stand-in anvil at $1 did not answer within 60 s"
+  fail "no stand-in anvil came up on 8 free ports (each exited before it answered)"
 }
 command -v anvil >/dev/null && command -v cast >/dev/null || fail "anvil and cast are needed"
 
@@ -48,12 +65,8 @@ segment=$(echo "$script" | sed -n '/# The block gas limit, read/,/# The gas limi
 slots=$(echo "$script" | sed -n 's/.*--slots-in-an-epoch \([0-9]*\).*/\1/p' | head -1)
 [ -n "$slots" ] || fail "the rendered anvil-v names no --slots-in-an-epoch (anvil's default puts safe 32 blocks back)"
 
-port=$((20000 + RANDOM % 20000))
-anvil --port "$port" --silent --no-mining >/dev/null 2>&1 &
-source_pid=$!
-trap 'kill "$source_pid" 2>/dev/null || true' EXIT
-url="http://127.0.0.1:$port"
-listening "$url" "$source_pid"
+stand_in
+url=$anvil_url
 # 100 blocks: small blocks, one big one 40 blocks before the head.
 cast rpc --rpc-url "$url" anvil_setBlockGasLimit 0x2dc6c0 >/dev/null
 cast rpc --rpc-url "$url" anvil_mine 0x3c >/dev/null
@@ -80,12 +93,8 @@ run "$dir" "http://127.0.0.1:1"
 grep -q '^rc=1$' "$dir/out" || fail "an unreadable source with nothing read before booted: $(cat "$dir/out")"
 rm -rf "$dir"
 
-final_port=$((port + 1))
-anvil --port "$final_port" --silent --no-mining --slots-in-an-epoch "$slots" >/dev/null 2>&1 &
-final_pid=$!
-trap 'kill "$source_pid" "$final_pid" 2>/dev/null || true' EXIT
-final="http://127.0.0.1:$final_port"
-listening "$final" "$final_pid"
+stand_in --slots-in-an-epoch "$slots"
+final=$anvil_url
 cast rpc --rpc-url "$final" anvil_mine 0x5 >/dev/null
 tags="$(cast block latest --field number --rpc-url "$final") $(cast block safe --field number --rpc-url "$final") $(cast block finalized --field number --rpc-url "$final")"
 [ "$tags" = "5 5 5" ] || fail "latest, safe, finalized read $tags with --slots-in-an-epoch $slots: HyperEVM is final at its head"
