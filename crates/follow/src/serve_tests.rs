@@ -93,11 +93,16 @@ async fn next<S: StreamExt<Item = Result<Client, tokio_tungstenite::tungstenite:
 
 /// The toy venue's `/stream` on a local port: its URL.
 async fn serve_toy(toy: Arc<Toy>) -> String {
+    serve_toy_in(toy, Sessions::default()).await
+}
+
+/// The toy venue's `/stream`, its sessions counted in `sessions`: its URL.
+async fn serve_toy_in(toy: Arc<Toy>, sessions: Sessions) -> String {
     let app = axum::Router::new().route(
         "/stream",
         axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
-            let served = toy.clone();
-            async move { upgrade.on_upgrade(move |socket| session(served, socket)) }
+            let (served, sessions) = (toy.clone(), sessions.clone());
+            async move { upgrade.on_upgrade(move |socket| session(served, socket, sessions)) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -201,4 +206,39 @@ async fn a_consumer_that_never_reads_is_dropped_within_the_venues_bound() {
     assert_eq!(latest.as_deref(), Some("v1000"), "the listener that reads is still served");
     assert_eq!(toy.held.load(Ordering::SeqCst), 1);
     drop(silent);
+}
+
+/// Law (ORCH, 22 Dec 2026, from the guard's C11: a socket dropped with its
+/// process reaches the client as a reset, and daloc says a lost session where
+/// the venue only rolled): a venue's stop closes every client's socket with a
+/// Close frame, 1001 going away, and returns once each has ended; a client
+/// that connects after it is closed the same way. Mutation: the stop that
+/// does not set the flag leaves the client's socket open (no Close in 2 s,
+/// and the stop reports it still open).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_venue_closes_every_socket_with_1001() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let sessions = Sessions::default();
+    let url = serve_toy_in(toy(), sessions.clone()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
+    let wait = Duration::from_secs(2);
+    assert_eq!(next(&mut socket, wait).await.as_deref(), Some("hello"));
+    let closed = tokio::spawn({
+        let sessions = sessions.clone();
+        async move { sessions.close("toy", Duration::from_secs(3)).await }
+    });
+    let close = |frame: Option<Result<Client, _>>| match frame {
+        Some(Ok(Client::Close(Some(close)))) => close.code,
+        other => panic!("not closed with a Close frame: {other:?}"),
+    };
+    let frame = tokio::time::timeout(wait, socket.next()).await.unwrap_or(None);
+    assert_eq!(close(frame), CloseCode::Away, "1001 going away");
+    drop(socket);
+    assert_eq!(closed.await.unwrap(), (1, 0), "one socket open, none left");
+    let (mut late, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut first = tokio::time::timeout(wait, late.next()).await.unwrap_or(None);
+    if matches!(first, Some(Ok(Client::Text(_)))) {
+        first = tokio::time::timeout(wait, late.next()).await.unwrap_or(None);
+    }
+    assert_eq!(close(first), CloseCode::Away, "a session opened after the stop is closed at once");
 }

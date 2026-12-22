@@ -34,6 +34,7 @@ impl Running {
     /// is written at each change. IO: the engine's file.
     pub async fn stop(self) -> Result<()> {
         let venue = self.venue;
+        venue.sessions.close("lighter", diorama_devnet::venue_store::CLOSE_SOCKETS).await;
         Ok(diorama_devnet::venue_store::stop_then_save(self.tasks, "lighter", || venue.sim.save()).await?)
     }
 }

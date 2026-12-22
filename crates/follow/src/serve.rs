@@ -23,9 +23,20 @@
 //! upstream streams they lease) are released, where an unbounded write would
 //! hold them for as long as the client kept its socket open. IO: the socket
 //! and the clock.
+//!
+//! **A stopping venue says so.** Every session is counted in its venue's
+//! [`Sessions`]; the venue's stop closes each with a Close frame, 1001 going
+//! away, and waits for them before its process ends. Decided 22 Dec 2026
+//! (ORCH, from the guard's C11: a socket the process dropped with its runtime
+//! reached the client as a reset, and daloc said a lost session where the
+//! venue had only rolled). Rejected: closing at the listener's end alone (the
+//! sockets are upgraded tasks, not the listener's). Wrong if a client must
+//! reconnect before the old pod stops: then the Service's endpoints are
+//! dropped first, which Kubernetes does on termination already.
 use axum::extract::ws::{Message, WebSocket};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -67,8 +78,82 @@ pub trait Served: Send + Sync + 'static {
     fn is_market(&self, live: &Self::Live) -> bool;
 }
 
-/// Serve one client's socket until it goes (see the module docs).
-pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket) {
+/// Every session one venue serves, and the flag that closes them
+/// ([`Sessions::close`]). Clones share both.
+#[derive(Clone, Debug)]
+pub struct Sessions {
+    closing: watch::Sender<bool>,
+    live: Arc<AtomicUsize>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self { closing: watch::channel(false).0, live: Arc::default() }
+    }
+}
+
+/// One session's place in [`Sessions`], given back when the session ends.
+struct Seat(Arc<AtomicUsize>);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Sessions {
+    /// Close every session with 1001 going away and wait, up to `within`,
+    /// until each has ended: how many were open, and how many still are. A
+    /// session opened after it is closed at once. One INFO names the sockets
+    /// closed; one WARN names any still open at `within`. IO: the clock.
+    pub async fn close(&self, venue: &'static str, within: Duration) -> (usize, usize) {
+        let open = self.live.load(Ordering::SeqCst);
+        self.closing.send_replace(true);
+        let deadline = Instant::now() + within;
+        while self.live.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let left = self.live.load(Ordering::SeqCst);
+        if left == 0 {
+            tracing::info!(venue, closed = open, "every websocket closed with 1001 going away");
+        } else {
+            tracing::warn!(venue, open, left, within_ms = within.as_millis() as u64, "websockets still open at the stop");
+        }
+        (open, left)
+    }
+
+    fn seat(&self) -> Seat {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Seat(self.live.clone())
+    }
+}
+
+/// Close `socket` with 1001 going away, then wait (up to a second) for the
+/// client's Close, the closing handshake.
+async fn going_away(socket: &mut WebSocket) {
+    let away = axum::extract::ws::CloseFrame { code: 1001, reason: "the venue simulator is stopping".into() };
+    if socket.send(Message::Close(Some(away))).await.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+/// Serve one client's socket until it goes or the venue stops (see the
+/// module docs).
+pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket, sessions: Sessions) {
+    let _seat = sessions.seat();
+    let mut closing = sessions.closing.subscribe();
+    let stopping = async move {
+        let _ = closing.wait_for(|closing| *closing).await;
+    };
+    tokio::pin!(stopping);
     if let Some(greeting) = served.greeting() {
         if !send(&mut socket, &*served, greeting).await {
             return;
@@ -85,6 +170,10 @@ pub async fn session<S: Served>(served: Arc<S>, mut socket: WebSocket) {
     let mut flush_at: Option<Instant> = None;
     loop {
         let open = tokio::select! {
+            () = &mut stopping => {
+                going_away(&mut socket).await;
+                false
+            }
             _ = tick.tick() => push(&mut socket, &mut subs, &*served, false).await && push(&mut socket, &mut subs, &*served, true).await,
             signal = changes.changed() => {
                 if flush_at.is_none() {

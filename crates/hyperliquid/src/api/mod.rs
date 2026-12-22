@@ -62,6 +62,9 @@ pub struct ApiState {
     /// The pass-through reads' cache (`diorama_follow::relay`, the relay both
     /// sims share).
     pub(crate) relay: diorama_follow::relay::Cache,
+    /// The venue websocket's sessions, closed with 1001 when the venue stops
+    /// (`diorama_follow::serve::Sessions`).
+    pub sessions: diorama_follow::serve::Sessions,
 }
 
 impl ApiState {
@@ -82,6 +85,7 @@ impl ApiState {
             last_ready: std::sync::Mutex::new(None),
             verify_signatures: true,
             relay: diorama_follow::relay::Cache::default(),
+            sessions: diorama_follow::serve::Sessions::default(),
         }
     }
 

@@ -327,7 +327,8 @@ pub async fn ws(
     State(state): State<Arc<ApiState>>,
     upgrade: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| diorama_follow::serve::session(state, socket))
+    let sessions = state.sessions.clone();
+    upgrade.on_upgrade(move |socket| diorama_follow::serve::session(state, socket, sessions))
 }
 
 /// Hyperliquid's channels on the served session both sims share

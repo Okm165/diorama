@@ -38,6 +38,12 @@ use std::time::{Duration, Instant};
 /// blocking call (a save's fsync) takes longer.
 pub const STOP_TASKS_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long a venue's stop waits for its websocket sessions to close with
+/// 1001 before it stops its tasks (`diorama_follow::serve::Sessions::close`):
+/// a session sends its Close and waits a second for the client's, so 5 s
+/// covers a slow reader's last frame, inside every venue pod's grace.
+pub const CLOSE_SOCKETS: Duration = Duration::from_secs(5);
+
 /// Abort every task in `tasks` and wait for them (at most
 /// [`STOP_TASKS_WITHIN`]), then `save` once. Logged with how long each half
 /// took, so a slow exit names its cause. IO: what `save` writes.

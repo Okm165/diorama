@@ -34,6 +34,8 @@ pub struct Running {
     pub routes: axum::Router,
     sim: Arc<crate::sim::Sim>,
     api: tokio::task::JoinHandle<Result<()>>,
+    /// The venue websocket's sessions, closed with 1001 first at the stop.
+    sessions: diorama_follow::serve::Sessions,
     /// Every task the venue started (the market plane, its heartbeat, the
     /// bridge, the tick): stopped before the final save.
     tasks: tokio::task::JoinSet<()>,
@@ -43,6 +45,7 @@ impl Running {
     /// Stop the venue, then save it once, as every venue stops
     /// (`diorama_devnet::venue_store::stop_then_save`). IO: the engine's file.
     pub async fn stop(self) -> Result<()> {
+        self.sessions.close("hyperliquid", diorama_devnet::venue_store::CLOSE_SOCKETS).await;
         self.api.abort();
         let sim = self.sim;
         Ok(diorama_devnet::venue_store::stop_then_save(self.tasks, "hyperliquid", || sim.save()).await?)
@@ -137,6 +140,7 @@ impl Opened {
         );
         Ok(Running {
             routes: crate::api::control_router(state.clone(), self.controls),
+            sessions: state.sessions.clone(),
             control: state,
             sim: self.sim,
             api,

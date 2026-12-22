@@ -86,6 +86,9 @@ pub struct Venue {
     state: Mutex<LighterState>,
     store: Option<PathBuf>,
     pub settings: Settings,
+    /// The venue websocket's sessions, closed with 1001 when the venue stops
+    /// (`diorama_follow::serve::Sessions`).
+    pub sessions: diorama_follow::serve::Sessions,
 }
 
 impl Venue {
@@ -123,6 +126,7 @@ impl Venue {
             state: Mutex::new(state),
             store,
             settings,
+            sessions: diorama_follow::serve::Sessions::default(),
         }
     }
 
