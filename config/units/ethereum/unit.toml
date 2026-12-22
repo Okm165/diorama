@@ -22,8 +22,11 @@ follow = "latest"
 # margin leaves the environment (Aave's 150 s margin allows 120 s; mainnet's
 # worst measured is 96 s; ORCH's ARCH REVIEW, 22 Dec 2026). 1 slot (12 s) plus
 # the pipeline after the releasing block (p99 7.9 s, max 9.3 s; SIM, k8s35,
-# 19:15-20:02Z 22 Dec 2026, 235 blocks) replays at p50 ~15.4 s, max ~28 s on a
-# missed slot; 2 measured p50 27.5 s, max 40.2 s. The law:
+# 19:15-20:02Z 22 Dec 2026, 235 blocks). Projected on those blocks (each one's
+# real wait for its child plus its measured pipeline): p50 15.4 s, p90 17.5,
+# p99 20.3, max 28.2 (the max a missed slot; 234 of 235 inside 24 s). Measured
+# with 2: p50 27.5 s, p90 29.5, p99 32.3, max 40.2. ORCH accepted 1 against the
+# 24 s budget (22 Dec 2026); 0 is refused (reorg). The law:
 # the_ethereum_replay_fits_the_lateness_budget_and_waits_for_a_child. (The
 # old reason for 2, blob sidecars not yet in the beacon, went with the M
 # replay chain in 16fddc0: nothing fetches blobs since.)
