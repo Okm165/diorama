@@ -105,7 +105,6 @@ pub struct OwnershipCount {
 
 /// The recorded account fields of one shadowed account (any subset).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(from = "RawAccountValues")]
 pub(crate) struct AccountValues {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<U256>,
@@ -119,42 +118,6 @@ impl AccountValues {
     /// Is any field recorded? (A mark with nothing recorded is handed back.)
     fn any(&self) -> bool {
         self.balance.is_some() || self.nonce.is_some() || self.code.is_some()
-    }
-}
-
-/// The persisted form: today's map, or the older `[balance, nonce]` tuple.
-/// Old files must keep loading (the registry is a state file, not a cache).
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawAccountValues {
-    Legacy((U256, u64)),
-    Current(RawCurrent),
-}
-
-#[derive(Deserialize)]
-struct RawCurrent {
-    #[serde(default)]
-    balance: Option<U256>,
-    #[serde(default)]
-    nonce: Option<u64>,
-    #[serde(default)]
-    code: Option<Bytes>,
-}
-
-impl From<RawAccountValues> for AccountValues {
-    fn from(raw: RawAccountValues) -> Self {
-        match raw {
-            RawAccountValues::Legacy((balance, nonce)) => Self {
-                balance: Some(balance),
-                nonce: Some(nonce),
-                code: None,
-            },
-            RawAccountValues::Current(c) => Self {
-                balance: c.balance,
-                nonce: c.nonce,
-                code: c.code,
-            },
-        }
     }
 }
 
@@ -872,19 +835,6 @@ mod tests {
         s.unmark_account_fields(a);
         assert!(!s.values.contains_key(&a) && !s.account_values.contains_key(&a));
         assert_eq!(s.prune_orphans(), (0, 0)); // nothing left to prune
-    }
-
-    /// The pre-code registry stored `[balance, nonce]`: old state files must
-    /// keep loading (the registry is a state file, not a cache).
-    #[test]
-    fn legacy_account_values_parse() {
-        let a = Address::repeat_byte(0xab);
-        let json = format!(r#"{{"accounts":["{a:?}"],"account_values":{{"{a:?}":[5,3]}}}}"#);
-        let s: Shadow = serde_json::from_str(&json).unwrap();
-        let v = s.account_values.get(&a).expect("legacy tuple loaded");
-        assert_eq!(v.balance, Some(U256::from(5u64)));
-        assert_eq!(v.nonce, Some(3));
-        assert!(v.code.is_none());
     }
 
     /// A recorded zero restores as a zero; only an absent field means "never
