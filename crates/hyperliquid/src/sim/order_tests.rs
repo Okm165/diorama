@@ -2572,6 +2572,46 @@ fn a_new_position_opens_in_the_default_or_set_margin_mode() {
     );
 }
 
+/// Law (audit X4 item 9: the pre-enum flags are no longer read): a resting
+/// order written as `isBuy` / `reduceOnly` and a leverage setting written as
+/// `isCross` are refused, never read; today's shapes round-trip. Mutation:
+/// the aliases and `MarginMode`'s boolean arm back read all three.
+#[test]
+fn pre_enum_flags_in_a_state_file_are_refused() {
+    let order = RestingOrder {
+        oid: 1,
+        account: Address::repeat_byte(0xaa).into(),
+        coin: "ETH".into(),
+        side: Side::Buy,
+        px: dec("100"),
+        sz: dec("1"),
+        orig_sz: dec("1"),
+        reduce: Reduce::Any,
+        tif: Tif::Gtc,
+        cloid: None,
+        trigger: None,
+        placed_ms: 0,
+        filled_sz: Decimal::ZERO,
+        filled_ntl: Decimal::ZERO,
+        builder: None,
+        spot_hold: None,
+    };
+    let today = serde_json::to_value(&order).unwrap();
+    assert_eq!(serde_json::from_value::<RestingOrder>(today.clone()).unwrap(), order);
+    for (key, old, flag) in [("side", "isBuy", true), ("reduce", "reduceOnly", false)] {
+        let mut file = today.clone();
+        let map = file.as_object_mut().unwrap();
+        map.remove(key);
+        map.insert(old.into(), flag.into());
+        assert!(serde_json::from_value::<RestingOrder>(file).is_err(), "{old} is refused");
+    }
+    let setting = crate::sim::account::LeverageSetting { mode: diorama_market::mode::MarginMode::Cross, leverage: 5 };
+    let text = serde_json::to_string(&setting).unwrap();
+    assert_eq!(serde_json::from_str::<crate::sim::account::LeverageSetting>(&text).unwrap(), setting);
+    let old = r#"{"isCross": true, "leverage": 5}"#;
+    assert!(serde_json::from_str::<crate::sim::account::LeverageSetting>(old).is_err(), "isCross is refused");
+}
+
 /// State written before builder fees existed still loads: no approvals,
 /// no builder on a resting order, no `builderFee` on a fill; and the new
 /// fields round-trip when set (and are omitted when not).

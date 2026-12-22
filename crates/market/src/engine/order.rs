@@ -539,18 +539,16 @@ pub struct RestingOrder {
     pub oid: u64,
     pub account: AccountId,
     pub coin: String,
-    /// The side (`isBuy`/`is_buy` in pre-enum state files; the aliases and
-    /// the tolerant `Side` deserializer migrate them).
-    #[serde(alias = "isBuy", alias = "is_buy")]
+    /// The side (a file from before the enum, `isBuy`, lacks it and is
+    /// refused: audit X4 item 9).
     pub side: Side,
     /// The limit price (a resting order always has one).
     pub px: Decimal,
     /// The remaining size.
     pub sz: Decimal,
     pub orig_sz: Decimal,
-    /// The reduce-only flag (`reduceOnly` in pre-enum state files; the alias
-    /// and the tolerant `Reduce` deserializer migrate them).
-    #[serde(alias = "reduceOnly", alias = "reduce_only")]
+    /// Whether the order may only reduce (a file from before the enum,
+    /// `reduceOnly`, lacks it and is refused).
     pub reduce: Reduce,
     pub tif: Tif,
     #[serde(default)]

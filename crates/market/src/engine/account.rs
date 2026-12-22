@@ -430,9 +430,8 @@ impl Account {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LeverageSetting {
-    /// The margin mode (the wire's `isCross`, named; the aliases and the
-    /// tolerant `MarginMode` deserializer migrate pre-enum state files).
-    #[serde(alias = "isCross", alias = "is_cross")]
+    /// The margin mode (the wire's `isCross`, named; a file from before the
+    /// enum lacks it and is refused).
     pub mode: MarginMode,
     pub leverage: u32,
 }
