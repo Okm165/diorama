@@ -41,7 +41,8 @@ diorama_devnet::registry! {
         counter reorgs_detected = "diorama_reorgs_detected_total", "upstream reorgs detected (applied diffs self-heal on the new branch)";
         gauge bal_writes = "diorama_bal_writes_last_block", "watch-list writes applied to T in the last applied parent block";
         counter t_convergence_ok = "diorama_t_convergence_ok_total", "devnet probes matching the source at the applied parent block";
-        counter t_convergence_lagged = "diorama_t_convergence_lagged_total", "devnet probes behind the source within the tolerated lag (probe_lag_blocks): the mirror catching up";
+        counter t_convergence_lagged = "diorama_t_convergence_lagged_total", "devnet probes behind the source within the tolerated lag (the follow margin, live)";
+        counter t_probe_catching_up = "diorama_t_probe_catching_up_total", "devnet probes not run because the applier is catching up (applied block more than the follow margin behind the follow head)";
         counter t_convergence_failed = "diorama_t_convergence_failures_total", "devnet probes diverging from the source past the tolerated lag, or unreadable (devnet-owned accounts skipped)";
         gauge t_convergence_last_failed = "diorama_t_convergence_last_failed", "devnet probes that diverged in the last applied block";
         counter t_probe_skipped = "diorama_t_probe_skipped_total", "probes skipped because their target is devnet-owned (a devnet write to a shared contract hides that contract's probes until it is handed back)";

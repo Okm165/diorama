@@ -141,13 +141,6 @@ status_log_interval_ms = 60000
 # validation).
 drift_sample_keys = 8
 sweep = "sampled"
-# A probe may disagree with its source for this many consecutive applied
-# blocks and be a lag (an info line naming the lag in blocks), a warn only
-# past it. The feed bridge writes a new Chainlink round by transaction, so
-# a price read through it lands one block after its source's (measured
-# 2026-12-09 on k8s-7: every mismatch of Aave's WETH, WBTC and wstETH
-# prices was a single block, 0.56 to 0.58 %, the round's own move).
-probe_lag_blocks = 2
 
 [engine.source_sync]
 # The sync runs when the instance supplies both the engine API endpoint and

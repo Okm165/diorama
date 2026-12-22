@@ -33,7 +33,7 @@ pub enum Mismatch {
 }
 
 impl Lags {
-    /// A lag of at most `tolerated` blocks (`probe_lag_blocks`).
+    /// A lag of at most `tolerated` blocks (the chain's follow margin).
     #[must_use]
     pub fn new(tolerated: u64) -> Self {
         Self {
@@ -52,6 +52,12 @@ impl Lags {
         (*streak, kind)
     }
 
+    /// Every run ends unjudged: the probes were not run (a catch-up), so a
+    /// run on either side of it is not one run.
+    pub fn forget(&self) {
+        self.streaks.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
     /// `probe` agrees: the run it ends (0: none).
     pub fn agree(&self, probe: &str) -> u64 {
         self.streaks
@@ -68,7 +74,7 @@ impl Lags {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProbeOutcome {
     pub ok: usize,
-    /// Mismatches within the tolerated lag (`probe_lag_blocks`): the mirror
+    /// Mismatches within the tolerated lag (the follow margin): the mirror
     /// catching up, not a divergence.
     pub lagged: usize,
     pub failed: usize,

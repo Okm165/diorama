@@ -62,7 +62,8 @@ pub struct Ctx {
     /// probes); rendered beside the shared admin gauges.
     pub(crate) follow_metrics: ParentMetrics,
     /// Each probe's run of mismatched blocks across the applier's per-block
-    /// runs: a lag up to `[engine.verifier] probe_lag_blocks` is an info line.
+    /// runs: a lag up to the chain's `follow_margin_blocks` (live, one block a
+    /// slot: the margin's own duration) is an info line.
     pub(crate) probe_lags: diorama_devnet::probes::Lags,
     /// The declared lender reserves and which are past the tolerated rate
     /// gap (`crate::parent::reserves`).
@@ -120,12 +121,12 @@ impl Ctx {
         let engine_api = build_engine_api(&engine)?;
         Ok(Self {
             controls: cfg.unit.controls,
+            probe_lags: diorama_devnet::probes::Lags::new(chain.follow_margin_blocks),
             chain,
             evm_chain_id,
             source_chain_id,
             fork,
             lenders: crate::parent::reserves::Lenders::new(engine.ownership.lenders.clone()),
-            probe_lags: diorama_devnet::probes::Lags::new(engine.verifier.probe_lag_blocks),
             engine,
             target_rpc,
             source_rpc,

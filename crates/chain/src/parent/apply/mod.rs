@@ -26,7 +26,7 @@ use diorama_config::bundle::{ClockPolicy, MinePolicy};
 use parity::parity_step;
 use prepend::{mark_own_writes, prepend_and_mark};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) struct ApplyOutcome {
     pub source: &'static str,
@@ -426,16 +426,52 @@ async fn late_completion(ctx: &Ctx, n: u64, t_head: u64, started: Instant) -> Re
     })
 }
 
-/// A slot block's timestamp: the wall clock plus the plane's live offset
-/// (`/admin/time`), clamped to last+1 so a deliberate jump can never go
-/// non-monotonic (anvil would then mine with its own default and the
-/// context would silently drift, measured). The wall clock, not the parent's
-/// timestamp: a real chain's head is within one slot of the clock, and the
-/// parent's own time carried the whole follow pipeline's lag into T's head
-/// (24 to 42 s behind the clock against the real chain's 8.5 s, measured
-/// 2026-12-09), which every expiry and wait timed on T inherited.
-pub(crate) fn slot_timestamp(now_secs: u64, offset: u64, last: u64) -> u64 {
-    now_secs.saturating_add(offset).max(last.saturating_add(1))
+/// A slot block's timestamp: `max(last + 1, min(source + margin, now) +
+/// offset)`, `source` the applied parent block's own time and `margin` the
+/// oldest a live block's source can be: the follow margin plus the slot its
+/// head is in, `(follow_margin_blocks + 1) x block_time` ([`live_margin`];
+/// `None`: a source with no fixed block time, whose blocks take the clock). A live block's source time is within the margin
+/// of the clock, so it is stamped with the wall clock: a real chain's head is
+/// within one slot of the clock, and the parent's own time carried the whole
+/// follow pipeline's lag into T's head (24 to 42 s behind the clock against
+/// the real chain's 8.5 s, measured 2026-12-09), which every expiry and wait
+/// timed on T inherited. last+1 keeps a deliberate jump monotonic (anvil
+/// would otherwise mine with its own default and the context drift,
+/// measured).
+///
+/// Decided 22 Dec 2026 (SIM, ORCH's audit X2 and design review; the k8s35
+/// epoch's 'chain-1 clock -14 s'): a replayed block is stamped with its
+/// source block's time plus the margin, not the clock. Stamps must strictly
+/// rise, so a catch-up applying N blocks in under N seconds and stamped at
+/// the clock ran ahead of it (+15 s at 26684207); the source's own times are
+/// a slot apart and all past, which is the room a replay needs. Where a
+/// stamp would still pass the clock (two live blocks in one second), the
+/// applier waits for it ([`stamp_wait`]). Rejected: stamping the clock and
+/// accepting the run-ahead (expiries set on the clock and checked on block
+/// time shift by it); the parent's time alone (the 12-09 lag above).
+pub(crate) fn slot_timestamp(now_secs: u64, offset: u64, last: u64, source: u64, margin: Option<u64>) -> u64 {
+    let clock = margin.map_or(now_secs, |margin| now_secs.min(source.saturating_add(margin)));
+    clock.saturating_add(offset).max(last.saturating_add(1))
+}
+
+/// The oldest a live block's source time can be, in seconds: the follow
+/// margin's blocks plus the slot the source head is in. Pure.
+pub(crate) fn live_margin(block_time_ms: Option<u64>, follow_margin_blocks: u64) -> Option<u64> {
+    block_time_ms.map(|ms| ms.saturating_mul(follow_margin_blocks.saturating_add(1)) / 1_000)
+}
+
+/// The longest the applier waits for the clock to reach a block's stamp:
+/// past it the block is mined ahead of the clock (a scenario that moved the
+/// clock back must not stall the chain), which says so.
+const STAMP_WAIT_MAX: Duration = Duration::from_secs(2);
+
+/// How long to wait before mining a block stamped `stamp` (seconds) at the
+/// clock `now_ms` plus `offset`: until the clock reaches it, at most
+/// [`STAMP_WAIT_MAX`]; `None` when it is not ahead. Pure.
+pub(crate) fn stamp_wait(stamp: u64, now_ms: u64, offset: u64) -> Option<Duration> {
+    let clock_ms = now_ms.saturating_add(offset.saturating_mul(1_000));
+    let ahead = stamp.saturating_mul(1_000).checked_sub(clock_ms).filter(|ms| *ms > 0)?;
+    Some(Duration::from_millis(ahead).min(STAMP_WAIT_MAX))
 }
 
 /// Align the next block's context to the parent's (coinbase, prevrandao,
@@ -452,7 +488,15 @@ pub(crate) async fn align_context(ctx: &Ctx, header: &Header) -> Result<()> {
         .await?
         .header
         .timestamp;
-    let ts = slot_timestamp(diorama_config::boot::now_ms() / 1000, offset, last_ts);
+    let margin = live_margin(ctx.chain.block_time_ms, ctx.chain.follow_margin_blocks);
+    let now_ms = diorama_config::boot::now_ms();
+    let ts = slot_timestamp(now_ms / 1_000, offset, last_ts, header.timestamp, margin);
+    if let Some(wait) = stamp_wait(ts, now_ms, offset) {
+        if wait >= STAMP_WAIT_MAX {
+            tracing::warn!(block = header.number, stamp = ts, "a block is stamped ahead of the clock: its parent already is");
+        }
+        tokio::time::sleep(wait).await;
+    }
     if let Err(e) = ctx.target_rpc.set_next_block_context(ts, header).await {
         tracing::warn!(error = %e, "context alignment failed");
     }
@@ -501,9 +545,51 @@ mod tests {
     /// the last block's.
     #[test]
     fn a_slot_block_is_stamped_with_the_wall_clock() {
-        assert_eq!(slot_timestamp(1_000, 0, 900), 1_000, "the clock, not the lagging parent");
-        assert_eq!(slot_timestamp(1_000, 30, 900), 1_030, "a scenario's offset still moves it");
-        assert_eq!(slot_timestamp(1_000, 0, 1_000), 1_001, "never non-monotonic");
+        let live = live_margin(Some(12_000), 2);
+        assert_eq!(live, Some(36), "two blocks of margin and the head's slot");
+        assert_eq!(slot_timestamp(1_000, 0, 900, 990, live), 1_000, "the clock, not the lagging parent");
+        assert_eq!(slot_timestamp(1_000, 30, 900, 990, live), 1_030, "a scenario's offset still moves it");
+        assert_eq!(slot_timestamp(1_000, 0, 1_000, 990, live), 1_001, "never non-monotonic");
+        assert_eq!(slot_timestamp(1_000, 0, 900, 0, None), 1_000, "no block time: the clock");
+    }
+
+    /// Law (ORCH's audit X2; k8s35's epoch stamped a replayed block 15 s past
+    /// the clock): a catch-up of 200 source blocks, a slot apart, applied 0.3
+    /// s apart, then live blocks a slot apart: no block is mined stamped past
+    /// the clock, stamps strictly rise across the switch, a live block takes
+    /// the clock, and the applier waits under two seconds in all. Mutation:
+    /// the clock alone (the stamp before) runs ahead from the first replayed
+    /// block and waits about 140 s.
+    #[test]
+    fn a_catch_up_is_never_stamped_past_the_clock() {
+        let (slot, follow) = (12_u64, 24_u64);
+        let margin = live_margin(Some(slot * 1_000), 2).unwrap();
+        let mut now_ms: u64 = 1_800_000_000_000;
+        let head = now_ms / 1_000 - follow - 5;
+        let mut last = head - 200 * slot - 600;
+        let mut waited = Duration::ZERO;
+        let mut mine = |source: u64, now_ms: &mut u64, last: &mut u64| {
+            let stamp = slot_timestamp(*now_ms / 1_000, 0, *last, source, Some(margin));
+            if let Some(wait) = stamp_wait(stamp, *now_ms, 0) {
+                waited += wait;
+                *now_ms += u64::try_from(wait.as_millis()).unwrap();
+            }
+            assert!(stamp * 1_000 <= *now_ms, "block at {source} stamped {stamp}, past the clock {now_ms}");
+            assert!(stamp > *last, "stamps strictly rise");
+            *last = stamp;
+            stamp
+        };
+        for i in 0..200 {
+            mine(head - (199 - i) * slot, &mut now_ms, &mut last);
+            now_ms += 300;
+        }
+        for i in 0..5 {
+            now_ms += slot * 1_000 + 250 * i;
+            let source = now_ms / 1_000 - follow - 1 - 2 * i;
+            let stamp = mine(source, &mut now_ms, &mut last);
+            assert_eq!(stamp, now_ms / 1_000, "a live block takes the clock");
+        }
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
     }
 
     /// Law: one T block per parent block: the applied block is mined only

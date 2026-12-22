@@ -182,10 +182,33 @@ fn word_of<E: std::fmt::Display>(
     }
 }
 
+/// Whether the applier is catching up: block `applied` is more than the
+/// follow margin (plus the head's own slot) behind the follow head. Pure.
+///
+/// Decided 22 Dec 2026 (SIM, ORCH's design review; k8s35's re-epoch: every
+/// one of 40 'convergence failures' fell in the 23 s replay, the Aave prices
+/// the feed bridge writes on its 5 s net while blocks applied 0.3 s apart): a
+/// replay is not judged, so a probe judges only live blocks, where the
+/// tolerance is the follow margin's own duration and a divergence past it
+/// fails at once. Rejected: a tolerance in seconds fitted to one replay (a
+/// heuristic); waking the bridge per replayed block (900k source reads on a
+/// 100k-block replay, `wake_feed_if_near_head`).
+pub(crate) fn catching_up(applied: u64, follow_head: u64, margin: u64) -> bool {
+    applied.saturating_add(margin).saturating_add(1) < follow_head
+}
+
 /// Probe parity for T (the plan's invariant: "probe parity on T after context
 /// alignment"). Devnet-owned targets are skipped - their state is the
 /// devnet's, not mainnet's.
 async fn t_convergence_probes(ctx: &Ctx, n: u64) -> Result<()> {
+    let follow_head = ctx.follow_metrics.source_follow_head.load(Ordering::Relaxed);
+    if catching_up(n, follow_head, ctx.chain.follow_margin_blocks) {
+        ctx.probe_lags.forget();
+        let probes = ctx.engine.verifier.probes.len() as u64;
+        ctx.follow_metrics.add(&ctx.follow_metrics.t_probe_catching_up, probes);
+        tracing::debug!(block = n, follow_head, probes, "probes not run: catching up");
+        return Ok(());
+    }
     let probes = ProbeRunner::devnet(
         &ctx.engine.verifier.probes,
         &ctx.plane.shadow,
@@ -221,6 +244,22 @@ async fn t_convergence_probes(ctx: &Ctx, n: u64) -> Result<()> {
 mod tests {
     use alloy_primitives::{Address, U256};
     use diorama_anvil::{Key, Write};
+
+    /// Law (ORCH's design review; k8s35's re-epoch: 40 'convergence failures',
+    /// all in the replay): a block more than the follow margin (and the head's
+    /// slot) behind the follow head is a catch-up and its probes are not
+    /// judged; the live block the margin schedules, and one a slot behind it,
+    /// are judged. Mutation: never catching up (the probes before) judges the
+    /// replay.
+    #[test]
+    fn a_replayed_block_is_catching_up_and_a_live_one_is_judged() {
+        use super::catching_up;
+        assert!(!catching_up(101, 103, 2), "the live block: head - margin");
+        assert!(!catching_up(100, 103, 2), "a slot behind it (the head just moved)");
+        assert!(catching_up(99, 103, 2), "past the margin and the slot: catching up");
+        assert!(catching_up(26_685_291, 26_685_403, 2), "the re-epoch's replay");
+        assert!(!catching_up(5, 0, 2), "no follow head yet: not catching up");
+    }
 
     /// Only storage writes are sampled (the drift lens); account-field writes
     /// carry no storage key (the venue's live parity re-reads the composed

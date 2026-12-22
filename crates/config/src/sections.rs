@@ -629,10 +629,6 @@ pub struct VerifierSection {
     /// probes.
     #[serde(default)]
     pub probes: Vec<Probe>,
-    /// How many consecutive applied blocks a probe may disagree with its
-    /// source and still be a lag (an info line naming it in blocks); one that
-    /// lasts longer is a warn.
-    pub probe_lag_blocks: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
