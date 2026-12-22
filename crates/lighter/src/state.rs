@@ -46,11 +46,6 @@ pub struct LighterState {
     /// The last sequence index handed out (a transaction's and an order's).
     #[serde(default)]
     pub sequence: u64,
-    /// The gateway's cursor as a file written before the engine's file
-    /// carried it holds it: read once by `Venue::load`, never written (the
-    /// cursor is `Venue::cursor`, saved with the engine).
-    #[serde(default, skip_serializing)]
-    pub gateway_block: Option<u64>,
     /// The deposit logs credited (`tx hash:log index`), so a rescan never
     /// credits one twice.
     #[serde(default)]

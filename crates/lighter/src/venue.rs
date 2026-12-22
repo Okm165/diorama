@@ -91,21 +91,22 @@ pub struct Venue {
     pub sessions: diorama_follow::serve::Sessions,
 }
 
+/// `lighter.json`'s key for the gateway's cursor before the engine's file
+/// carried it: no file since epoch a7def46 holds it (audit X4 item 9).
+const RETIRED: diorama_devnet::store::Retired = diorama_devnet::store::Retired {
+    keys: &["gateway_block"],
+    since: "the cursor moved into the engine's file (epoch a7def46 wrote none)",
+};
+
 impl Venue {
     /// The venue resuming `dir`'s files: `lighter.json` (its own state) and
     /// `lighter-sim.json` (the engine with the gateway's cursor,
     /// `diorama_devnet::venue_store`).
     pub fn load(dir: &Path, market: Arc<LighterMarket>, settings: Settings) -> Result<Self> {
         let path = dir.join("lighter.json");
-        let mut state = diorama_devnet::store::load::<LighterState>(&path, STATE)?.unwrap_or_default();
+        let state = diorama_devnet::store::load_current::<LighterState>(&path, STATE, RETIRED)?.unwrap_or_default();
         let rules = crate::rules::rules(AccountId::Index(settings.llp));
         let engine = open_engine(Some(dir.join("lighter-sim.json")), (settings.terminal_orders, rules), crate::now_ms, |_| {})?;
-        // A state written while the cursor lived in `lighter.json`: the
-        // engine's file takes it, saved before `lighter.json` forgets it.
-        if let (0, Some(block)) = (engine.cursor.get(), state.gateway_block.take()) {
-            engine.cursor.set(block);
-            engine.sim.mark_dirty()?;
-        }
         let venue = Self::with_engine(market, engine, (state, Some(path)), settings);
         venue.backfill_withdrawals()?;
         Ok(venue)
@@ -394,21 +395,24 @@ pub(crate) mod tests {
         market.plane().put_book(book, now);
     }
 
-    /// A `lighter.json` written while it held the gateway's cursor hands it
-    /// to the engine's file once: the cursor resumes from the engine, and
-    /// `lighter.json` no longer carries it.
+    /// Law (audit X4 item 9: `lighter.json`'s `gateway_block` is no longer
+    /// read): a file still carrying it is refused by name, never resumed at
+    /// cursor 0; today's file, written by the venue, resumes. Mutation: the
+    /// deletion with no refusal loads it with the cursor at 0.
     #[test]
-    fn the_gateway_cursor_moves_into_the_engine_file() {
+    fn a_lighter_file_with_the_old_cursor_key_is_refused_by_name() {
         let dir = std::env::temp_dir().join(format!("diorama-lighter-cursor-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("lighter.json"), r#"{"gateway_block": 777}"#).unwrap();
         let market = || Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
         let venue = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
-        assert_eq!(venue.cursor.get(), 777);
+        venue.cursor.set(777);
         venue.with_state(|_| Ok(())).unwrap();
-        assert!(!std::fs::read_to_string(dir.join("lighter.json")).unwrap().contains("gateway_block"));
+        venue.sim.mark_dirty().unwrap();
         let resumed = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
-        assert_eq!(resumed.cursor.get(), 777, "from the engine's file");
+        assert_eq!(resumed.cursor.get(), 777, "today's files resume");
+        std::fs::write(dir.join("lighter.json"), r#"{"gateway_block": 777}"#).unwrap();
+        let refused = Venue::load(&dir, market(), settings(Signatures::unverified())).map(|_| ()).unwrap_err();
+        assert!(refused.to_string().contains("gateway_block"), "refused by name: {refused}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
