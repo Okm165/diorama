@@ -1,0 +1,107 @@
+//! The served surface a consumer reads (DIO-I40): every `/info` type and
+//! websocket channel a consumer of this mirror names, posted at the public
+//! router, is routed. The lists are read where the consumers ask (23 Dec 2026):
+//! daloc's place file `config/venues/hyperliquid.toml` `[provider] routes`,
+//! its place resolution and tools (`meta`, `perpDexs`), its stream
+//! (`endpoints/hyperliquid/src/session/stream.rs`: `activeAssetCtx`, `bbo`), the
+//! front end's `src/venue/info.ts` (`candleSnapshot`, `userFills`, `l2Book`,
+//! `clearinghouseState`, `metaAndAssetCtxs`) and QA's `venue_marks.py`
+//! (`metaAndAssetCtxs`, `allMids`). A name leaves a list only when no consumer
+//! asks it; a deletion keeps every name here. `scripts/surface-check.py` reads
+//! [`CONSUMED`] and refuses a place file whose `routes` name one it lacks.
+use super::ApiState;
+use std::sync::Arc;
+
+/// Every `/info` type a consumer posts.
+const CONSUMED: &[&str] = &[
+    "metaAndAssetCtxs",
+    "l2Book",
+    "clearinghouseState",
+    "spotClearinghouseState",
+    "userAbstraction",
+    "userFillsByTime",
+    "userFunding",
+    "userNonFundingLedgerUpdates",
+    "orderStatus",
+    "meta",
+    "perpDexs",
+    "allMids",
+    "candleSnapshot",
+    "userFills",
+];
+
+/// Every websocket channel a consumer subscribes.
+const CHANNELS: &[&str] = &["activeAssetCtx", "bbo"];
+
+/// The venue's answer to a type it does not know (`info::deserialize_failure`).
+const UNROUTED: &str = "Failed to deserialize the JSON body into the target type";
+
+/// One request of `kind` carrying every field a consumed type takes, so only
+/// an unrouted type is the venue's 422.
+fn body(kind: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": kind,
+        "user": "0x0000000000000000000000000000000000000001",
+        "coin": "ETH",
+        "oid": 1,
+        "startTime": 0,
+        "req": {"coin": "ETH", "interval": "1m", "startTime": 0, "endTime": 60_000},
+    })
+}
+
+/// The router on a port, over an empty feed and sim.
+async fn served() -> String {
+    let feed = crate::feed::MarketFeed::memory(vec!["ETH".into()]);
+    let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
+    let state = Arc::new(ApiState::new(
+        Arc::new(feed),
+        Arc::new(crate::sim::memory()),
+        api,
+        None,
+        std::time::Duration::from_secs(1),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, super::info_router(state))
+            .await
+            .unwrap();
+    });
+    format!("http://{addr}/info")
+}
+
+/// The names of `kinds` the router at `url` does not route.
+async fn unrouted(url: &str, kinds: &[&str]) -> Vec<String> {
+    let client = reqwest::Client::new();
+    let mut missing = Vec::new();
+    for kind in kinds {
+        let answer = client.post(url).json(&body(kind)).send().await.unwrap();
+        let status = answer.status().as_u16();
+        let text = answer.text().await.unwrap();
+        if status == 404 || (status == 422 && text == UNROUTED) {
+            missing.push(format!("{kind}: {status} {text}"));
+        }
+    }
+    missing
+}
+
+/// Law (DIO-I40): every consumed `/info` type and channel is served.
+#[tokio::test]
+async fn every_consumed_route_is_served() {
+    let url = served().await;
+    assert_eq!(unrouted(&url, CONSUMED).await, Vec::<String>::new());
+    for channel in CHANNELS {
+        let sub = serde_json::json!({"type": channel, "coin": "ETH"});
+        assert!(
+            serde_json::from_value::<super::ws::Subscription>(sub).is_ok(),
+            "{channel} is not a served channel"
+        );
+    }
+}
+
+/// The check is not vacuous: a type the router does not serve is reported.
+#[tokio::test]
+async fn an_unserved_type_is_reported() {
+    let url = served().await;
+    assert_eq!(unrouted(&url, &["noSuchType"]).await.len(), 1);
+}

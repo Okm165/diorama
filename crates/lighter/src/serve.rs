@@ -455,3 +455,7 @@ impl Served for StreamServer {
 #[cfg(test)]
 #[path = "serve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "serve_surface_tests.rs"]
+mod surface_tests;

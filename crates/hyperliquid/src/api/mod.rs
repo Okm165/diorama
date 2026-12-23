@@ -21,6 +21,8 @@ mod liquidation_parity;
 #[cfg(test)]
 mod parity;
 pub(crate) mod shape;
+#[cfg(test)]
+mod surface_tests;
 pub(crate) mod signing;
 mod user_actions;
 mod venue;

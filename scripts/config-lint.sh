@@ -30,7 +30,8 @@
 #   8. a host file (live or template) carries host facts only: endpoints, the
 #      epoch pin, the relay key — a product fact in it is one a fresh clone
 #      would silently lose;
-#   9. the tracked tree names no consumer;
+#   9. a consumer asks only what is served and kept (`scripts/surface-check.py`;
+#      `make epoch` runs it on DALOC_VENUES);
 #  10. no component names a concrete chain or venue in code outside the adapter
 #      that speaks its wire (`scripts/code-names.py`).
 #
@@ -239,19 +240,17 @@ tracked_tree_laws() {
         [ -f "$f" ] \
             && bad "$f is in the tree; it is deployment data (only its .example template belongs in it)"
     done
-    local named
-    named=$(grep -rIn -i -e 'd[a]loc' \
-        crates bins k8s config scripts .github Makefile Dockerfile 2>/dev/null || true)
-    if [ -n "$named" ]; then
-        printf '%s\n' "$named" >&2
-        bad "the tree names a consumer (the lines above): say what the real chain, venue or bridge does instead"
-    fi
 }
 if [ "${CI:-}" = "true" ]; then
     tracked_tree_laws
 else
-    echo "  tracked-tree laws (host data, consumer names): CI's fresh checkout judges them"
+    echo "  tracked-tree laws (host data): CI's fresh checkout judges them"
 fi
+# 9. A consumer asks only what is served and kept (scripts/surface-check.py);
+#    the epoch's call on the consumer's venue files is pinned here.
+python3 -I scripts/surface-check.py --self-test "$ROOT" || fail=1
+grep -qF 'surface-check.py --consumer "$DALOC_VENUES"' scripts/epoch.sh \
+    || bad "epoch.sh no longer checks the consumer's venue files (scripts/surface-check.py, DIO-I99)"
 [ -f config/faucet.toml ] || bad "config/faucet.toml missing (the topology owner)"
 for f in config/faucet.local.example.toml; do
     [ -f "$f" ] || bad "$f missing (the tracked template is the copy source)"
@@ -406,5 +405,5 @@ bash scripts/price-path-test.sh || fail=1
 #     convention.
 python3 -I scripts/kinds-check.py "$ROOT" || fail=1
 
-[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, no consumer named, no chain or venue named outside its adapter, the anvils' memory watch, boot check and flags hold, apply compiles nothing, the release ramps, every kind one shape"
+[ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, every consumed route served, no chain or venue named outside its adapter, the anvils' memory watch, boot check and flags hold, apply compiles nothing, the release ramps, every kind one shape"
 exit "$fail"

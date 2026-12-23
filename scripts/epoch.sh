@@ -26,6 +26,10 @@
 #           chains/hyperevm.toml): once anvil-v serves, its reads are replayed
 #           on it (scripts/prewarm-v.sh) so the consumer's first start reads
 #           warm state. Unset: the prewarm is skipped, and says so.
+#   DALOC_VENUES  (environment, optional) daloc's venue files
+#           (daloc/config/venues): held to the routes the venues serve and the
+#           markets their units keep (scripts/surface-check.py, DIO-I99), refused
+#           before anything stops. Unset: skipped, said so, and a summary row.
 #   V_PIN   the chain-999 fork block. Absent: the fork source's head minus
 #           V_PIN_OFFSET, resolved again after the image build (the head moves
 #           while the images build) and written like an explicit pin (re-run
@@ -133,6 +137,13 @@ done
 [ -n "${TAG:-}" ] || die "usage: make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]"
 [[ "$T_PIN" =~ ^[0-9]+$ ]] || die "usage: make epoch TAG=<commit> T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]"
 [ -z "$V_PIN" ] || [[ "$V_PIN" =~ ^[0-9]+$ ]] || die "V_PIN must be a block number"
+# The consumer's venue files ask only routes the venues serve and markets
+# their units keep (DIO-I99), before anything stops.
+if [ -n "${DALOC_VENUES:-}" ]; then
+  python3 -I scripts/surface-check.py --consumer "$DALOC_VENUES" || die "the consumer's venue files ask what the venues do not serve or keep (above)"
+else
+  echo "surface-check: skipped (DALOC_VENUES unset)"
+fi
 
 T_SOURCE=$(cfg_get ethereum chain.source | head -n1)
 V_SOURCE=$(cfg_get hyperevm chain.fork | head -n1)
@@ -480,6 +491,7 @@ if [ -n "$PREWARM" ]; then
 else
   check ok "chain-999 prewarm" "skipped: DALOC_PLACE unset"
 fi
+check ok "consumer venue surface" "${DALOC_VENUES:+served and kept: }${DALOC_VENUES:-skipped: DALOC_VENUES unset}"
 
 # The clocks. T stamps each block with the wall clock, clamped to parent+1
 # (crates/chain/src/parent/apply/mod.rs slot_timestamp), so it runs behind the
