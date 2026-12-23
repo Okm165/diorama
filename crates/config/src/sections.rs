@@ -11,12 +11,12 @@ use alloy_primitives::{Address, Bytes, U256};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Who drives relays: the relayer's own tick (`auto`) or only the control
-/// trigger (`manual`) — the deterministic mode for expiry/reattest tests.
+/// Who drives relays: only the control trigger (`manual`) — the
+/// deterministic mode for expiry/reattest tests; the bridge never mints on
+/// its own.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RelayerMode {
-    Auto,
     Manual,
 }
 
@@ -67,9 +67,8 @@ pub struct CctpSection {
     pub max_send_attempts: u32,
     /// Bridge status log cadence (the store's counts).
     pub status_log_interval_ms: u64,
-    /// Who drives relays: the relayer's own tick (`auto`) or only
-    /// `POST /control/relay` (`manual`) — the deterministic mode for
-    /// expiry/reattest tests.
+    /// Who drives relays: only `POST /control/relay` (`manual`) — the
+    /// deterministic mode for expiry/reattest tests.
     pub relayer: RelayerMode,
     /// Gas alerts (the deployment defaults: 0.1 ETH low / 0.01 ETH critical, wei).
     #[serde(flatten)]

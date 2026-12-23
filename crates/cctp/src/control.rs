@@ -35,7 +35,7 @@ pub struct ControlState {
     pub(crate) lanes: Vec<crate::service::Lane>,
     pub sender: Arc<TxSender>,
     pub metrics: Arc<CctpMetrics>,
-    /// The one relayer: the manual trigger drives it, the auto tick shares it
+    /// The one relayer: the manual trigger drives it, the tick shares it
     /// (one dedup truth — the destination's nonce table).
     pub relayer: Arc<Relayer>,
     /// The boot-probed min-fee surface per source domain (§15.2: absent on
@@ -237,8 +237,7 @@ pub(crate) async fn state_listing(
 // ---- relay ----------------------------------------------------------------
 
 /// `POST /control/relay`: relay now — one SIGNED message by nonce, or every
-/// SIGNED message. Manual mode's only driver; in auto mode a nudge
-/// that skips the poll interval.
+/// SIGNED message. The relayer's only driver.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RelayRequest {
     /// Absent = every SIGNED message.

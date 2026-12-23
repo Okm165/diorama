@@ -30,7 +30,6 @@ use crate::store::{MessageRecord, RelayState, Store};
 use crate::transfer::{receipt, receive_message_calldata, IMessageTransmitterV2, Message, TxSender};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::TransactionReceipt;
-use diorama_config::RelayerMode;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,10 +43,6 @@ pub struct Relayer {
     pub store: Arc<Store>,
     pub sender: Arc<TxSender>,
     pub metrics: Arc<CctpMetrics>,
-    /// `Auto`: the tick relays every SIGNED record. `Manual`: only
-    /// [`Relayer::relay_now`] (the control trigger) relays — expiry and
-    /// reattestation tests then decide the exact block a message lands.
-    pub mode: RelayerMode,
     /// Gas-alert thresholds (the deployment defaults, wei).
     pub balance_low: U256,
     pub balance_critical: U256,
@@ -89,7 +84,7 @@ fn caller_mismatch(caller: B256, consumer: Address) -> bool {
 }
 
 /// Which SIGNED records a relay pass carries: one by `nonce`, or every one
-/// (the auto tick and the manual trigger share this path).
+/// (the manual trigger's two shapes).
 #[derive(Clone, Copy)]
 pub enum RelayNow {
     All,
@@ -148,10 +143,11 @@ impl Relayer {
         }
     }
 
-    /// One pass: gas alerts, destination-window reconciliation, then (in
-    /// `auto` mode) every SIGNED record once. Manual mode keeps the alerts and
-    /// the window check — both only *park*, never relay.
-    pub async fn tick(&self) -> Result<usize> {
+    /// One pass: gas alerts, destination-window reconciliation and the
+    /// gone-burn sweep — each only *parks* or retires, never relays: only
+    /// [`Relayer::relay_now`] (the control trigger) relays, so expiry and
+    /// reattestation tests decide the exact block a message lands.
+    pub async fn tick(&self) -> Result<()> {
         // Self-fund before the alerts: a re-pin wipes V's state, and the
         // relay wallet's stipend with it (measured: the gas alert stayed
         // critical until the next boot) — funding again keeps the alerts
@@ -168,19 +164,15 @@ impl Relayer {
         if let Err(e) = self.reconcile_destinations().await {
             tracing::warn!(error = %e, "cctp destination window check failed");
         }
-        if self.mode == RelayerMode::Manual {
-            // Manual mode hands **minting** to the consumer's relay (this bridge attests
-            // and serves, it never mints), but a prior-epoch park is not a relay: the
-            // source burn no longer exists on the pinned history, so no one — this
-            // bridge or the consumer — can ever mint it. Without this sweep the live
-            // parked count never falls, `/health` stays degraded forever, and the
-            // consumer's relay refuses cross-chain capacity on a fact with no remedy.
-            // Measured 2026-11-27: 32 live parks, every one
-            // `source chain re-pinned or rewound: the burn transaction no longer exists`.
-            self.retire_gone_parked().await?;
-            return Ok(0);
-        }
-        self.relay_now(RelayNow::All).await
+        // Manual mode hands **minting** to the consumer's relay (this bridge attests
+        // and serves, it never mints), but a prior-epoch park is not a relay: the
+        // source burn no longer exists on the pinned history, so no one — this
+        // bridge or the consumer — can ever mint it. Without this sweep the live
+        // parked count never falls, `/health` stays degraded forever, and the
+        // consumer's relay refuses cross-chain capacity on a fact with no remedy.
+        // Measured 2026-11-27: 32 live parks, every one
+        // `source chain re-pinned or rewound: the burn transaction no longer exists`.
+        self.retire_gone_parked().await
     }
 
     /// Retire the parked records whose source burn is gone. This is the one
@@ -208,8 +200,8 @@ impl Relayer {
         Ok(())
     }
 
-    /// Relay the SIGNED records now: the target's records (the auto tick and
-    /// the manual trigger share this path). Returns the number confirmed in
+    /// Relay the SIGNED records now: the target's records (the manual
+    /// trigger). Returns the number confirmed in
     /// this pass.
     pub async fn relay_now(&self, target: RelayNow) -> Result<usize> {
         let signed = self.store.with(|state| {

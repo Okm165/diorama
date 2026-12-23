@@ -333,15 +333,14 @@ impl Bridge {
         Ok(watchers)
     }
 
-    /// The one relayer, shared with the control API: manual mode's trigger
-    /// and the auto tick drive the same instance.
+    /// The one relayer, shared with the control API: the manual trigger and
+    /// the tick drive the same instance.
     fn spawn_relayer(&self) -> (Arc<crate::relayer::Relayer>, tokio::task::JoinHandle<()>) {
         let relayer = Arc::new(crate::relayer::Relayer {
             chains: self.chains.clone(),
             store: self.store.clone(),
             sender: self.sender.clone(),
             metrics: self.metrics.clone(),
-            mode: self.section.relayer,
             balance_low: self.section.gas.balance_low_wei,
             balance_critical: self.section.gas.balance_critical_wei,
             max_send_attempts: self.section.max_send_attempts,
