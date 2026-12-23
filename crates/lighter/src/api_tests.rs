@@ -138,10 +138,6 @@ async fn an_order_executes_and_reads_back_in_lighters_shapes() {
     let p = &a["positions"][0];
     assert_eq!((p["sign"].clone(), p["position"].clone(), p["avg_entry_price"].clone()), (json!(1), json!("1.0000"), json!("100.10")));
     assert_eq!(p["initial_margin_fraction"], "5.00");
-    let until = crate::now_ms() / 1000 + 60;
-    let (_, fills) = get(&venue, &format!("/api/v1/accountOrderFills?account_index=700&market_id=0&between_timestamps=0-{until}&limit=10")).await;
-    assert_eq!(fills["fills"][0]["type"], "order");
-    assert_eq!(fills["fills"][0]["order_id"], order["order_id"]);
 }
 
 /// The nonce is the API key's next: a replay is Lighter's 21104 and moves
@@ -252,19 +248,18 @@ async fn a_key_is_registered_before_it_can_sign() {
 }
 
 /// A good-till-time bid below the book rests (open, its remainder whole),
-/// and an immediate `CancelAllOrders` cancels it.
+/// and an immediate `CancelAllOrders` cancels it: one record, read by its
+/// client index.
 #[tokio::test]
 async fn a_resting_order_is_open_until_cancel_all() {
     let venue = funded();
     assert_eq!(send(&venue, 14, &create_order(1, (5, 10_000, 9_900), (0, 1, 0))).await.0, StatusCode::OK);
-    let (_, active) = get(&venue, "/api/v1/accountActiveOrders?account_index=700&market_id=0").await;
+    let (_, active) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=5").await;
     let order = &active["orders"][0];
     assert_eq!((order["status"].clone(), order["remaining_base_amount"].clone()), (json!("open"), json!("1.0000")));
     assert_eq!((order["base_price"].clone(), order["base_size"].clone()), (json!(9_900), json!(10_000)));
     let cancel = json!({"AccountIndex": ACCOUNT, "ApiKeyIndex": KEY, "TimeInForce": 0, "Time": 0, "ExpiredAt": expiry(), "Nonce": 2, "Sig": ""});
     assert_eq!(send(&venue, 16, &cancel).await.0, StatusCode::OK);
-    let (_, active) = get(&venue, "/api/v1/accountActiveOrders?account_index=700").await;
-    assert_eq!(active["orders"], json!([]));
     let (_, orders) = get(&venue, "/api/v1/accountOrders?account_index=700&client_order_indexes=5").await;
     assert_eq!(orders["orders"].as_array().unwrap().len(), 1, "one row, no second record");
     assert_eq!(orders["orders"][0]["status"], "canceled");
@@ -286,8 +281,6 @@ async fn a_secure_withdrawal_waits_for_the_batch() {
     let due = venue.due_withdrawals(now + 60_001);
     assert_eq!((due[0].amount, due[0].l1_address), (100_000_000, owner()));
     assert_eq!(get(&venue, "/api/v1/withdrawalDelay").await.1, json!({"seconds": 60}));
-    let (_, subs) = get(&venue, &format!("/api/v1/accountsByL1Address?l1_address={}", owner())).await;
-    assert_eq!(subs["sub_accounts"][0]["index"], 700);
 }
 
 /// Law: a secure withdrawal waits the real venue's delay, read from its
@@ -562,7 +555,7 @@ async fn a_private_read_needs_the_accounts_auth_token() {
     assert_eq!((status, refused["code"].clone()), (StatusCode::BAD_REQUEST, json!(20013)), "{refused}");
     let (_, refused) = read(Some(token.replace(":3:", ":4:")), orders).await;
     assert_eq!(refused["code"], json!(20013), "key index 4 holds no key: {refused}");
-    let (_, refused) = read(Some(token.clone()), "/api/v1/accountActiveOrders?account_index=701").await;
+    let (_, refused) = read(Some(token.clone()), "/api/v1/accountOrders?account_index=701&client_order_indexes=42").await;
     assert_eq!(refused["code"], json!(20013), "another account: {refused}");
     let (status, served) = read(Some(token), orders).await;
     assert_eq!((status, served["code"].clone()), (StatusCode::OK, json!(200)), "{served}");
@@ -918,19 +911,24 @@ fn l1(byte: u8) -> String {
     format!("0x{}", format!("{byte:02x}").repeat(32))
 }
 
-/// The account's deposit and withdrawal history, as a client reads them.
-async fn histories(venue: &Arc<Venue>) -> (Value, Value) {
-    let deposits = get(venue, &format!("/api/v1/deposit/history?account_index={ACCOUNT}&l1_address={}", owner())).await.1;
-    let withdraws = get(venue, &format!("/api/v1/withdraw/history?account_index={ACCOUNT}")).await.1;
-    (deposits, withdraws)
+/// The account's deposit and withdrawal rows in the venue's transfer ledger,
+/// each `(type, amount, its L1 or L2 transaction)`, in ledger order.
+fn histories(venue: &Arc<Venue>) -> Vec<(String, String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    venue
+        .transfer_rows(ACCOUNT)
+        .unwrap()
+        .iter()
+        .map(|r| (text(&r.delta["type"]), text(&r.delta["amount"]), text(if r.delta["l1_tx_hash"].is_null() { &r.delta["l2_tx_hash"] } else { &r.delta["l1_tx_hash"] })))
+        .collect()
 }
 
-/// Law: each deposit and withdrawal the sim executed appears once in its
-/// history, in order (newest first), and the same after a restart: a log
-/// credited twice is one deposit, a secure withdrawal is `pending` under the
+/// Law: each deposit and withdrawal the sim executed is one row of its
+/// account's transfer ledger, in order, and the same after a restart: a log
+/// credited twice is one deposit, a secure withdrawal is recorded under the
 /// transaction that requested it.
 #[tokio::test]
-async fn each_deposit_and_withdrawal_appears_once_in_its_history_in_order_across_a_restart() {
+async fn each_deposit_and_withdrawal_is_one_ledger_row_in_order_across_a_restart() {
     let dir = scratch("history");
     let venue = persisted(&dir);
     venue.deposit(&format!("{}:0", l1(1)), (ACCOUNT, owner()), 1_000_000_000).unwrap();
@@ -940,25 +938,21 @@ async fn each_deposit_and_withdrawal_appears_once_in_its_history_in_order_across
     let (status, sent) = send(&venue, 13, &withdraw(1, 100_000_000)).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     venue.deposit(&format!("{}:0", l1(3)), (ACCOUNT, owner()), 5_000_000).unwrap();
-    let (deposits, withdraws) = histories(&venue).await;
-    let field = |v: &Value, list: &str, name: &str| v[list].as_array().unwrap().iter().map(|i| i[name].clone()).collect::<Vec<_>>();
-    assert_eq!(field(&deposits, "deposits", "amount"), [json!("5"), json!("500"), json!("1000")], "newest first: {deposits}");
-    assert_eq!(field(&deposits, "deposits", "l1_tx_hash"), [json!(l1(3)), json!(l1(2)), json!(l1(1))]);
-    assert_eq!(field(&deposits, "deposits", "status"), vec![json!("completed"); 3]);
-    assert_eq!(deposits["cursor"], "", "one page");
-    assert_eq!(field(&withdraws, "withdraws", "l2_tx_hash"), [sent["tx_hash"].clone()]);
+    let rows = histories(&venue);
+    let row = |kind: &str, amount: &str, hash: String| (kind.to_string(), amount.to_string(), hash);
+    let withdrawal = sent["tx_hash"].as_str().unwrap().to_string();
     assert_eq!(
-        (withdraws["withdraws"][0]["amount"].clone(), withdraws["withdraws"][0]["status"].clone(), withdraws["withdraws"][0]["type"].clone()),
-        (json!("100"), json!("pending"), json!("secure"))
+        rows,
+        [row("lighterDeposit", "1000", l1(1)), row("lighterDeposit", "500", l1(2)), row("lighterWithdraw", "100", withdrawal), row("lighterDeposit", "5", l1(3))]
     );
     venue.sim.save().unwrap();
     drop(venue);
     let resumed = persisted(&dir);
-    assert_eq!(histories(&resumed).await, (deposits, withdraws), "the same history after a restart");
+    assert_eq!(histories(&resumed), rows, "the same rows after a restart");
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Law: moves made before the history existed get their rows once: a
+/// Law: moves made before the ledger rows existed get their rows once: a
 /// withdrawal at the venue's start, from its transaction; a deposit when the
 /// gateway reads its log back (never one this venue did not credit); a
 /// second start adds nothing.
@@ -974,19 +968,17 @@ async fn a_history_from_before_its_rows_is_backfilled_once() {
     venue.sim.save().unwrap();
     drop(venue);
     let resumed = persisted(&dir);
-    let (deposits, withdraws) = histories(&resumed).await;
-    assert_eq!(withdraws["withdraws"].as_array().unwrap().len(), 1, "{withdraws}");
-    assert_eq!(withdraws["withdraws"][0]["l2_tx_hash"], sent["tx_hash"]);
-    assert!(deposits["deposits"].as_array().unwrap().is_empty(), "a deposit waits for its log");
+    let withdrawal = sent["tx_hash"].as_str().unwrap().to_string();
+    assert_eq!(histories(&resumed), [("lighterWithdraw".to_string(), "100".to_string(), withdrawal.clone())], "a deposit waits for its log");
     assert!(resumed.backfill_deposit(&id, ACCOUNT, 1_000_000_000, 7_000).unwrap());
     assert!(!resumed.backfill_deposit(&id, ACCOUNT, 1_000_000_000, 7_000).unwrap(), "once");
     assert!(!resumed.backfill_deposit(&format!("{}:9", l1(9)), ACCOUNT, 1, 1).unwrap(), "never credited here");
-    let (deposits, _) = histories(&resumed).await;
-    assert_eq!((deposits["deposits"][0]["amount"].clone(), deposits["deposits"][0]["timestamp"].clone()), (json!("1000"), json!(7)));
+    let deposit = resumed.transfer_rows(ACCOUNT).unwrap().into_iter().find(|r| r.delta["type"] == "lighterDeposit").unwrap();
+    assert_eq!((deposit.delta["amount"].clone(), deposit.time), (json!("1000"), 7_000));
     resumed.sim.save().unwrap();
     drop(resumed);
     let again = persisted(&dir);
-    assert_eq!(histories(&again).await.1["withdraws"].as_array().unwrap().len(), 1, "a second start adds nothing");
+    assert_eq!(histories(&again).iter().filter(|r| r.0 == "lighterWithdraw").count(), 1, "a second start adds nothing");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1007,16 +999,14 @@ async fn read_with(venue: &Arc<Venue>, auth: &str, uri: &str) -> (StatusCode, Va
 }
 
 /// Law: an API key's token creates a read-only token (`ro:{account}:single:…`,
-/// `read.*`, a life of 5 minutes to 10 years); it reads the account's
-/// histories and private reads, signs nothing (it cannot create a token),
-/// and reads nothing once revoked; a token of the right shape the venue did
-/// not issue reads nothing.
+/// `read.*`, a life of 5 minutes to 10 years); it reads the account's private
+/// reads and signs nothing (it cannot create a token); a token of the right
+/// shape the venue did not issue reads nothing.
 #[tokio::test]
 async fn a_read_only_token_reads_its_account_and_signs_nothing() {
     let venue = verified();
     send(&venue, 54, &signed("change_ecdsa_pub_key")).await;
     let key = crate::signature::tests::vectors()["auth_token"].as_str().unwrap().to_string();
-    let owner = crate::signature::tests::vectors()["owner"].as_str().unwrap().to_string();
     let now = crate::now_ms() / 1000;
     let form = |expiry: u64| vec![("name", "dash".to_string()), ("account_index", "700".to_string()), ("expiry", expiry.to_string()), ("sub_account_access", "false".to_string())];
     let (_, refused) = post_form(&venue, "/api/v1/tokens/create", &key, &form(now + 60)).await;
@@ -1026,23 +1016,14 @@ async fn a_read_only_token_reads_its_account_and_signs_nothing() {
     let ro = made["api_token"].as_str().unwrap().to_string();
     assert!(ro.starts_with(&format!("ro:700:single:{}:", now + 3_600)), "{ro}");
     assert_eq!(made["scopes"], "read.*");
-    for uri in [
-        "/api/v1/withdraw/history?account_index=700".to_string(),
-        format!("/api/v1/deposit/history?account_index=700&l1_address={owner}"),
-        "/api/v1/accountOrders?account_index=700&client_order_indexes=42".to_string(),
-    ] {
-        let (status, served) = read_with(&venue, &ro, &uri).await;
+    for uri in ["/api/v1/accountLimits?account_index=700", "/api/v1/accountOrders?account_index=700&client_order_indexes=42"] {
+        let (status, served) = read_with(&venue, &ro, uri).await;
         assert_eq!((status, served["code"].clone()), (StatusCode::OK, json!(200)), "{uri}: {served}");
     }
     let (_, refused) = post_form(&venue, "/api/v1/tokens/create", &ro, &form(now + 3_600)).await;
     assert_eq!(refused["code"], json!(20013), "a read-only token signs nothing: {refused}");
-    let (_, listed) = read_with(&venue, &key, "/api/v1/tokens?account_index=700").await;
-    assert_eq!(listed["api_tokens"].as_array().unwrap().len(), 1, "{listed}");
     let forged = format!("ro:700:single:{}:{}", now + 3_600, "0".repeat(32));
-    assert_eq!(read_with(&venue, &forged, "/api/v1/withdraw/history?account_index=700").await.1["code"], json!(20013));
-    let (_, revoked) = post_form(&venue, "/api/v1/tokens/revoke", &key, &[("token_id", "1".to_string()), ("account_index", "700".to_string())]).await;
-    assert_eq!(revoked, json!({"code": 200, "token_id": 1, "revoked": true}));
-    assert_eq!(read_with(&venue, &ro, "/api/v1/withdraw/history?account_index=700").await.1["code"], json!(20013), "revoked");
+    assert_eq!(read_with(&venue, &forged, "/api/v1/accountLimits?account_index=700").await.1["code"], json!(20013));
 }
 
 /// Law: a feed that is down is said in the data, never by leaving the

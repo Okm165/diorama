@@ -39,7 +39,7 @@ const CONSUMED: &[&str] = &[
 const CHANNELS: &[&str] = &["order_book/0", "market_stats/all", "account_all/1"];
 
 /// The routes asked with a POST.
-const POSTED: &[&str] = &["sendTx", "tokens/create"];
+const POSTED: &[&str] = &["sendTx", "tokens/create", "tokens/revoke"];
 
 /// The venue's API with the relay merged, over the tests' venue.
 fn served() -> (axum::Router, Arc<crate::venue::Venue>) {
@@ -108,4 +108,31 @@ async fn every_consumed_route_is_served() {
 async fn an_unserved_route_is_reported() {
     let (router, _) = served();
     assert_eq!(unrouted(&router, &["noSuchRoute"]).await.len(), 1);
+}
+
+/// The routes no consumer asks (DIO-U02 b): not served.
+const UNASKED: &[&str] = &[
+    "accountsByL1Address",
+    "accountActiveOrders",
+    "accountOrderFills",
+    "deposit/history",
+    "withdraw/history",
+    "tokens",
+    "tokens/revoke",
+    "markPriceCandles",
+    "recentTrades",
+    "fundings",
+    "funding-rates",
+];
+
+/// Law (DIO-U02 b): a route no consumer asks is the router's 404.
+#[tokio::test]
+async fn a_route_no_consumer_asks_is_not_found() {
+    let (router, _) = served();
+    let missing = unrouted(&router, UNASKED).await;
+    let served: Vec<&&str> = UNASKED
+        .iter()
+        .filter(|route| !missing.iter().any(|m| m.starts_with(&format!("{route}: "))))
+        .collect();
+    assert_eq!(served, Vec::<&&str>::new());
 }

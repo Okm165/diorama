@@ -1,20 +1,9 @@
-//! Lighter's public market-data reads the sim has no tape of its own for,
-//! relayed from the real venue for the listed markets, at Lighter's paths,
-//! with Lighter's parameters and bodies unchanged:
+//! Lighter's candles, which the sim has no tape of its own for, relayed from
+//! the real venue for the listed markets, at Lighter's path, with Lighter's
+//! parameters and body unchanged:
 //!
 //! - `GET /api/v1/candles?market_id=&resolution=&start_timestamp=&end_timestamp=&count_back=`
 //!   (`{"code":200,"r":"1m","c":[{t,o,h,l,c,v,V,i}...]}`)
-//! - `GET /api/v1/markPriceCandles?market_id=&resolution=&start_timestamp=&end_timestamp=&count_back=&connect_opens=`
-//!   (`{"code":200,"r":"1m","c":[{t,o,h,l,c,sc}...]}`; measured 2026-12-11,
-//!   the venue's answer through CloudFront as the trade candles')
-//! - `GET /api/v1/recentTrades?market_id=&limit=` (`{"code":200,"trades":[...]}`)
-//! - `GET /api/v1/fundings?market_id=&resolution=&start_timestamp=&end_timestamp=&count_back=`
-//!   (`{"code":200,"resolution":"1h","fundings":[{timestamp,value,rate,direction}...]}`;
-//!   resolution `1h` or `1d` only, Lighter's documented enum; recorded
-//!   2026-12-13, `fixtures/fundings_eth_1h.json`)
-//! - `GET /api/v1/funding-rates` (`{"code":200,"funding_rates":[{market_id,exchange,symbol,rate}...]}`,
-//!   every venue's current rates; recorded 2026-12-13, an excerpt in
-//!   `fixtures/funding_rates.json`)
 //!
 //! Why: a reader draws a venue's chart from the venue's own API (the consumer
 //! indexes no candles), and on 2026-12-11 the sim answered 404 for both, so
@@ -29,8 +18,7 @@
 //! are relayed, which parameters a read must carry, which window the venue
 //! itself refuses ([`runs_forward`]), the cache key ([`key`]: the URL the
 //! read is forwarded as), how long an answer stays fresh (one period of its
-//! resolution; a recent-trades answer one relay's spacing, a minute over the
-//! share), and Lighter's 429.
+//! resolution), and Lighter's 429.
 use crate::error::{Error, INVALID_PARAM, INVALID_TIMESTAMPS};
 use crate::market::LighterMarket;
 use axum::extract::{Query, State};
@@ -201,7 +189,7 @@ fn runs_forward(params: &BTreeMap<String, String>) -> bool {
     bound("end_timestamp") > bound("start_timestamp")
 }
 
-/// A candle history at `path` (trade or mark-price candles) at `now_ms`,
+/// A candle history at `path` at `now_ms`,
 /// relayed for a listed market and cached for one period of its resolution.
 /// Refused before anything is spent: a read the relay cannot state exactly
 /// ([`checked`]), and a window the venue itself refuses ([`runs_forward`]).
@@ -224,67 +212,10 @@ async fn candles(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(Strin
     candle_history(&relay, "/api/v1/candles", pairs, crate::now_ms()).await
 }
 
-/// `GET /api/v1/markPriceCandles`, relayed for a listed market.
-async fn mark_price_candles(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
-    candle_history(&relay, "/api/v1/markPriceCandles", pairs, crate::now_ms()).await
-}
-
-/// `GET /api/v1/recentTrades`, relayed for a listed market, cached for one
-/// relay's spacing (60 s / the share).
-async fn recent_trades(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
-    let url = match checked(&relay, "/api/v1/recentTrades", pairs, &["market_id"]) {
-        Ok((url, _)) => url,
-        Err(e) => return e.into_response(),
-    };
-    let period = 60_000 / relay.meter.relay_share().max(1);
-    relay.answer(url, period, crate::now_ms()).await
-}
-
-/// `GET /api/v1/fundings`: a listed market's funding history, relayed and
-/// cached for one period of its resolution. Lighter documents two
-/// resolutions, `1h` and `1d`; any other is its `invalid param` refusal
-/// (recorded 2026-12-13 for `5m`: 400, code 20001), given here before
-/// anything is spent. QA found the mirror's funding routes answering 404.
-async fn fundings(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
-    let (url, params) = match checked(&relay, "/api/v1/fundings", pairs, &WINDOW) {
-        Ok(read) => read,
-        Err(e) => return e.into_response(),
-    };
-    let period = match params.get("resolution").map(String::as_str) {
-        Some(resolution @ ("1h" | "1d")) => period_ms(resolution),
-        _ => None,
-    };
-    let Some(period) = period else {
-        return Error::rejected_with(INVALID_PARAM, "resolution").into_response();
-    };
-    if !runs_forward(&params) {
-        return Error::rejected(INVALID_TIMESTAMPS).into_response();
-    }
-    relay.answer(url, period, crate::now_ms()).await
-}
-
-/// `GET /api/v1/funding-rates`: every venue's current funding rates (no
-/// parameters, no account), relayed and cached for one relay's spacing (60 s
-/// / the share), as the recent trades are. A parameter the route does not
-/// take is refused, never forwarded.
-async fn funding_rates(State(relay): State<Arc<Relay>>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
-    if let Some((name, _)) = pairs.first() {
-        return Error::rejected_with(INVALID_PARAM, name).into_response();
-    }
-    let mut url = key(&relay.base, "/api/v1/funding-rates", &BTreeMap::new());
-    url.set_query(None);
-    let period = 60_000 / relay.meter.relay_share().max(1);
-    relay.answer(url, period, crate::now_ms()).await
-}
-
 /// The relay's routes, merged into the venue's API.
 pub fn router(relay: Arc<Relay>) -> Router {
     Router::new()
         .route("/api/v1/candles", get(candles))
-        .route("/api/v1/markPriceCandles", get(mark_price_candles))
-        .route("/api/v1/recentTrades", get(recent_trades))
-        .route("/api/v1/fundings", get(fundings))
-        .route("/api/v1/funding-rates", get(funding_rates))
         .with_state(relay)
 }
 

@@ -2,24 +2,20 @@
 //! Lighter's query parameters and response shapes
 //! (<https://docs.lighter.xyz/api>). A missing or malformed parameter is
 //! Lighter's `20001 invalid param`; every refusal is its `ResultCode` with
-//! HTTP 400. The private reads (`accountActiveOrders`, `accountOrders`,
-//! `accountLimits`, `accountOrderFills`, the deposit and withdrawal history,
-//! the token list) require the `authorization` header's auth token, as
-//! Lighter does, when the deployment verifies signatures: an API key's
-//! (`crate::signature::Token`) or a read-only `ro:` token the venue issued
-//! (`crate::tokens`); `20013 invalid auth` otherwise. Creating and revoking
-//! a read-only token take an API key's token.
+//! HTTP 400. The private reads (`accountOrders`, `accountLimits`) require
+//! the `authorization` header's auth token, as Lighter does, when the
+//! deployment verifies signatures: an API key's (`crate::signature::Token`)
+//! or a read-only `ro:` token the venue issued (`crate::tokens`); `20013
+//! invalid auth` otherwise. Creating a read-only token takes an API key's
+//! token.
 //!
 //! - `GET  /api/v1/orderBookDetails?market_id=&filter=`
 //! - `GET  /api/v1/assetDetails?asset_id=`
 //! - `GET  /api/v1/orderBookOrders?market_id=&limit=`
 //! - `GET  /api/v1/account?by=index|l1_address&value=`
-//! - `GET  /api/v1/accountsByL1Address?l1_address=`
-//! - `GET  /api/v1/accountActiveOrders?account_index=&market_id=`
 //! - `GET  /api/v1/accountOrders?account_index=&client_order_indexes=`
 //! - `GET  /api/v1/accountLimits?account_index=` (private: the account's tier
 //!   and current fee ticks)
-//! - `GET  /api/v1/accountOrderFills?account_index=&market_id=&between_timestamps=&limit=`
 //! - `GET  /api/v1/positionFunding?account_index=&limit=&start_timestamp=&end_timestamp=&side=&market_ids=&cursor=`
 //! - `GET  /api/v1/trades?sort_by=&limit=&account_index=&market_id=&type=&role=&ask_filter=&order_index=&from=&cursor=`
 //!   (public: no auth token; `crate::trades`)
@@ -28,11 +24,8 @@
 //! - `GET  /api/v1/apikeys?account_index=&api_key_index=`
 //! - `POST /api/v1/sendTx` (form: `tx_type`, `tx_info`, `price_protection`)
 //! - `GET  /api/v1/withdrawalDelay`
-//! - `GET  /api/v1/deposit/history?account_index=&l1_address=&cursor=&filter=` (`crate::history`)
-//! - `GET  /api/v1/withdraw/history?account_index=&cursor=&filter=`
-//! - `GET  /api/v1/tokens?account_index=`; `POST /api/v1/tokens/create` (form:
-//!   `name`, `account_index`, `expiry`, `sub_account_access`, `scopes`);
-//!   `POST /api/v1/tokens/revoke` (form: `token_id`, `account_index`)
+//! - `POST /api/v1/tokens/create` (form: `name`, `account_index`, `expiry`,
+//!   `sub_account_access`, `scopes`)
 //! - `GET  /stream`: the websocket (`crate::serve`)
 //! - `GET  /` (the status document: `status`, `network_id`, `timestamp`)
 use crate::error::{Error, Result, ACCOUNT_NOT_FOUND, INVALID_AUTH, INVALID_PARAM, TX_NOT_FOUND};
@@ -42,8 +35,8 @@ use crate::render::{self, Live};
 use crate::state::{AccountRow, OrderRecord};
 use crate::venue::Venue;
 use crate::wire::{
-    Account, AccountLimits, ApiKeyRow, ApiKeys, DepositHistory, DetailedAccounts, NextNonce, OrderBookOrders, OrderFills, Orders, PositionFundings,
-    RespGetApiTokens, RespPostApiToken, RespRevokeApiToken, RespSendTx, RespWithdrawalDelay, SimpleOrder, SubAccounts, WithdrawHistory,
+    AccountLimits, ApiKeyRow, ApiKeys, DetailedAccounts, NextNonce, OrderBookOrders, Orders, PositionFundings, RespPostApiToken, RespSendTx,
+    RespWithdrawalDelay, SimpleOrder,
 };
 use alloy_primitives::Address;
 use axum::extract::{Form, Query, State};
@@ -74,11 +67,8 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/assetDetails", get(asset_details))
         .route("/api/v1/orderBookOrders", get(order_book_orders))
         .route("/api/v1/account", get(account))
-        .route("/api/v1/accountsByL1Address", get(accounts_by_l1_address))
-        .route("/api/v1/accountActiveOrders", get(account_active_orders))
         .route("/api/v1/accountOrders", get(account_orders))
         .route("/api/v1/accountLimits", get(account_limits))
-        .route("/api/v1/accountOrderFills", get(account_order_fills))
         .route("/api/v1/positionFunding", get(position_funding))
         .route("/api/v1/tx", get(tx))
         .route("/api/v1/trades", get(crate::trades::trades))
@@ -86,11 +76,7 @@ pub fn router(venue: Arc<Venue>) -> Router {
         .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/sendTx", post(send_tx))
         .route("/api/v1/withdrawalDelay", get(withdrawal_delay))
-        .route("/api/v1/deposit/history", get(deposit_history))
-        .route("/api/v1/withdraw/history", get(withdraw_history))
-        .route("/api/v1/tokens", get(tokens))
         .route("/api/v1/tokens/create", post(tokens_create))
-        .route("/api/v1/tokens/revoke", post(tokens_revoke))
         .route("/stream", get(stream))
         .layer(budget)
         .with_state(venue)
@@ -290,31 +276,6 @@ async fn account(State(venue): State<Arc<Venue>>, Query(params): Params) -> Resu
     }))
 }
 
-async fn accounts_by_l1_address(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<SubAccounts>> {
-    let address = param(&params, "l1_address")?.to_string();
-    let owned = owned_by(&venue, &address)?;
-    if owned.is_empty() {
-        return Err(Error::rejected(ACCOUNT_NOT_FOUND));
-    }
-    let mut sub_accounts = Vec::new();
-    for (index, row) in owned {
-        let account = venue.sim.account(AccountId::Index(index))?.unwrap_or_default();
-        let (_, figures) = venue.figures(&account)?;
-        let pending = venue.sim.resting_orders(Some(AccountId::Index(index)))?.len();
-        let margin = render::margin(&figures);
-        sub_accounts.push(Account {
-            identity: render::identity(index, row, pending),
-            available_balance: margin.available_balance,
-            collateral: margin.collateral,
-        });
-    }
-    Ok(Json(SubAccounts {
-        code: 200,
-        l1_address: address,
-        sub_accounts,
-    }))
-}
-
 /// The account a private read is for. When the deployment verifies
 /// signatures, the `authorization` header's token must be an API key's (it
 /// must parse, name a key the account registered, be unexpired and be that
@@ -426,32 +387,6 @@ impl Venue {
     }
 }
 
-/// The account's resting orders (one market's, when named), read from the
-/// engine's own resting state by each record's client id.
-async fn account_active_orders(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<Orders>> {
-    let index = private_account(&venue, &headers, &params)?;
-    let only = market_filter(&params)?;
-    let who = AccountId::Index(index);
-    let records: Vec<OrderRecord> = venue.read_state(|s| {
-        s.orders
-            .get(&index)
-            .map(|orders| orders.iter().cloned().collect())
-            .unwrap_or_default()
-    });
-    let mut active = Vec::new();
-    for record in records {
-        let Some(cloid) = crate::tx::client_id(record.client_order_index) else {
-            continue;
-        };
-        if venue.sim.resting_by_cloid(who, cloid)?.is_some()
-            && only.is_none_or(|id| id == record.market_id)
-        {
-            active.push(record);
-        }
-    }
-    Ok(Json(venue.rendered(index, active)?))
-}
-
 /// The account's orders by client order index (at most 20).
 async fn account_orders(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<Orders>> {
     let index = private_account(&venue, &headers, &params)?;
@@ -497,34 +432,6 @@ async fn account_limits(State(venue): State<Arc<Venue>>, headers: HeaderMap, Que
         user_tier_name: "standard".into(),
         bo_user_tier_name: "standard".into(),
         bo_fee_rate: 1,
-    }))
-}
-
-/// The account's fills in one market between two Unix seconds, newest
-/// first, at most `limit`.
-async fn account_order_fills(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<OrderFills>> {
-    let index = private_account(&venue, &headers, &params)?;
-    let id: u16 = parsed(&params, "market_id")?;
-    let limit: usize = parsed(&params, "limit")?;
-    let (from, to) = param(&params, "between_timestamps")?
-        .split_once('-')
-        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
-        .ok_or_else(|| Error::rejected_with(INVALID_PARAM, "between_timestamps"))?;
-    let detail = market_by_id(&venue, id)?;
-    let records: Vec<OrderRecord> = venue.read_state(|s| s.orders.get(&index).map(|o| o.iter().cloned().collect()).unwrap_or_default());
-    let mut fills: Vec<_> = venue
-        .sim
-        .user_fills(AccountId::Index(index))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f.coin == detail.symbol && (from * 1000..=to.saturating_mul(1000)).contains(&f.time))
-        .collect();
-    fills.sort_by_key(|f| std::cmp::Reverse(f.tid));
-    let fills = fills.iter().take(limit).map(|f| render::fill(f, &detail, &records)).collect();
-    Ok(Json(OrderFills {
-        code: 200,
-        market_id: id,
-        fills,
     }))
 }
 
@@ -667,45 +574,6 @@ fn order_market(venue: &Venue, tx_info: &str) -> Option<String> {
     Some(venue.market.listing()?.by_id(id)?.detail.symbol.clone())
 }
 
-/// A history read's filter and cursor, or Lighter's refusal.
-fn history_params(params: &BTreeMap<String, String>) -> Result<(crate::history::Filter, Option<crate::history::Cursor>)> {
-    let filter = crate::history::Filter::parse(params.get("filter").map(String::as_str)).ok_or_else(|| Error::rejected_with(INVALID_PARAM, "filter"))?;
-    let after = params
-        .get("cursor")
-        .filter(|c| !c.is_empty())
-        .map(|c| crate::history::Cursor::decode(c).ok_or_else(|| Error::rejected_with(INVALID_PARAM, "cursor")))
-        .transpose()?;
-    Ok((filter, after))
-}
-
-/// `GET /api/v1/deposit/history`: the account's deposits (`crate::history`),
-/// for the L1 address that owns it.
-async fn deposit_history(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<DepositHistory>> {
-    let account = private_account(&venue, &headers, &params)?;
-    let l1: Address = parsed(&params, "l1_address")?;
-    if venue.account_row(account)?.l1_address != l1 {
-        return Err(Error::rejected_with(INVALID_PARAM, "l1_address"));
-    }
-    let (filter, after) = history_params(&params)?;
-    let (deposits, cursor) = crate::history::deposits(&venue.transfer_rows(account)?, filter, after);
-    Ok(Json(DepositHistory { code: 200, deposits, cursor }))
-}
-
-/// `GET /api/v1/withdraw/history`: the account's withdrawals.
-async fn withdraw_history(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<WithdrawHistory>> {
-    let account = private_account(&venue, &headers, &params)?;
-    let (filter, after) = history_params(&params)?;
-    let (withdraws, cursor) = crate::history::withdraws(&venue.transfer_rows(account)?, filter, after, |l2| venue.paid(l2));
-    Ok(Json(WithdrawHistory { code: 200, withdraws, cursor }))
-}
-
-/// `GET /api/v1/tokens`: the read-only tokens issued for the account.
-async fn tokens(State(venue): State<Arc<Venue>>, headers: HeaderMap, Query(params): Params) -> Result<Json<RespGetApiTokens>> {
-    let account = private_account(&venue, &headers, &params)?;
-    let api_tokens = venue.read_state(|s| s.read_tokens.iter().filter(|t| t.account_index == account).map(crate::tokens::ReadToken::wire).collect());
-    Ok(Json(RespGetApiTokens { code: 200, api_tokens }))
-}
-
 /// A form's boolean (`true`/`false`, any case, or `1`/`0`), or Lighter's
 /// refusal.
 fn flag(form: &BTreeMap<String, String>, name: &str) -> Result<bool> {
@@ -737,27 +605,6 @@ async fn tokens_create(State(venue): State<Arc<Venue>>, headers: HeaderMap, Form
         Ok(token)
     })?;
     Ok(Json(RespPostApiToken { code: 200, token: token.wire() }))
-}
-
-/// `POST /api/v1/tokens/revoke`: the account's token `token_id` reads no more.
-async fn tokens_revoke(State(venue): State<Arc<Venue>>, headers: HeaderMap, Form(form): Form<BTreeMap<String, String>>) -> Result<Json<RespRevokeApiToken>> {
-    let account: u64 = parsed(&form, "account_index")?;
-    signing_account(&venue, &headers, account)?;
-    let token_id: u64 = parsed(&form, "token_id")?;
-    venue.with_state(|s| {
-        let token = s
-            .read_tokens
-            .iter_mut()
-            .find(|t| t.token_id == token_id && t.account_index == account)
-            .ok_or_else(|| Error::rejected_with(INVALID_PARAM, "token_id"))?;
-        token.revoked = true;
-        Ok(())
-    })?;
-    Ok(Json(RespRevokeApiToken {
-        code: 200,
-        token_id: i64::try_from(token_id).unwrap_or(i64::MAX),
-        revoked: true,
-    }))
 }
 
 /// `GET /stream`: the venue's websocket, on the session both sims share.
