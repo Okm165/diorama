@@ -13,8 +13,7 @@
 //!
 //! This follower's own pieces: boot asserts, reset detection (the cursor's
 //! hash), the epoch rule, the per-block probes, the steady-state apply, the
-//! shadow scan, the source-sync top-up from the consensus client, and the
-//! feed bridge (the source's aggregators onto the fork's mock aggregators).
+//! shadow scan, and the feed bridge (the source's aggregators onto the fork's mock aggregators).
 //! Clocks: `block` = the **parent height** (the applied source block);
 //! `head` = the fork's head; `block_txs` = a count, not a clock; `age_ms` =
 //! the feed bridge's confirmation-window age, not a clock.
@@ -30,10 +29,8 @@ mod metrics;
 mod profile;
 mod reserves;
 mod reset;
-mod selftest;
 pub(crate) mod service;
 mod source;
-mod source_sync;
 
 pub(crate) use error::Error;
 
@@ -50,15 +47,10 @@ mod design_assertions {
         is_normal::<crate::parent::feed::FeedBridge>();
         is_normal::<diorama_devnet::named_feeds::FeedStatus>();
         is_normal::<crate::parent::feed::FeedBridgeMetrics>();
-        is_normal::<crate::parent::source_sync::beacon::BeaconClient>();
-        is_normal::<crate::parent::source_sync::beacon::TopUpBody>();
-        is_normal::<crate::parent::source_sync::beacon::BeaconBlock>();
-        is_normal::<crate::parent::source_sync::engine_api::EngineClient>();
         is_normal::<crate::parent::source::NativeSource>();
         is_normal::<crate::parent::reset::CursorHash>();
         is_normal::<crate::parent::profile::Wiring>();
         is_normal::<crate::parent::profile::Deps>();
-        is_normal::<crate::parent::selftest::Targets>();
         is_normal::<crate::parent::http::StatusResponse>();
     }
 }

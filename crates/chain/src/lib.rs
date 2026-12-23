@@ -8,11 +8,10 @@
 //!
 //! - `parent`: a full node's parent blocks, one at a time — its native block
 //!   access lists applied at the parent's height (the trace rung for a block
-//!   that carries none), the source's aggregators bridged onto the fork, the
-//!   node topped up from its consensus client;
+//!   that carries none), the source's aggregators bridged onto the fork;
 //! - `window`: a public source's poll windows — each window's changes
 //!   composed as a BAL from its envelopes, the declared closures and reads,
-//!   the named feeds (the mirrored oracle words and the prints) served.
+//!   the named feeds (the mirrored oracle words) served.
 //!
 //! The substrate's half is the shared crates': the devnet plane
 //! (`diorama-devnet`: the shadow registry, the journal, the cursor and epoch,

@@ -71,7 +71,6 @@ if [ -z "${M_GUARD:-}" ]; then
 fi
 M_PIN=$(try kubectl -n "$MAINNET_NS" exec deploy/anvil-t -- sh -c 'cat /state/pin 2>/dev/null' | tr -d '\r' | tail -1)
 M_FOLLOW=$(metric "$M_METRICS" diorama_reth_follow_head)
-M_SOURCE_GAP=$(metric "$M_METRICS" diorama_source_sync_gap_blocks)
 
 V_HEAD=$(printf '%s' "$V_STATUS" | jq -r '.head // empty' 2>/dev/null)
 V_CURSOR=$(printf '%s' "$V_STATUS" | jq -r '.cursor // empty' 2>/dev/null)
@@ -81,7 +80,7 @@ V_FOLLOWED=$(metric "$V_METRICS" venue_source_followed)
 V_CATCHUPS=$(metric "$V_METRICS" venue_follow_gap_catchups_total)
 
 kv "mainnet head/cursor" "${M_HEAD:-?}/${M_CURSOR:-?}  lag=${M_LAG:-?}  guard=${M_GUARD:-?}"
-kv "mainnet source head" "${M_FOLLOW:-?}  reth_gap=${M_SOURCE_GAP:-?}"
+kv "mainnet source head" "${M_FOLLOW:-?}"
 kv "mainnet pin" "${M_PIN:-?}"
 if [ -n "${M_PIN:-}" ] && [ -n "${M_FOLLOW:-}" ]; then
   M_PIN_AGE=$(( M_FOLLOW - M_PIN ))

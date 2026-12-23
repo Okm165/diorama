@@ -43,10 +43,6 @@
 #              pools at the reference between scenarios (true), or the
 #              scenario verb is their only writer and they drift (false)
 #
-# An asset that is not listed here and is the name of both a venue market and
-# a chain-999 feed (the prints, e.g. xyz:GOLD) needs no row: its market and
-# its feed carry the same name, and the asset-wide move reaches every venue.
-#
 # Chain 1's pools are held to the venues' prices too. The engine follows a
 # watched pool from the source only until the devnet first swaps in it; from
 # then on the pool is the devnet's whole (the watch-list's `own_whole`) and
@@ -305,55 +301,41 @@ arbitrage = true
 # name (the reference for pools and a perp-only move); an asset-wide
 # `make price` / `make price-reset` fans out to every venue pod, and Lighter's
 # control API resolves the canonical or `dex:COIN` name to its native symbol
-# (GOLD is XAU, XYZ100 is US100, SKHX is SKHYNIXUSD, OAI is OPENAI). A row with
-# a deployed chain-999 print (`config/units/hyperevm/unit.toml` `prints`)
-# carries its `feed_999`; the six xyz markets without one (SNDK, CRCL, SKHX,
-# DRAM, SPCX, SKHY) are priced from the dex's own oracle, and io's markets
-# carry no chain print.
+# (GOLD is XAU, XYZ100 is US100, SKHX is SKHYNIXUSD, OAI is OPENAI). No row
+# carries a chain-999 feed: each market is priced by its venue.
 [asset.XYZ100]
 venue = "hyperliquid"
 markets = "xyz:XYZ100"
-feed_999 = "xyz:XYZ100"
 [asset.TSLA]
 venue = "hyperliquid"
 markets = "xyz:TSLA"
-feed_999 = "xyz:TSLA"
 [asset.NVDA]
 venue = "hyperliquid"
 markets = "xyz:NVDA io:NVDA"
-feed_999 = "xyz:NVDA"
 [asset.GOLD]
 venue = "hyperliquid"
 markets = "xyz:GOLD"
-feed_999 = "xyz:GOLD"
 [asset.INTC]
 venue = "hyperliquid"
 markets = "xyz:INTC"
-feed_999 = "xyz:INTC"
 [asset.META]
 venue = "hyperliquid"
 markets = "xyz:META"
-feed_999 = "xyz:META"
 [asset.AAPL]
 venue = "hyperliquid"
 markets = "xyz:AAPL io:AAPL"
-feed_999 = "xyz:AAPL"
 [asset.MSFT]
 venue = "hyperliquid"
 markets = "xyz:MSFT"
-feed_999 = "xyz:MSFT"
 [asset.GOOGL]
 venue = "hyperliquid"
 markets = "xyz:GOOGL io:GOOGL"
-feed_999 = "xyz:GOOGL"
 [asset.AMZN]
 venue = "hyperliquid"
 markets = "xyz:AMZN"
-feed_999 = "xyz:AMZN"
 [asset.MU]
 venue = "hyperliquid"
 markets = "xyz:MU io:MU"
-feed_999 = "xyz:MU"
 [asset.SNDK]
 venue = "hyperliquid"
 markets = "xyz:SNDK io:SNDK"
@@ -366,19 +348,15 @@ markets = "xyz:SKHX io:SKHX"
 [asset.SILVER]
 venue = "hyperliquid"
 markets = "xyz:SILVER"
-feed_999 = "xyz:SILVER"
 [asset.CL]
 venue = "hyperliquid"
 markets = "xyz:CL"
-feed_999 = "xyz:CL"
 [asset.BRENTOIL]
 venue = "hyperliquid"
 markets = "xyz:BRENTOIL"
-feed_999 = "xyz:BRENTOIL"
 [asset.SP500]
 venue = "hyperliquid"
 markets = "xyz:SP500"
-feed_999 = "xyz:SP500"
 [asset.DRAM]
 venue = "hyperliquid"
 markets = "xyz:DRAM io:DRAM"
@@ -391,7 +369,6 @@ markets = "xyz:SKHY"
 [asset.ANT]
 venue = "hyperliquid"
 markets = "xyz:ANT"
-feed_999 = "xyz:ANT"
 [asset.OAI]
 venue = "hyperliquid"
 markets = "io:OAI"

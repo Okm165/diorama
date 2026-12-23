@@ -389,20 +389,12 @@ impl Unit {
         }
     }
 
-    /// The pool keeper: the prints' chain is a chain and their venue one it
-    /// reads, each venue's control API an http URL, every cadence and timeout
+    /// The pool keeper: each venue's control API an http URL, every timeout
     /// positive.
     fn check_pools(&self, issues: &mut Vec<String>) {
         let Some(pools) = &self.pools else {
             return;
         };
-        let sync = &pools.print_sync;
-        if !self.chains.contains_key(&sync.chain) {
-            issues.push(format!("pools.print_sync.chain `{}` is not a row of [chains]", sync.chain));
-        }
-        if !pools.venues.contains_key(&sync.venue) {
-            issues.push(format!("pools.print_sync.venue `{}` is not a key of [pools.venues]", sync.venue));
-        }
         require_path(&pools.scenario, "pools.scenario", issues);
         if pools.venues.is_empty() {
             issues.push("pools.venues names no venue (the reference prices are read from one)".into());
@@ -413,7 +405,6 @@ impl Unit {
         for (field, value) in [
             ("rpc_timeout_secs", pools.rpc_timeout_secs),
             ("admin_timeout_secs", pools.admin_timeout_secs),
-            ("print_sync.interval_ms", sync.interval_ms),
         ] {
             if value == 0 {
                 issues.push(format!("pools.{field} must be > 0"));
@@ -774,8 +765,8 @@ fn check_oracle_words(eng: &EngineSection, issues: &mut Vec<String>) {
     }
 }
 
-/// The engine's section: the anvil shape, the beacon list, the source-sync
-/// boundary, the state dirs, and the feed bridge.
+/// The engine's section: the anvil shape, the state dirs, and the feed
+/// bridge.
 /// `[engine.loops]`: every cadence, size and bound is positive.
 fn check_engine_loops(loops: &crate::sections::LoopsSection, issues: &mut Vec<String>) {
     for (name, value) in [
@@ -794,39 +785,6 @@ fn check_engine(eng: &EngineSection, issues: &mut Vec<String>) {
     check_engine_anvil(&eng.anvil, issues);
     check_engine_bounds(eng, issues);
     check_engine_loops(&eng.loops, issues);
-    if eng.source_sync.interval_ms == 0 {
-        issues.push("engine.source_sync.interval_ms must be > 0".into());
-    }
-    if eng.source_sync.max_per_pass == 0 {
-        issues.push("engine.source_sync.max_per_pass must be > 0".into());
-    }
-    if eng.source_sync.error_backoff_ms == 0 {
-        issues.push("engine.source_sync.error_backoff_ms must be > 0".into());
-    }
-    if eng.source_sync.report_interval_ms == 0 {
-        issues.push("engine.source_sync.report_interval_ms must be > 0".into());
-    }
-    if eng.source_sync.request_timeout_secs == 0 {
-        issues.push("engine.source_sync.request_timeout_secs must be > 0".into());
-    }
-    if eng.beacon.request_timeout_secs == 0 {
-        issues.push("engine.beacon.request_timeout_secs must be > 0".into());
-    }
-    for (i, url) in eng.beacon.urls.iter().enumerate() {
-        check_http_url(&format!("engine.beacon.urls[{i}]"), url, issues);
-    }
-    if let Some(url) = &eng.source_sync.engine_url {
-        check_http_url("engine.source_sync.engine_url", url, issues);
-    }
-    if let Some(path) = &eng.source_sync.jwt_path {
-        if looks_like_secret(&path.to_string_lossy()) {
-            issues.push(
-                "engine.source_sync.jwt_path must be a file path, \
-                 not the secret itself"
-                    .into(),
-            );
-        }
-    }
     require_path(&eng.state_dir, "engine.state_dir", issues);
     require_path(&eng.journal.dir, "engine.journal.dir", issues);
     check_feed_bridge(&eng.feed_bridge, issues);

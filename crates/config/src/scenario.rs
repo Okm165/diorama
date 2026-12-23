@@ -471,10 +471,10 @@ amount = 1000000
 
     /// The 25 cross-margin HIP-3 perps Lighter mirrors have a scenario row
     /// each, so `make price` and `make price-reset` hold them on every venue
-    /// that lists them: the 16 xyz prints with their chain-999 feed, the six
-    /// xyz oracle-priced markets without one, and io's OAI, NBIS and EWY. The
-    /// row names the canonical underlying; its reference market is
-    /// Hyperliquid's `dex:COIN` spelling. The seven underlyings io lists on
+    /// that lists them: xyz's 22 cross markets and io's OAI, NBIS and EWY,
+    /// none with a chain-999 feed (each is priced by its venue). The row
+    /// names the canonical underlying; its reference market is Hyperliquid's
+    /// `dex:COIN` spelling. The seven underlyings io lists on
     /// xyz's canonical instruments name both dex markets, so one asset-wide
     /// move holds every venue market on that one underlying together.
     #[test]
@@ -483,40 +483,40 @@ amount = 1000000
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/scenario.toml");
         let table = ScenarioTable::load(&path).expect("config/scenario.toml loads");
         let mirrored = [
-            ("XYZ100", "xyz:XYZ100", true),
-            ("TSLA", "xyz:TSLA", true),
-            ("NVDA", "xyz:NVDA", true),
-            ("GOLD", "xyz:GOLD", true),
-            ("INTC", "xyz:INTC", true),
-            ("META", "xyz:META", true),
-            ("AAPL", "xyz:AAPL", true),
-            ("MSFT", "xyz:MSFT", true),
-            ("GOOGL", "xyz:GOOGL", true),
-            ("AMZN", "xyz:AMZN", true),
-            ("MU", "xyz:MU", true),
-            ("SNDK", "xyz:SNDK", false),
-            ("CRCL", "xyz:CRCL", false),
-            ("SKHX", "xyz:SKHX", false),
-            ("SILVER", "xyz:SILVER", true),
-            ("CL", "xyz:CL", true),
-            ("BRENTOIL", "xyz:BRENTOIL", true),
-            ("SP500", "xyz:SP500", true),
-            ("DRAM", "xyz:DRAM", false),
-            ("SPCX", "xyz:SPCX", false),
-            ("SKHY", "xyz:SKHY", false),
-            ("ANT", "xyz:ANT", true),
-            ("OAI", "io:OAI", false),
-            ("NBIS", "io:NBIS", false),
-            ("EWY", "io:EWY", false),
+            ("XYZ100", "xyz:XYZ100"),
+            ("TSLA", "xyz:TSLA"),
+            ("NVDA", "xyz:NVDA"),
+            ("GOLD", "xyz:GOLD"),
+            ("INTC", "xyz:INTC"),
+            ("META", "xyz:META"),
+            ("AAPL", "xyz:AAPL"),
+            ("MSFT", "xyz:MSFT"),
+            ("GOOGL", "xyz:GOOGL"),
+            ("AMZN", "xyz:AMZN"),
+            ("MU", "xyz:MU"),
+            ("SNDK", "xyz:SNDK"),
+            ("CRCL", "xyz:CRCL"),
+            ("SKHX", "xyz:SKHX"),
+            ("SILVER", "xyz:SILVER"),
+            ("CL", "xyz:CL"),
+            ("BRENTOIL", "xyz:BRENTOIL"),
+            ("SP500", "xyz:SP500"),
+            ("DRAM", "xyz:DRAM"),
+            ("SPCX", "xyz:SPCX"),
+            ("SKHY", "xyz:SKHY"),
+            ("ANT", "xyz:ANT"),
+            ("OAI", "io:OAI"),
+            ("NBIS", "io:NBIS"),
+            ("EWY", "io:EWY"),
         ];
-        for (name, market, printed) in mirrored {
+        for (name, market) in mirrored {
             let row = table.asset.get(name).unwrap_or_else(|| panic!("[asset.{name}] is missing"));
             assert_eq!(
                 row.reference(),
                 Some(VenueMarket { venue: "hyperliquid".into(), market: market.into() }),
                 "{name}"
             );
-            assert_eq!(row.feed_999.as_deref(), printed.then_some(market), "{name}");
+            assert_eq!(row.feed_999, None, "{name} has no chain-999 feed");
             assert!(row.pool_1.is_none() && row.pool_999.is_none(), "{name} carries no pool");
         }
         for (name, second) in [
@@ -533,20 +533,6 @@ amount = 1000000
             let xyz = format!("xyz:{name}");
             assert_eq!(markets, [xyz.as_str(), second], "{name} moves both Hyperliquid dex markets on it");
         }
-        let engine: toml::Value = toml::from_str(
-            &std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperevm/unit.toml"))
-                .expect("the HyperEVM unit"),
-        )
-        .expect("the HyperEVM unit parses");
-        let prints: BTreeSet<&str> = engine["engine"]["prints"]
-            .as_array()
-            .expect("the unit's prints")
-            .iter()
-            .map(|row| row["name"].as_str().expect("a print name"))
-            .collect();
-        let print_rows: BTreeSet<&str> =
-            mirrored.iter().filter(|(_, _, printed)| *printed).map(|(_, market, _)| *market).collect();
-        assert_eq!(print_rows, prints, "every chain-999 print has a scenario row and every printed row a feed");
     }
 
     /// A pool's writer is stated: a row that names a pool and says nothing

@@ -45,8 +45,7 @@ if [[ "$SIDE" = "mainnet" ]]; then
   echo "-- source (the private Ethereum node, as the engine reads it)"
   m=$(run curl -sf -m 10 localhost:8080/metrics 2>/dev/null || true)
   src=$(echo "$m" | awk '/^diorama_source_head /{print $2}')
-  gap=$(echo "$m" | awk '/^diorama_source_sync_gap_blocks /{print $2}')
-  if [ -n "$src" ] && [ "$src" != "0" ]; then ok "source head = $src (sync gap ${gap:-?})"; else bad "the engine reads no source head"; fi
+  if [ -n "$src" ] && [ "$src" != "0" ]; then ok "source head = $src"; else bad "the engine reads no source head"; fi
 
   echo "-- anvil T"
   h=$(rpc "http://anvil-t:8545" eth_blockNumber | jq -r .result)

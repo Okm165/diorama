@@ -202,7 +202,6 @@ mod tests {
                 StateFile::open(dir.join("cursor.json")).unwrap(),
             ),
             metrics: Metrics::default(),
-            facts: crate::facts::FactBus::default(),
             halted: AtomicBool::new(false),
             gap_paused: AtomicBool::new(false),
             source_head: std::sync::atomic::AtomicU64::new(0),

@@ -1041,12 +1041,6 @@ impl EndpointPool {
             .unwrap_or(0)
     }
 
-    /// The next wall-clock ms at which any endpoint serving `roles` is
-    /// healthy again (0 when one is healthy now).
-    pub fn next_ready_ms(&self, now_ms: u64, roles: &[&str]) -> u64 {
-        self.next_ready(now_ms, roles).0
-    }
-
     /// The earliest instant a node serving `roles` can take a request, and
     /// what it waits for: its cooldown or its rate window. `now_ms` when one
     /// can now, or when none serves (nothing to wait for).

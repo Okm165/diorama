@@ -72,7 +72,6 @@ upstream = "http://127.0.0.1:8545"
 boot_timeout_secs = 900
 fixture_addresses = []
 oracle_words = []
-prints = []
 
 [engine.feed_bridge]
 poll_interval_ms = 5000
@@ -211,7 +210,7 @@ fn every_tracked_unit_loads_checks_and_takes_its_sections() {
     }
     let mut pools = tracked_with_template("pools");
     let keeper = pools.take_pools().unwrap();
-    assert_eq!(keeper.print_sync.chain, "hyperevm");
+    assert!(keeper.venues.contains_key("hyperliquid"));
     let mut bridge = tracked_with_template("cctp");
     let chains: Vec<String> = bridge.take_bridge().unwrap().chains.into_iter().map(|c| c.chain).collect();
     assert_eq!(chains, ["ethereum", "hyperevm"]);

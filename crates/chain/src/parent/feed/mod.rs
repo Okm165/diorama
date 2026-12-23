@@ -47,7 +47,6 @@ pub(crate) mod proxy;
 use crate::parent::ctx::Ctx;
 use crate::parent::error::{Error, Result};
 use diorama_config::FeedSection;
-use diorama_devnet::facts::Fact;
 use diorama_devnet::named_feeds::{restate_due, FeedOwner, FeedStatus};
 use diorama_devnet::runs::{EndWhy, Run, RunBook, RunStart};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -309,7 +308,7 @@ impl FeedBridge {
                 Some(source_id)
             }
             Step::Pause { found } => {
-                self.pause_on(ctx, feed, found);
+                self.pause_on(feed, found);
                 return Ok(None);
             }
         };
@@ -452,13 +451,6 @@ impl FeedBridge {
         .await?;
         feed.set_written(Some(source));
         self.metrics.record_update(&feed.section.name);
-        ctx.plane.facts.publish(Fact::FeedPublished {
-            chain: "t",
-            feed: feed.section.name.clone(),
-            target: feed.section.target,
-            answer: source.answer,
-            source_stamp: source.updated_at,
-        });
         tracing::info!(
             feed = %feed.section.name,
             answer = source.answer,
@@ -470,15 +462,9 @@ impl FeedBridge {
 
     /// A scenario owns this feed's value now; the bridge pauses it (resume
     /// hands back).
-    fn pause_on(&self, ctx: &Ctx, feed: &FeedRuntime, found: Round) {
+    fn pause_on(&self, feed: &FeedRuntime, found: Round) {
         feed.set_hold(Hold::Paused);
         self.metrics.record_pause(&feed.section.name);
-        ctx.plane.facts.publish(Fact::FeedPaused {
-            chain: "t",
-            feed: feed.section.name.clone(),
-            target: feed.section.target,
-            found: found.answer,
-        });
         tracing::warn!(
             feed = %feed.section.name,
             written = ?feed.written(),

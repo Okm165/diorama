@@ -28,20 +28,20 @@ plus its host files; **moving this stack**, data and all, is the runbook under
 
 ## Boot a stack (from a fresh clone)
 
-The daily commands are `just` (each takes the instance); the Makefile is the
-engine and names every target. `TAG` names the commit an image is built from —
+The daily commands are `make` targets (each takes the instance); `make help`
+names every target. `TAG` names the commit an image is built from —
 build from a tree clean at it; no command reads git.
 
 ```sh
-just up diorama-venue <tag>     # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
-just up diorama-mainnet <tag>   # the Ethereum mirror (anvil-t, engine, lighter)
-just up diorama-cctp <tag>      # the bridge (its relay key goes in config/units/cctp/host.toml first)
-just apply diorama-venue <tag>  # what the manifests hold, images at <tag>, applied (compiles nothing)
-just diff diorama-venue <tag>   # what `just apply` would change
-just check-pins diorama-venue   # every image pinned by tag+digest and present
+make up INSTANCE=diorama-venue TAG=<tag>     # the venue mirror (engine, anvil-v, one pod per venue, pool-keeper)
+make up INSTANCE=diorama-mainnet TAG=<tag>   # the Ethereum mirror (anvil-t, engine, lighter)
+make up INSTANCE=diorama-cctp TAG=<tag>      # the bridge (its relay key goes in config/units/cctp/host.toml first)
+make apply INSTANCE=diorama-venue TAG=<tag>  # what the manifests hold, images at <tag>, applied (compiles nothing)
+make diff INSTANCE=diorama-venue TAG=<tag>   # what `make apply` would change
+make check-pins INSTANCE=diorama-venue       # every image pinned by tag+digest and present
 ```
 
-`just up` requires exactly one deployment input per unit — its host file
+`make up` requires exactly one deployment input per unit — its host file
 (it names the remedy if it is missing: copy the tracked `host.example.toml`,
 state this host's values) — then images (`build`: the repo's binaries are built fresh, the
 pinned third-party set imported) → the namespace → `apply`. No chain state
@@ -56,9 +56,9 @@ is imported: each anvil forks its source at the pin. Prerequisites:
 Then watch it come up:
 
 ```sh
-just status diorama-venue   # pods, PVCs, engine status
-just logs diorama-venue     # the instance's logs judged (warnings, errors, restarts, pace)
-just smoke diorama-venue    # the venue's end-to-end smoke test
+make status INSTANCE=diorama-venue       # pods, PVCs, engine status
+make logs-check INSTANCE=diorama-venue   # the instance's logs judged (warnings, errors, restarts, pace)
+make smoke INSTANCE=diorama-venue        # the venue's end-to-end smoke test
 ```
 
 ## Reach the stack from the host
@@ -71,12 +71,12 @@ uses loopback port-forwards, and the harness's env is derived, never
 hand-written:
 
 ```sh
-just forward diorama-venue &   # the forwards chosen in harness.env
-just endpoints diorama-venue   # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUE_<NAME>_CONTROL_URL (in-cluster DNS)
-just endpoints diorama-mainnet # CHAIN_1_*
+make port-forward INSTANCE=diorama-venue &   # the forwards chosen in harness.env
+make endpoints INSTANCE=diorama-venue        # CHAIN_999_* / VENUE_<NAME>_API_URL / VENUE_<NAME>_CONTROL_URL (in-cluster DNS)
+make endpoints INSTANCE=diorama-mainnet      # CHAIN_1_*
 ```
 
-`just endpoints` renders `diorama-config export-env --section client` for each
+`make endpoints` renders `diorama-config export-env --section client` for each
 of the overlay's units: a chain's `CHAIN_<id>_*` keys from its `[chains]` row,
 each venue's API by its row's name, the bridge's Iris base. The loopback ports live in `harness.env`
 (see "Deployment data"); a port collision on another machine is a harness
@@ -177,7 +177,7 @@ curl -s -X POST localhost:18100/exchange -d '{
 | file | what it carries |
 | --- | --- |
 | `config/units/<unit>/host.toml` | this host's facts for one unit, mounted at `/etc/mirror` beside `unit.toml`: its endpoint groups (keyed ones included), the epoch pin, the relay key — and nothing a unit or the defaults already set |
-| `k8s/overlays/<instance>/harness.env` | the host harness surface: the loopback port-forwards (no pod reads it; `just forward` bootstraps it from the template) |
+| `k8s/overlays/<instance>/harness.env` | the host harness surface: the loopback port-forwards (no pod reads it; `make port-forward` bootstraps it from the template) |
 
 A host file carries no `${VAR}` references — env indirection would make it
 specific to one cluster's wiring — and it is gitignored, which is what makes
@@ -202,7 +202,7 @@ values, never in keys or sections. Validate without a cluster:
 
 ```sh
 make config-check      # the merged shape, without a cluster
-just config-lint       # the structural gates over the tracked tree
+make config-lint      # the structural gates over the tracked tree
 ```
 
 `scripts/config-lint.sh` also gates the model: no `${VAR}` reference in any
@@ -220,7 +220,7 @@ names a concrete chain or venue outside the adapter that speaks its wire
 git clone <this repo> && cd Diorama
 for u in config/units/*/; do cp "$u/host.example.toml" "$u/host.toml"; done
 # state this host's values in each host.toml, then:
-just up diorama-venue <tag>
+make up INSTANCE=diorama-venue TAG=<tag>
 ```
 
 The values a porting operator replaces are all in the host files (each
@@ -561,7 +561,7 @@ move goes to each venue pod, and one that does not list the asset answers
 | `GET /control/scenarios` | | every held price (posture, scope, since, reason, the live price under it, whether it is served `controlOwned`), scripted books, held funding, the stall, the journal |
 | `POST /control/crash`, `/control/rally` | `{"coin": "HYPE", "pct": "10"}` | hold the coin `pct` below / above its mark; no `pct` hands it back |
 | `POST /control/stall` | `{"seconds": 30}` | the staleness drill: the live plane drops its writes until then (0 clears) |
-| `GET /control/references?markets=ETH,@166` | | each market's reference price, its oracle and whether the oracle is live (what the pool keeper holds pools and prints to) |
+| `GET /control/references?markets=ETH,@166` | | each market's reference price, its oracle and whether the oracle is live (what the pool keeper holds pools to) |
 | `POST /control/deal` | the venue's own deal shape | credit an account (a venue whose accounts hold only its gateway's deposits, Lighter, refuses: 409) |
 | `POST /control/reset`, `/control/epoch_new` | `{"confirm": "reset"}` (`"epoch_new"`), `"dry_run": true` | blank every account (and, `epoch_new`, re-pin the venue's gateway chain first); refused (409) where the deal is |
 | `GET /healthz`, `/readyz`, `/metrics` | | the probes and the venue's metrics: `/healthz` (the venue's state can serve) is readiness and liveness, so the pod stays in its Service while the process serves; `/readyz` (its market plane serves) is the startup gate and the operator's freshness read. A stale feed is said in the data (each answer's own time; an order on a stale book refused in the venue's shape) |
@@ -640,8 +640,8 @@ so a caller only changes the URL between chains:
 | `POST /admin/feed/pause` | `{"name": "..."}` | the outage: the feed's writer stops and the round ages |
 | `POST /admin/feed/resume` | `{"name": "..."}` | the feed returns to its source's value |
 
-Chain 1's feeds are the bridge's five; chain 999's are the three adapter words
-the follow mirrors and the simulator's prints. A hold lives with the engine
+Chain 1's feeds are the bridge's five; chain 999's are the adapter words the
+follow mirrors. A hold lives with the engine
 process: a restarted engine puts every feed back on its source.
 
 **The reset is one command, for both chains at once:**

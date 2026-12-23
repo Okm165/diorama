@@ -1064,19 +1064,6 @@ impl Rpc {
         self.call_raw_requiring(method, params, Self::required_capabilities(method)).await
     }
 
-    /// [`Self::call`] sent only to a node that declares `required` (a read
-    /// whose answer a capability defines, not its method: a full block read
-    /// for the system transactions it lists).
-    pub async fn call_requiring<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: impl Serialize,
-        required: &'static [&'static str],
-    ) -> Result<T> {
-        let value = self.call_raw_requiring(method, params, required).await?;
-        serde_json::from_str(value.get()).map_err(|source| Self::decode(self.url(), method, source))
-    }
-
     async fn call_raw_requiring(
         &self,
         method: &str,
@@ -2197,15 +2184,6 @@ impl Rpc {
     pub async fn anvil_set_next_block_base_fee(&self, base_fee: u64) -> Result<()> {
         self.ensure_write()?;
         self.call_raw("anvil_setNextBlockBaseFeePerGas", (U256::from(base_fee),))
-            .await?;
-        Ok(())
-    }
-
-    /// Set the next block's timestamp alone.
-    pub async fn anvil_set_next_block_timestamp(&self, timestamp: u64) -> Result<()> {
-        self.ensure_write()?;
-
-        self.call_raw("anvil_setNextBlockTimestamp", (U64::from(timestamp),))
             .await?;
         Ok(())
     }

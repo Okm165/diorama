@@ -92,7 +92,7 @@ impl ProbeOutcome {
     }
 }
 
-/// Report one run: the fact on the bus and the log line, one place for both
+/// Report one run: the log line, one place for both
 /// engines' on-demand paths (`at` names the compared block — the mainnet's
 /// cursor, the venue's pin). The applier's per-block probe path counts its
 /// own convergence counters and does not report here.
@@ -117,7 +117,7 @@ pub async fn run_at<E: crate::engine::Engine>(ctx: &E, at: u64) -> crate::Result
     .await
 }
 
-pub fn report(plane: &crate::plane::Plane, chain: &'static str, at: u64, out: &ProbeOutcome) {
+pub fn report(at: u64, out: &ProbeOutcome) {
     if out.failed > 0 {
         // each failed probe has its own line (name, block, both values)
         tracing::warn!(block = at, ok = out.ok, lagged = out.lagged, failed = out.failed,
@@ -126,13 +126,6 @@ pub fn report(plane: &crate::plane::Plane, chain: &'static str, at: u64, out: &P
         tracing::info!(block = at, ok = out.ok, lagged = out.lagged, failed = out.failed,
             skipped = out.skipped, "probes complete");
     }
-    plane.facts.publish(crate::facts::Fact::ProbesRun {
-        chain,
-        at,
-        ok: out.ok,
-        failed: out.failed,
-        skipped: out.skipped,
-    });
 }
 
 pub struct ProbeRunner<'a> {

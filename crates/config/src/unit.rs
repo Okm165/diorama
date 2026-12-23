@@ -76,7 +76,7 @@ pub enum Kind {
     Chain,
     /// One order-book venue over the shared market core (one pod).
     Venue,
-    /// Pools and prints kept at the venues' reference prices.
+    /// Pools kept at the venues' reference prices.
     Pools,
     /// Attest and relay between chains.
     Bridge,

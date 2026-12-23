@@ -23,24 +23,20 @@ use crate::window::ctx::Ctx;
 use crate::window::error::Result;
 use alloy_rpc_types_eth::Block;
 use diorama_devnet::engine::Engine as _;
-use diorama_devnet::facts::Fact;
 use diorama_devnet::metrics::Registry as _;
 use std::time::Instant;
 
-/// One follow window's outcome (what the fact and the gauges report) — the
-/// venue's counterpart of the applier's `ApplyOutcome`, returned by [`step`]
-/// so a caller that reports per-window lines (the selftest) reads the same
-/// numbers the fact carries. The field names are the applier's fact
-/// vocabulary (`total`/`applied`/`filtered`), so the two mirrors' facts and
-/// logs read the same way.
+/// One follow window's outcome (what the gauges and the log report) — the
+/// venue's counterpart of the applier's `ApplyOutcome`, returned by [`step`].
+/// The field names are the applier's vocabulary (`total`/`applied`), so the
+/// two mirrors' logs read the same way.
 pub(crate) struct FollowOutcome {
     /// The compose rung's name (`plan.kind.as_str()`: `poll` for the public
     /// API's touches; `bal`/`trace` if a future source serves them).
     pub(crate) source: &'static str,
-    /// The composed change count, before COW (the fact's `writes`).
+    /// The composed change count, before COW.
     pub(crate) writes: usize,
     pub(crate) applied: usize,
-    pub(crate) filtered: usize,
     pub(crate) skipped_shadowed: usize,
     pub(crate) sampled: usize,
     pub(crate) sampled_ok: usize,
@@ -196,7 +192,7 @@ pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
     Ok(Some(stats))
 }
 
-/// The pass's reported numbers (the fact and the per-window log read the
+/// The pass's reported numbers (the gauges and the per-window log read the
 /// same shape).
 fn outcome(
     plan: &diorama_devnet::bal::WindowPlan,
@@ -209,7 +205,6 @@ fn outcome(
         source: plan.kind.as_str(),
         writes: plan.total,
         applied,
-        filtered: plan.writes.len(),
         skipped_shadowed: plan.filter.skipped_shadowed,
         sampled: sampled.0,
         sampled_ok: sampled.1,
@@ -246,7 +241,6 @@ async fn pre_land_scan(ctx: &Ctx) -> Result<()> {
     .await?;
     if walk.walked > 0 {
         ctx.record_scan(&walk);
-        diorama_devnet::scan::publish(&ctx.plane, ctx.mirror.label(), &walk);
         ctx.plane.save_shadow()?;
     }
     Ok(())
@@ -286,7 +280,7 @@ fn note_gap(ctx: &Ctx, followed: u64, source_head: u64, to: u64, limit: Option<u
     Ok(())
 }
 
-/// One place for the window's gauges, fact, and log.
+/// One place for the window's gauges and log.
 fn report_applied(ctx: &Ctx, from: u64, to: u64, source_head: u64, window: &FollowOutcome) {
     ctx.follow_metrics
         .inc(&ctx.follow_metrics.follow_windows_total);
@@ -306,17 +300,6 @@ fn report_applied(ctx: &Ctx, from: u64, to: u64, source_head: u64, window: &Foll
         &ctx.follow_metrics.follow_skipped_shadowed_total,
         window.skipped_shadowed as u64,
     );
-    ctx.plane.facts.publish(Fact::BlockApplied {
-        chain: ctx.mirror.label(),
-        block: to,
-        source: window.source,
-        writes: window.writes,
-        filtered: window.filtered,
-        skipped_shadowed: window.skipped_shadowed,
-        sampled: window.sampled,
-        sampled_ok: window.sampled_ok,
-        ms: window.duration_ms,
-    });
     tracing::info!(
         from,
         to,

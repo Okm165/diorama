@@ -43,11 +43,11 @@ pub(crate) struct Lane {
 
 impl Lane {
     /// The lane's fee table, served at `/v2/burn/USDC/fees` and charged on
-    /// its messages: the configured one, else the measured pair's (`None`:
-    /// neither; the fee route answers 404).
+    /// its messages: the configured one (`None`: none; the fee route answers
+    /// 404).
     pub(crate) fn fee_table(&self) -> Option<Vec<crate::iris::FeeEntry>> {
         if self.fees.is_empty() {
-            return crate::transfer::measured_fees(self.source.0, self.destination.0).map(Vec::from);
+            return None;
         }
         let entry = |fee: &diorama_config::LaneFee| crate::iris::FeeEntry {
             finality_threshold: fee.finality_threshold,

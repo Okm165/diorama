@@ -1156,8 +1156,8 @@ fn similar_records(prod: &[&Item]) {
 
 /// The file pairing (the STRUCTURE doc's trees table): each row is a
 /// (parent suffix, window suffix) pair. The one-sided folders
-/// (`source_sync/` vs `bridge/`+`api/`+`sim/`+`wire.rs`) are documented
-/// there, not paired here.
+/// (`bridge/`+`api/`+`sim/`+`wire.rs`) are documented there, not paired
+/// here.
 const PAIRS: &[(&str, &str)] = &[
     ("lib.rs", "lib.rs"),
     ("service.rs", "service.rs"),
@@ -1168,7 +1168,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("metrics.rs", "metrics.rs"),
     ("profile.rs", "profile.rs"),
     ("reset.rs", "reset.rs"),
-    ("selftest.rs", "selftest.rs"),
     ("source.rs", "source.rs"),
     ("apply/mod.rs", "follow/mod.rs"),
     ("apply/parity.rs", "follow/parity.rs"),

@@ -77,8 +77,6 @@ fixture_addresses = ["0x4575acc57E1FFA7CcccD5969898d1114c0792216", "0x5c4075FCC5
 # No word of a multi-feed adapter is named as a feed here: chain 1's feeds are
 # the bridged aggregators below.
 oracle_words = []
-# No print: chain 1's feeds are the bridged aggregators below.
-prints = []
 
 # The parent chain's Chainlink rounds → T's mirror aggregators.
 #

@@ -225,7 +225,6 @@ def check_probes(rendered):
 # debug line is one a fetch from upstream (daloc PERF3, 20 Dec 2026: 2,001 lines in ten minutes on the mainnet
 # fork, two days after its start), and what it says at info (its start, a failed fetch) is what a reader needs.
 LOGS = "info,diorama=debug"
-ANVIL_LOGS = {None, "warn"}
 CONTAINER_LOGS = {"fork-source": "info"}
 
 
@@ -240,10 +239,7 @@ def check_logs(rendered):
                     continue
                 where = f"{namespace}/{d['metadata']['name']}/{c['name']}"
                 level = next((e.get("value") for e in c.get("env", []) if e["name"] == "RUST_LOG"), None)
-                if c["name"] == "anvil-env":
-                    if level not in ANVIL_LOGS:
-                        faults.append(f"{where}: an anvil logs at RUST_LOG={level} (it keeps its own level)")
-                elif level != CONTAINER_LOGS.get(c["name"], LOGS):
+                if level != CONTAINER_LOGS.get(c["name"], LOGS):
                     faults.append(f"{where}: RUST_LOG={level}, not {CONTAINER_LOGS.get(c['name'], LOGS)}")
                 else:
                     count += 1

@@ -60,11 +60,6 @@ pub enum Error {
         source: serde_json::Error,
     },
 
-    /// The scratch anvil (or any chain) was read for its fork pin and has
-    /// none — the shared `pin::fork_pin` read, one spelling for both mirrors.
-    #[error("{chain} has no fork pin - start it with --fork-url and --fork-block-number")]
-    NoForkPin { chain: &'static str },
-
     #[error(transparent)]
     Rpc(#[from] diorama_anvil::Error),
 
@@ -97,12 +92,6 @@ pub enum Error {
 
     #[error("invalid shadow request: {reason}")]
     InvalidShadow { reason: &'static str },
-
-    /// A feed-control write did not land. A refused write must surface, never
-    /// silently pass: an oracle the scenario did not own would let the shadow
-    /// scanner overwrite the drill mid-flight.
-    #[error("feed control: {reason}")]
-    FeedControlRefused { reason: String },
 
     /// A recorded test run refused the act (`crate::runs`): outside a run,
     /// a conflicting or unknown run, a malformed start.

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The pool keeper: every chain's pools and prints kept at the venues' reference prices, written through each chain's own fork and engine"
+description = "The pool keeper: every chain's pools kept at the venues' reference prices, written through each chain's own fork and engine"
 
 [dependencies]
 diorama-config = { path = "../config" }
@@ -27,7 +27,3 @@ tracing = { workspace = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# The print loop's first-pass law reads the lines it logs.
-tracing-subscriber = { workspace = true }

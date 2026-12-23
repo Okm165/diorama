@@ -1,18 +1,12 @@
 //! The parent-block follower's error taxonomy (boundary-discipline; §11.3 rule 1).
 //!
 //! Variants classify by **failure class**, never by call site; each carries the
-//! structured fields an operator needs (endpoint, block, path). The
-//! sub-boundaries keep their own vocabularies with their modules —
-//! [`EngineApiError`] (reth authrpc), [`BeaconError`] (the beacon API) — and
-//! compose here.
+//! structured fields an operator needs (endpoint, block, path).
 //!
 //! Policy carriers: the devnet's `NoCursor` / `InvalidRewind` are admin
 //! *request refusals* — `http.rs` maps them to 4xx while every other variant is
 //! a server-side fault (5xx, or 503 for a poisoned registry).
 use std::path::PathBuf;
-
-pub use crate::parent::source_sync::beacon::BeaconError;
-pub use crate::parent::source_sync::engine_api::EngineApiError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -24,12 +18,6 @@ pub enum Error {
 
     #[error(transparent)]
     Devnet(#[from] diorama_devnet::Error),
-
-    #[error(transparent)]
-    EngineApi(#[from] EngineApiError),
-
-    #[error(transparent)]
-    Beacon(#[from] BeaconError),
 
     /// IO on the engine's own boundary (the HTTP api's listener path; the
     /// spine's `ShellFault::Io` maps here).
@@ -58,16 +46,6 @@ pub enum Error {
         want: u64,
     },
 
-    /// A phase of the selftest (apply of one block) failed; wraps the
-    /// inner fault so the phase and the block are both named.
-    #[error("{step} block {block}: {source}")]
-    Step {
-        step: &'static str,
-        block: u64,
-        #[source]
-        source: Box<Error>,
-    },
-
     // ---- applier (T) -----------------------------------------------------
     #[error("T head {t_head} is more than one block behind the parent cursor {n}")]
     ApplierBehind { t_head: u64, n: u64 },
@@ -78,24 +56,6 @@ pub enum Error {
     /// clears the stale writes and the applier resumes from the new base.
     #[error("T was re-pinned during the apply of block {n}; the next pass reconciles")]
     ResetDuringApply { n: u64 },
-
-    // ---- top-up sync -----------------------------------------------------
-    #[error(
-        "top-up gap: reth head {el_head}, next CL payload {number} at slot {slot} \
-         (missing ancestors are outside the CL's retained history)"
-    )]
-    TopUpGap {
-        el_head: u64,
-        number: u64,
-        slot: u64,
-    },
-
-    #[error("reth answered {status} for payload {number}: {message}")]
-    PayloadRejected {
-        number: u64,
-        status: String,
-        message: String,
-    },
 
     // ---- the feed bridge --------------------------------------
     /// A feed-bridge admin call arrived while the bridge is not configured.
@@ -155,12 +115,17 @@ mod tests {
     #[test]
     fn a_wrapped_fault_keeps_its_cause_chain() {
         let inner = Error::FeedBridgeUnconfigured;
-        let wrapped = Error::Step {
-            step: "apply",
-            block: 7,
+        let wrapped = Error::FeedBridgeFeed {
+            feed: "ETH/USD".into(),
+            what: "decimals",
             source: Box::new(inner),
         };
-        assert!(wrapped.to_string().contains("apply block 7"), "{wrapped}");
+        assert!(
+            wrapped
+                .to_string()
+                .contains("feed `ETH/USD`: reading decimals"),
+            "{wrapped}"
+        );
         let source = std::error::Error::source(&wrapped).expect("source is preserved");
         assert!(source.to_string().contains("feed bridge"), "{source}");
     }

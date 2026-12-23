@@ -2,23 +2,16 @@
 //! engines serve (`diorama_devnet::named_feeds`) — `/admin/feed` (the list),
 //! `/admin/feed/override`, `/admin/feed/pause`, `/admin/feed/resume`.
 //!
-//! Two kinds of feed live on V, each with one unscripted writer:
-//!
-//! * an **oracle word** of the RedStone multi-feed adapter. The follow
-//!   mirrors it from the source (a fixed closure); its packed word carries the
-//!   relayer's own timestamps. A hold marks the word devnet-owned, which is
-//!   the follow's existing copy-on-write rule: the follow keeps running and
-//!   skips exactly that word;
-//! * a **print**: a `MirrorPriceFeed` aggregator the simulator's `print_sync`
-//!   writes from its own oracle, through this engine's `POST /admin/feed`. A
-//!   hold makes that door refuse the print (409), so the simulator's loop
-//!   cannot fight a scenario or end an outage.
+//! Each feed on V is an **oracle word** of the RedStone multi-feed adapter,
+//! with one unscripted writer: the follow mirrors it from the source (a fixed
+//! closure); its packed word carries the relayer's own timestamps. A hold
+//! marks the word devnet-owned, which is the follow's existing copy-on-write
+//! rule: the follow keeps running and skips exactly that word.
 //!
 //! Under an override the engine itself restates the scripted answer at the
 //! scripted heartbeat; under a pause nothing does, and the round ages. A
 //! resume puts the source's current word back at once (through the follow's
-//! own read, so it is the word the follow's next window would find) or lets
-//! `print_sync` step the print back.
+//! own read, so it is the word the follow's next window would find).
 //!
 //! The hold is this process's state. A word found marked at boot with no hold
 //! behind it is one a previous process left; it is released, because a
@@ -35,8 +28,6 @@ use crate::window::ctx::Ctx;
 use crate::window::error::{Error, Result};
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::sol;
-use diorama_devnet::engine::Engine as _;
-use diorama_devnet::feeds::{FeedControlRequest, FeedMode};
 use diorama_devnet::named_feeds::{restate_due, FeedOwner, FeedStatus};
 use diorama_devnet::runs::{EndWhy, Run, RunBook, RunStart};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,32 +128,28 @@ impl Hold {
     }
 }
 
+/// Where a mirrored adapter word lives: `feed` is the aggregator a consumer
+/// reads, `data_feed_id` the id the adapter's `ValueUpdate` names it by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A mirrored adapter word; `feed` is the aggregator a consumer reads,
-    /// `data_feed_id` the id the adapter's `ValueUpdate` names it by.
-    Word {
-        adapter: Address,
-        slot: U256,
-        feed: Address,
-        data_feed_id: B256,
-    },
-    /// A simulator print (a `MirrorPriceFeed` aggregator).
-    Print { aggregator: Address },
+struct WordAt {
+    adapter: Address,
+    slot: U256,
+    feed: Address,
+    data_feed_id: B256,
 }
 
 struct Feed {
     name: String,
-    kind: Kind,
+    at: WordAt,
     hold: Mutex<Hold>,
     last_error: Mutex<Option<String>>,
 }
 
 impl Feed {
-    fn new(name: String, kind: Kind) -> Self {
+    fn new(name: String, at: WordAt) -> Self {
         Self {
             name,
-            kind,
+            at,
             hold: Mutex::new(Hold::Source),
             last_error: Mutex::new(None),
         }
@@ -195,14 +182,13 @@ pub(crate) struct NamedFeeds {
 }
 
 impl NamedFeeds {
-    /// The table: the chain's oracle words, then its prints (each named by
-    /// the venue market it is kept at); the run book from the state
+    /// The table: the chain's oracle words; the run book from the state
     /// directory.
     pub(crate) fn new(engine: &diorama_config::EngineSection) -> Result<Self> {
         let words = engine.oracle_words.iter().map(|w| {
             Feed::new(
                 w.name.clone(),
-                Kind::Word {
+                WordAt {
                     adapter: w.adapter,
                     slot: w.slot,
                     feed: w.feed,
@@ -210,16 +196,8 @@ impl NamedFeeds {
                 },
             )
         });
-        let prints = engine.prints.iter().map(|print| {
-            Feed::new(
-                print.name.clone(),
-                Kind::Print {
-                    aggregator: print.feed,
-                },
-            )
-        });
         Ok(Self {
-            feeds: words.chain(prints).collect(),
+            feeds: words.collect(),
             heartbeat_secs: engine.scripted_feed_heartbeat_secs,
             leftovers_released: AtomicBool::new(false),
             runs: RunBook::open(Some(engine.state_dir.join("runs.jsonl")))?,
@@ -232,10 +210,7 @@ impl NamedFeeds {
         self.feeds
             .iter()
             .filter(|feed| feed.hold() != Hold::Source)
-            .filter_map(|feed| match feed.kind {
-                Kind::Word { adapter, data_feed_id, .. } => Some((adapter, data_feed_id)),
-                Kind::Print { .. } => None,
-            })
+            .map(|feed| (feed.at.adapter, feed.at.data_feed_id))
             .collect()
     }
 
@@ -279,46 +254,25 @@ impl NamedFeeds {
             })
     }
 
-    /// Whether a scenario holds the print at `aggregator` — the question the
-    /// shared `POST /admin/feed` door asks before it writes one.
-    pub(crate) fn holds_print(&self, aggregator: Address) -> bool {
-        self.feeds.iter().any(|f| {
-            f.kind == Kind::Print { aggregator } && f.hold() != Hold::Source
-        })
-    }
-
     /// `GET /admin/feed`: every feed with the round V serves now.
     pub(crate) async fn list(&self, ctx: &Ctx) -> Vec<FeedStatus> {
         let mut rows = Vec::with_capacity(self.feeds.len());
         for feed in &self.feeds {
-            let served = served_round(ctx, feed.kind).await;
+            let served = served_round(ctx, feed.at).await;
             let hold = feed.hold();
-            let kind = match feed.kind {
-                Kind::Word { .. } => diorama_devnet::named_feeds::FeedKind::Word,
-                Kind::Print { .. } => diorama_devnet::named_feeds::FeedKind::Print,
-            };
-            let (target, source) = match feed.kind {
-                Kind::Word {
-                    adapter,
-                    slot,
-                    feed: aggregator,
-                    ..
-                } => (
-                    format!("{aggregator:?}").to_lowercase(),
-                    format!("{adapter:?} word {slot:#066x}").to_lowercase(),
-                ),
-                Kind::Print { aggregator } => (
-                    format!("{aggregator:?}").to_lowercase(),
-                    format!("a venue's oracle for {}", feed.name),
-                ),
-            };
+            let WordAt {
+                adapter,
+                slot,
+                feed: aggregator,
+                ..
+            } = feed.at;
             let read_error = served.as_ref().err().map(ToString::to_string);
             let round = served.ok().flatten();
             rows.push(FeedStatus {
                 name: feed.name.clone(),
-                kind,
-                target,
-                source,
+                kind: diorama_devnet::named_feeds::FeedKind::Word,
+                target: format!("{aggregator:?}").to_lowercase(),
+                source: format!("{adapter:?} word {slot:#066x}").to_lowercase(),
                 owner: hold.owner(),
                 confirmed_answer: round.map(|r| r.answer),
                 confirmed_source_stamp: round.map(|r| r.stamp),
@@ -332,7 +286,7 @@ impl NamedFeeds {
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone()
                 }),
-                decimals: decimals(ctx, feed.kind).await,
+                decimals: decimals(ctx, feed.at).await,
             });
         }
         rows
@@ -342,14 +296,12 @@ impl NamedFeeds {
     /// restated at the scripted heartbeat.
     pub(crate) async fn override_answer(&self, ctx: &Ctx, name: &str, answer: i128) -> Result<()> {
         let feed = self.find(name)?;
-        // The hold first: the follow and the simulator must already be off
-        // the feed when the scripted round lands.
-        if let Kind::Word { adapter, slot, .. } = feed.kind {
-            mark(ctx, adapter, slot)?;
-        }
+        // The hold first: the follow must already be off the word when the
+        // scripted round lands.
+        mark(ctx, feed.at.adapter, feed.at.slot)?;
         let before = feed.hold();
         feed.set_hold(Hold::Scripted(answer));
-        match write_scripted(ctx, feed.kind, answer).await {
+        match write_scripted(ctx, feed.at, answer).await {
             Ok(stamp) => {
                 tracing::warn!(feed = %feed.name, answer, stamp, "feed overridden: a scenario holds its answer");
                 Ok(())
@@ -358,9 +310,7 @@ impl NamedFeeds {
                 // Nothing was written: the feed is as held as it was before.
                 feed.set_hold(before);
                 if before == Hold::Source {
-                    if let Kind::Word { adapter, slot, .. } = feed.kind {
-                        unmark(ctx, adapter, slot)?;
-                    }
+                    unmark(ctx, feed.at.adapter, feed.at.slot)?;
                 }
                 Err(e)
             }
@@ -371,22 +321,17 @@ impl NamedFeeds {
     /// nothing restates the round, so it ages past the consumer's bound.
     pub(crate) fn pause(&self, ctx: &Ctx, name: &str) -> Result<()> {
         let feed = self.find(name)?;
-        if let Kind::Word { adapter, slot, .. } = feed.kind {
-            mark(ctx, adapter, slot)?;
-        }
+        mark(ctx, feed.at.adapter, feed.at.slot)?;
         feed.set_hold(Hold::Paused);
         tracing::warn!(feed = %feed.name, "feed paused: its round ages until resume");
         Ok(())
     }
 
-    /// `POST /admin/feed/resume`: back to the source. A word gets the
-    /// source's current value at once; a print is `print_sync`'s again on its
-    /// next pass.
+    /// `POST /admin/feed/resume`: back to the source. The word gets the
+    /// source's current value at once.
     pub(crate) async fn resume(&self, ctx: &Ctx, name: &str) -> Result<()> {
         let feed = self.find(name)?;
-        if let Kind::Word { adapter, slot, .. } = feed.kind {
-            release_word(ctx, adapter, slot).await?;
-        }
+        release_word(ctx, feed.at.adapter, feed.at.slot).await?;
         feed.set_hold(Hold::Source);
         feed.set_last_error(None);
         tracing::info!(feed = %feed.name, "feed resumed: it follows its source again");
@@ -422,9 +367,7 @@ impl NamedFeeds {
     /// its source.
     async fn release_leftovers(&self, ctx: &Ctx) -> Result<()> {
         for feed in &self.feeds {
-            let Kind::Word { adapter, slot, .. } = feed.kind else {
-                continue;
-            };
+            let WordAt { adapter, slot, .. } = feed.at;
             if feed.hold() != Hold::Source || !is_marked(ctx, adapter, slot)? {
                 continue;
             }
@@ -439,7 +382,7 @@ impl NamedFeeds {
     /// moved through another door: the engine stops restating and leaves the
     /// value alone (the feed stays held, as a pause).
     async fn restate_if_due(&self, ctx: &Ctx, feed: &Feed, answer: i128) -> Result<()> {
-        let Some(served) = served_round(ctx, feed.kind).await? else {
+        let Some(served) = served_round(ctx, feed.at).await? else {
             return Ok(());
         };
         if served.answer != answer {
@@ -450,7 +393,7 @@ impl NamedFeeds {
         if !restate_due(head_timestamp(ctx).await?, served.stamp, self.heartbeat_secs) {
             return Ok(());
         }
-        let stamp = write_scripted(ctx, feed.kind, answer).await?;
+        let stamp = write_scripted(ctx, feed.at, answer).await?;
         tracing::info!(feed = %feed.name, answer, stamp, "named feeds: restated the scripted answer (its heartbeat)");
         Ok(())
     }
@@ -478,88 +421,35 @@ async fn read_word(rpc: &diorama_anvil::Rpc, adapter: Address, slot: U256) -> Re
     ))
 }
 
-/// The round V serves for the feed now (`None`: no round a price reader
-/// could use — an empty print, a word wider than a price).
-async fn served_round(ctx: &Ctx, kind: Kind) -> Result<Option<Round>> {
-    match kind {
-        Kind::Word { adapter, slot, .. } => {
-            Ok(Word::unpack(read_word(&ctx.target_rpc, adapter, slot).await?).round())
-        }
-        Kind::Print { aggregator } => {
-            let answer = diorama_devnet::feeds::read_feed_answer(&ctx.target_rpc, aggregator).await?;
-            let stamp =
-                diorama_devnet::feeds::read_feed_updated_at(&ctx.target_rpc, aggregator).await?;
-            Ok(answer
-                .zip(stamp)
-                .filter(|(answer, _)| *answer > 0)
-                .map(|(answer, stamp)| Round { answer, stamp }))
-        }
-    }
+/// The round V serves for the word now (`None`: no round a price reader
+/// could use — a word wider than a price).
+async fn served_round(ctx: &Ctx, at: WordAt) -> Result<Option<Round>> {
+    Ok(Word::unpack(read_word(&ctx.target_rpc, at.adapter, at.slot).await?).round())
 }
 
-/// The feed's decimals as its contract states them (`None`: the read failed,
-/// or a print is not seeded). Never a guessed scale.
-async fn decimals(ctx: &Ctx, kind: Kind) -> Option<u8> {
-    match kind {
-        Kind::Word { feed, .. } => ctx
-            .target_rpc
-            .call_decode(feed, &Aggregator::decimalsCall {})
-            .await
-            .ok(),
-        Kind::Print { aggregator } => {
-            diorama_devnet::feeds::read_feed_decimals(&ctx.target_rpc, aggregator)
-                .await
-                .ok()
-                .flatten()
-        }
-    }
+/// The feed's decimals as its contract states them (`None`: the read
+/// failed). Never a guessed scale.
+async fn decimals(ctx: &Ctx, at: WordAt) -> Option<u8> {
+    ctx.target_rpc
+        .call_decode(at.feed, &Aggregator::decimalsCall {})
+        .await
+        .ok()
 }
 
 /// Write the scripted answer as a fresh round; returns its stamp.
-async fn write_scripted(ctx: &Ctx, kind: Kind, answer: i128) -> Result<u64> {
-    match kind {
-        Kind::Word { adapter, slot, data_feed_id, .. } => {
-            let current = Word::unpack(read_word(&ctx.target_rpc, adapter, slot).await?);
-            // Never at or below the stamp already served: a consumer reads a
-            // lower stamp as a feed that went backwards.
-            let stamp = head_timestamp(ctx).await?.max(current.block_ts + 1);
-            let scripted = current.scripted(answer, stamp)?;
-            ctx.target_rpc
-                .anvil_set_storage_at(adapter, slot, B256::from(scripted.pack().to_be_bytes::<32>()))
-                .await?;
-            let event = value_update(data_feed_id, scripted.value, stamp);
-            diorama_devnet::echo::emit(&ctx.target_rpc, adapter, diorama_devnet::echo::SENDER, &[event]).await?;
-            Ok(stamp)
-        }
-        Kind::Print { aggregator } => {
-            // A print the consumer's deploy has not seeded has no decimals
-            // and no round: an answer written there would be a price at an
-            // unknown scale.
-            let seeded = diorama_devnet::feeds::read_feed_decimals(&ctx.target_rpc, aggregator)
-                .await?
-                .is_some_and(|d| d > 0);
-            if !seeded {
-                return Err(Error::bad_request(format!(
-                    "the print at {aggregator} is not seeded yet (no decimals, no round); it cannot be scripted"
-                )));
-            }
-            let outcome = ctx
-                .admin()
-                .feed_control(&FeedControlRequest {
-                    feed: aggregator,
-                    mode: FeedMode::Set,
-                    pct: None,
-                    answer: Some(answer),
-                })
-                .await?;
-            if !outcome.ok {
-                return Err(Error::bad_request(outcome.error.unwrap_or_else(|| {
-                    "the print refused the scripted answer".to_owned()
-                })));
-            }
-            head_timestamp(ctx).await
-        }
-    }
+async fn write_scripted(ctx: &Ctx, at: WordAt, answer: i128) -> Result<u64> {
+    let WordAt { adapter, slot, data_feed_id, .. } = at;
+    let current = Word::unpack(read_word(&ctx.target_rpc, adapter, slot).await?);
+    // Never at or below the stamp already served: a consumer reads a
+    // lower stamp as a feed that went backwards.
+    let stamp = head_timestamp(ctx).await?.max(current.block_ts + 1);
+    let scripted = current.scripted(answer, stamp)?;
+    ctx.target_rpc
+        .anvil_set_storage_at(adapter, slot, B256::from(scripted.pack().to_be_bytes::<32>()))
+        .await?;
+    let event = value_update(data_feed_id, scripted.value, stamp);
+    diorama_devnet::echo::emit(&ctx.target_rpc, adapter, diorama_devnet::echo::SENDER, &[event]).await?;
+    Ok(stamp)
 }
 
 /// A data-feed id as the adapter stores it: the ASCII bytes, right-padded.

@@ -1,17 +1,14 @@
-//! `diorama-pools` — the pool keeper: every chain's pools and prints kept at
-//! the venues' reference prices.
+//! `diorama-pools` — the pool keeper: every chain's pools kept at the venues'
+//! reference prices.
 //!
-//! A pool on a fork is the fork pin's state plus the devnet's own swaps, and a
-//! print an aggregator nobody else writes; with nobody trading the difference
-//! both walk away from the venues' price. The keeper is that trader and that
-//! publisher:
+//! A pool on a fork is the fork pin's state plus the devnet's own swaps; with
+//! nobody trading the difference it walks away from the venues' price. The
+//! keeper is that trader:
 //!
 //! - the arbitrageur (`arbitrage`): one lane per chain the scenario table
 //!   declares pools on, trading each pool back inside its own fee band around
 //!   its reference, through that chain's own fork and engine admin (its
 //!   `[chains]` row);
-//! - the prints (`print_sync`): the chain's prints stepped toward a venue's
-//!   oracle through that chain's engine;
 //! - the reference prices (`prices`): read from the control API of the venue
 //!   each row names (`GET /control/references`; each venue its own pod,
 //!   `[pools.venues]` its address) before each pass — never from a venue's
@@ -21,7 +18,6 @@ mod api;
 mod arbitrage;
 mod error;
 mod prices;
-mod print_sync;
 
 pub use error::{Error, Result};
 
@@ -32,9 +28,8 @@ use std::time::Duration;
 /// Wall-clock milliseconds: the shared definition, bound once here.
 use diorama_config::boot::now_ms;
 
-/// The keeper's entry: load its unit, start every chain's lane and the prints
-/// over the venues' reference prices, serve the control API until the
-/// shutdown signal.
+/// The keeper's entry: load its unit, start every chain's lane over the
+/// venues' reference prices, serve the control API until the shutdown signal.
 pub async fn main_entry(args: Vec<String>) -> Result<()> {
     boot::init_logging();
     let config = boot::service_config_or_exit(&args);
@@ -52,14 +47,6 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     );
     let mut tasks = arbitrageurs.spawn();
     tasks.push(tokio::spawn(api::deadlines(arbitrageurs.clone())));
-    let chain = cfg.chain_row(&pools.print_sync.chain)?;
-    tasks.push(print_sync::spawn(
-        &pools.print_sync,
-        chain,
-        Duration::from_secs(pools.rpc_timeout_secs),
-        &prices,
-        http,
-    ));
     let addr = format!("{}:{}", pools.control.addr, pools.control.port);
     tasks.push(tokio::spawn(async move {
         if let Err(error) = diorama_devnet::engine::serve_router::<Error>(

@@ -113,15 +113,6 @@ pub trait Engine: Send + Sync + Sized + 'static {
     /// The mirror's `/status` document.
     fn status(&self) -> BoxFuture<'_, crate::Result<Self::Status, Self::Error>>;
 
-    /// Whether a scenario holds `feed` through the mirror's named-feed routes
-    /// (`/admin/feed/override`, `/pause`). The silent `POST /admin/feed`
-    /// control refuses a held feed: its unscripted writer comes through that
-    /// door and must not fight a scenario or end an outage.
-    fn scenario_holds_feed(&self, feed: alloy_primitives::Address) -> bool {
-        let _ = feed;
-        false
-    }
-
     /// The chain tag facts and the status carry ("t" | "v").
     fn label(&self) -> &'static str {
         self.mirror().label()
@@ -201,46 +192,6 @@ macro_rules! shell_fault_conversion {
             }
         }
     };
-}
-
-/// The selftest's scratch targets: the source RPC and the devnet chain's
-/// anvil endpoint (the CLI flags stay per-engine — `--anvil-t`/`--anvil-v` —
-/// and map into this one struct).
-pub struct ScratchTargets {
-    pub rpc: String,
-    pub anvil: String,
-}
-
-/// The selftest banner both mirrors print: the identity line, the endpoints,
-/// the pin, then the profile's own unit line. One shape, so the two runs read
-/// alike.
-pub fn selftest_banner(name: &str, rpc: &str, anvil: &str, pin: u64, unit: &str) {
-    println!("== {name} ==");
-    println!("rpc:      {rpc}");
-    println!("anvil:    {anvil}");
-    println!("pin:      {pin}");
-    println!("{unit}");
-    println!();
-}
-
-/// The selftest verdict: named, so a caller's `Verdict::Failed` reads as the
-/// decision it is (the exit code is [`diorama_config::boot::exit_verdict`]'s;
-/// the printed line is the human spelling, one spelling).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Passed,
-    Failed,
-}
-
-/// The selftest verdict line.
-pub fn selftest_verdict(verdict: Verdict) {
-    println!(
-        "== selftest {} ==",
-        match verdict {
-            Verdict::Passed => "PASSED",
-            Verdict::Failed => "FAILED",
-        }
-    );
 }
 
 /// The boot prefix both engines share: wait for the chain, assert its
@@ -555,23 +506,6 @@ pub async fn run_engine<S: EngineService>(config: std::path::PathBuf) -> Result<
     let tasks = S::spawn_loops(&ctx).await?;
     supervise(tasks).await;
     Ok(())
-}
-
-/// The selftest command's skeleton both engines share: inspect the instance,
-/// run the command's wiring check, hand the instance to the profile's
-/// pipeline, and exit with its verdict (the k8s Jobs read the exit code).
-pub async fn selftest_entry<E, C, F>(config: &std::path::Path, check: C, run: F) -> Result<(), E>
-where
-    E: From<diorama_config::ConfigError>,
-    C: FnOnce(&diorama_config::Unit, &[String]) -> Result<(), E>,
-    F: FnOnce(diorama_config::Unit) -> BoxFuture<'static, Result<Verdict, E>>,
-{
-    let (cfg, unresolved) = diorama_config::Unit::inspect(config)?;
-    check(&cfg, &unresolved)?;
-    let verdict = run(cfg).await?;
-    // The exit-code boundary (the runner's own currency); the decision itself
-    // is the named verdict.
-    diorama_config::boot::exit_verdict(matches!(verdict, Verdict::Passed));
 }
 
 /// The boot wiring check both engines share: every value the instance

@@ -225,9 +225,9 @@ async fn fees(
             "no fee data for sourceDomain {source}, destinationDomain {destination}"
         )));
     };
-    // A lane's own configured table wins; otherwise only a measured pair is
-    // served. A configured lane with neither has no honest fee answer — the
-    // route 404s rather than inventing a zero table.
+    // A lane's own configured table is served. A configured lane without one
+    // has no honest fee answer — the route 404s rather than inventing a zero
+    // table.
     let Some(entries) = lane.fee_table() else {
         return Err(IrisError::not_found_what(format!(
             "no fee data for sourceDomain {source}, destinationDomain {destination}"
@@ -535,6 +535,10 @@ mod tests {
     #[tokio::test]
     async fn fees_are_served_only_for_configured_lanes() {
         let (state, _, dir) = iris_state("fees");
+        let fee = |finality_threshold, minimum_fee| diorama_config::LaneFee {
+            finality_threshold,
+            minimum_fee,
+        };
         let state = Arc::new(IrisState {
             store: state.store.clone(),
             attester: state.attester.clone(),
@@ -542,7 +546,7 @@ mod tests {
             lanes: vec![crate::service::Lane {
                 source: Domain(0),
                 destination: Domain(19),
-                fees: Vec::new(),
+                fees: vec![fee(1000, 1), fee(2000, 0)],
             }],
             expiration_blocks: 0,
             fast_burn_allowance: 1_000_000_000.0,
@@ -559,8 +563,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A configured lane without a fee table and without a measured pair has
-    /// no honest answer: the route 404s instead of inventing a zero table.
+    /// A configured lane without a fee table has no honest answer: the route
+    /// 404s instead of inventing a zero table.
     #[tokio::test]
     async fn a_configured_lane_without_fee_data_is_refused() {
         let (state, _, dir) = iris_state("fees-unpriced");
@@ -578,14 +582,13 @@ mod tests {
         });
         let refused = fees(State(state), Path((1, 2)))
             .await
-            .expect_err("no measured pair, no configured table: a 404");
+            .expect_err("no configured table: a 404");
         assert_eq!(refused.status, axum::http::StatusCode::NOT_FOUND);
         assert!(refused.error.contains("no fee data"), "{}", refused.error);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A lane's configured table is served verbatim, even for a pair the
-    /// measured table does not carry.
+    /// A lane's configured table is served verbatim.
     #[tokio::test]
     async fn a_lane_serves_its_configured_fee_table() {
         let (state, _, dir) = iris_state("fees-configured");

@@ -40,8 +40,7 @@ sol! {
 /// test fixture of the same name does not.
 const MIRROR_FEED_CODE: &str = include_str!("../../../assets/mirror_price_feed.hex");
 
-/// The runtime's storage layout (`assets/MirrorPriceFeed.sol`); slots 0/1/5
-/// are the words `diorama_devnet::feeds` writes for a scenario.
+/// The runtime's storage layout (`assets/MirrorPriceFeed.sol`): slots 0/1/5.
 const SLOT_ANSWER: u64 = 0;
 const SLOT_UPDATED_AT: u64 = 1;
 const SLOT_DECIMALS: u64 = 2;

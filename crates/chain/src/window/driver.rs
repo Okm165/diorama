@@ -25,7 +25,6 @@ use crate::window::ctx::Ctx;
 use crate::window::error::Result;
 use crate::window::reset::{read_canary, write_canary};
 use diorama_devnet::engine::Engine as _;
-use diorama_devnet::facts::Fact;
 use diorama_devnet::metrics::Registry as _;
 use diorama_devnet::probes::ProbeOutcome;
 use diorama_devnet::scan;
@@ -305,8 +304,7 @@ async fn pass(ctx: &Ctx) -> Result<Pass> {
     // Follow the source: compose the window since the last composed source
     // block and land the changed keys on V (COW). After the scan, so the
     // devnet's own writes are marked before the filter reads them. The
-    // window's stats are the fact's and the selftest's to read; the driver
-    // reads whether more bounded windows remain for catch-up.
+    // driver reads whether more bounded windows remain for catch-up.
     let more = crate::window::follow::step(ctx).await?.is_some_and(|stats| stats.more);
 
     let reapply = *ctx.plane.reapply_from.lock()?;
@@ -365,7 +363,6 @@ async fn scan_and_advance(ctx: &Ctx, cursor: Option<&ChainCursor>, head: u64) ->
         return Ok(());
     }
     ctx.record_scan(&walk);
-    scan::publish(&ctx.plane, ctx.mirror.label(), &walk);
     ctx.plane.save_shadow()?;
     // Ring the journal like the applier does on T: the rewind window is the
     // same 1024 blocks on both mirrors (files older than head - keep are
@@ -377,10 +374,6 @@ async fn scan_and_advance(ctx: &Ctx, cursor: Option<&ChainCursor>, head: u64) ->
         .await?;
     diorama_devnet::state::advance_cursor(&ctx.plane.state, &block, head)?;
     ctx.follow_metrics.set(&ctx.follow_metrics.cursor, head);
-    ctx.plane.facts.publish(Fact::CursorAdvanced {
-        chain: ctx.mirror.label(),
-        block: head,
-    });
     Ok(())
 }
 
@@ -426,7 +419,7 @@ async fn reconcile(ctx: &Ctx) -> Result<Option<u64>> {
             expected: ctx.plane.state.epoch_pin()?,
             found: pin,
         };
-        ctx.plane.witness_reset(ctx.mirror.label(), signal);
+        diorama_devnet::spine::witness_for(signal);
     }
     run_epoch_rule(ctx, pin).await?;
     anchor_cursor(ctx, pin).await?;
@@ -457,13 +450,11 @@ async fn run_epoch_rule(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
         diorama_devnet::epoch::Epoch::Steady => {}
         diorama_devnet::epoch::Epoch::Cleared => {
             ctx.follow_metrics.inc(&ctx.follow_metrics.epochs_total);
-            ctx.plane.publish_epoch_changed(ctx.mirror.label(), pin);
         }
         diorama_devnet::epoch::Epoch::Restored { restored } => {
             ctx.follow_metrics.inc(&ctx.follow_metrics.epochs_total);
             ctx.follow_metrics
                 .add(&ctx.follow_metrics.restore_writes_total, restored as u64);
-            ctx.plane.publish_epoch_changed(ctx.mirror.label(), pin);
         }
     }
     Ok(())
@@ -558,7 +549,7 @@ pub(crate) async fn probes_at_pin(ctx: &Ctx, pin: Option<u64>) -> Result<ProbeOu
     }
     let probes = diorama_devnet::probes::run_at(ctx, pin).await?;
     let out = count_probes(ctx, probes, pin, source_head).await?;
-    diorama_devnet::probes::report(&ctx.plane, ctx.mirror.label(), pin, &out);
+    diorama_devnet::probes::report(pin, &out);
     Ok(out)
 }
 

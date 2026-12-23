@@ -17,10 +17,8 @@ use alloy_rpc_types_eth::Header;
 use diorama_anvil::Write;
 use diorama_devnet::cow::FilterStats;
 use diorama_devnet::drift::Drift;
-use diorama_devnet::facts::Fact;
 use diorama_devnet::journal::JournalEntry;
 use diorama_devnet::metrics::Registry as _;
-use diorama_devnet::plane::Plane;
 use diorama_devnet::plane::ReapplyRange;
 use diorama_config::bundle::{ClockPolicy, MinePolicy};
 use parity::parity_step;
@@ -29,8 +27,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(crate) struct ApplyOutcome {
-    pub source: &'static str,
-    pub writes: usize,
     pub filtered: usize,
     pub skipped_shadowed: usize,
     pub sampled: usize,
@@ -281,8 +277,6 @@ struct ApplyFacts {
 async fn finalize(ctx: &Ctx, n: u64, facts: ApplyFacts) -> Result<ApplyOutcome> {
     advance_cursor(ctx, n).await?;
     let outcome = ApplyOutcome {
-        source: facts.source,
-        writes: facts.total,
         filtered: facts.filtered,
         skipped_shadowed: facts.stats.skipped_shadowed,
         sampled: facts.sampled,
@@ -294,28 +288,12 @@ async fn finalize(ctx: &Ctx, n: u64, facts: ApplyFacts) -> Result<ApplyOutcome> 
         tracing::info!(block = n, until = range.upto, "rewound range re-applied");
     }
     log_drift_if_anomalous(&ctx.drift, n, &facts, &outcome)?;
-    report_applied(&ctx.plane, n, &facts, &outcome);
+    report_applied(n, &facts, &outcome);
     Ok(outcome)
 }
 
-/// The applied block's announcements: the `block_applied` fact, the cursor
-/// fact, and the log line — one place, both engines' vocabulary.
-fn report_applied(plane: &Plane, n: u64, facts: &ApplyFacts, outcome: &ApplyOutcome) {
-    plane.facts.publish(Fact::BlockApplied {
-        chain: facts.chain,
-        block: n,
-        source: facts.source,
-        writes: facts.total,
-        filtered: facts.filtered,
-        skipped_shadowed: facts.stats.skipped_shadowed,
-        sampled: facts.sampled,
-        sampled_ok: facts.sampled_ok,
-        ms: outcome.duration_ms,
-    });
-    plane.facts.publish(Fact::CursorAdvanced {
-        chain: facts.chain,
-        block: n,
-    });
+/// The applied block's log line — one place, both engines' vocabulary.
+fn report_applied(n: u64, facts: &ApplyFacts, outcome: &ApplyOutcome) {
     tracing::info!(
         block = n,
         source = facts.source,
@@ -411,13 +389,7 @@ async fn late_completion(ctx: &Ctx, n: u64, t_head: u64, started: Instant) -> Re
     ctx.follow_metrics.inc(&ctx.follow_metrics.blocks_applied);
     ctx.follow_metrics.set(&ctx.follow_metrics.head, t_head);
     ctx.follow_metrics.set(&ctx.follow_metrics.cursor, n);
-    ctx.plane.facts.publish(Fact::CursorAdvanced {
-        chain: ctx.mirror.label(),
-        block: n,
-    });
     Ok(ApplyOutcome {
-        source: "late",
-        writes: 0,
         filtered: 0,
         skipped_shadowed: 0,
         sampled: 0,
@@ -530,8 +502,6 @@ mod tests {
 
     fn outcome(sampled: usize, sampled_ok: usize) -> ApplyOutcome {
         ApplyOutcome {
-            source: "bal",
-            writes: 1,
             filtered: 1,
             skipped_shadowed: 0,
             sampled,

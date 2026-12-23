@@ -142,20 +142,6 @@ status_log_interval_ms = 60000
 drift_sample_keys = 8
 sweep = "sampled"
 
-[engine.source_sync]
-# The sync runs when the instance supplies both the engine API endpoint and
-# the JWT path below (presence is the switch; the section without them is
-# inert).
-interval_ms = 1000
-# Payloads delivered per pass (each is a full block execution).
-max_per_pass = 256
-# Backoff after a top-up fault.
-error_backoff_ms = 5000
-# The periodic report (gap gauge + log line) cadence.
-report_interval_ms = 5000
-# The Engine API request budget (one `newPayload` executes a block).
-request_timeout_secs = 180
-
 [engine.journal]
 blocks = 1024
 # The journal lives on the engine's own state root: one ring per deployment.
@@ -163,14 +149,6 @@ blocks = 1024
 # deployment whose state root differs overrides `state_dir` and this path
 # together in its specialization.
 dir = "/state/journal"
-
-[engine.beacon]
-# Beacon-API base URLs, tried in order. The top-up loop is the only reader
-# (EIP-8379); the mainnet instance supplies the local CL's group, a profile
-# without a consensus client leaves this empty (no beacon sources).
-urls = []
-# The beacon REST request budget.
-request_timeout_secs = 30
 
 [engine.http]
 addr = "0.0.0.0"
@@ -208,7 +186,7 @@ addr = "0.0.0.0"
 # probes, metrics) and the venue's own. ClusterIP only: it mints and blanks.
 port = 8091
 
-# ---- kind "pools": pools and prints kept at the venues' reference prices -----
+# ---- kind "pools": pools kept at the venues' reference prices ----------------
 [pools]
 # HTTP timeouts: a chain's reads and swaps; an engine admin call and the
 # references read.

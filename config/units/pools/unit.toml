@@ -1,4 +1,4 @@
-# The pools unit: pools and prints kept at the venues' reference prices. The
+# The pools unit: pools kept at the venues' reference prices. The
 # scenario table (`config/scenario.toml`, mounted) names every chain's pools,
 # the venue market each is held to and the account that trades them; each
 # chain is reached through its `[chains]` row (`config/defaults.toml`), the
@@ -13,38 +13,11 @@ namespace = "diorama-venue"
 [pools]
 scenario = "/etc/scenario/scenario.toml"
 
-# Each venue a scenario row or the prints read references from: its control
+# Each venue a scenario row reads references from: its control
 # API, in-cluster (its unit's Service).
 [pools.venues]
 hyperliquid = "http://hyperliquid.diorama-venue.svc.cluster.local:8091"
 lighter = "http://lighter.diorama-mainnet.svc.cluster.local:8091"
-
-# Keep the chain's prints in step with a venue's oracle.
-# A long-running sim walks its oracle; a print seeded once at deploy drifts out
-# of the consuming indexer's two ingestion bounds (a round may not diverge
-# >1500 bps from the venue oracle nor move >2000 bps from the previous served
-# answer) and the asset becomes unpricable. Measured 2026-11-21: the x-* set
-# sat 4–12 % high after a day and xSOXL 29 % — refused every round.
-# The feeds are the prints the chain names (`[engine] prints` of its unit:
-# each a `MirrorPriceFeed` aggregator and the venue market of the same name);
-# the loop reads them off the chain's engine (`GET /admin/feed`) and writes
-# through its journaled `/admin/feed` control, so an operator's scenario move
-# is followed, not fought. `max_step_bps` must stay
-# under the consumer's 2000 bps bound with margin.
-# This loop is each feed's only writer: the deadband is the deviation
-# threshold and `heartbeat_secs` the heartbeat — an unmoved print is restated
-# once its round is that old, and only while the sim's oracle for the coin is
-# live, so a stalled market plane lets the print age into the consumer's
-# staleness rule. Nothing else may re-stamp these feeds.
-[pools.print_sync]
-# The chain whose prints are kept (its `[engine] prints`), and the venue whose
-# market of each print's name it follows.
-chain = "hyperevm"
-venue = "hyperliquid"
-interval_ms = 15000
-deadband_bps = 100
-max_step_bps = 1500
-heartbeat_secs = 300
 
 # Extra client-facing env values rendered by
 # `diorama-config export-env --section client`.

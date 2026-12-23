@@ -123,8 +123,6 @@ conf_num() { # conf_num <section> <key> -> the unquoted number, or nothing
     f && $0 ~ "^" key "[[:space:]]*=" { if (match($0, /[0-9]+/)) { print substr($0, RSTART, RLENGTH); exit } }
   ' "$CONF"
 }
-# The venue the pool keeper follows the prints on (its unit's print_sync).
-PRINTS_VENUE=$(conf_in config/units/pools/unit.toml pools.print_sync venue)
 assets() { sed -n 's/^\[asset\.\(.*\)\]$/\1/p' "$CONF"; }
 
 # ---- the components' own doors -------------------------------------------------
@@ -222,12 +220,8 @@ resolve() { # resolve <asset>: fills the plane variables
     MARKETS=$(conf "asset.$asset" markets); HOME_VENUE=$(conf "asset.$asset" venue)
     FEED_1=$(conf "asset.$asset" feed_1)
     FEED_999=$(conf "asset.$asset" feed_999); POOL_999=$(conf "asset.$asset" pool_999)
-  elif [ -n "$(feed_row 999 "$asset")" ]; then
-    # A print: its market and its chain-999 feed share the name, on the venue
-    # the pool keeper follows prints on.
-    MARKETS="$asset"; HOME_VENUE="$PRINTS_VENUE"; FEED_1=""; FEED_999="$asset"; POOL_999=""
   else
-    die "unknown asset '$asset': not in $CONF and not a chain-999 feed name"
+    die "unknown asset '$asset': not in $CONF"
   fi
   # A path's scenario moves only the feeds its file lists for the asset.
   if [ -n "${PATH_FILE:-}" ] && path_assets | grep -qxF "$asset"; then

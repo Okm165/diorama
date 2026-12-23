@@ -4,7 +4,7 @@
 //! Both engines serve these routes with these types, so a caller does not
 //! know which chain it is talking to beyond the URL: chain 1's feeds are the
 //! mainnet engine's feed bridge, chain 999's are the venue engine's mirrored
-//! oracle words and the simulator's prints. The verbs mean the same on both:
+//! oracle words. The verbs mean the same on both:
 //!
 //! * **override** `{name, answer}` — a scenario owns the feed at this raw
 //!   answer (the feed's own decimals). The harness's writer stops following
@@ -28,15 +28,13 @@ pub enum FeedOwner {
 }
 
 /// What a named feed is, and so who writes it unscripted: an aggregator
-/// copied from the source chain's (the engine's feed bridge), a word of a
-/// multi-feed adapter the follow mirrors, or a print kept at a venue's oracle
-/// (the pool keeper, through `POST /admin/feed`).
+/// copied from the source chain's (the engine's feed bridge), or a word of a
+/// multi-feed adapter the follow mirrors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedKind {
     Bridged,
     Word,
-    Print,
 }
 
 /// One row of `GET /admin/feed`.
@@ -62,7 +60,7 @@ pub struct FeedStatus {
     /// not a stale success.
     pub last_error: Option<String>,
     /// The feed's own decimals as read from its contract (`null` when the
-    /// read failed or a print is not seeded: the scale is never guessed).
+    /// read failed: the scale is never guessed).
     pub decimals: Option<u8>,
 }
 

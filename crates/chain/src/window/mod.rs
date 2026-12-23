@@ -13,7 +13,7 @@
 //! instance's canary), the restart rule (a fork back from its own exit dump
 //! resumes where it proves it is), the epoch rule, probes at the pin, the
 //! steady-state scan, the source follow, the pool-drain miner and the named feeds (the
-//! mirrored oracle words and the prints). The venues on top of a chain are
+//! mirrored oracle words). The venues on top of a chain are
 //! other units and reach it only through its `[chains]` row. Clocks: `block`
 //! = the fork's height; `pin` = the fork base (a block number, not a clock —
 //! the epoch key); `head` = the fork's own head; `source_head` = the follow
@@ -29,7 +29,6 @@ mod metrics;
 mod profile;
 mod reset;
 mod restore;
-mod selftest;
 pub(crate) mod service;
 mod source;
 
@@ -47,7 +46,6 @@ mod design_assertions {
         is_normal::<crate::window::reset::PinCanary>();
         is_normal::<crate::window::profile::Wiring>();
         is_normal::<crate::window::profile::Deps>();
-        is_normal::<crate::window::selftest::Targets>();
         is_normal::<crate::window::ctx::Ctx>();
         is_normal::<crate::window::metrics::WindowMetrics>();
         is_normal::<crate::window::http::StatusResponse>();

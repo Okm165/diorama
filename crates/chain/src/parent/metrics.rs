@@ -1,5 +1,5 @@
 //! The mainnet profile's metric set: reth/T heads, the applier's counters,
-//! the convergence probes, the shadow-scan cost, the source-sync top-up.
+//! the convergence probes, the shadow-scan cost.
 //! Rendered beside the shared admin gauges
 //! (`diorama_devnet::metrics::Metrics::render`) and the feed bridge's own set —
 //! the split keeps the shared crate's exposition to exactly what both
@@ -10,10 +10,6 @@ diorama_devnet::registry! {
     pub struct ParentMetrics {
         gauge source_head = "diorama_source_head", "source chain head";
         gauge source_follow_head = "diorama_source_follow_head", "source follow head (safe/latest/finalized)";
-        gauge source_sync_gap_blocks = "diorama_source_sync_gap_blocks", "CL head execution block - source head (top-up catch-up progress)";
-        /// EIP-8379 top-up: payloads delivered to reth and the remaining gap to the
-        /// CL's head (what "self-contained catch-up" looks like in monitoring).
-        counter source_sync_delivered = "diorama_source_sync_delivered_total", "execution payloads delivered to the EL via the Engine API (EIP-8379 top-up)";
         gauge head = "diorama_head", "the devnet chain's head (T)";
         gauge cursor = "diorama_cursor_block", "last applied parent block";
         /// Times T was found re-forked under the engine (its OOM restart, a re-pin).

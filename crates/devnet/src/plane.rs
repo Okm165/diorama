@@ -36,9 +36,6 @@ pub struct Plane {
     pub state: Shared<StateFile>,
     /// The shared admin gauges (shadowed slots, halted).
     pub metrics: Metrics,
-    /// The fact bus: what happened, as events (in-process broadcast; the
-    /// engines' `/events` SSE endpoint serves the same notices).
-    pub facts: crate::facts::FactBus,
     /// Set by `/admin/pause`: the profile's loops hold where they are.
     pub halted: AtomicBool,
     /// The gap guard's state: a persistent gap is a state, not a per-pass
@@ -93,14 +90,6 @@ pub struct ReapplyRange {
     pub upto: u64,
 }
 
-/// Whether a reset signal was witnessable (a steady signal publishes
-/// nothing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Witnessed {
-    Published,
-    Steady,
-}
-
 impl Plane {
     /// Clear the journal-rewind marker once `block` is at or past the range's
     /// end; returns the cleared range so the caller logs its own wording.
@@ -141,7 +130,6 @@ impl Plane {
             journal,
             state: Shared::new(crate::CURSOR_ARTIFACT, state),
             metrics: Metrics::default(),
-            facts: crate::facts::FactBus::default(),
             halted: AtomicBool::new(false),
             gap_paused: AtomicBool::new(false),
             source_head: AtomicU64::new(0),
@@ -226,29 +214,6 @@ impl Plane {
             tracing::warn!(total = %name, "ownership: a declared total the registry marked the fork's own is handed back to its source; its earlier net change was not recorded");
         }
         Ok(plane)
-    }
-
-    /// Publish the reset fact for a witnessable signal (a steady signal
-    /// publishes nothing): the witness mapping is the spine's, the fact shape
-    /// here.
-    pub fn witness_reset(
-        &self,
-        chain: &'static str,
-        signal: crate::spine::ResetSignal,
-    ) -> Witnessed {
-        let Some(witness) = crate::spine::witness_for(signal) else {
-            return Witnessed::Steady;
-        };
-        self.facts
-            .publish(crate::facts::Fact::ResetDetected { chain, witness });
-        Witnessed::Published
-    }
-
-    /// Publish the epoch-change fact: the pin the rule moved to (`None` =
-    /// unpinned).
-    pub fn publish_epoch_changed(&self, chain: &'static str, pin: Option<u64>) {
-        self.facts
-            .publish(crate::facts::Fact::EpochChanged { chain, pin });
     }
 
     pub fn is_halted(&self) -> bool {

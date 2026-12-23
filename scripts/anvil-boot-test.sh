@@ -93,7 +93,7 @@ want = set(sys.argv[2].split("|"))
 for d in yaml.safe_load_all(sys.stdin):
     if d and d["kind"] == "Deployment" and d["metadata"]["name"] == sys.argv[1]:
         body = d["spec"]["template"]["spec"]["containers"][0]["args"][0]
-        cmd = body[body.index("\n              anvil \\\n") if False else body.index("anvil \\\n"):body.index("> \"$LOG_FIFO\"")]
+        cmd = body[body.index("anvil \\\n"):body.index("> \"$LOG_FIFO\"")]
         have = set(f.strip() for f in re.findall(r"--[a-z-]+(?: (?!--)[^\s\\]+)?", cmd))
         missing, extra = sorted(want - have), sorted(have - want)
         if missing or extra:

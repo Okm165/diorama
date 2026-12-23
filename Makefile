@@ -1,5 +1,4 @@
-# The Diorama mirror's engine: every target, every default. The daily commands are `just` (see justfile), which
-# fronts this Makefile; `make help` lists everything.
+# The Diorama mirror's engine: every target, every default; `make help` lists everything.
 SHELL := /bin/bash
 
 # INSTANCE selects one deployable unit: its namespace, kustomize overlay,

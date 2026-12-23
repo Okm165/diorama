@@ -284,8 +284,7 @@ pub struct VenueSource {
 
 /// `[pools]`: the pool keeper — the scenario table (`config/scenario.toml`,
 /// mounted) naming every chain's pools, the venue market each is held to and
-/// the account that trades them, and the chain feeds kept at a venue's
-/// oracle. Each chain is reached through its `[chains]` row; the reference
+/// the account that trades them. Each chain is reached through its `[chains]` row; the reference
 /// prices through each venue's control API.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -298,57 +297,12 @@ pub struct PoolsSection {
     pub venues: std::collections::BTreeMap<String, String>,
     /// HTTP timeout for a chain's reads and the keeper's swaps.
     pub rpc_timeout_secs: u64,
-    /// HTTP timeout for an engine admin call (`/admin/deal`, `/admin/feed`)
-    /// and the references read.
+    /// HTTP timeout for an engine admin call (`/admin/deal`) and the
+    /// references read.
     pub admin_timeout_secs: u64,
     /// The keeper's control API (the pool routes: status, step, pass, hold,
     /// release).
     pub control: HttpSection,
-    /// The chain feeds kept at a venue's oracle.
-    pub print_sync: PrintSyncSection,
-}
-
-/// `[pools.print_sync]`: chain feeds kept at a venue's oracle.
-///
-/// A venue-sim mirror seeds each `MirrorPriceFeed` once at deploy; only a
-/// scenario moves it. A long-running sim walks its own oracle, so the seeded
-/// print drifts out of the consumer's ingestion bound and the asset becomes
-/// unpricable (measured: xSOXL at 29 % divergence, refused every round).
-/// This loop reads the sim's `oracle_px`, reads the feed's current answer, and
-/// steps the print toward the oracle — clamped, with a deadband, through the
-/// same journaled control the admin route uses.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct PrintSyncSection {
-    /// The chain the feeds are on (a row of `[chains]`); its prints are the
-    /// feeds kept.
-    pub chain: String,
-    /// The venue (a key of `[pools.venues]`) whose market of a print's name
-    /// the print follows.
-    pub venue: String,
-    /// One pass per interval.
-    pub interval_ms: u64,
-    /// Do not write while the drift is at or below this (keeps a quiet feed quiet).
-    pub deadband_bps: u16,
-    /// The largest single write, as bps of the current answer. Must stay under
-    /// the consumer's 2000 bps single-round bound with margin.
-    pub max_step_bps: u16,
-    /// Restate an unmoved print once its round is this old, while the sim's
-    /// oracle for the coin is live: the deadband is the feed's deviation
-    /// threshold, this is its heartbeat, and with both the loop is the feed's
-    /// only writer. Absent = no heartbeat (a quiet print ages).
-    #[serde(default)]
-    pub heartbeat_secs: Option<u64>,
-}
-
-/// One print the chain names: a `MirrorPriceFeed` aggregator kept at the
-/// venue market of the same name (`xyz:SOXL`) by the pool keeper, written
-/// through the engine's `/admin/feed`, listed and held by name.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PrintFeed {
-    pub name: String,
-    pub feed: Address,
 }
 
 /// `[engine]`: a chain unit's fork follower. Every chain unit carries every
@@ -372,9 +326,7 @@ pub struct EngineSection {
     pub source: EngineSource,
     pub loops: LoopsSection,
     pub verifier: VerifierSection,
-    pub source_sync: SourceSyncSection,
     pub journal: JournalSection,
-    pub beacon: BeaconSection,
     pub http: HttpSection,
     /// The source chain's aggregators bridged onto the fork (an empty list:
     /// none).
@@ -386,9 +338,6 @@ pub struct EngineSection {
     /// The mirrored oracle words, named: feeds `/admin/feed` lists and holds
     /// by name. Empty = none.
     pub oracle_words: Vec<OracleWord>,
-    /// The prints the chain names: aggregators the pool keeper keeps at a
-    /// venue's oracle. Empty = none.
-    pub prints: Vec<PrintFeed>,
     /// The `fork-source` forwarder the unit's anvil forks through.
     pub fork_source: ForkSourceSection,
     /// Canonical addresses the devnet's fixture deploy replaces via
@@ -639,28 +588,6 @@ pub struct Probe {
     pub data: Bytes,
 }
 
-/// Top-up sync: feed reth the execution payloads it is missing, straight from
-/// the local consensus client over the Engine API (EIP-8379 choreography).
-/// This is what keeps the mirror self-contained: no EL P2P peers are required
-/// to close a gap after a checkpoint sync or an EL restart.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SourceSyncSection {
-    pub interval_ms: u64,
-    /// Payloads delivered per pass (each is a full block execution).
-    pub max_per_pass: u64,
-    /// Backoff after a top-up fault.
-    pub error_backoff_ms: u64,
-    /// The periodic report (gap gauge + log line) cadence.
-    pub report_interval_ms: u64,
-    /// The Engine API request budget (one `newPayload` executes a block).
-    pub request_timeout_secs: u64,
-    /// reth's authenticated engine API endpoint.
-    pub engine_url: Option<String>,
-    /// JWT secret shared with the consensus client (a path, never the value).
-    pub jwt_path: Option<PathBuf>,
-}
-
 /// `[engine.closures]`: the declared watch closures —
 /// what turns a poll window's touched set into concrete keys. Absent/empty
 /// means the watchlist's account fields only: the poll still follows, and the
@@ -700,18 +627,6 @@ pub struct MappingSpec {
 pub struct JournalSection {
     pub dir: PathBuf,
     pub blocks: u64,
-}
-
-/// `[engine.beacon]`: the consensus client's REST base URLs, tried
-/// in order (local Lighthouse first). The top-up loop is the only reader
-/// (EIP-8379 choreography); empty = no beacon sources.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BeaconSection {
-    #[serde(default)]
-    pub urls: Vec<String>,
-    /// The beacon REST request budget.
-    pub request_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

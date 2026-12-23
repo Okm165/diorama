@@ -57,8 +57,8 @@ boot_timeout_secs = 1200
 # The addresses the devnet's fixture deploy replaces (`anvil_setCode`): owned
 # whole, so the source's writes never clobber them.
 fixture_addresses = ["0xb88339CB7199b77E23DB6E890353E22632Ba630f", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", "0x6B175474E89094C44Da98b954EedeAC495271d0F", "0x5555555555555555555555555555555555555555", "0x94e8396e0869c9F2200760aF0621aFd240E1CF38"]
-# The adapter's words by name: feeds `/admin/feed` lists beside the prints
-# below, and `/admin/feed/override`, `/pause` and `/resume` hold by name (the
+# The adapter's words by name: feeds `/admin/feed` lists, and
+# `/admin/feed/override`, `/pause` and `/resume` hold by name (the
 # same routes and shapes every chain unit's engine serves). `feed` is the
 # aggregator a consumer reads the word through. Every word is one of the fixed
 # closure's slots below: the follow is its writer until a scenario holds it.
@@ -77,31 +77,6 @@ oracle_words = [
   # own adapter.
   { name = "ETH/USD", adapter = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc", slot = "0x5b571ba02c48d3853dc284403ff36dead2af3f806e3cbf00d5b0dad64966f13a", feed = "0x4BAD96DD1C7D541270a0C92e1D4e5f12EEEA7a57", data_feed_id = "ETH" },
   { name = "BTC/USD", adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6", slot = "0xcd621226b7bdc759897574c42a4f734984fad7513a8c54f2f7260b3befac2df8", feed = "0x89621c11aAD52C1535E36EB9Dbf43E638E9A3E9a", data_feed_id = "BTC" },
-]
-
-# The prints this chain names: `MirrorPriceFeed` aggregators the pool keeper
-# keeps at the venue market of the same name (`[pools.print_sync]` of the
-# venues unit), written through this engine's `/admin/feed` and listed and held
-# there by name. Only a market with a deployed feed is named: the xyz cross
-# markets without one (SNDK, CRCL, SKHX, DRAM, SPCX, SKHY) are priced from the
-# dex's own oracle (`metaAndAssetCtxs.oraclePx`), not from a mirror print.
-prints = [
-  { name = "xyz:AAPL", feed = "0x00000000000000000000000000000000000e210a" },
-  { name = "xyz:AMZN", feed = "0x00000000000000000000000000000000000e210f" },
-  { name = "xyz:ANT", feed = "0x00000000000000000000000000000000000e2129" },
-  { name = "xyz:BRENTOIL", feed = "0x00000000000000000000000000000000000e2107" },
-  { name = "xyz:CL", feed = "0x00000000000000000000000000000000000e2108" },
-  { name = "xyz:GOLD", feed = "0x00000000000000000000000000000000000e2101" },
-  { name = "xyz:GOOGL", feed = "0x00000000000000000000000000000000000e210c" },
-  { name = "xyz:INTC", feed = "0x00000000000000000000000000000000000e211b" },
-  { name = "xyz:META", feed = "0x00000000000000000000000000000000000e210d" },
-  { name = "xyz:MSFT", feed = "0x00000000000000000000000000000000000e210e" },
-  { name = "xyz:MU", feed = "0x00000000000000000000000000000000000e2111" },
-  { name = "xyz:NVDA", feed = "0x00000000000000000000000000000000000e2103" },
-  { name = "xyz:SILVER", feed = "0x00000000000000000000000000000000000e2102" },
-  { name = "xyz:SP500", feed = "0x00000000000000000000000000000000000e2104" },
-  { name = "xyz:TSLA", feed = "0x00000000000000000000000000000000000e210b" },
-  { name = "xyz:XYZ100", feed = "0x00000000000000000000000000000000000e2105" },
 ]
 
 # No feed is bridged from a source aggregator: the adapter's words above are

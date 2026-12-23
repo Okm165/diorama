@@ -142,7 +142,7 @@ async fn resume(ctx: &Ctx, head: u64, stamp: Option<Stamp>, lost: Lost) -> Resul
 /// names (V's head for an unstamped V), never below the pin. Returns that
 /// height.
 async fn resume_scan(ctx: &Ctx, head: u64, (stamp, pin): (Option<Stamp>, Option<u64>), signal: ResetSignal) -> Result<u64> {
-    ctx.plane.witness_reset(ctx.mirror.label(), signal);
+    diorama_devnet::spine::witness_for(signal);
     let at = stamp.map_or(head, |stamp| stamp.scanned.max(pin.unwrap_or(0)).min(head));
     ctx.plane.shadow_scanned_upto.fetch_min(at, Ordering::Relaxed);
     if let diorama_devnet::epoch::Epoch::Restored { restored } = ctx.epoch_rule(pin).await? {

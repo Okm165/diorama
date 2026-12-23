@@ -1,14 +1,14 @@
-//! The reference prices the keeper holds pools and prints to: each venue's
+//! The reference prices the keeper holds pools to: each venue's
 //! `GET /control/references` rows (`diorama_market::reference::Reference`),
 //! read from the venue a row names (`[pools.venues]`: each venue's control
 //! API) before each pass. An unreachable venue, a venue the keeper has no
-//! address for, or a row with no reference is silent: nothing is traded or
-//! restated against it.
+//! address for, or a row with no reference is silent: nothing is traded
+//! against it.
 //!
-//! One table serves every reader (each chain's lane, the print follow, the
-//! readiness probe), and a read changes only the rows of the markets it
-//! asked for. It used to replace the whole table with its own markets, so
-//! whichever lane read last decided what the others saw: chain 999's lane
+//! One table serves every reader (each chain's lane, the readiness probe),
+//! and a read changes only the rows of the markets it asked for. It used to
+//! replace the whole table with its own markets, so whichever lane read last
+//! decided what the others saw: chain 999's lane
 //! (every 2 s) left chain 1's ETH and BTC rows out between chain 1's own
 //! reads (every 12 s), and the probe answered "WETH has no price" for 5 h
 //! while chain 1's passes, reading just before they traded, kept the pool
@@ -99,11 +99,6 @@ impl Prices {
     /// The price a pool held to `market` is held to.
     pub fn reference(&self, market: &VenueMarket) -> Option<Decimal> {
         self.row(market).and_then(|row| row.reference)
-    }
-
-    /// The asset's oracle a print of `market` follows, and whether it is live.
-    pub fn oracle(&self, market: &VenueMarket) -> Option<(Decimal, bool)> {
-        self.row(market).and_then(|row| row.oracle.map(|price| (price, row.oracle_live)))
     }
 
     /// Set a venue's row (a fixed table: the tests').

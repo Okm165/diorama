@@ -77,7 +77,7 @@ pub struct Ctx {
     /// from landing over the other's newer one.
     pub(crate) source_turn: tokio::sync::Mutex<()>,
     /// The named feeds `/admin/feed` serves and the holds a scenario has on
-    /// them (the oracle words the follow mirrors, the simulator's prints).
+    /// them (the oracle words the follow mirrors).
     pub(crate) feeds: crate::window::feeds::NamedFeeds,
     /// The source head's base fee as the follow last read it (wei; 0 until
     /// a read): V's next block takes it (`driver::base_fee_loop`).
@@ -199,10 +199,6 @@ impl Engine for Ctx {
         diorama_anvil::render_upstream_headers(&mut out);
         diorama_anvil::render_upstream(&mut out, "source", self.source_rpc.pool());
         out
-    }
-
-    fn scenario_holds_feed(&self, feed: alloy_primitives::Address) -> bool {
-        self.feeds.holds_print(feed)
     }
 
     fn status(&self) -> BoxFuture<'_, Result<Self::Status>> {

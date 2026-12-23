@@ -10,7 +10,6 @@
 //! The composer itself is the spine's generic one (`diorama_devnet::bal`).
 use crate::parent::error::{Error, Result};
 use crate::parent::metrics::ParentMetrics;
-use crate::parent::source_sync::beacon::BeaconClient;
 use diorama_anvil::Rpc;
 use diorama_config::{ChainSection, Endpoints, EngineSection, Unit};
 use diorama_devnet::drift::Drift;
@@ -49,11 +48,6 @@ pub struct Ctx {
     pub(crate) mirror: Arc<dyn Mirror>,
     /// The composer's target side: T itself (shared with the anvil handle).
     pub(crate) target: Arc<dyn Source>,
-    /// The beacon-API client for the top-up loop (EIP-8379): the local CL.
-    pub(crate) beacon: BeaconClient,
-    /// Engine API client (reth authrpc) for the top-up loop; None when disabled
-    /// or unconfigured.
-    pub(crate) engine_api: Option<crate::parent::source_sync::engine_api::EngineClient>,
     /// The devnet plane: the shadow registry, the journal, the cursor state,
     /// the shared admin gauges and flags — the same bundle the venue engine
     /// embeds (one home for the wiring that must not drift).
@@ -87,9 +81,6 @@ impl Ctx {
     /// correct is fallible here (clients, state files, the drift log): a
     /// missing boundary is a boot error naming it, never a degraded start.
     pub fn new(mut cfg: Unit, source_urls: &Endpoints, target_url: &str) -> Result<Self> {
-        // Capture the shared endpoint policy before the sections are taken out
-        // of the instance; the beacon lane uses the same budget as the source.
-        let endpoint_policy = cfg.endpoint_policy();
         let own = cfg.take_chain()?;
         let (chain, engine, evm_chain_id, source_chain_id) = (own.chain, own.engine, own.row.evm_chain_id, own.row.id);
         let fork: &'static str = Box::leak(format!("anvil-{}", engine.bundle.label).into_boxed_str());
@@ -113,12 +104,6 @@ impl Ctx {
                 watch: cfg.watch_set(),
             },
         );
-        let beacon = BeaconClient::with_policy(
-            &engine.beacon.urls,
-            endpoint_policy,
-            Duration::from_secs(engine.beacon.request_timeout_secs),
-        )?;
-        let engine_api = build_engine_api(&engine)?;
         Ok(Self {
             controls: cfg.unit.controls,
             probe_lags: diorama_devnet::probes::Lags::new(chain.follow_margin_blocks),
@@ -132,8 +117,6 @@ impl Ctx {
             source_rpc,
             mirror: wiring.mirror,
             target: wiring.target,
-            beacon,
-            engine_api,
             plane,
             follow_metrics: ParentMetrics::default(),
             feed_bridge_metrics: Arc::new(crate::parent::feed::FeedBridgeMetrics::default()),
@@ -202,31 +185,10 @@ impl Engine for Ctx {
         out.push_str(&self.feed_bridge_metrics.render());
         diorama_anvil::render_upstream_headers(&mut out);
         diorama_anvil::render_upstream(&mut out, "source", self.source_rpc.pool());
-        if let Some(pool) = self.beacon.endpoint_pool() {
-            diorama_anvil::render_upstream(&mut out, "beacon", pool);
-        }
         out
     }
 
     fn status(&self) -> BoxFuture<'_, Result<Self::Status>> {
         Box::pin(crate::parent::http::status_doc(self))
-    }
-}
-
-/// The top-up loop's authrpc client: the sync runs when the instance
-/// supplies both the endpoint and the JWT path (presence is the switch). A
-/// configured boundary that cannot be built is a boot error naming itself:
-/// silently disabling it would stop the top-up loop while every dashboard
-/// still says "enabled".
-fn build_engine_api(
-    engine: &EngineSection,
-) -> Result<Option<crate::parent::source_sync::engine_api::EngineClient>> {
-    match (&engine.source_sync.engine_url, &engine.source_sync.jwt_path) {
-        (Some(url), Some(jwt)) => Ok(Some(crate::parent::source_sync::engine_api::EngineClient::new(
-            url,
-            jwt,
-            std::time::Duration::from_secs(engine.source_sync.request_timeout_secs),
-        )?)),
-        _ => Ok(None),
     }
 }

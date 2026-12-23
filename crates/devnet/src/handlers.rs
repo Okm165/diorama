@@ -12,19 +12,15 @@ use crate::admin::{
 };
 use crate::deal::{DealBatchRequest, DealOutcome, DealRequest};
 use crate::engine::Engine;
-use crate::facts::Fact;
-use crate::feeds::FeedControlRequest;
 use crate::probes::ProbeOutcome;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::StreamExt as _;
 use std::sync::Arc;
 
-/// The shared route table: health, status, metrics, the fact stream, and the
+/// The shared route table: health, status, metrics, and the
 /// admin surface. The mirror's own routes are added beside it.
 /// The shared health path: the engines' table and the venue simulator's info
 /// router answer the same route (one spelling; the k8s probes hit it on both).
@@ -86,14 +82,12 @@ pub fn shared_routes<E: Engine>() -> Router<Arc<E>> {
         .route("/readyz", get(readyz::<E>))
         .route("/status", get(status::<E>))
         .route("/applied", get(applied::<E>))
-        .route("/events", get(admin_events::<E>))
         .route("/admin/resume", post(admin_resume::<E>))
         .route("/admin/pause", post(admin_pause::<E>))
         .route("/admin/rewind", post(admin_rewind::<E>))
         .route("/admin/shadow", post(admin_shadow::<E>))
         .route("/admin/deal", post(admin_deal::<E>))
         .route("/admin/deals", post(admin_deals::<E>))
-        .route("/admin/feed", post(admin_feed::<E>))
         .route("/admin/epoch", post(admin_epoch::<E>))
         .route("/admin/probes", post(admin_probes::<E>))
 }
@@ -188,74 +182,16 @@ async fn admin_deal<E: Engine>(
     State(ctx): State<Arc<E>>,
     Json(req): Json<DealRequest>,
 ) -> crate::Result<Json<DealOutcome>, E::Error> {
-    let outcome = ctx.admin().deal(&req).await?;
-    // The event model's one fact per state change: the faucet's write is
-    // visible to `/events` consumers. A no-slot verdict writes nothing, so it
-    // publishes nothing — the fact would otherwise claim a write that never
-    // happened (found by the local engine proof: a token without the standard
-    // layout answered `ok: false` and still emitted `deal_applied`). The sim
-    // service has no bus (it is plane-less by design), so the engine's door is
-    // the fact's home.
-    if outcome.ok {
-        ctx.plane().facts.publish(Fact::DealApplied {
-            chain: ctx.label(),
-            address: req.to,
-        });
-    }
-    Ok(Json(outcome))
+    Ok(Json(ctx.admin().deal(&req).await?))
 }
 
 /// `/admin/deals` — the faucet's batch: the deals of one drip on this chain,
-/// answered in order, saved once. Each applied deal is one fact, as on
-/// `/admin/deal`.
+/// answered in order, saved once.
 async fn admin_deals<E: Engine>(
     State(ctx): State<Arc<E>>,
     Json(req): Json<DealBatchRequest>,
 ) -> crate::Result<Json<Vec<DealOutcome>>, E::Error> {
-    let outcomes = ctx.admin().deals(&req.deals).await?;
-    for (deal, outcome) in req.deals.iter().zip(&outcomes) {
-        if outcome.ok {
-            ctx.plane().facts.publish(Fact::DealApplied {
-                chain: ctx.label(),
-                address: deal.to,
-            });
-        }
-    }
-    Ok(Json(outcomes))
-}
-
-/// `/admin/feed` — the on-chain oracle control: crash/rally/set a
-/// MirrorPriceFeed's answer with a fresh timestamp and a strictly increasing
-/// round. Silent, journaled, marked devnet-owned; the outcome carries the
-/// before/after answers so the caller can log the scenario.
-async fn admin_feed<E: Engine>(
-    State(ctx): State<Arc<E>>,
-    Json(req): Json<FeedControlRequest>,
-) -> axum::response::Response {
-    // A feed a scenario holds by name is not this door's to write: the feed's
-    // own unscripted writer comes through here, and a hold means it stops.
-    if ctx.scenario_holds_feed(req.feed) {
-        return (
-            StatusCode::CONFLICT,
-            format!(
-                "feed {} is held by a scenario (/admin/feed/override or /admin/feed/pause); \
-                 POST /admin/feed/resume releases it",
-                req.feed
-            ),
-        )
-            .into_response();
-    }
-    let outcome = match ctx.admin().feed_control(&req).await {
-        Ok(outcome) => outcome,
-        Err(e) => return E::Error::from(e).into_response(),
-    };
-    if outcome.ok {
-        ctx.plane().facts.publish(Fact::DealApplied {
-            chain: ctx.label(),
-            address: req.feed,
-        });
-    }
-    Json(outcome).into_response()
+    Ok(Json(ctx.admin().deals(&req.deals).await?))
 }
 
 /// `/admin/rewind` — undo the engine's journaled writes over the last
@@ -264,15 +200,7 @@ async fn admin_rewind<E: Engine>(
     State(ctx): State<Arc<E>>,
     Json(req): Json<RewindRequest>,
 ) -> crate::Result<Json<RewindResponse>, E::Error> {
-    let out = ctx.admin().rewind_response(req.blocks).await?;
-    // The event model's one fact per state change: the rewind moved the
-    // chain and the cursor backwards together.
-    ctx.plane().facts.publish(Fact::RewindApplied {
-        chain: ctx.label(),
-        blocks: out.rewound_blocks,
-        cursor: out.cursor,
-    });
-    Ok(Json(out))
+    Ok(Json(ctx.admin().rewind_response(req.blocks).await?))
 }
 
 /// `/admin/shadow` — the COW hand-back: clear the named keys' marks (or all
@@ -307,39 +235,6 @@ async fn admin_probes<E: Engine>(
     State(ctx): State<Arc<E>>,
 ) -> crate::Result<Json<ProbeOutcome>, E::Error> {
     Ok(Json(ctx.probes_now().await?))
-}
-
-/// `/events` — the fact stream, SSE. One JSON notice per event (`id:` = the
-/// bus sequence number; `event: fact`). Notifications, not state: the server
-/// replays nothing on reconnect — a consumer that missed events re-reads
-/// `/status` and the state files. A lagged subscriber resumes from the
-/// oldest retained fact (tokio broadcast semantics), which is the
-/// notification contract. An opening `: connected` comment makes the live
-/// subscription observable, so a consumer that must act *after* the stream
-/// is live (the local proofs' sequencing) need not race the subscribe — a
-/// comment, not a fact, so the no-replay contract is untouched.
-async fn admin_events<E: Engine>(State(ctx): State<Arc<E>>) -> impl IntoResponse {
-    let rx = ctx.plane().facts.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(notice) => {
-                    let event = Event::default()
-                        .id(notice.seq.to_string())
-                        .event("fact")
-                        .json_data(notice)
-                        .unwrap_or_else(|_| Event::default().event("encode_error"));
-                    return Some((Ok::<_, std::convert::Infallible>(event), rx));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    });
-    let opening = futures_util::stream::once(async {
-        Ok::<_, std::convert::Infallible>(Event::default().comment("connected"))
-    });
-    Sse::new(opening.chain(stream)).keep_alive(KeepAlive::default())
 }
 
 #[cfg(test)]

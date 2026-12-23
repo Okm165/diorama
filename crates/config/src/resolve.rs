@@ -128,13 +128,6 @@ impl Unit {
         }
         if let Some(engine) = &mut self.engine {
             expand_optional_http("engine.anvil.target_url", &mut engine.anvil.target_url, groups, issues);
-            expand_http_list("engine.beacon.urls", &mut engine.beacon.urls, groups, issues);
-            expand_optional_http(
-                "engine.source_sync.engine_url",
-                &mut engine.source_sync.engine_url,
-                groups,
-                issues,
-            );
         }
     }
 
@@ -213,39 +206,3 @@ fn push_url(out: &mut Vec<String>, value: &str) {
         out.push(value.to_string());
     }
 }
-
-/// Append a group's HTTP entries (each may itself be comma-separated).
-fn append_group_http(out: &mut Vec<String>, group: &EndpointGroup) {
-    for url in group.http_all() {
-        for part in url.split(',') {
-            push_url(out, part);
-        }
-    }
-}
-
-/// Expand `@name` entries in a list to the group's HTTP URLs.
-fn expand_http_list(
-    key: &str,
-    values: &mut Vec<String>,
-    groups: &BTreeMap<String, EndpointGroup>,
-    issues: &mut Vec<String>,
-) {
-    let mut out = Vec::new();
-    for value in values.drain(..) {
-        match value.strip_prefix('@') {
-            // The one-env-var form is a comma-separated list for every URL
-            // field, not only for the `Endpoints` newtype.
-            None => {
-                for part in value.split(',') {
-                    push_url(&mut out, part);
-                }
-            }
-            Some(name) => match groups.get(name) {
-                Some(group) if !group.http_all().is_empty() => append_group_http(&mut out, group),
-                _ => issues.push(format!("{key}: unknown or empty endpoint group @{name}")),
-            },
-        }
-    }
-    *values = out;
-}
-

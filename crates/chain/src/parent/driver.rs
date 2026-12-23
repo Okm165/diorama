@@ -24,7 +24,6 @@
 use crate::parent::apply::step;
 use crate::parent::ctx::Ctx;
 use crate::parent::error::Result;
-use crate::parent::source_sync;
 use diorama_anvil::Rpc;
 use diorama_devnet::engine::Engine as _;
 use diorama_devnet::metrics::Registry as _;
@@ -218,18 +217,14 @@ async fn validate_cursor(ctx: &Ctx, head: u64) -> Result<Option<ChainCursor>> {
     }
 }
 
-/// A witnessed reset: say what was seen, publish the witness, then resume
-/// where T proves it is, or rebase. All three witnesses converge here (the
-/// detector's answer decides the fact). Whichever chain T now is, the blocks
+/// A witnessed reset: say what was seen, then resume where T proves it is,
+/// or rebase. All three witnesses converge here. Whichever chain T now is, the blocks
 /// above its head are gone: the shadow scan's watermark falls to the head,
 /// so what is mined at those heights again is scanned again (left above, the
 /// devnet's writes in the re-mined blocks were never marked and the next
 /// parent diff could overwrite them).
 async fn on_reset(ctx: &Ctx, head: u64, signal: ResetSignal) -> Result<Option<ChainCursor>> {
-    if matches!(
-        ctx.plane.witness_reset(ctx.mirror.label(), signal),
-        diorama_devnet::plane::Witnessed::Steady
-    ) {
+    if !diorama_devnet::spine::witness_for(signal) {
         return Ok(None);
     }
     ctx.plane.shadow_scanned_upto.fetch_min(head, Ordering::Relaxed);
@@ -371,7 +366,6 @@ async fn rebase(ctx: &Ctx, head: u64) -> Result<()> {
     ctx.epoch_rule(pin).await?;
     ctx.plane.state.clear_cursor()?;
     ctx.plane.save_state()?;
-    ctx.plane.publish_epoch_changed(ctx.mirror.label(), pin);
     tracing::info!(head, ?pin, "chain rebased; the epoch rule ran");
     Ok(())
 }
@@ -565,22 +559,6 @@ fn wake_feed_if_near_head(ctx: &Ctx, applied: u64) {
     }
 }
 
-/// Supervises the top-up loop. A panicking top-up task is invisible from the
-/// outside (reth simply stops advancing), so restart it and say so loudly.
-///
-/// No halt gate on purpose: the top-up is read-only catch-up for reth — a
-/// paused mirror must not let the source's head fall behind the applier.
-pub(crate) async fn source_sync_supervisor(ctx: Arc<Ctx>) {
-    let restart_delay = Duration::from_millis(ctx.engine.source_sync.error_backoff_ms);
-    loop {
-        match tokio::spawn(source_sync::source_sync_loop(ctx.clone())).await {
-            Ok(()) => tracing::warn!("top-up loop exited; restarting"),
-            Err(e) => tracing::error!(error = %e, "top-up loop panicked; restarting"),
-        }
-        tokio::time::sleep(restart_delay).await;
-    }
-}
-
 /// Watch T's own blocks: every devnet transaction's writes become shadowed
 /// (copy-on-write) so parent diffs never overwrite them.
 ///
@@ -621,7 +599,7 @@ pub(crate) async fn shadow_loop(ctx: Arc<Ctx>) {
 }
 
 /// One shadow-scan pass: read the head and pin, walk the unscanned blocks,
-/// record the walk's metrics, and publish the fact. The loop above is a sleep
+/// and record the walk's metrics. The loop above is a sleep
 /// plus this call.
 async fn scan_once(ctx: &Ctx) -> Result<()> {
     let t_head = ctx.target_rpc.block_number().await?;
@@ -638,7 +616,6 @@ async fn scan_once(ctx: &Ctx) -> Result<()> {
     let walk =
         diorama_devnet::scan::scan_to(&ctx.plane, &ctx.target_rpc, pin, t_head, t_head).await?;
     ctx.record_scan(&walk);
-    diorama_devnet::scan::publish(&ctx.plane, ctx.mirror.label(), &walk);
     Ok(())
 }
 
@@ -655,7 +632,7 @@ pub(crate) async fn probes_now(ctx: &Ctx) -> Result<diorama_devnet::probes::Prob
         ));
     };
     let probes = diorama_devnet::probes::run_at(ctx, cursor.block).await?;
-    diorama_devnet::probes::report(&ctx.plane, ctx.mirror.label(), cursor.block, &probes);
+    diorama_devnet::probes::report(cursor.block, &probes);
     Ok(probes)
 }
 

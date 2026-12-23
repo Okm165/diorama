@@ -1,48 +1,13 @@
-//! The parent-block follower's service: its `run`, `selftest` and `rewind`
-//! (the chain engine's CLI dispatches here for a unit whose driver is
+//! The parent-block follower's service: its `run` and `rewind` (the chain
+//! engine's CLI dispatches here for a unit whose driver is
 //! `parent`), the boot call, and the loop spawner.
 
 use crate::parent::ctx::Ctx;
-use crate::parent::error::{Error, Result};
-use crate::parent::{driver, feed, http, selftest};
+use crate::parent::error::Result;
+use crate::parent::{driver, feed, http};
 use diorama_config::Unit;
 use diorama_devnet::engine::Engine as _;
 use std::sync::Arc;
-
-/// The `selftest` subcommand: load the instance, apply the CLI's request
-/// timeout, run the scratch-anvil pipeline, and exit with its verdict.
-pub(crate) async fn selftest_cmd(
-    config: std::path::PathBuf,
-    targets: selftest::Targets,
-    blocks: u64,
-    timeout_secs: u64,
-) -> Result<()> {
-    diorama_devnet::engine::selftest_entry(
-        &config,
-        |cfg, unresolved| {
-            // The scratch run's endpoints come from the CLI: only the
-            // boundaries `Ctx::new` builds regardless are this command's to
-            // require.
-            require_wiring(cfg, unresolved, "chain selftest wiring", &[]).map_err(Error::from)
-        },
-        move |mut cfg| {
-            Box::pin(async move {
-                // The CLI's request timeout wins for the scratch run.
-                cfg.engine
-                    .as_mut()
-                    .ok_or_else(|| {
-                        Error::Config(diorama_config::ConfigError::Invalid {
-                            issues: vec!["a chain unit requires [engine]".into()],
-                        })
-                    })?
-                    .source
-                    .request_timeout_secs = timeout_secs;
-                selftest::run(cfg, targets, blocks).await
-            })
-        },
-    )
-    .await
-}
 
 /// The `rewind` subcommand: undo the last N applied parent blocks on T.
 pub(crate) async fn rewind_cmd(config: std::path::PathBuf, blocks: u64) -> Result<()> {
@@ -111,9 +76,6 @@ impl diorama_devnet::engine::EngineService for Ctx {
                 ctx,
                 http::app(ctx.clone(), bridge.clone()),
             ));
-            if ctx.engine_api.is_some() {
-                tasks.push(tokio::spawn(driver::source_sync_supervisor(ctx.clone())));
-            }
             tasks.push(tokio::spawn(driver::apply_loop(ctx.clone())));
             tasks.push(tokio::spawn(driver::shadow_loop(ctx.clone())));
             if let Some(bridge) = &bridge {
@@ -139,21 +101,13 @@ fn require_wiring(
 }
 
 /// The profile-only boundary values this instance must resolve: the journal's
-/// ring, the beacon sources, the engine API's URL and JWT — the endpoints and
-/// the state dir are the spine's to check.
+/// ring — the endpoints and the state dir are the spine's to check.
 fn wiring_extra(cfg: &Unit) -> Vec<String> {
     let mut extra: Vec<String> = Vec::new();
     let Some(engine) = cfg.engine.as_ref() else {
         return extra;
     };
     extra.push(engine.journal.dir.to_string_lossy().into_owned());
-    extra.extend(engine.beacon.urls.iter().cloned());
-    if let Some(url) = &engine.source_sync.engine_url {
-        extra.push(url.clone());
-    }
-    if let Some(jwt) = &engine.source_sync.jwt_path {
-        extra.push(jwt.to_string_lossy().into_owned());
-    }
     extra
 }
 

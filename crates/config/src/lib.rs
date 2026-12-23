@@ -45,10 +45,10 @@ pub use scenario::{
     ScenarioTable, VenueMarket, SCENARIO_POOL_CHAINS,
 };
 pub use sections::{
-    AccountMappingSpec, BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
+    AccountMappingSpec, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
     EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, ForkSourceSection, HttpSection,
-    JournalSection, LaneFee, LenderSpec, LoopsSection, MappingSpec, OracleWord, OwnershipSection, PoolsSection, PrintFeed,
-    PrintSyncSection, Probe, RelayerMode, SourceSyncSection, Sweep, TotalSpec, VenueSection, VenueSource,
+    JournalSection, LaneFee, LenderSpec, LoopsSection, MappingSpec, OracleWord, OwnershipSection, PoolsSection,
+    Probe, RelayerMode, Sweep, TotalSpec, VenueSection, VenueSource,
     VerifierSection,
 };
 pub use unit::{

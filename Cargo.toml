@@ -25,9 +25,6 @@ alloy-network-primitives = { version = "2.5", features = ["serde"] }
 # is classified as expected instead of logging a (false) nonce-gap warning.
 alloy-eips = { version = "2.5", features = ["serde"] }
 alloy-rpc-types-eth = { version = "2.5", features = ["serde"] }
-# Engine API client: replays the local CL's execution payloads into reth, so
-# the mirror never needs P2P peers or a public RPC to fill a sync gap.
-alloy-rpc-types-engine = { version = "2.5", features = ["jwt", "serde"] }
 # The official JSON-RPC 2.0 wire model (request/response/error/id/batch) both
 # clients share - the envelope is a protocol, not our vocabulary.
 alloy-json-rpc = { version = "2.5" }
@@ -40,10 +37,6 @@ alloy-serde = { version = "2.5" }
 # ABI encode/decode for the few plain contracts the mirror calls directly
 # (the feed bridge's Chainlink aggregators; the CCTP bridge's messages).
 alloy-sol-types = { version = "1.7" }
-# The Beacon REST API wire model (blob sidecars, signed blocks, headers).
-# "ssz" enables the official beacon→engine execution-request conversion
-# (`ExecutionRequestsV4::to_requests`), used by the top-up loop.
-alloy-rpc-types-beacon = { version = "2.5", features = ["ssz"] }
 # The debug_* trace wire model (geth tracer options, prestateTracer frames).
 alloy-rpc-types-trace = { version = "2.5" }
 # The anvil control-plane wire model (nodeInfo, reset/forking params).
@@ -59,11 +52,6 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 # Stream/Sink adapters for the venue websocket client.
 futures-util = "0.3"
-# alloy-rpc-types-engine's `jwt` feature pulls jsonwebtoken but selects no
-# crypto provider, so signing panics at runtime ("Could not automatically
-# determine the process-level CryptoProvider"). alloy has no rust-crypto
-# variant, so enable it here; feature unification applies it graph-wide.
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Venue money is decimal text on the wire (prices/sizes/margins); f64 is not
 # a money type. rust_decimal keeps every served identity exact.

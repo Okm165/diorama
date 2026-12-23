@@ -40,9 +40,7 @@ usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 # serves the **real contracts** there (verified: ERC-1967 proxies, per-chain
 # implementations) and the mirror's only mutation is its attester — the
 # authority (`attesterManager()`) is impersonated, the signature verification
-# stays real (crates/cctp/attester.rs). On a base **without** the production
-# stack, the impersonation installer (crates/cctp/impersonation, `install.sh`)
-# writes a faithful surface at these same addresses. The minter key names the
+# stays real (crates/cctp/attester.rs). The minter key names the
 # deployment's minter; absent, the bridge skips the localMinter assertion.
 token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
 message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"

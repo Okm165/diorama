@@ -87,7 +87,6 @@ log="$tmp/calls"
   CONF=config/scenario.toml; T_NS=t; PATH_FILE="$joint"; PATH_PLAN=""
   die() { echo "die: $*" >> "$log"; exit 1; }
   eval "$(sed -n '/^conf_in() {/,/^}/p; /^conf() {/p; /^assets() {/p; /^row_of_market() {/,/^}/p; /^py() {/p; /^resolve() {/,/^}/p; /^feeds() {/,/^}/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^path_asset() {/p; /^path_step_all() {/,/^}/p; /^path_step() {/p' scripts/price.sh)"
-  PRINTS_VENUE=hyperliquid
   now() { echo T; }
   sleep() { :; }
   feed_row() { echo '{"decimals": 8}'; }
@@ -274,9 +273,7 @@ for verb in move basis outage hold path; do
   out=$(KUBECTL=false RUN= ./scripts/price.sh "$verb" WETH 2>&1) && fail "price.sh $verb ran"
   echo "$out" | grep -q "only inside a recorded test run" || fail "price.sh $verb did not refuse outside a run: $out"
 done
-out=$(KUBECTL=false bash scripts/venue-order-proof.sh 2>&1) && fail "venue-order-proof ran"
-echo "$out" | grep -q "disabled by the owner's order" || fail "venue-order-proof did not refuse by the order: $(echo "$out" | head -2)"
-echo "  overrides: outside a run every price move and hold refuses, and the order proof refuses"
+echo "  overrides: outside a run every price move and hold refuses"
 
 # 9. A run opens on every plane before it moves; its end reaches every plane.
 runlog="$tmp/run"

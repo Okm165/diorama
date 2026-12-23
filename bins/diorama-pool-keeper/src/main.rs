@@ -1,5 +1,5 @@
-//! The pool keeper binary: every chain's pools and prints kept at the venues'
-//! reference prices.
+//! The pool keeper binary: every chain's pools kept at the venues' reference
+//! prices.
 //!
 //! Thin shell by design, the same shell as every other service binary: the
 //! runtime and the boot order live in `diorama_pools::main_entry`. The

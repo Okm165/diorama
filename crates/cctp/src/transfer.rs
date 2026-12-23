@@ -159,18 +159,15 @@ pub(crate) struct MessageHeader {
 /// (capped by `maxFee`)". The destination credits `amount − fee_executed`.
 ///
 /// Who writes `fee_executed` here. A burn's *emitted* message carries none
-/// that a delivery uses: Circle's contract emits zero, and the fallback
-/// contract (`impersonation/src/MirrorCctpV2.sol`) emits its caller's
-/// `maxFee` in that word (its Foundry test
-/// `test_aBurnEmitsItsCapWhereTheAttesterWritesTheFee`). The attester then
+/// that a delivery uses: Circle's contract emits zero. The attester then
 /// replaces the word on the message it serves and signs
 /// ([`Message::with_attester_fields`]) with [`fee_executed`]: the lane's
 /// schedule fee at the threshold it executes, at most `max_fee`. So a
 /// mirror delivery charges the cap only when the schedule's fee reaches it,
 /// and nothing on the measured Standard lane
 /// (`watcher::tests::the_attester_charges_the_schedules_fee_at_most_the_cap`).
-/// The schedule is the deployment's table ([`measured_fees`], or the one
-/// Iris is configured to serve), not Circle's live quote: this is not fee
+/// The schedule is the deployment's table (the one Iris is configured to
+/// serve), not Circle's live quote: this is not fee
 /// parity. Falsifier: a mirror-attested message whose `fee_executed`
 /// differs from `fee_executed(table, threshold, amount, max_fee)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,7 +318,9 @@ pub(crate) fn fee_executed(
 /// The measured Iris fee table: `0→19` fast burns cost 1 unit at
 /// threshold 1000, standard is free; `19→0` is free on both thresholds
 /// (HyperEVM has no fast lane — its standard attestation is already fast).
-/// `None` = the pair is not served (the Iris 404 arm).
+/// `None` = the pair is not served (the Iris 404 arm). The tests' table: the
+/// deployment's is its unit's (`[[bridge.lanes]] fees`).
+#[cfg(test)]
 pub(crate) fn measured_fees(source: u32, destination: u32) -> Option<[crate::iris::FeeEntry; 2]> {
     match (source, destination) {
         (0, 19) => Some([
@@ -968,39 +967,6 @@ mod tests {
         let decoded = IMessageTransmitterV2::receiveMessageCall::abi_decode(&receive).unwrap();
         assert_eq!(decoded.message, sample_raw_message());
         assert_eq!(decoded.attestation.len(), 65);
-    }
-
-    /// The measured fee table.
-    #[test]
-    fn fee_table_is_the_measured_one() {
-        assert_eq!(
-            measured_fees(0, 19),
-            Some([
-                crate::iris::FeeEntry {
-                    finality_threshold: 1000,
-                    minimum_fee: 1
-                },
-                crate::iris::FeeEntry {
-                    finality_threshold: 2000,
-                    minimum_fee: 0
-                },
-            ])
-        );
-        assert_eq!(
-            measured_fees(19, 0),
-            Some([
-                crate::iris::FeeEntry {
-                    finality_threshold: 1000,
-                    minimum_fee: 0
-                },
-                crate::iris::FeeEntry {
-                    finality_threshold: 2000,
-                    minimum_fee: 0
-                },
-            ])
-        );
-        assert_eq!(measured_fees(0, 0), None);
-        assert_eq!(measured_fees(19, 19), None);
     }
 
     /// D22. An offline message executed below its cap, decoded at the
