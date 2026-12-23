@@ -24,8 +24,7 @@ bridge does, never by a consumer's rules.
 |---|---|---|
 | CoreWriter orders and vault transfers | delayed a few seconds; sends at once | applied in log order, at once |
 | Hyperliquid fills | one per crossed level, at that level's price | one fill at the average price |
-| Hyperliquid orders refused at placement | recorded: `orderStatus` (by oid or cloid) and `historicalOrders` answer the order under its `…Rejected` label, nothing filled (measured 2026-12-10: an IOC that did not match is one `iocCancelRejected` row, `sz` its `origSz`) | the same, from CoreWriter, under `iocCancelRejected`, `tickRejected`, `minTradeNtlRejected`, `perpMarginRejected`, `reduceOnlyRejected`, `badAloPxRejected`, `badTriggerPxRejected`, `insufficientSpotBalanceRejected`, `oracleRejected` or `rejected`; never `marketOrderNoLiquidityRejected` (every order carries a limit) nor the open-interest-cap kinds; an IOC partly filled ends `canceled`, not measured on the venue |
-| Hyperliquid `historicalOrders` for an order that filled at once | two rows under one oid: `filled` (`sz` 0.0) and `open` (`sz` its `origSz`), measured 2026-12-10 in a public `historicalOrders` (an HLP sub-vault, oid 631092412782, an IOC) | one row, the final status; a reader keying the history by oid meets no duplicate here. Known and not modelled (ruled 2026-12-10: no consumer reads `historicalOrders`) |
+| Hyperliquid orders refused at placement | recorded: `orderStatus` (by oid or cloid) and `historicalOrders` answer the order under its `…Rejected` label, nothing filled (measured 2026-12-10: an IOC that did not match is one `iocCancelRejected` row, `sz` its `origSz`) | `orderStatus` the same (`historicalOrders` is not served), from CoreWriter, under `iocCancelRejected`, `tickRejected`, `minTradeNtlRejected`, `perpMarginRejected`, `reduceOnlyRejected`, `badAloPxRejected`, `badTriggerPxRejected`, `insufficientSpotBalanceRejected`, `oracleRejected` or `rejected`; never `marketOrderNoLiquidityRejected` (every order carries a limit) nor the open-interest-cap kinds; an IOC partly filled ends `canceled`, not measured on the venue |
 | Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |
 | asset contexts | no `controlOwned`, `fundingOwned` | served while a scenario holds a price or funding |
 | a perp dex's `sendAsset` to a system address | unconfirmed | refused |
@@ -70,9 +69,11 @@ needed about 14.6 s after its slot. A missed slot adds 12 s to the margin.
 
 ## Endpoints
 
-- **`/info`** — every documented read: `meta`, `perpDexs`, `allMids`,
-  `l2Book`, `clearinghouseState`, `openOrders`, `historicalOrders`,
-  `orderStatus`, `userFills`(ByTime), `userFunding`, …
+- **`/info`** — the reads a consumer posts (`api/surface_tests.rs`,
+  `CONSUMED`): `meta`, `perpDexs`, `allMids`, `metaAndAssetCtxs`, `l2Book`,
+  `candleSnapshot`, `clearinghouseState`, `spotClearinghouseState`,
+  `userAbstraction`, `orderStatus`, `userFills`(ByTime), `userFunding`,
+  `userNonFundingLedgerUpdates`; any other type is the venue's 422.
 - **`/exchange`** — no action: the mirror takes no signed actions and
   answers each `{"status":"err","response":"the mirror takes no signed
   actions; write through CoreWriter"}`. Orders are CoreWriter actions on the

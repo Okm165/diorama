@@ -1609,7 +1609,6 @@ dependencies = [
  "alloy-sol-types",
  "axum",
  "base64 0.22.1",
- "chrono",
  "diorama-anvil",
  "diorama-config",
  "diorama-devnet",

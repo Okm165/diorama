@@ -60,7 +60,7 @@ async fn hl_mocks_account_read_back_is_not_served() {
 }
 
 /// D03. Law: a pass-through read (an info type the sim relays from the venue,
-/// here `recentTrades`) spends from the upstream IP's meter as a relay; past
+/// here a candle history) spends from the upstream IP's meter as a relay; past
 /// the relays' share it answers the venue's 429 and sends nothing, so no
 /// burst of readers can take the follower's reserve. A sim whose follower
 /// reserves the whole minute leaves relays nothing.
@@ -73,7 +73,7 @@ async fn a_pass_through_past_the_relays_share_answers_429_and_sends_nothing() {
     let url = format!("http://{}/info", listener.local_addr().unwrap());
     let router = info_router(state);
     tokio::spawn(async move { axum::serve(listener, router).await });
-    let status = reqwest::Client::new().post(url).json(&serde_json::json!({"type": "recentTrades", "coin": "BTC"})).send().await.unwrap().status();
+    let status = reqwest::Client::new().post(url).json(&candle_window(60_000)).send().await.unwrap().status();
     assert_eq!(status.as_u16(), 429, "past the relays' share");
     assert_eq!(feed.meter.rest_used(crate::now_ms()), 0, "nothing was sent to the venue");
 }
@@ -107,7 +107,7 @@ async fn a_repeated_pass_through_is_one_read_of_the_venue() {
     let router = info_router(state);
     tokio::spawn(async move { axum::serve(listener, router).await });
     let client = reqwest::Client::new();
-    let read = serde_json::json!({"type": "recentTrades", "coin": "BTC"});
+    let read = candle_window(60_000);
     let first = client.post(&url).json(&read).send().await.unwrap();
     assert_eq!(first.headers()["x-cache"], "Miss from cloudfront");
     let second = client.post(&url).json(&read).send().await.unwrap();
@@ -155,7 +155,7 @@ async fn a_stale_pass_through_carries_its_true_age_and_an_unreachable_venue_is_a
     use std::sync::atomic::Ordering;
     let (url, feed, reads) = relayed_venue(3, crate::feed::limits::LIMITS.rest_per_minute).await;
     let client = reqwest::Client::new();
-    let read = serde_json::json!({"type": "recentTrades", "coin": "BTC"});
+    let read = candle_window(60_000);
     let first = client.post(&url).json(&read).send().await.unwrap();
     assert_eq!(first.headers()["x-cache"], "Miss from cloudfront");
     assert!(!first.headers().contains_key("age"), "a miss has no age");
@@ -211,22 +211,22 @@ async fn a_bounded_history_is_admitted_at_its_worst_weight_and_never_overruns() 
     assert_eq!((feed.meter.rest_used(crate::now_ms()), reads.load(Ordering::Relaxed)), (20, 1));
 }
 
-/// D03. Law: a relayed read whose answer the request does not bound
-/// (`recentTrades`) is admitted at its base weight and charged by its items
-/// afterwards; what that carries past the relays' share is recorded, counted
-/// as overrun and served in the venue's metrics, and the next relay read
-/// waits. An answer larger than its request's bound is charged the same way.
+/// D03. Law: a relayed answer larger than its request's bound is admitted
+/// at the bound's weight and charged its items afterwards; what that carries
+/// past the relays' share is recorded, counted as overrun and served in the
+/// venue's metrics, and the next relay read waits; inside the share it is
+/// recorded, not an overrun.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unbounded_answers_surcharge_past_the_share_is_counted() {
-    let (url, feed, _) = relayed_venue(100, 20).await;
+    let (url, feed, _) = relayed_venue(180, 20).await;
     let client = reqwest::Client::new();
-    let status = client.post(&url).json(&serde_json::json!({"type": "recentTrades", "coin": "BTC"})).send().await.unwrap().status();
+    let status = client.post(&url).json(&candle_window(60_000)).send().await.unwrap().status();
     assert_eq!(status.as_u16(), 200);
-    assert_eq!(feed.meter.rest_used(crate::now_ms()), 25, "20 admitted, 5 for 100 trades recorded after the answer");
-    assert_eq!(feed.meter.overrun(), 5, "all 5 are past the relays' share of 20");
+    assert_eq!(feed.meter.rest_used(crate::now_ms()), 23, "20 admitted for a window of two, 3 for 180 candles recorded after the answer");
+    assert_eq!(feed.meter.overrun(), 3, "all 3 are past the relays' share of 20");
     let metrics = feed.follow.render("hyperliquid", &feed.meter, crate::now_ms());
-    assert!(metrics.contains("venue_follow_rest_overrun_total{venue=\"hyperliquid\"} 5"), "{metrics}");
-    let status = client.post(&url).json(&serde_json::json!({"type": "recentTrades", "coin": "ETH"})).send().await.unwrap().status();
+    assert!(metrics.contains("venue_follow_rest_overrun_total{venue=\"hyperliquid\"} 3"), "{metrics}");
+    let status = client.post(&url).json(&candle_window(120_000)).send().await.unwrap().status();
     assert_eq!(status.as_u16(), 429, "the relays wait for the minute");
 
     let (url, feed, _) = relayed_venue(180, 600).await;
@@ -236,12 +236,12 @@ async fn an_unbounded_answers_surcharge_past_the_share_is_counted() {
     assert_eq!(feed.meter.overrun(), 0, "inside the relays' share: recorded, not an overrun");
 }
 
-/// Law: `candleSnapshot` and `fundingHistory` pass through keyed on the body
-/// forwarded, byte for byte: two candle windows of one coin are two reads of
-/// the venue with their own answers, a funding history over the same span is
-/// a third, and the first window asked again is a hit on its own answer.
+/// Law: `candleSnapshot` passes through keyed on the body forwarded, byte
+/// for byte: two candle windows of one coin are two reads of the venue with
+/// their own answers, another coin's over the same span is a third, and the
+/// first window asked again is a hit on its own answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn candle_and_funding_history_pass_through_keyed_on_the_body_forwarded() {
+async fn candle_history_passes_through_keyed_on_the_body_forwarded() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = reads.clone();
@@ -267,9 +267,9 @@ async fn candle_and_funding_history_pass_through_keyed_on_the_body_forwarded() {
     tokio::spawn(async move { axum::serve(listener, info_router(state)).await });
     let client = reqwest::Client::new();
     let candles = |start: u64| serde_json::json!({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1m", "startTime": start, "endTime": start + 60_000}});
-    let funding = serde_json::json!({"type": "fundingHistory", "coin": "BTC", "startTime": 1_800_000_000_000_u64, "endTime": 1_800_000_060_000_u64});
+    let other = serde_json::json!({"type": "candleSnapshot", "req": {"coin": "ETH", "interval": "1m", "startTime": 1_800_000_000_000_u64, "endTime": 1_800_000_060_000_u64}});
     let mut seen = Vec::new();
-    for read in [candles(1_800_000_000_000), candles(1_800_000_060_000), funding, candles(1_800_000_000_000)] {
+    for read in [candles(1_800_000_000_000), candles(1_800_000_060_000), other, candles(1_800_000_000_000)] {
         let resp = client.post(&url).json(&read).send().await.unwrap();
         let hit = resp.headers()["x-cache"].to_str().unwrap().to_owned();
         let body: serde_json::Value = resp.json().await.unwrap();

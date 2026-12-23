@@ -1,8 +1,7 @@
 //! Hyperliquid's verbs on the engine and the types they take: the control
 //! door's `deal` and account patch, CoreWriter's USD-class transfer (action
-//! 7), API wallets (action 9) and the builder-fee read. The engine
-//! (`super::Sim`) knows none of these; this module implements them over its
-//! primitives.
+//! 7) and API wallets (action 9). The engine (`super::Sim`) knows none of
+//! these; this module implements them over its primitives.
 use super::account;
 use super::fees;
 use super::seed::{self, AccountSeed};
@@ -84,9 +83,8 @@ pub(crate) enum DealClass {
 }
 
 /// Hyperliquid's own verbs on the engine: the control door's deal and
-/// patch, CoreWriter's class transfer, API wallets and the builder-fee read.
-/// The engine knows none of them; this adapter implements them over its
-/// primitives.
+/// patch, CoreWriter's class transfer and API wallets. The engine knows
+/// none of them; this adapter implements them over its primitives.
 pub(crate) trait HyperliquidSim {
     fn deal(&self, feed: &dyn Market, deal: &Deal) -> Result<Decimal>;
 
@@ -166,15 +164,6 @@ pub(crate) trait HyperliquidSim {
     /// `extraAgents` read's own source. Empty for an account that never
     /// registered one, which is the account's state, not a read failure.
     fn agents_of(&self, address: impl Into<AccountId>) -> Vec<(Address, String)>;
-
-    /// The account's approved maximum builder fee for `builder` (the info
-    /// `maxBuilderFee` answer: 0 when never approved); `None` when the sim
-    /// never touched the account.
-    fn max_builder_fee(
-        &self,
-        address: impl Into<AccountId>,
-        builder: Address,
-    ) -> Result<Option<u64>>;
 
     /// The venue's order entry for a client's order (`/exchange` and
     /// CoreWriter): the engine's placement, and an order it refuses recorded
@@ -427,19 +416,5 @@ impl HyperliquidSim for Sim {
                 .unwrap_or_default())
         })
         .unwrap_or_default()
-    }
-
-    fn max_builder_fee(
-        &self,
-        address: impl Into<AccountId>,
-        builder: Address,
-    ) -> Result<Option<u64>> {
-        let address: AccountId = address.into();
-        self.with_state(|state| {
-            Ok(state
-                .accounts
-                .get(&address)
-                .map(|a| a.builder_approvals.get(&builder).copied().unwrap_or(0)))
-        })
     }
 }

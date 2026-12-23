@@ -300,7 +300,6 @@ async fn info_json(state: &Arc<ApiState>, body: Value) -> Value {
 #[allow(clippy::too_many_lines)] // one table of info requests
 fn info_cases(user: Address) -> Vec<(&'static str, Value)> {
     vec![
-        ("allPerpMetas", serde_json::json!({"type": "allPerpMetas"})),
         ("meta", serde_json::json!({"type": "meta"})),
         (
             "meta:xyz",
@@ -331,56 +330,12 @@ fn info_cases(user: Address) -> Vec<(&'static str, Value)> {
             serde_json::json!({"type": "spotClearinghouseState", "user": user}),
         ),
         (
-            "openOrders",
-            serde_json::json!({"type": "openOrders", "user": user}),
-        ),
-        (
-            "openOrders:xyz",
-            serde_json::json!({"type": "openOrders", "user": user, "dex": "xyz"}),
-        ),
-        (
-            "frontendOpenOrders",
-            serde_json::json!({"type": "frontendOpenOrders", "user": user}),
-        ),
-        (
-            "frontendOpenOrders:ALL_DEXS",
-            serde_json::json!({"type": "frontendOpenOrders", "user": user, "dex": "ALL_DEXS"}),
-        ),
-        (
-            "activeAssetData",
-            serde_json::json!({"type": "activeAssetData", "user": user, "coin": "ETH"}),
-        ),
-        (
-            "activeAssetData:xyz:TSLA",
-            serde_json::json!({"type": "activeAssetData", "user": user, "coin": "xyz:TSLA"}),
-        ),
-        (
             "l2Book",
             serde_json::json!({"type": "l2Book", "coin": "ETH"}),
         ),
         (
             "l2Book:xyz:TSLA",
             serde_json::json!({"type": "l2Book", "coin": "xyz:TSLA"}),
-        ),
-        (
-            "perpsAtOpenInterestCap:xyz",
-            serde_json::json!({"type": "perpsAtOpenInterestCap", "dex": "xyz"}),
-        ),
-        (
-            "perpsAtOpenInterestCap",
-            serde_json::json!({"type": "perpsAtOpenInterestCap"}),
-        ),
-        (
-            "marginTable:30",
-            serde_json::json!({"type": "marginTable", "id": 30}),
-        ),
-        (
-            "marginTable",
-            serde_json::json!({"type": "marginTable", "id": 50}),
-        ),
-        (
-            "maxBuilderFee",
-            serde_json::json!({"type": "maxBuilderFee", "user": user, "builder": user}),
         ),
         (
             "userFills",
@@ -391,16 +346,8 @@ fn info_cases(user: Address) -> Vec<(&'static str, Value)> {
             serde_json::json!({"type": "userFunding", "user": user, "startTime": 0}),
         ),
         (
-            "preTransferCheck",
-            serde_json::json!({"type": "preTransferCheck", "user": user, "source": user}),
-        ),
-        (
             "userAbstraction",
             serde_json::json!({"type": "userAbstraction", "user": user}),
-        ),
-        (
-            "exchangeStatus",
-            serde_json::json!({"type": "exchangeStatus"}),
         ),
     ]
 }
@@ -463,12 +410,12 @@ fn xyz_state() -> (Arc<ApiState>, crate::wire::MetaAndAssetCtxs) {
 
 /// Law: the info API serves `metaAndAssetCtxs?dex=xyz` positionally — all 156
 /// of the dex's markets, the 22 cross-margin ones at their live indices, each
-/// with its own slot's mark and oracle and its `marginTableId` resolvable.
+/// with its own slot's mark and oracle.
 /// Serving only the cross prefix (or shifting a context onto a neighbour)
 /// would misprice a builder market.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one capture: indices, contexts, margin tables
-async fn xyz_cross_markets_keep_their_indices_contexts_and_margin_tables() {
+#[allow(clippy::too_many_lines)] // one capture: indices and contexts
+async fn xyz_cross_markets_keep_their_indices_and_contexts() {
     let (state, capture) = xyz_state();
     let crate::wire::MetaAndAssetCtxs(meta, ctxs) = &capture;
     assert_eq!(meta.universe.len(), 156);
@@ -506,7 +453,6 @@ async fn xyz_cross_markets_keep_their_indices_contexts_and_margin_tables() {
             "{name}: {:?}",
             universe[index].get("marginMode")
         );
-        let id = universe[index]["marginTableId"].as_u64().unwrap() as u32;
         let mark = decimal(&served_ctxs[index]["markPx"]);
         let oracle = decimal(&served_ctxs[index]["oraclePx"]);
         assert_eq!(mark, ctxs[index].mark_px, "{name} mark");
@@ -518,11 +464,6 @@ async fn xyz_cross_markets_keep_their_indices_contexts_and_margin_tables() {
         assert!(
             (mark / oracle - Decimal::ONE).abs() < Decimal::new(1, 2),
             "{name}: mark {mark} and oracle {oracle} are not one market"
-        );
-        let table = info_json(&state, serde_json::json!({"type": "marginTable", "id": id})).await;
-        assert_eq!(
-            table["marginTiers"][0]["maxLeverage"], id,
-            "{name}: margin table {id}"
         );
     }
 }
@@ -617,19 +558,11 @@ async fn info_responses_have_the_venues_shapes() {
         assert!(!sim.is_null(), "{name}: the sim answered null");
         same_shape(real, &sim, name);
     }
-    // `allPerpMetas`: one entry per dex, each of the venue's shape.
-    let metas = info_json(&state, serde_json::json!({"type": "allPerpMetas"})).await;
-    let real_metas = &real["info"]["allPerpMetas"];
-    assert_eq!(metas.as_array().unwrap().len(), 3);
-    same_shape(&real_metas[0], &metas[0], "allPerpMetas[default]");
-    same_shape(&real_metas[1], &metas[1], "allPerpMetas[builder]");
-    assert_eq!(metas[1]["universe"][0]["name"], "xyz:TSLA");
-    assert_eq!(metas[2]["collateralToken"], 360, "flx is a USDH dex");
-    // `meta {dex}` is that dex's entry of `allPerpMetas`.
-    for (i, dex) in [(0, ""), (1, "xyz"), (2, "flx")] {
-        let one = info_json(&state, serde_json::json!({"type": "meta", "dex": dex})).await;
-        assert_eq!(one, metas[i], "meta for `{dex}`");
-    }
+    // `meta {dex}` is that dex's own metadata.
+    let meta = |dex: &'static str| info_json(&state, serde_json::json!({"type": "meta", "dex": dex}));
+    assert_eq!(meta("xyz").await["universe"][0]["name"], "xyz:TSLA");
+    assert_eq!(meta("flx").await["collateralToken"], 360, "flx is a USDH dex");
+    same_shape(&real["info"]["meta"], &meta("").await, "meta[default]");
 
     // `perpDexs`: `null` for the default dex, a record per builder dex in the
     // registry's order.
@@ -722,16 +655,11 @@ async fn decimals_are_printed_the_venues_way() {
         serde_json::json!({"type": "clearinghouseState", "user": user}),
         serde_json::json!({"type": "clearinghouseState", "user": user, "dex": "xyz"}),
         serde_json::json!({"type": "spotClearinghouseState", "user": user}),
-        serde_json::json!({"type": "openOrders", "user": user}),
-        serde_json::json!({"type": "frontendOpenOrders", "user": user, "dex": "ALL_DEXS"}),
-        serde_json::json!({"type": "activeAssetData", "user": user, "coin": "ETH"}),
-        serde_json::json!({"type": "activeAssetData", "user": user, "coin": "xyz:TSLA"}),
         serde_json::json!({"type": "l2Book", "coin": "ETH"}),
         serde_json::json!({"type": "meta", "dex": "xyz"}),
         serde_json::json!({"type": "metaAndAssetCtxs"}),
         serde_json::json!({"type": "metaAndAssetCtxs", "dex": "xyz"}),
         serde_json::json!({"type": "allMids", "dex": "ALL_DEXS"}),
-        serde_json::json!({"type": "marginTable", "id": 30}),
         serde_json::json!({"type": "userFills", "user": user}),
         serde_json::json!({"type": "userFunding", "user": user, "startTime": 0}),
         serde_json::json!({"type": "userNonFundingLedgerUpdates", "user": user, "startTime": 0}),
@@ -745,12 +673,8 @@ async fn decimals_are_printed_the_venues_way() {
 }
 
 /// The sim's own per-dex figures: a builder dex's clearinghouse holds its
-/// position and none of the others', an untouched dex is empty, the resting
-/// orders split by dex (`ALL_DEXS` lists them all, newest first), a table id
-/// resolves across the dexes' tables, and a builder coin's active data uses
-/// its own mark.
+/// position and none of the others', an untouched dex is empty.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one fixture world read per dex
 async fn the_per_dex_reads_hold_only_that_dexs_figures() {
     let (state, user) = world();
     let positions = |state: &Arc<ApiState>, dex: &'static str| {
@@ -772,60 +696,25 @@ async fn the_per_dex_reads_hold_only_that_dexs_figures() {
     assert_eq!(positions(&state, "").await, ["ETH"]);
     assert_eq!(positions(&state, "xyz").await, ["xyz:TSLA"]);
     assert!(positions(&state, "flx").await.is_empty());
-
-    let coins = |rows: &Value| -> Vec<String> {
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["coin"].as_str().unwrap().to_string())
-            .collect()
-    };
-    for kind in ["openOrders", "frontendOpenOrders"] {
-        let rows = |dex: &str| {
-            let body = serde_json::json!({"type": kind, "user": user, "dex": dex});
-            let state = state.clone();
-            async move { info_json(&state, body).await }
-        };
-        assert_eq!(coins(&rows("").await), ["ETH"], "{kind}");
-        assert_eq!(coins(&rows("xyz").await), ["xyz:TSLA"], "{kind}");
-        assert!(coins(&rows("flx").await).is_empty(), "{kind}");
-        assert_eq!(
-            coins(&rows("ALL_DEXS").await),
-            ["xyz:TSLA", "ETH"],
-            "{kind}"
-        );
-        let absent = info_json(&state, serde_json::json!({"type": kind, "user": user})).await;
-        assert_eq!(coins(&absent), ["ETH"], "{kind}: no dex is the default dex");
-    }
-
-    // Table ids are the dexes' own: 30 is xyz's, 10 is flx's, 50 the default's.
-    for (id, leverage) in [(30u64, 10u64), (10, 10), (50, 10), (1, 1)] {
-        let table = info_json(&state, serde_json::json!({"type": "marginTable", "id": id})).await;
-        assert_eq!(
-            table["marginTiers"][0]["maxLeverage"], leverage,
-            "table {id}"
-        );
-    }
-    // The builder coin's active data uses the coin's own mark.
-    let data = info_json(
-        &state,
-        serde_json::json!({"type": "activeAssetData", "user": user, "coin": "xyz:TSLA"}),
-    )
-    .await;
-    assert_eq!(data["coin"], "xyz:TSLA");
-    assert_eq!(data["markPx"], "101.0");
 }
 
 /// What the venue answers for an unlisted dex, for `ALL_DEXS` where the type
-/// does not take it, for a `null` dex and for an unknown table or coin:
-/// replayed from the capture, status and body.
+/// does not take it and for a `null` dex: replayed from the capture, status
+/// and body. The capture's cases of types the mirror does not serve
+/// (`surface_tests::UNASKED`) are the venue's 422 for a type it does not know.
 #[tokio::test]
 async fn unlisted_dexes_and_bad_requests_answer_like_the_venue() {
     let (state, user) = world();
     let real = real();
     let errors = real["errors"].as_object().unwrap();
+    let unserved = ["openOrders", "frontendOpenOrders", "perpsAtOpenInterestCap", "marginTable", "activeAssetData"];
     assert!(errors.len() >= 15, "the capture lost its error cases");
     for (name, case) in errors {
+        if unserved.contains(&case["request"]["type"].as_str().unwrap_or_default()) {
+            let (status, body) = info_raw(&state, case["request"].clone()).await;
+            assert_eq!((status, body.as_str()), (422, "Failed to deserialize the JSON body into the target type"), "{name}");
+            continue;
+        }
         let request: Value = serde_json::from_str(
             &case["request"]
                 .to_string()
@@ -867,55 +756,14 @@ async fn mock_venue() -> String {
     format!("http://{addr}")
 }
 
-/// The market-wide types the sim does not model are the real venue's answer,
-/// forwarded verbatim; a body missing a field the venue requires is the
-/// venue's 422, and the account-specific types stay unrouted (the venue's 422
-/// for a type it cannot parse here).
+/// `candleSnapshot`, market data the sim has no trade tape for, is the real
+/// venue's answer; a type the venue does not know and a ledger read missing
+/// a field it requires are the venue's 422, never sent.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one table of forwarded types
-async fn unmodelled_market_types_pass_through_and_unrouted_ones_are_422() {
+async fn candles_pass_through_and_unrouted_types_are_422() {
     let venue = mock_venue().await;
     let (state, user) = world_on(&venue);
     let real = real();
-    let vault = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303";
-    let forwarded: Vec<Value> = vec![
-        serde_json::json!({"type": "spotMetaAndAssetCtxs"}),
-        serde_json::json!({"type": "fundingHistory", "coin": "xyz:TSLA", "startTime": 1}),
-        serde_json::json!({"type": "predictedFundings"}),
-        serde_json::json!({"type": "perpDexLimits", "dex": "xyz"}),
-        serde_json::json!({"type": "perpDexStatus", "dex": "xyz"}),
-        serde_json::json!({"type": "maxMarketOrderNtls"}),
-        serde_json::json!({"type": "vaultSummaries"}),
-        serde_json::json!({"type": "tokenDetails", "tokenId": "0x6d1e7cde53ba9467b783cb7c530ce054"}),
-        serde_json::json!({"type": "perpDeployAuctionStatus"}),
-        serde_json::json!({"type": "spotPairDeployAuctionStatus"}),
-        serde_json::json!({"type": "outcomeMeta"}),
-        serde_json::json!({"type": "allBorrowLendReserveStates"}),
-        serde_json::json!({"type": "borrowLendReserveState", "token": 0}),
-    ];
-    for request in forwarded {
-        let (status, body) = info_raw(&state, request.clone()).await;
-        assert_eq!(status, 200, "{request}");
-        let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(body["forwarded"], request, "forwarded verbatim");
-    }
-    // The market types that name an address are answered here: the mirror
-    // models no vaults, and the deploy state's gas auction is read for the
-    // neutral address, its states the account's own (none).
-    let local = |request: Value| info_json(&state, request);
-    assert_eq!(local(serde_json::json!({"type": "leadingVaults", "user": user})).await, serde_json::json!([]));
-    assert_eq!(local(serde_json::json!({"type": "vaultDetails", "vaultAddress": vault})).await, Value::Null);
-    assert_eq!(local(serde_json::json!({"type": "vaultDetails", "vaultAddress": vault, "user": user})).await, Value::Null);
-    let deploy = local(serde_json::json!({"type": "spotDeployState", "user": user})).await;
-    assert_eq!((deploy["forwarded"]["user"].as_str(), &deploy["states"]), (Some(super::fresh::NEUTRAL_USER), &serde_json::json!([])));
-    // The annotations and categories are the venue's lists, never a string.
-    for kind in ["perpConciseAnnotations", "perpCategories"] {
-        let (status, body) = info_raw(&state, serde_json::json!({"type": kind})).await;
-        assert_eq!(status, 200);
-        let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(body, real["info"][kind], "{kind}");
-        assert!(body.is_array(), "{kind}");
-    }
     // `candleSnapshot` is market data the sim has no trade tape for: the
     // venue's answer, in the capture's candle shape.
     let candles = info_json(
@@ -927,16 +775,10 @@ async fn unmodelled_market_types_pass_through_and_unrouted_ones_are_422() {
     )
     .await;
     same_shape(&real["info"]["candleSnapshot"], &candles, "candleSnapshot");
-    // A missing required field never reaches the venue.
+    // A type the venue does not know, and ledger reads without a field.
     for request in [
-        serde_json::json!({"type": "perpDexLimits"}),
-        serde_json::json!({"type": "fundingHistory", "coin": "BTC"}),
-        serde_json::json!({"type": "tokenDetails"}),
-        serde_json::json!({"type": "vaultDetails"}),
-        serde_json::json!({"type": "borrowLendReserveState"}),
-        // A type the venue does not know, and a ledger read without its user.
         serde_json::json!({"type": "noSuchInfoType", "user": user}),
-        serde_json::json!({"type": "userFees"}),
+        serde_json::json!({"type": "userFillsByTime"}),
         serde_json::json!({"type": "userFillsByTime", "user": user}),
     ] {
         let (status, body) = info_raw(&state, request.clone()).await;
@@ -948,12 +790,9 @@ async fn unmodelled_market_types_pass_through_and_unrouted_ones_are_422() {
     }
 }
 
-/// The account-scoped types the venue serves and the sim has no typed route
-/// for: a simulated account answers from its own ledger (`userFillsByTime`,
-/// `historicalOrders`) or like a fresh venue account; any other user is the
-/// venue's verbatim answer.
+/// `userFillsByTime`, the account-scoped type the sim has no typed route
+/// for: a simulated account answers from its own ledger.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one table of account types
 async fn account_types_without_a_typed_route_answer_for_a_simulated_account() {
     let venue = mock_venue().await;
     let (state, user) = world_on(&venue);
@@ -984,52 +823,6 @@ async fn account_types_without_a_typed_route_answer_for_a_simulated_account() {
     )
     .await;
     assert_eq!(none, serde_json::json!([]));
-    // historicalOrders: the resting orders, as `open`, in the orderStatus row shape.
-    let history = info_json(
-        &state,
-        serde_json::json!({"type": "historicalOrders", "user": user}),
-    )
-    .await;
-    let rows = history.as_array().unwrap();
-    assert!(!rows.is_empty());
-    for row in rows {
-        for key in ["order", "status", "statusTimestamp"] {
-            assert!(row.get(key).is_some(), "{key}");
-        }
-        assert_eq!(row["order"]["tif"], "Gtc");
-    }
-    assert!(rows.iter().all(|r| r["status"] == "open"));
-    // A fresh account: the static answers, and the venue asked about a neutral account.
-    for (kind, expected) in [
-        ("userRole", serde_json::json!({"role": "user"})),
-        ("subAccounts", Value::Null),
-        ("isVip", serde_json::json!(false)),
-        ("userVaultEquities", serde_json::json!([])),
-        ("extraAgents", serde_json::json!([])),
-    ] {
-        let got = info_json(&state, serde_json::json!({"type": kind, "user": user})).await;
-        assert_eq!(got, expected, "{kind}");
-    }
-    let fees = info_json(
-        &state,
-        serde_json::json!({"type": "userFees", "user": user}),
-    )
-    .await;
-    assert_eq!(fees["userCrossRate"], "0.00045", "a fresh account's, answered here: {fees}");
-    // Another user is a fresh account too, answered here.
-    let stranger = "0x00000000000000000000000000000000000000bb";
-    let theirs = info_json(
-        &state,
-        serde_json::json!({"type": "userFees", "user": stranger}),
-    )
-    .await;
-    assert_eq!(theirs, fees, "every address the sim holds no ledger for reads the same");
-    let market = info_json(
-        &state,
-        serde_json::json!({"type": "recentTrades", "coin": "BTC"}),
-    )
-    .await;
-    assert_eq!(market["forwarded"]["coin"], "BTC");
 }
 
 /// A venue stand-in that records every body it is sent and echoes it.
@@ -1055,54 +848,30 @@ async fn recording_venue() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
 
 /// Law: no read that names an address leaves the sim. Every user-scoped info
 /// type, for an account the sim holds and for an address it never dealt, is
-/// answered here; the venue is sent no body naming either (only the neutral
-/// address, once, for the deploy state's market-wide gas auction: the second
-/// identical read is the relay's cached answer).
+/// answered here; the venue is sent nothing.
 #[tokio::test]
 async fn no_read_naming_an_address_leaves_the_sim() {
     let (venue, sent) = recording_venue().await;
     let (state, held) = world_on(&venue);
     let fresh: Address = "0x00000000000000000000000000000000000000bb".parse().unwrap();
     for user in [held, fresh] {
-        let mut reads = vec![
+        let reads = [
             serde_json::json!({"type": "clearinghouseState", "user": user}),
             serde_json::json!({"type": "spotClearinghouseState", "user": user}),
             serde_json::json!({"type": "userAbstraction", "user": user}),
-            serde_json::json!({"type": "openOrders", "user": user}),
-            serde_json::json!({"type": "frontendOpenOrders", "user": user}),
             serde_json::json!({"type": "orderStatus", "user": user, "oid": 1}),
-            serde_json::json!({"type": "activeAssetData", "user": user, "coin": "ETH"}),
             serde_json::json!({"type": "userFills", "user": user}),
             serde_json::json!({"type": "userFunding", "user": user, "startTime": 0}),
             serde_json::json!({"type": "userNonFundingLedgerUpdates", "user": user, "startTime": 0}),
-            serde_json::json!({"type": "maxBuilderFee", "user": user, "builder": fresh}),
-            serde_json::json!({"type": "preTransferCheck", "user": user, "source": held}),
             serde_json::json!({"type": "userFillsByTime", "user": user, "startTime": 0}),
-            serde_json::json!({"type": "historicalOrders", "user": user}),
-            serde_json::json!({"type": "portfolio", "user": user}),
-            serde_json::json!({"type": "spotDeployState", "user": user}),
-            serde_json::json!({"type": "leadingVaults", "user": user}),
-            serde_json::json!({"type": "vaultDetails", "vaultAddress": user, "user": user}),
         ];
-        for kind in [
-            "userRole", "subAccounts", "userVaultEquities", "delegations", "twapHistory", "userTwapSliceFills",
-            "extraAgents", "isVip", "userToMultiSigSigners", "userFees", "userRateLimit", "referral", "legalCheck",
-            "delegatorSummary",
-        ] {
-            reads.push(serde_json::json!({"type": kind, "user": user}));
-        }
         for read in reads {
             // An answer or a named refusal: what matters is what the venue was sent.
             let _ = info::info(State(state.clone()), Bytes::from(read.to_string())).await;
         }
     }
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.iter().all(|body| !super::fresh::names_an_address(body.as_bytes())), "{sent:#?}");
-    // The same body inside one relay spacing is one read of the venue
-    // (`diorama_follow::relay`): the second address's identical read is the
-    // first's answer again.
-    assert_eq!(sent.len(), 1, "the deploy state's auction, read once: {sent:#?}");
-    assert!(sent.iter().all(|body| body.contains("spotDeployState")), "{sent:#?}");
+    assert_eq!(sent, Vec::<String>::new());
 }
 
 /// The venue's order of the two ledgers: fills newest first, funding oldest
@@ -1154,13 +923,10 @@ async fn an_unknown_info_type_is_the_venues_422() {
 /// The transfer ledger: every kind of row the sim writes has the shape of a
 /// real `userNonFundingLedgerUpdates` row (`send` and `spotTransfer` with their
 /// `fee`, `nativeTokenFee` and `feeToken`, `accountClassTransfer`), the window
-/// applies, an address the sim never held is the venue's own answer, and
-/// `preTransferCheck` has the real shape: `fee` is the activation the source
-/// still owes (Circle's first-outbound rule), `userExists` the destination's
-/// standing.
+/// applies, and an address the sim never held is the venue's own answer.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one script: four transfers, then every read of their rows
-async fn the_transfer_ledger_and_the_activation_check_have_the_venues_shapes() {
+async fn the_transfer_ledger_has_the_venues_shapes() {
     use crate::sim::fees::RowKind;
     use crate::sim::transfer::{AssetSend, Wallet};
     use crate::sim::{ClassTransfer, Direction, TokenRef};
@@ -1188,11 +954,6 @@ async fn the_transfer_ledger_and_the_activation_check_have_the_venues_shapes() {
         kind: RowKind::Send,
     };
     state.sim.send_asset(&send, &state.feed).unwrap();
-    let before = info_json(
-        &state,
-        serde_json::json!({"type": "preTransferCheck", "user": third, "source": other}),
-    )
-    .await;
     state
         .sim
         .spot_send((other.into(), third.into()), usdc, Decimal::from(5), (RowKind::SpotTransfer, &state.feed))
@@ -1263,34 +1024,6 @@ async fn the_transfer_ledger_and_the_activation_check_have_the_venues_shapes() {
     )
     .await;
     assert_eq!(none, serde_json::json!([]));
-
-    // preTransferCheck: `user` is the destination, `source` the sender.
-    // `other` owed the activation before its send, `user` never does.
-    assert_eq!(
-        before,
-        serde_json::json!({"isSanctioned": false, "userExists": false, "fee": "1.0", "userHasSentTx": false})
-    );
-    same_shape(
-        &real["info"]["preTransferCheck"],
-        &before,
-        "preTransferCheck",
-    );
-    let after = info_json(
-        &state,
-        serde_json::json!({"type": "preTransferCheck", "user": third, "source": other}),
-    )
-    .await;
-    assert_eq!(after["fee"], "0.0", "the debt was paid");
-    assert_eq!(after["userExists"], true);
-    let funded = info_json(
-        &state,
-        serde_json::json!({"type": "preTransferCheck", "user": Address::repeat_byte(0xee), "source": user}),
-    )
-    .await;
-    assert_eq!(
-        (&funded["userExists"], &funded["fee"]),
-        (&false.into(), &"0.0".into())
-    );
 }
 
 /// Subscribe through the request path (the ack) and take the first pushes.

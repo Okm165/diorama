@@ -11,7 +11,6 @@
 //! the verbatim passthrough. Market data is answered from the composed feed,
 //! so a crashed mark is the same number the sim priced with.
 use crate::sim::LedgerRows as _;
-use crate::sim::HyperliquidSim as _;
 use super::ApiState;
 use crate::error::{Error, Result};
 use crate::feed::dex::{dex_of_coin, ALL_DEXS};
@@ -19,8 +18,8 @@ use crate::feed::limits::weight;
 use crate::feed::MarketFeed;
 use crate::sim::{account, Sim};
 use crate::wire::{
-    ActiveAssetData, ClearinghouseState, ExchangeStatus, InfoRequest, Leverage, LeverageType, Meta,
-    MetaAndAssetCtxs, UserAbstraction,
+    ActiveAssetData, ClearinghouseState, InfoRequest, Leverage, LeverageType, Meta, MetaAndAssetCtxs,
+    UserAbstraction,
 };
 use alloy_primitives::Address;
 use axum::body::Bytes;
@@ -112,13 +111,7 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
         }
         InfoRequest::SpotClearinghouseState { user } => spot_state(&state, body, user).await,
         InfoRequest::UserAbstraction { user } => abstraction(&state, body, user).await,
-        InfoRequest::OpenOrders { user, dex } => open_orders(&state, body, user, dex).await,
-        InfoRequest::FrontendOpenOrders { user, dex } => {
-            frontend_open_orders(&state, body, user, dex).await
-        }
         InfoRequest::OrderStatus { user, oid } => order_status(&state, body, user, oid).await,
-        InfoRequest::PerpsAtOpenInterestCap { dex } => open_interest_caps(&dex, &state),
-        InfoRequest::ActiveAssetData { user, coin } => active_asset(&state, body, user, coin).await,
         // ---- market-scoped: the feed's -----------------------------------
         InfoRequest::Meta { dex } => meta(&dex, &state),
         InfoRequest::MetaAndAssetCtxs { dex } => meta_and_ctxs(&dex, &state),
@@ -128,35 +121,15 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
             n_sig_figs,
             mantissa,
         } => l2_book(&coin, (n_sig_figs, mantissa), &state, &body).await,
-        InfoRequest::MarginTable { id } => margin_table(id, &state),
-        InfoRequest::ExchangeStatus => Ok(exchange_status()),
-        InfoRequest::SpotMeta => {
-            Ok(Json(state.feed.spot_meta().ok_or(Error::Warming)?).into_response())
-        }
         InfoRequest::AllMids { dex } => Ok(all_mids(&dex, &state)),
-        InfoRequest::AllPerpMetas => all_perp_metas(&state),
         // Market data the sim holds no copy of: the same answer for every
-        // consumer, from the venue the marks come from. The annotations and
-        // categories describe the builder dexes' coins; the venue's
-        // are lists (never a bare string).
+        // consumer, from the venue the marks come from.
         InfoRequest::CandleSnapshot { req } => candle_snapshot(&state, &body, &req).await,
-        InfoRequest::PerpConciseAnnotations
-        | InfoRequest::PerpCategories
-        | InfoRequest::SpotMetaAndAssetCtxs
-        | InfoRequest::FundingHistory { .. }
-        | InfoRequest::PredictedFundings
-        | InfoRequest::PerpDexLimits { .. }
-        | InfoRequest::PerpDexStatus { .. }
-        | InfoRequest::MaxMarketOrderNtls
-        | InfoRequest::VaultSummaries
-        | InfoRequest::TokenDetails { .. }
-        | InfoRequest::PerpDeployAuctionStatus
-        | InfoRequest::SpotPairDeployAuctionStatus
-        | InfoRequest::OutcomeMeta
-        | InfoRequest::AllBorrowLendReserveStates
-        | InfoRequest::BorrowLendReserveState { .. } => pass_through(&state, &body).await,
-        // Market types that name an address: answered here (`super::fresh`).
-        named @ (InfoRequest::LeadingVaults { .. } | InfoRequest::VaultDetails { .. } | InfoRequest::SpotDeployState { .. }) => addressed_market(&state, &named).await,
+        // Types the feed asks the venue and no consumer asks the mirror.
+        InfoRequest::PerpsAtOpenInterestCap { .. }
+        | InfoRequest::SpotMeta
+        | InfoRequest::AllPerpMetas
+        | InfoRequest::FundingHistory { .. } => Ok(deserialize_failure()),
         InfoRequest::UserFills { user, .. } => user_fills(&state, body, user).await,
         InfoRequest::UserFunding {
             user,
@@ -168,8 +141,6 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
             start_time,
             end_time,
         } => ledger_updates(&state, body, user, (start_time, end_time)).await,
-        InfoRequest::MaxBuilderFee { user, builder } => max_fee(&state, body, user, builder).await,
-        InfoRequest::PreTransferCheck { user, source } => pre_transfer_check(&state, user, source),
     }
 }
 
@@ -244,32 +215,6 @@ pub(crate) fn dex_scope(feed: &MarketFeed, dex: &str, allow_all: bool) -> Option
     (dex.is_empty() || feed.has_dex(dex)).then(|| DexScope::One(dex.to_string()))
 }
 
-/// `maxBuilderFee`: the maximum fee (tenths of a basis point) a simulated
-/// account approved for `builder` through CoreWriter `approveBuilderFee`, as a
-/// bare JSON integer (0 when never approved — measured for an untouched
-/// account too).
-async fn max_fee(
-    state: &ApiState,
-    _body: Bytes,
-    user: Address,
-    builder: Address,
-) -> Result<Response> {
-    served(
-        state,
-        user,
-        |account| {
-            let max = account
-                .builder_approvals
-                .get(&builder)
-                .copied()
-                .unwrap_or(0);
-            Ok(Json(max).into_response())
-        },
-        || Json(0u64).into_response(),
-    )
-    .await
-}
-
 /// The most `userFills` serves (the venue's own page: the newest 2000).
 const USER_FILLS_PAGE: usize = 2_000;
 
@@ -339,180 +284,33 @@ async fn ledger_updates(
 /// The hash the venue stamps on funding ledger rows (they have no transaction).
 const ZERO_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
-/// A market type that names an address, answered here, never forwarded with
-/// it (`super::fresh`): the mirror leads and details no vault, and the deploy
-/// state is the account's own (none) beside the venue's gas auction.
-async fn addressed_market(state: &ApiState, request: &InfoRequest) -> Result<Response> {
-    let kind = match request {
-        InfoRequest::SpotDeployState { .. } => return spot_deploy_state(state).await,
-        InfoRequest::LeadingVaults { .. } => "leadingVaults",
-        _ => "vaultDetails",
-    };
-    Ok(Json(super::fresh::answer(kind, crate::now_ms()).unwrap_or(serde_json::Value::Null)).into_response())
-}
-
-/// `spotDeployState`: the account deploys nothing here (`states` empty);
-/// the gas auction beside it is market-wide, read from the venue for the
-/// neutral address, so no address of ours leaves (`super::fresh`).
-async fn spot_deploy_state(state: &ApiState) -> Result<Response> {
-    let neutral = serde_json::json!({"type": "spotDeployState", "user": super::fresh::NEUTRAL_USER});
-    let venue = pass_through(state, &Bytes::from(neutral.to_string())).await?;
-    let (parts, body) = venue.into_parts();
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
-    let Ok(mut answer) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(Response::from_parts(parts, axum::body::Body::from(bytes)));
-    };
-    if let Some(fields) = answer.as_object_mut() {
-        fields.insert("states".into(), serde_json::json!([]));
-    }
-    Ok((parts.status, Json(answer)).into_response())
-}
-
-/// The types the sim has no typed route for. The venue serves them, so the
-/// sim must too (a 422 for a type the venue knows would read as the sim being
-/// broken): the venue's market-wide ones are forwarded; `userFillsByTime` and
-/// `historicalOrders` are the account's own ledgers; the rest of the
-/// account-scoped ones answer for every address as the sim's account, a
-/// fresh one where it holds none (`super::fresh`): none is forwarded. A type
-/// the venue does not know is its 422.
-#[allow(clippy::too_many_lines)] // one table of account-scoped info types
+/// The one consumed type the sim has no typed route for, `userFillsByTime`
+/// (the account's own fills in a window); any other type is the venue's 422
+/// for a type it does not know.
 async fn unrouted(state: &ApiState, body: Bytes) -> Result<Response> {
     let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return Ok(deserialize_failure());
     };
-    let kind = request
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let user = request
-        .get("user")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|u| u.parse::<Address>().ok());
-    match (kind, user) {
-        ("recentTrades" | "validatorSummaries", _) => pass_through(state, &body).await,
-        ("userFillsByTime", Some(user)) => {
-            let Some(start) = request.get("startTime").and_then(serde_json::Value::as_u64) else {
-                return Ok(deserialize_failure());
-            };
-            let end = request.get("endTime").and_then(serde_json::Value::as_u64);
-            match state.sim.user_fills(user) {
-                Some(fills) => Ok(Json(
-                    fills
-                        .into_iter()
-                        .filter(|f| f.time >= start && end.is_none_or(|e| f.time <= e))
-                        .take(USER_FILLS_PAGE)
-                        .collect::<Vec<_>>(),
-                )
-                .into_response()),
-                None => Ok(Json(serde_json::Value::Array(Vec::new())).into_response()),
-            }
-        }
-        ("historicalOrders", Some(user)) => historical_orders(state, &body, user).await,
-        (
-            "userRole"
-            | "subAccounts"
-            | "userVaultEquities"
-            | "delegations"
-            | "twapHistory"
-            | "userTwapSliceFills"
-            | "extraAgents"
-            | "isVip"
-            | "userToMultiSigSigners"
-            | "userFees"
-            | "userRateLimit"
-            | "referral"
-            | "legalCheck"
-            | "delegatorSummary",
-            Some(user),
-        ) => fresh_account_read(state, &body, kind, user, &request).await,
-        // A simulated account keeps no value/PnL history: the old answer
-        // forwarded the request to the real venue with a neutral user, so the
-        // account read **another account's** series (measured 2026-11-22: a dealt
-        // account with a 448 USDC book saw `day` 17.92 and `perpDay` a flat 0.1).
-        // A wrong number is worse than a refusal; the fills are the ledger.
-        ("portfolio", Some(user)) => portfolio(state, &body, user).await,
-        _ => Ok(deserialize_failure()),
-    }
-}
-
-/// `portfolio`: the venue's account-value/PnL history. The sim prices every
-/// read from live state and keeps no history, so it refuses by name, for
-/// every address, instead of forwarding the read (with a neutral user it
-/// served a stranger's balances and PnL; with the caller's it sent the
-/// address out).
-async fn portfolio(_state: &ApiState, _body: &Bytes, _user: Address) -> Result<Response> {
-    Ok((
-        StatusCode::UNPROCESSABLE_ENTITY,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        "venue-sim: portfolio history is not tracked for a simulated account (the sim prices every read \
-         from live state); the account's fills and their closedPnl are in userFills",
-    )
-        .into_response())
-}
-
-/// An account-scoped read the sim holds no ledger for: every address is the
-/// sim's account, and the sim's accounts are fresh venue accounts for these
-/// types (`super::fresh`).
-async fn fresh_account_read(
-    state: &ApiState,
-    _body: &Bytes,
-    kind: &str,
-    user: Address,
-    _request: &serde_json::Value,
-) -> Result<Response> {
-    let fixed = match kind {
-        "userRole" => Some(serde_json::json!({"role": "user"})),
-        "subAccounts" | "userToMultiSigSigners" => Some(serde_json::Value::Null),
-        "isVip" => Some(serde_json::json!(false)),
-        "userVaultEquities" | "delegations" | "twapHistory" | "userTwapSliceFills" => Some(serde_json::json!([])),
-        // The account's own registered API wallets (CoreWriter action 9 and the
-        // `approveAgent` lane): the venue-side half of the agent-key registration, and
-        // the read-back the registration follow-up verifies. A fixed `[]` made a live
-        // book's key unverifiable — the sim held the agent (it recovered its
-        // signatures) while every `extraAgents` read answered empty (measured
-        // 2026-11-23). `validUntil: 0` reads as "no expiry": the CoreWriter
-        // registration carries none.
-        "extraAgents" => Some(serde_json::json!(state
-            .sim
-            .agents_of(user)
-            .into_iter()
-            .map(|(wallet, name)| serde_json::json!({
-                "address": format!("{wallet:#x}"),
-                "name": name,
-                "validUntil": 0u64,
-            }))
-            .collect::<Vec<_>>())),
-        _ => None,
+    let kind = request.get("type").and_then(serde_json::Value::as_str);
+    let user = request.get("user").and_then(serde_json::Value::as_str).and_then(|u| u.parse::<Address>().ok());
+    let (Some("userFillsByTime"), Some(user)) = (kind, user) else {
+        return Ok(deserialize_failure());
     };
-    match fixed.or_else(|| super::fresh::answer(kind, crate::now_ms())) {
-        Some(answer) => Ok(Json(answer).into_response()),
-        None => Ok(deserialize_failure()),
+    let Some(start) = request.get("startTime").and_then(serde_json::Value::as_u64) else {
+        return Ok(deserialize_failure());
+    };
+    let end = request.get("endTime").and_then(serde_json::Value::as_u64);
+    match state.sim.user_fills(user) {
+        Some(fills) => Ok(Json(
+            fills
+                .into_iter()
+                .filter(|f| f.time >= start && end.is_none_or(|e| f.time <= e))
+                .take(USER_FILLS_PAGE)
+                .collect::<Vec<_>>(),
+        )
+        .into_response()),
+        None => Ok(Json(serde_json::Value::Array(Vec::new())).into_response()),
     }
-}
-
-/// `historicalOrders`: the account's open orders and its terminal history,
-/// newest first (by status time), at most a page.
-async fn historical_orders(state: &ApiState, _body: &Bytes, user: Address) -> Result<Response> {
-    if state.sim.account(user)?.is_none() {
-        return Ok(Json(serde_json::Value::Array(Vec::new())).into_response());
-    }
-    let (resting, terminal) = state.sim.order_history(user)?;
-    let mut rows: Vec<StatusOrder> = resting
-        .iter()
-        .map(|r| StatusOrder {
-            order: status_inner(r, dtext(&r.sz)),
-            status: "open",
-            status_timestamp: r.placed_ms,
-        })
-        .chain(terminal.iter().map(|t| StatusOrder {
-            order: status_inner(&t.order, dtext(&t.order.sz)),
-            status: terminal_status_label(t.status),
-            status_timestamp: t.status_ms,
-        }))
-        .collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.status_timestamp));
-    rows.truncate(USER_FILLS_PAGE);
-    Ok(Json(rows).into_response())
 }
 
 fn deserialize_failure() -> Response {
@@ -522,36 +320,6 @@ fn deserialize_failure() -> Response {
         "Failed to deserialize the JSON body into the target type",
     )
         .into_response()
-}
-
-/// `preTransferCheck`: `user` is the destination, `source` the sender. The
-/// shape is the real venue's. The sim answers from its own state: `userExists`
-/// is whether the destination exists on the sim, `userHasSentTx` whether it
-/// exists and has paid its activation (it made its first outbound transfer, or
-/// was funded by a seed or `deal`), and `fee` is the 1 USDC activation the
-/// *source* would pay on this transfer (Circle's rule: charged once, on an
-/// account's first outbound action) or `0.0`. The real venue answers
-/// `fee: "1.0"` for a destination it has never seen; the sim does not tie the
-/// fee to the destination. Known divergence, not fixed (daloc ORCH, 20 Dec
-/// 2026): by that answer the real venue charges the *sender* of a spot
-/// transfer to a new account, so an account funded so is activated there, while
-/// the sim still has it owe the fee on its first outbound (daloc's keeper
-/// pre-fund read as the owner's 1 USDC, k8s33 19:26-19:40Z). daloc's c3 removes
-/// that path: an account is made by its owner's own deposit, Circle's case.
-fn pre_transfer_check(state: &ApiState, user: Address, source: Address) -> Result<Response> {
-    let check = state.sim.pre_transfer(user, source)?;
-    let fee = if check.source_owes {
-        crate::sim::fees::ACTIVATION_FEE
-    } else {
-        rust_decimal::Decimal::ZERO
-    };
-    Ok(Json(serde_json::json!({
-        "isSanctioned": false,
-        "userExists": check.destination_exists,
-        "fee": crate::sim::fees::real_text(fee),
-        "userHasSentTx": check.destination_has_sent,
-    }))
-    .into_response())
 }
 
 /// `clearinghouseState`: the sim's one-dex clearinghouse for a touched
@@ -642,23 +410,6 @@ async fn abstraction(state: &ApiState, _body: Bytes, user: Address) -> Result<Re
     .await
 }
 
-/// One `openOrders` row (the docs' shape: coin, limitPx, oid, side, sz,
-/// timestamp; a resting order the devnet's book holds).
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct OpenOrder {
-    pub coin: String,
-    pub limit_px: String,
-    pub oid: u64,
-    /// "A" (ask) or "B" (bid) — the venue's own letters.
-    pub side: &'static str,
-    pub sz: String,
-    pub timestamp: u64,
-    pub orig_sz: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloid: Option<alloy_primitives::B128>,
-}
-
 /// One `frontendOpenOrders` row (the docs' fuller shape).
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -733,67 +484,6 @@ pub(crate) fn resting_in(
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.oid));
     Ok(rows)
-}
-
-/// `openOrders`: the devnet's resting book for a touched account (the venue's
-/// own row shape), per dex or `ALL_DEXS`; `[]` for an untouched account; an
-/// unlisted dex is the venue's 500 `null`.
-async fn open_orders(
-    state: &ApiState,
-    _body: Bytes,
-    user: Address,
-    dex: Option<String>,
-) -> Result<Response> {
-    let Some(scope) = account_scope(&state.feed, dex.as_deref().unwrap_or(""), true) else {
-        return Ok(unknown_dex());
-    };
-    served(
-        state,
-        user,
-        |_| {
-            let rows: Vec<OpenOrder> = resting_in(state, user, &scope)?
-                .into_iter()
-                .map(|r| OpenOrder {
-                    coin: r.coin.clone(),
-                    limit_px: dtext(&r.px),
-                    oid: r.oid,
-                    side: side_letter(r.side),
-                    sz: dtext(&r.sz),
-                    timestamp: r.placed_ms,
-                    orig_sz: dtext(&r.orig_sz),
-                    cloid: r.cloid,
-                })
-                .collect();
-            Ok(Json(rows).into_response())
-        },
-        || Json(Vec::<OpenOrder>::new()).into_response(),
-    )
-    .await
-}
-
-/// `frontendOpenOrders`: the same rows with the frontend's extra fields.
-async fn frontend_open_orders(
-    state: &ApiState,
-    _body: Bytes,
-    user: Address,
-    dex: Option<String>,
-) -> Result<Response> {
-    let Some(scope) = account_scope(&state.feed, dex.as_deref().unwrap_or(""), true) else {
-        return Ok(unknown_dex());
-    };
-    served(
-        state,
-        user,
-        |_| {
-            let rows: Vec<FrontendOpenOrder> = resting_in(state, user, &scope)?
-                .iter()
-                .map(frontend_row)
-                .collect();
-            Ok(Json(rows).into_response())
-        },
-        || Json(Vec::<FrontendOpenOrder>::new()).into_response(),
-    )
-    .await
 }
 
 /// One order's status row inside `orderStatus` (the docs' `order` object).
@@ -999,25 +689,6 @@ async fn order_status(
     })
 }
 
-/// `activeAssetData`: the sim's derived row; for an address the sim never
-/// dealt, its named refusal (`active_asset_data`), never the venue's.
-async fn active_asset(
-    state: &ApiState,
-    body: Bytes,
-    user: Address,
-    coin: String,
-) -> Result<Response> {
-    // A coin no dex lists is the venue's 500 `null` (on a builder coin as on
-    // a default one), whoever asks.
-    if state.feed.meta_for_coin(&coin).is_none() {
-        return Ok(unknown_dex());
-    }
-    simulated(state, &body, user, |account| {
-        Ok(Json(active_asset_data(state, user, account, &coin)?).into_response())
-    })
-    .await
-}
-
 /// The metadata of a dex the venue **advertises** but this mirror carries no
 /// book for: an empty universe.
 ///
@@ -1049,15 +720,6 @@ fn meta(dex: &Option<String>, state: &ApiState) -> Result<Response> {
             None => unknown_dex(),
         }),
     }
-}
-
-/// `allPerpMetas`: one metadata entry per perp dex, in `perpDexs` order.
-fn all_perp_metas(state: &ApiState) -> Result<Response> {
-    let metas = state.feed.metas();
-    if metas.is_empty() {
-        return Err(Error::Warming);
-    }
-    Ok(Json(metas).into_response())
 }
 
 /// `metaAndAssetCtxs`: one dex's cached metadata and its coins' contexts, the
@@ -1123,20 +785,6 @@ fn perp_dexs(state: &ApiState) -> Result<Response> {
         return Err(Error::Warming);
     }
     Ok(Json(dexs).into_response())
-}
-
-/// `perpsAtOpenInterestCap`: one dex's coins at their cap. An unlisted dex,
-/// and `ALL_DEXS`, are the venue's 500 `null`.
-fn open_interest_caps(dex: &Option<String>, state: &ApiState) -> Result<Response> {
-    let Some(DexScope::One(name)) = dex_scope(&state.feed, dex.as_deref().unwrap_or(""), false)
-    else {
-        return Ok(unknown_dex());
-    };
-    let caps = state
-        .feed
-        .open_interest_caps_of(&name)
-        .ok_or(Error::Warming)?;
-    Ok(Json(caps).into_response())
 }
 
 /// `l2Book`: the cached, relayed or scripted book for one coin, aggregated per the
@@ -1335,54 +983,6 @@ fn round_to_sig_figs(px: Decimal, n: u8, mantissa: u8) -> Decimal {
     (px / step).round().saturating_mul(step)
 }
 
-/// The venue's implicit table: `maxLeverage = id`, one tier from zero, for
-/// every id in `1..=50`. The metadata never lists these (measured live
-/// 2026-12-14: ids 2, 10, 20, 25, 30 and 49 all answer the same shape as the
-/// old id-1 default), but the real API serves them, so the simulator must
-/// too. Ids above 50 are only served when a dex's meta declares them.
-pub(crate) fn implicit_margin_table(id: u32) -> Option<crate::wire::MarginTable> {
-    (1..=50).contains(&id).then(|| crate::wire::MarginTable {
-        description: String::new(),
-        margin_tiers: vec![crate::wire::MarginTier {
-            lower_bound: Decimal::new(0, 1),
-            max_leverage: id,
-        }],
-    })
-}
-
-/// `marginTable`: one table by id, resolved across every dex's tables (the
-/// ids are the dexes' own: a builder dex's table 30 sits in its meta), with
-/// the venue's implicit table served for every id in `1..=50`. An id no dex
-/// lists and no implicit table covers is the venue's 500 `null`.
-fn margin_table(id: u32, state: &ApiState) -> Result<Response> {
-    let metas = state.feed.metas();
-    // An explicit table wins: a dex may declare a tiered id the implicit
-    // table would otherwise flatten.
-    if let Some((_, table)) = metas
-        .iter()
-        .flat_map(|meta| meta.margin_tables.iter())
-        .find(|(tid, _)| *tid == id)
-    {
-        return Ok(Json(table).into_response());
-    }
-    if let Some(table) = implicit_margin_table(id) {
-        return Ok(Json(table).into_response());
-    }
-    if metas.is_empty() {
-        return Err(Error::Warming);
-    }
-    Ok(unknown_dex())
-}
-
-/// `exchangeStatus`: the served clock.
-fn exchange_status() -> Response {
-    Json(ExchangeStatus {
-        special_statuses: None,
-        time: Sim::served_time(crate::now_ms()),
-    })
-    .into_response()
-}
-
 /// The default dex's served `clearinghouseState` for a touched account (the
 /// control plane's read).
 pub(crate) fn clearinghouse_of(
@@ -1468,21 +1068,6 @@ async fn served(
     }
 }
 
-/// The read computed on the account, or on an empty one for an address the
-/// sim never touched (the compute names what an untouched account answers):
-/// never forwarded, so the address stays here (`super::fresh`).
-async fn simulated(
-    state: &ApiState,
-    _body: &Bytes,
-    user: Address,
-    compute: impl FnOnce(&crate::sim::account::Account) -> Result<Response>,
-) -> Result<Response> {
-    match state.sim.account(user)? {
-        Some(account) => compute(&account),
-        None => compute(&crate::sim::account::Account::default()),
-    }
-}
-
 /// A market-wide read forwarded to the venue verbatim, through the relay both
 /// sims share (`diorama_follow::relay`): the same body inside one relay
 /// spacing (60 s × its weight / the relays' share: 2 s at the unit's reserve
@@ -1498,26 +1083,22 @@ async fn simulated(
 /// worst weight, so nothing is left to charge afterwards and the relays'
 /// share holds strictly; the meter then counts at most what the bound
 /// allowed, which is more than the venue charged when the window was
-/// sparse and only spaces the next relay read further. Where it does not
-/// (`recentTrades`: the venue chooses the size), the read is admitted at
-/// its base weight and the rest recorded after the answer: that part is
-/// not bounded (`diorama_market::meter`), and when it passes the relays'
-/// share or the venue's limit it is counted
-/// (`venue_follow_rest_overrun_total`) and logged here, as is an answer
-/// larger than its bound.
+/// sparse and only spaces the next relay read further. An answer larger
+/// than its bound is counted (`venue_follow_rest_overrun_total`) and logged
+/// here.
 ///
 /// The cache key is the body
 /// forwarded, byte for byte (a body here already parsed as an `InfoRequest`,
-/// so it is UTF-8 and the key loses nothing): two `candleSnapshot` windows or
-/// a `fundingHistory` over the same span are distinct reads, and equal
+/// so it is UTF-8 and the key loses nothing): two `candleSnapshot` windows
+/// are distinct reads, and equal
 /// bodies in flight at once are one read of the venue, charged its items
 /// once (only the reader that led the read is `Fresh` with a 200; a joined
 /// reader's 200 is a hit). A body that names an
 /// address (but the neutral one) is never sent: it is refused here, by name
-/// (`super::fresh::names_an_address`); every route that reads an account
-/// answers it before this.
+/// ([`names_an_address`]); every route that reads an account answers it
+/// before this.
 async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
-    if super::fresh::names_an_address(body) {
+    if names_an_address(body) {
         tracing::warn!(body = %String::from_utf8_lossy(body), "hyperliquid info: a read naming an address reached the pass-through; refused, never sent to the venue");
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1529,6 +1110,35 @@ async fn pass_through(state: &ApiState, body: &Bytes) -> Result<Response> {
     let now = crate::now_ms();
     let answer = relay_read(state, body, now).await;
     Ok(answer.response(now, diorama_anvil::JSON_CONTENT_TYPE, rate_limited))
+}
+
+/// The neutral address: the only one a forwarded read may name.
+const NEUTRAL_USER: &str = "0x0000000000000000000000000000000000000001";
+
+/// Whether `body` names any address (`0x` and 40 hex digits, standing alone)
+/// but [`NEUTRAL_USER`]: such a body is never sent to the venue. The
+/// mirror's accounts are its own: forwarding a read that names one sent a
+/// deployment's addresses to an outside service, and the venue's answer was
+/// another account's figures.
+#[must_use]
+fn names_an_address(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let hex = |b: u8| b.is_ascii_hexdigit();
+    let mut i = 0;
+    while let Some(at) = text[i..].find("0x") {
+        let start = i + at;
+        let digits = bytes[start + 2..].iter().take_while(|b| hex(**b)).count();
+        let before = start.checked_sub(1).map(|j| bytes[j]);
+        if digits == 40 && !before.is_some_and(|b| b.is_ascii_alphanumeric()) {
+            let address = &text[start..start + 42];
+            if address != NEUTRAL_USER {
+                return true;
+            }
+        }
+        i = start + 2 + digits;
+    }
+    false
 }
 
 /// The venue's 429, as the relay answers a read the meter does not admit.
@@ -1691,6 +1301,7 @@ pub(crate) fn abstraction_of(account: &account::Account) -> UserAbstraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::HyperliquidSim as _;
 
     /// The venue's trigger vocabulary, measured on the real `frontendOpenOrders`
     /// (2026-11-23): `orderType` names take-profit/stop and market/limit, and
@@ -1857,64 +1468,6 @@ mod tests {
         assert!(aggregated.levels[1].is_empty() && aggregated.spread.is_none(), "no ask: no spread");
     }
 
-    /// The implicit default table's served body, pinned against the real
-    /// API's measured answer (live 2026-10-25) — the venue serves it for
-    /// `marginTable` id 1 although the metadata never lists id 1.
-    #[test]
-    fn the_default_margin_table_matches_the_venue() {
-        let body = serde_json::to_value(implicit_margin_table(1).unwrap()).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({
-                // The venue's own text: a whole number carries ".0".
-                "description": "",
-                "marginTiers": [{"lowerBound": "0.0", "maxLeverage": 1}]
-            })
-        );
-    }
-
-    /// The venue's implicit tables are every id in `1..=50`, not just id 1
-    /// (measured live 2026-12-14: 2, 10, 20, 25, 30 and 49 answer
-    /// `maxLeverage = id`). Above 50 only a dex's own table exists. The xyz
-    /// cross markets use 10, 20, 25, 30 and 50, so serving only id 1 left
-    /// four of their margin tables as the venue's 500 `null`.
-    #[test]
-    fn every_implicit_margin_table_up_to_fifty_is_served() {
-        for id in [1, 2, 10, 20, 25, 30, 49, 50] {
-            let body = serde_json::to_value(implicit_margin_table(id).unwrap()).unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "description": "",
-                    "marginTiers": [{"lowerBound": "0.0", "maxLeverage": id}]
-                }),
-                "id {id}"
-            );
-        }
-        assert!(implicit_margin_table(0).is_none());
-        assert!(implicit_margin_table(51).is_none());
-        assert!(implicit_margin_table(99).is_none());
-    }
-
-    /// `marginTable` prefers a dex's declared table over the implicit one and
-    /// answers the venue's 500 `null` for an id neither covers.
-    #[tokio::test]
-    async fn a_declared_margin_table_wins_over_the_implicit_one() {
-        let feed = crate::feed::MarketFeed::memory(vec!["ETH".into()]);
-        let mut meta = crate::sim::meta_with_table("xyz:ETH", 30);
-        meta.margin_tables[0].0 = 30;
-        meta.margin_tables[0].1.margin_tiers[0].max_leverage = 99;
-        feed.put_dex_meta("xyz".into(), meta, crate::now_ms());
-        let state = state_with(feed);
-        let declared = response_json(margin_table(30, &state).unwrap()).await;
-        assert_eq!(declared["marginTiers"][0]["maxLeverage"], 99);
-        let implicit = response_json(margin_table(20, &state).unwrap()).await;
-        assert_eq!(implicit["marginTiers"][0]["maxLeverage"], 20);
-        let absent = margin_table(51, &state).unwrap();
-        assert_eq!(absent.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(response_json(absent).await, serde_json::Value::Null);
-    }
-
     /// `activeAssetData` for an account the sim never saw is refused by name:
     /// the old zero available balance fabricated a tradable row for an
     /// unknown user.
@@ -1934,28 +1487,6 @@ mod tests {
         let err = active_asset_data(&state, user, &account::Account::default(), "ETH").unwrap_err();
         assert!(matches!(err, Error::NotFound { .. }), "{err}");
         assert!(err.to_string().contains("not a simulated account"), "{err}");
-    }
-
-    /// `allPerpMetas` is `meta` in a one-element list (the first dex only);
-    /// the annotation and category lists are empty arrays, never a string.
-    #[test]
-    fn all_perp_metas_wraps_the_first_dex_meta() {
-        let feed = crate::sim::feed_with(&[("ETH", "100", "101")]);
-        feed.put_meta(crate::sim::meta_with("ETH", 10), crate::now_ms());
-        let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
-        let state = ApiState::new(
-            Arc::new(feed),
-            Arc::new(crate::sim::memory()),
-            api,
-            None,
-            std::time::Duration::from_secs(1),
-        );
-        let metas = serde_json::to_value(vec![state.feed.meta().unwrap()]).unwrap();
-        let arr = metas.as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["universe"][0]["name"], "ETH");
-        assert_eq!(arr[0]["collateralToken"], 0);
-        assert!(all_perp_metas(&state).is_ok());
     }
 
     /// `meta?dex=` answers the named builder dex's cached meta; the default
@@ -2129,59 +1660,18 @@ mod tests {
         assert!(response_json(unknown).await.is_null());
     }
 
-    /// `perpsAtOpenInterestCap` is one dex's list; an unlisted dex and
-    /// `ALL_DEXS` are the venue's 500 `null`.
-    #[tokio::test]
-    async fn open_interest_caps_are_per_dex() {
-        let feed = crate::feed::MarketFeed::memory(vec!["xyz:TSLA".into()]);
-        feed.put_meta(crate::sim::meta_of(&[("BTC", 40)]), 1);
-        feed.put_dex_meta("xyz".into(), crate::sim::meta_of(&[("xyz:TSLA", 10)]), 2);
-        feed.put_oi_caps(vec!["BTC".into()]);
-        feed.put_oi_caps_of("xyz", vec!["xyz:TSLA".into()]);
-        let state = state_with(feed);
-
-        let default = response_json(open_interest_caps(&None, &state).unwrap()).await;
-        assert_eq!(default, serde_json::json!(["BTC"]));
-        let xyz = response_json(open_interest_caps(&Some("xyz".into()), &state).unwrap()).await;
-        assert_eq!(xyz, serde_json::json!(["xyz:TSLA"]));
-
-        for dex in ["nope", ALL_DEXS] {
-            let response = open_interest_caps(&Some(dex.into()), &state).unwrap();
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(response_json(response).await.is_null());
-        }
-    }
-
-    /// **`portfolio` is refused by name for a simulated account.** The older
-    /// answer forwarded the read to the real venue with a neutral user, so a
-    /// simulated book was served a stranger's value and PnL (measured
-    /// 2026-11-22: `day` 17.92 and `perpDay` 0.1 for a 448 USDC account). The
-    /// sim keeps no history to serve; `userFills` is the ledger.
-    #[tokio::test]
-    async fn a_simulated_accounts_portfolio_history_is_refused_by_name() {
-        let feed = crate::feed::MarketFeed::memory(Vec::new());
-        let sim = Arc::new(crate::sim::memory());
-        let user = Address::repeat_byte(0x11);
-        sim.set_account(
-            user,
-            crate::sim::seed::AccountSeed {
-                user_abstraction: Some(crate::wire::UserAbstraction::UnifiedAccount),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let state = state_with_sim(feed, sim);
-        let body = Bytes::from(format!(r#"{{"type":"portfolio","user":"{user}"}}"#));
-        let response = portfolio(&state, &body, user).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(
-            text.contains("portfolio history is not tracked"),
-            "the refusal names the reason: {text}"
-        );
+    /// Law: a body naming any address but the neutral one is never sent; a
+    /// 32-byte hash or a token id is not an address.
+    #[test]
+    fn an_address_anywhere_in_a_body_is_named() {
+        let ours = r#"{"type":"userFees","user":"0x00000000000000000000000000000000000000Bb"}"#;
+        assert!(names_an_address(ours.as_bytes()));
+        assert!(names_an_address(br#"{"type":"vaultDetails","vaultAddress":"0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"}"#));
+        assert!(!names_an_address(br#"{"type":"spotDeployState","user":"0x0000000000000000000000000000000000000001"}"#));
+        assert!(!names_an_address(br#"{"type":"tokenDetails","tokenId":"0x6d1e7cde53ba9467b783cb7c530ce054"}"#));
+        let hash = format!(r#"{{"hash":"0x{}"}}"#, "ab".repeat(32));
+        assert!(!names_an_address(hash.as_bytes()));
+        assert!(!names_an_address(br#"{"type":"l2Book","coin":"ETH"}"#));
     }
 
     /// A body the venue cannot deserialize is its 422 plain text, not a 500.
@@ -2220,13 +1710,9 @@ mod tests {
             format!(r#"{{"type":"clearinghouseState","user":"{user}"}}"#),
             format!(r#"{{"type":"clearinghouseState","user":"{user}","dex":""}}"#),
             format!(r#"{{"type":"spotClearinghouseState","user":"{user}"}}"#),
-            format!(r#"{{"type":"openOrders","user":"{user}"}}"#),
-            format!(r#"{{"type":"frontendOpenOrders","user":"{user}"}}"#),
             format!(r#"{{"type":"userFills","user":"{user}"}}"#),
             format!(r#"{{"type":"userFunding","user":"{user}","startTime":0}}"#),
             format!(r#"{{"type":"userNonFundingLedgerUpdates","user":"{user}","startTime":0}}"#),
-            format!(r#"{{"type":"historicalOrders","user":"{user}"}}"#),
-            format!(r#"{{"type":"maxBuilderFee","user":"{user}","builder":"0x0000000000000000000000000000000000000001"}}"#),
             format!(r#"{{"type":"userAbstraction","user":"{user}"}}"#),
             format!(r#"{{"type":"orderStatus","user":"{user}","oid":123456789}}"#),
         ];
@@ -2251,12 +1737,9 @@ mod tests {
         assert_eq!(out["balances"], serde_json::json!([]));
 
         for body in [
-            format!(r#"{{"type":"openOrders","user":"{user}"}}"#),
-            format!(r#"{{"type":"frontendOpenOrders","user":"{user}"}}"#),
             format!(r#"{{"type":"userFills","user":"{user}"}}"#),
             format!(r#"{{"type":"userFunding","user":"{user}","startTime":0}}"#),
             format!(r#"{{"type":"userNonFundingLedgerUpdates","user":"{user}","startTime":0}}"#),
-            format!(r#"{{"type":"historicalOrders","user":"{user}"}}"#),
         ] {
             assert_eq!(
                 response_json(ask(body.clone()).await).await,
@@ -2271,11 +1754,6 @@ mod tests {
             serde_json::json!("default")
         );
         assert_eq!(
-            response_json(ask(format!(r#"{{"type":"maxBuilderFee","user":"{user}","builder":"0x0000000000000000000000000000000000000001"}}"#)).await)
-                .await,
-            serde_json::json!(0)
-        );
-        assert_eq!(
             response_json(ask(format!(r#"{{"type":"orderStatus","user":"{user}","oid":123456789}}"#)).await)
                 .await,
             serde_json::json!({"status": "unknownOid"})
@@ -2283,8 +1761,8 @@ mod tests {
     }
 
     /// The account-scoped reads the sim keeps a ledger for answer from it:
-    /// `userFills`, `userFunding`, the transfer ledger, `maxBuilderFee` and
-    /// `preTransferCheck` (one dispatch through the typed wire).
+    /// `userFills`, `userFunding` and the transfer ledger (one dispatch
+    /// through the typed wire).
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one table of the sim's ledger reads: splitting it would hide their shared dispatch
     async fn account_ledger_reads_answer_from_the_sim() {
@@ -2305,7 +1783,6 @@ mod tests {
         .unwrap();
         let state = state_with_sim(feed, sim);
         let hex = format!("{user:#x}");
-        let builder = Address::repeat_byte(0xbb);
 
         for (body, expected) in [
             (
@@ -2320,27 +1797,9 @@ mod tests {
                 format!(r#"{{"type":"userNonFundingLedgerUpdates","user":"{hex}"}}"#),
                 serde_json::json!([]),
             ),
-            (
-                format!(r#"{{"type":"maxBuilderFee","user":"{hex}","builder":"{builder:#x}"}}"#),
-                serde_json::json!(0),
-            ),
         ] {
             let response = info(State(state.clone()), Bytes::from(body)).await.unwrap();
             assert_eq!(response_json(response).await, expected);
         }
-
-        let response = info(
-            State(state),
-            Bytes::from(format!(
-                r#"{{"type":"preTransferCheck","user":"{hex}","source":"{hex}"}}"#
-            )),
-        )
-        .await
-        .unwrap();
-        let out = response_json(response).await;
-        assert_eq!(out["isSanctioned"], false);
-        assert_eq!(out["userExists"], true);
-        assert_eq!(out["fee"], "0.0");
-        assert_eq!(out["userHasSentTx"], true);
     }
 }

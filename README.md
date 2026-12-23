@@ -104,7 +104,7 @@ Orders are CoreWriter actions on the HyperEVM fork, as on the venue: the
 gateway applies them in log order, for the account that sent them. The mirror
 takes no signed actions: `POST /exchange` answers `{"status":"err","response":
 "the mirror takes no signed actions; write through CoreWriter"}`. Spot is served symmetrically:
-`spotMeta` / `spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
+`l2Book` for a pair name, `allMids` carries `@N` and
 `PURR/USDC`, and a spot order's asset id is `10000 + pair.index` (for example
 `PURR/USDC` = `10000`, `@142` = `10142`). Spot fills settle tokens in
 `spotClearinghouseState` — no funding, no leverage.

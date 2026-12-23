@@ -57,6 +57,10 @@ pub(crate) enum OidOrCloid {
     Cloid(alloy_primitives::B128),
 }
 
+/// The feed asks the venue `perpsAtOpenInterestCap`, `spotMeta`,
+/// `allPerpMetas` and `fundingHistory`; the mirror serves none of them (no
+/// consumer reads them: `api/surface_tests.rs`), and answers each the venue's
+/// unknown-type 422.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type")]
 #[non_exhaustive]
@@ -75,26 +79,6 @@ pub(crate) enum InfoRequest {
     SpotClearinghouseState { user: Address },
     #[serde(rename = "userAbstraction")]
     UserAbstraction { user: Address },
-    #[serde(rename = "openOrders")]
-    OpenOrders {
-        user: Address,
-        #[serde(
-            default,
-            deserialize_with = "dex_field",
-            skip_serializing_if = "Option::is_none"
-        )]
-        dex: Option<String>,
-    },
-    #[serde(rename = "frontendOpenOrders")]
-    FrontendOpenOrders {
-        user: Address,
-        #[serde(
-            default,
-            deserialize_with = "dex_field",
-            skip_serializing_if = "Option::is_none"
-        )]
-        dex: Option<String>,
-    },
     #[serde(rename = "orderStatus")]
     OrderStatus {
         user: Address,
@@ -138,12 +122,6 @@ pub(crate) enum InfoRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mantissa: Option<u8>,
     },
-    #[serde(rename = "marginTable")]
-    MarginTable { id: u32 },
-    #[serde(rename = "activeAssetData")]
-    ActiveAssetData { user: Address, coin: String },
-    #[serde(rename = "exchangeStatus")]
-    ExchangeStatus,
     #[serde(rename = "spotMeta")]
     SpotMeta,
     #[serde(rename = "allMids")]
@@ -183,24 +161,9 @@ pub(crate) enum InfoRequest {
         #[serde(rename = "endTime", default)]
         end_time: Option<u64>,
     },
-    #[serde(rename = "maxBuilderFee")]
-    MaxBuilderFee { user: Address, builder: Address },
-    #[serde(rename = "preTransferCheck")]
-    PreTransferCheck { user: Address, source: Address },
     /// The metadata of every perp dex, in `perpDexs` order.
     #[serde(rename = "allPerpMetas")]
     AllPerpMetas,
-    /// `[[coin, {category, description, displayName, keywords}], ...]`.
-    #[serde(rename = "perpConciseAnnotations")]
-    PerpConciseAnnotations,
-    /// `[[coin, category], ...]`.
-    #[serde(rename = "perpCategories")]
-    PerpCategories,
-    // ---- market-wide types the sim does not model: the real venue's answer
-    // is forwarded verbatim (the field names are the venue's own, so a body
-    // missing one is the venue's 422 here too) ------------------------------
-    #[serde(rename = "spotMetaAndAssetCtxs")]
-    SpotMetaAndAssetCtxs,
     #[serde(rename = "fundingHistory")]
     FundingHistory {
         #[serde(rename = "coin")]
@@ -209,57 +172,6 @@ pub(crate) enum InfoRequest {
         _start_time: u64,
         #[serde(rename = "endTime", default, skip_serializing_if = "Option::is_none")]
         _end_time: Option<u64>,
-    },
-    #[serde(rename = "predictedFundings")]
-    PredictedFundings,
-    #[serde(rename = "perpDexLimits")]
-    PerpDexLimits {
-        #[serde(rename = "dex")]
-        _dex: String,
-    },
-    #[serde(rename = "perpDexStatus")]
-    PerpDexStatus {
-        #[serde(rename = "dex")]
-        _dex: String,
-    },
-    #[serde(rename = "maxMarketOrderNtls")]
-    MaxMarketOrderNtls,
-    #[serde(rename = "vaultSummaries")]
-    VaultSummaries,
-    #[serde(rename = "tokenDetails")]
-    TokenDetails {
-        #[serde(rename = "tokenId")]
-        _token_id: String,
-    },
-    #[serde(rename = "perpDeployAuctionStatus")]
-    PerpDeployAuctionStatus,
-    #[serde(rename = "spotPairDeployAuctionStatus")]
-    SpotPairDeployAuctionStatus,
-    #[serde(rename = "spotDeployState")]
-    SpotDeployState {
-        #[serde(rename = "user")]
-        _user: Address,
-    },
-    #[serde(rename = "outcomeMeta")]
-    OutcomeMeta,
-    #[serde(rename = "allBorrowLendReserveStates")]
-    AllBorrowLendReserveStates,
-    #[serde(rename = "borrowLendReserveState")]
-    BorrowLendReserveState {
-        #[serde(rename = "token")]
-        _token: u32,
-    },
-    #[serde(rename = "leadingVaults")]
-    LeadingVaults {
-        #[serde(rename = "user")]
-        _user: Address,
-    },
-    #[serde(rename = "vaultDetails")]
-    VaultDetails {
-        #[serde(rename = "vaultAddress")]
-        _vault_address: Address,
-        #[serde(rename = "user", default, skip_serializing_if = "Option::is_none")]
-        _user: Option<Address>,
     },
     #[serde(other)]
     Unrouted,
@@ -301,44 +213,20 @@ impl InfoRequest {
             InfoRequest::ClearinghouseState { .. } => "clearinghouseState",
             InfoRequest::SpotClearinghouseState { .. } => "spotClearinghouseState",
             InfoRequest::UserAbstraction { .. } => "userAbstraction",
-            InfoRequest::OpenOrders { .. } => "openOrders",
             InfoRequest::Meta { .. } => "meta",
             InfoRequest::MetaAndAssetCtxs { .. } => "metaAndAssetCtxs",
             InfoRequest::PerpDexs => "perpDexs",
             InfoRequest::AllPerpMetas => "allPerpMetas",
-            InfoRequest::PerpConciseAnnotations => "perpConciseAnnotations",
-            InfoRequest::PerpCategories => "perpCategories",
             InfoRequest::CandleSnapshot { .. } => "candleSnapshot",
             InfoRequest::UserFills { .. } => "userFills",
             InfoRequest::UserFunding { .. } => "userFunding",
             InfoRequest::UserNonFundingLedgerUpdates { .. } => "userNonFundingLedgerUpdates",
-            InfoRequest::MaxBuilderFee { .. } => "maxBuilderFee",
-            InfoRequest::PreTransferCheck { .. } => "preTransferCheck",
-            InfoRequest::FrontendOpenOrders { .. } => "frontendOpenOrders",
             InfoRequest::OrderStatus { .. } => "orderStatus",
             InfoRequest::PerpsAtOpenInterestCap { .. } => "perpsAtOpenInterestCap",
             InfoRequest::L2Book { .. } => "l2Book",
-            InfoRequest::MarginTable { .. } => "marginTable",
-            InfoRequest::ActiveAssetData { .. } => "activeAssetData",
-            InfoRequest::ExchangeStatus => "exchangeStatus",
             InfoRequest::SpotMeta => "spotMeta",
             InfoRequest::AllMids { .. } => "allMids",
-            InfoRequest::SpotMetaAndAssetCtxs => "spotMetaAndAssetCtxs",
             InfoRequest::FundingHistory { .. } => "fundingHistory",
-            InfoRequest::PredictedFundings => "predictedFundings",
-            InfoRequest::PerpDexLimits { .. } => "perpDexLimits",
-            InfoRequest::PerpDexStatus { .. } => "perpDexStatus",
-            InfoRequest::MaxMarketOrderNtls => "maxMarketOrderNtls",
-            InfoRequest::VaultSummaries => "vaultSummaries",
-            InfoRequest::TokenDetails { .. } => "tokenDetails",
-            InfoRequest::PerpDeployAuctionStatus => "perpDeployAuctionStatus",
-            InfoRequest::SpotPairDeployAuctionStatus => "spotPairDeployAuctionStatus",
-            InfoRequest::SpotDeployState { .. } => "spotDeployState",
-            InfoRequest::OutcomeMeta => "outcomeMeta",
-            InfoRequest::AllBorrowLendReserveStates => "allBorrowLendReserveStates",
-            InfoRequest::BorrowLendReserveState { .. } => "borrowLendReserveState",
-            InfoRequest::LeadingVaults { .. } => "leadingVaults",
-            InfoRequest::VaultDetails { .. } => "vaultDetails",
             InfoRequest::Unrouted => "unrouted",
         }
     }
@@ -349,7 +237,6 @@ impl InfoRequest {
     fn dex(&self) -> &str {
         match self {
             InfoRequest::ClearinghouseState { dex, .. }
-            | InfoRequest::OpenOrders { dex, .. }
             | InfoRequest::Meta { dex, .. }
             | InfoRequest::MetaAndAssetCtxs { dex, .. }
             | InfoRequest::AllMids { dex, .. } => dex.as_deref().unwrap_or(""),
@@ -847,24 +734,6 @@ pub(crate) struct ActiveAssetData {
     pub mark_px: Decimal,
 }
 
-/// `exchangeStatus`: the venue's health probe.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ExchangeStatus {
-    /// The venue serves `null` in normal operation; the sim always serves
-    /// `null` (a chain halt is a real-venue fact, not a simulated one).
-    pub special_statuses: Option<Vec<SpecialStatus>>,
-    pub time: u64,
-}
-
-/// One degraded-subsystem note (shape pinned from the live API when set).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct SpecialStatus {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub status: String,
-}
-
 /// `allMids`: a plain `{coin: px}` map (the default dex's perps, spot `@N`
 /// and outcome `#N` keys; a builder dex's are `dex:COIN`).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -988,10 +857,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(active.leverage.kind, LeverageType::Cross);
-
-        let status: ExchangeStatus =
-            serde_json::from_str(r#"{"specialStatuses":null,"time":1792741470785}"#).unwrap();
-        assert!(status.special_statuses.is_none());
 
         let spot: SpotClearinghouseState = serde_json::from_str(r#"{"balances":[]}"#).unwrap();
         assert!(spot.balances.is_empty());
@@ -1137,17 +1002,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.kind(), "userNonFundingLedgerUpdates");
-        for (body, kind) in [
-            (r#"{"type":"allPerpMetas"}"#, "allPerpMetas"),
-            (
-                r#"{"type":"perpConciseAnnotations"}"#,
-                "perpConciseAnnotations",
-            ),
-            (r#"{"type":"perpCategories"}"#, "perpCategories"),
-        ] {
-            let r: InfoRequest = serde_json::from_str(body).unwrap();
-            assert_eq!(r.kind(), kind);
-        }
+        let r: InfoRequest = serde_json::from_str(r#"{"type":"allPerpMetas"}"#).unwrap();
+        assert_eq!(r.kind(), "allPerpMetas");
     }
 
     /// Law: a read the sim sends the venue is charged its `type`'s weight in

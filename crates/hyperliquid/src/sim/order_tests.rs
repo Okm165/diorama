@@ -2796,10 +2796,9 @@ fn every_refusal_at_placement_is_named_as_the_venue_names_it() {
 /// Law: the refused order is the venue's to read: `orderStatus` by its
 /// cloid (a CoreWriter order's own) and by its oid answers it, status
 /// `iocCancelRejected` with its `statusTimestamp`, `sz` its whole
-/// `origSz`; `historicalOrders` lists it once, as the venue does
-/// (2026-12-10: one row, no `open` row before it).
+/// `origSz`.
 #[tokio::test]
-async fn order_status_by_cloid_and_history_answer_a_refused_order() {
+async fn order_status_by_cloid_answers_a_refused_order() {
     let (feed, sim, a) = eth_world("1000");
     let below_ask = Order { limit_px: Some("100.5".parse().unwrap()), cloid: Some(REFUSED_CLOID), ..ioc(Side::Buy, "0.5") };
     sim.place_recorded(&feed, a.into(), &below_ask, None).expect_err("refused");
@@ -2824,10 +2823,6 @@ async fn order_status_by_cloid_and_history_answer_a_refused_order() {
         assert_eq!((order["order"]["oid"].clone(), order["order"]["cloid"].clone()), (serde_json::json!(oid), serde_json::json!(cloid)));
         assert_eq!((order["order"]["sz"].clone(), order["order"]["origSz"].clone(), order["order"]["tif"].clone()), (serde_json::json!("0.5"), serde_json::json!("0.5"), serde_json::json!("Ioc")));
     }
-    let history = ask(serde_json::json!({"type": "historicalOrders", "user": a})).await;
-    let rows: Vec<&serde_json::Value> = history.as_array().unwrap().iter().filter(|r| r["order"]["oid"] == serde_json::json!(oid)).collect();
-    assert_eq!(rows.len(), 1, "{history}");
-    assert_eq!(rows[0]["status"], "iocCancelRejected");
 }
 
 /// Law: a unified account's spot USDC `total` is its equity: deposits, less

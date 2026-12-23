@@ -136,3 +136,88 @@ async fn a_signed_action_is_refused_by_name() {
         );
     }
 }
+
+/// The `/info` types no consumer posts (DIO-U02 c): not served.
+const UNASKED: &[&str] = &[
+    "openOrders",
+    "frontendOpenOrders",
+    "historicalOrders",
+    "activeAssetData",
+    "marginTable",
+    "maxBuilderFee",
+    "preTransferCheck",
+    "perpsAtOpenInterestCap",
+    "spotMeta",
+    "spotMetaAndAssetCtxs",
+    "fundingHistory",
+    "predictedFundings",
+    "exchangeStatus",
+    "allPerpMetas",
+    "perpConciseAnnotations",
+    "perpCategories",
+    "perpDexLimits",
+    "perpDexStatus",
+    "maxMarketOrderNtls",
+    "vaultSummaries",
+    "tokenDetails",
+    "perpDeployAuctionStatus",
+    "spotPairDeployAuctionStatus",
+    "spotDeployState",
+    "outcomeMeta",
+    "allBorrowLendReserveStates",
+    "borrowLendReserveState",
+    "leadingVaults",
+    "vaultDetails",
+    "recentTrades",
+    "validatorSummaries",
+    "portfolio",
+    "userRole",
+    "subAccounts",
+    "userVaultEquities",
+    "delegations",
+    "twapHistory",
+    "userTwapSliceFills",
+    "extraAgents",
+    "isVip",
+    "userToMultiSigSigners",
+    "userFees",
+    "userRateLimit",
+    "referral",
+    "legalCheck",
+    "delegatorSummary",
+];
+
+/// Law (DIO-U02): a type no consumer posts is the venue's 422 for a type it
+/// does not know, with every field the type took on the venue present (so
+/// the 422 is the missing route, not a missing field).
+#[tokio::test]
+async fn a_type_no_consumer_asks_is_unrouted() {
+    let url = served().await;
+    let client = reqwest::Client::new();
+    let mut served = Vec::new();
+    for kind in UNASKED {
+        let mut ask = body(kind);
+        let address = "0x0000000000000000000000000000000000000002";
+        for (field, value) in [
+            ("dex", serde_json::json!("")),
+            ("id", serde_json::json!(1)),
+            ("builder", serde_json::json!(address)),
+            ("source", serde_json::json!(address)),
+            ("vaultAddress", serde_json::json!(address)),
+            (
+                "tokenId",
+                serde_json::json!("0x6d1e7cde53ba9467b783cb7c530ce054"),
+            ),
+            ("token", serde_json::json!(0)),
+        ] {
+            ask[field] = value;
+        }
+        let answer = client.post(&url).json(&ask).send().await.unwrap();
+        let status = answer.status().as_u16();
+        let text = answer.text().await.unwrap();
+        if !(status == 422 && text == UNROUTED) {
+            served.push(format!("{kind}: {status} {text}"));
+        }
+    }
+    assert_eq!(served, Vec::<String>::new());
+}
