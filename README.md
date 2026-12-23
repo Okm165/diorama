@@ -85,7 +85,7 @@ edit, not a manifest one.
 ### Place orders in the simulated venue (testers)
 
 The `hyperliquid` venue is the trading surface. The `hyperliquid-nodeport` Service
-publishes its **API** (`/info`, `/exchange`, `/ws`) on node port
+publishes its **API** (`/info`, `/ws`) on node port
 **31090**, so a tester does not need a port-forward. From another machine the
 same API is published on the tailnet Funnel:
 
@@ -100,13 +100,11 @@ Lighter's API is published the same way (`lighter-nodeport`, node port
 **31092**, the template every venue shares); only Hyperliquid's is on the
 Funnel.
 
-Orders are signed Hyperliquid actions posted to `$VENUE_INFO_URL/exchange`:
-the account is the one the signature names (its own key, or an API wallet
-it approved), as on the venue. A deployment that sets
-`verify_signatures = false` in the venue unit's `[venue]` also takes the keyless
-envelope below, `user` named and nothing verified; nothing a real client
-does may depend on it. Spot is served symmetrically: `spotMeta` /
-`spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
+Orders are CoreWriter actions on the HyperEVM fork, as on the venue: the
+gateway applies them in log order, for the account that sent them. The mirror
+takes no signed actions: `POST /exchange` answers `{"status":"err","response":
+"the mirror takes no signed actions; write through CoreWriter"}`. Spot is served symmetrically:
+`spotMeta` / `spotMetaAndAssetCtxs` / `l2Book` for a pair name, `allMids` carries `@N` and
 `PURR/USDC`, and a spot order's asset id is `10000 + pair.index` (for example
 `PURR/USDC` = `10000`, `@142` = `10142`). Spot fills settle tokens in
 `spotClearinghouseState` — no funding, no leverage.
@@ -122,22 +120,8 @@ curl -s -X POST localhost:18100/info -d '{"type":"meta"}'
 # the account the venue credits: the margin agent's EVM address, spot USDC
 curl -s -X POST localhost:18100/info \
   -d '{"type":"spotClearinghouseState","user":"0x<margin-agent>"}'
-
-# a market order (IOC) in the venue's own exchange envelope
-curl -s -X POST localhost:18100/exchange -d '{
-  "action":{"type":"order","orders":[
-    {"a":<asset-index>,"b":true,"p":"<limit-price>","s":"<size>","r":false,
-     "t":{"limit":{"tif":"Ioc"}}}]},
-  "user":"0x<margin-agent>","nonce":<unix-ms>
-}'
 ```
 
-- **The acting account is the signer's** (an API wallet acts for the account
-  that approved it); the order book, fills, fees and funding all land on that
-  account. The keyless envelope above (`user` named, no signature) is
-  accepted only where `verify_signatures = false`; with signatures verified
-  (the default) it is the venue's 422. `nonce` is milliseconds and is
-  consumed per signer, so a retry needs a fresh nonce.
 - **`clearinghouseState` is the perp view**; the USDC a unified book deposited
   is spot — read `spotClearinghouseState` for it.
 - **Every HIP-3 dex is orderable.** An order's `a` resolves in the venue's own

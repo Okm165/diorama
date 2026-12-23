@@ -1,15 +1,15 @@
 //! Hyperliquid's verbs on the engine and the types they take: the control
 //! door's `deal` and account patch, CoreWriter's USD-class transfer (action
-//! 7), API wallets (action 9), builder-fee approvals (action 12), and the
-//! venue's nonce rule. The engine (`super::Sim`) knows none of these; this
-//! module implements them over its primitives.
+//! 7), API wallets (action 9) and the builder-fee read. The engine
+//! (`super::Sim`) knows none of these; this module implements them over its
+//! primitives.
 use super::account;
 use super::fees;
 use super::seed::{self, AccountSeed};
 use super::{order, stamp_funding_baseline, Sim, TokenRef};
 use alloy_primitives::Address;
 use diorama_market::id::AccountId;
-use diorama_market::signer::{Delegate, NonceRefusal, SignerKey, Slot};
+use diorama_market::signer::{Delegate, SignerKey, Slot};
 use diorama_market::market::Market;
 use diorama_market::{Error, Result};
 use rust_decimal::Decimal;
@@ -29,27 +29,6 @@ pub(crate) enum Direction {
 pub(crate) enum Applied {
     Applied,
     Refused,
-}
-
-/// The venue's refusal of an action a unified account cannot take (measured on
-/// testnet, 2026-11-18): `usdClassTransfer` (perp→spot; the action is one for
-/// both directions) and the API-signed `spotSend`, whatever the token and the
-/// destination, a token's system address included. `sendAsset` is accepted, and
-/// so are a contract's CoreWriter `spotSend` (action 6) and `sendAsset`
-/// (action 13), which is how the margin agents recall.
-pub(crate) const UNIFIED_ACTION_REFUSAL: &str = "Action disabled when unified account is active";
-
-/// The venue's answer to a refused nonce. "Nonce already used." is the
-/// venue's; the window's other refusals are not published and are named
-/// here (a nonce at or below the smallest of the 100 kept could replay an
-/// action pushed out of the set).
-fn nonce_refusal(refusal: NonceRefusal) -> Error {
-    Error::bad_request(match refusal {
-        NonceRefusal::Used => "Nonce already used.".to_string(),
-        NonceRefusal::TooLow => "Nonce is too low (the venue keeps the 100 highest per signer).".to_string(),
-        NonceRefusal::OutsideWindow => "Nonce is outside the accepted window.".to_string(),
-        NonceRefusal::NotNext { expected } => format!("Nonce is not the next ({expected})."),
-    })
 }
 
 /// A delegate as Hyperliquid's API wallet: its address and its name.
@@ -105,17 +84,10 @@ pub(crate) enum DealClass {
 }
 
 /// Hyperliquid's own verbs on the engine: the control door's deal and
-/// patch, CoreWriter's class transfer, API wallets, builder fees and the
-/// nonce rule. The engine knows none of them; this adapter implements them
-/// over its primitives.
+/// patch, CoreWriter's class transfer, API wallets and the builder-fee read.
+/// The engine knows none of them; this adapter implements them over its
+/// primitives.
 pub(crate) trait HyperliquidSim {
-    /// The account a recovered `/exchange` signer acts for (the venue's
-    /// rule): the account that registered it as an API wallet (CoreWriter
-    /// action 9), else its own account. `None` when it is neither — the
-    /// venue's "User or API Wallet … does not exist". An API wallet two
-    /// accounts registered is refused by name rather than guessed.
-    fn signer_account(&self, signer: Address) -> Result<Option<AccountId>>;
-
     fn deal(&self, feed: &dyn Market, deal: &Deal) -> Result<Decimal>;
 
     /// `set_account`: seed an account from the hl_mock-compatible shape. The
@@ -195,18 +167,6 @@ pub(crate) trait HyperliquidSim {
     /// registered one, which is the account's state, not a read failure.
     fn agents_of(&self, address: impl Into<AccountId>) -> Vec<(Address, String)>;
 
-    /// Record a builder-fee approval (CoreWriter action 12, the margin
-    /// agent's `approveBuilderFee`): the account's approved maximum for
-    /// `builder`, in tenths of a basis point. The venue *sets* the maximum, so
-    /// a later approval for the same builder overwrites the earlier one; an
-    /// approval of 0 revokes it.
-    fn approve_builder_fee(
-        &self,
-        address: impl Into<AccountId>,
-        builder: Address,
-        max_fee_rate: u64,
-    ) -> Result<()>;
-
     /// The account's approved maximum builder fee for `builder` (the info
     /// `maxBuilderFee` answer: 0 when never approved); `None` when the sim
     /// never touched the account.
@@ -215,22 +175,6 @@ pub(crate) trait HyperliquidSim {
         address: impl Into<AccountId>,
         builder: Address,
     ) -> Result<Option<u64>>;
-
-    /// The builder-fee gate of an order action: the fee must be within the
-    /// venue's perp cap and within what the account approved for the builder.
-    /// The refusals are the venue's envelope text (`err` response).
-    fn authorize_builder(
-        &self,
-        address: impl Into<AccountId>,
-        builder: Address,
-        f: u64,
-    ) -> Result<order::BuilderFee>;
-
-    /// The venue's nonce rule: the 100 highest nonces per signer,
-    /// accepted in the window (T − 2 d, T + 1 d); a duplicate is refused by
-    /// name. Called only when the body carries a nonce (their harness's
-    /// nonce-less shape stays accepted — the devnet's impersonation analogue).
-    fn use_nonce(&self, signer: impl Into<AccountId>, nonce: u64, now_ms: u64) -> Result<()>;
 
     /// The venue's order entry for a client's order (`/exchange` and
     /// CoreWriter): the engine's placement, and an order it refuses recorded
@@ -265,26 +209,6 @@ impl HyperliquidSim for Sim {
             }
         }
         placed
-    }
-
-    fn signer_account(&self, signer: Address) -> Result<Option<AccountId>> {
-        self.with_state(|state| {
-            let mut owners = state
-                .accounts
-                .iter()
-                .filter(|(_, account)| account.delegates.signs_as(signer))
-                .map(|(owner, _)| *owner);
-            match (owners.next(), owners.next()) {
-                (Some(owner), None) => Ok(Some(owner)),
-                (Some(_), Some(_)) => Err(Error::bad_request(format!(
-                    "venue-sim: API wallet {signer} is registered by more than one account"
-                ))),
-                (None, _) => {
-                    let own = AccountId::from(signer);
-                    Ok(state.accounts.contains_key(&own).then_some(own))
-                }
-            }
-        })
     }
 
     fn deal(&self, feed: &dyn Market, deal: &Deal) -> Result<Decimal> {
@@ -416,10 +340,9 @@ impl HyperliquidSim for Sim {
         let address: AccountId = address.into();
         let clock = self.clock(self.now())?;
         let applied = self.with_account(address, |account| {
-            // The **API layer** refuses a user-signed class transfer for a unified
-            // account (`user_actions::refuse_on_unified`) — a unified account's funds
-            // are contract-controlled, so the wallet cannot move classes itself. This
-            // function is also the **CoreWriter action 7** path: the margin agent
+            // The venue refuses a user-signed class transfer for a unified account
+            // (its funds are contract-controlled); the mirror serves no signed
+            // action, so this function is the **CoreWriter action 7** path: the margin agent
             // contract's own `transferUsdClass`, which is exactly how a unified agent
             // recalls its perp-class cash (realized PnL) to spot for the Core→EVM
             // bridge. Refusing here stranded that cash: measured 2026-11-22, a unified
@@ -506,23 +429,6 @@ impl HyperliquidSim for Sim {
         .unwrap_or_default()
     }
 
-    fn approve_builder_fee(
-        &self,
-        address: impl Into<AccountId>,
-        builder: Address,
-        max_fee_rate: u64,
-    ) -> Result<()> {
-        let address: AccountId = address.into();
-        self.mutate_account(address, |account| {
-            if max_fee_rate == 0 {
-                account.builder_approvals.remove(&builder);
-            } else {
-                account.builder_approvals.insert(builder, max_fee_rate);
-            }
-            Ok(())
-        })
-    }
-
     fn max_builder_fee(
         &self,
         address: impl Into<AccountId>,
@@ -534,41 +440,6 @@ impl HyperliquidSim for Sim {
                 .accounts
                 .get(&address)
                 .map(|a| a.builder_approvals.get(&builder).copied().unwrap_or(0)))
-        })
-    }
-
-    fn authorize_builder(
-        &self,
-        address: impl Into<AccountId>,
-        builder: Address,
-        f: u64,
-    ) -> Result<order::BuilderFee> {
-        let address: AccountId = address.into();
-        let cap = self.rules().fees.builder_cap;
-        if f > cap {
-            return Err(Error::bad_request(format!(
-                "venue-sim: the builder fee {f} exceeds the perp builder fee cap of {cap} \
-                 tenths of a basis point (0.1%)."
-            )));
-        }
-        match self.max_builder_fee(address, builder)?.unwrap_or(0) {
-            0 => Err(Error::bad_request("Builder fee has not been approved.")),
-            max if f > max => Err(Error::bad_request(format!(
-                "venue-sim: the builder fee {f} exceeds the {max} tenths of a basis point \
-                 the account approved for builder {builder}."
-            ))),
-            _ => Ok(order::BuilderFee { builder, f }),
-        }
-    }
-
-    fn use_nonce(&self, signer: impl Into<AccountId>, nonce: u64, now_ms: u64) -> Result<()> {
-        let signer: AccountId = signer.into();
-        let rule = self.rules().nonces;
-        self.mutate_state(|st| {
-            let book = st.nonces.entry(signer).or_default();
-            rule.check(book, nonce, now_ms).map_err(nonce_refusal)?;
-            rule.spend(book, nonce);
-            Ok(())
         })
     }
 }

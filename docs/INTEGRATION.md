@@ -1,14 +1,14 @@
 # Trading on the mirror's venue: the integrator's path
 
 This is the document the venue's own refusal messages cite. The mirror is a
-simulator that mirrors the real venue's `/info` and `/exchange` surface.
+simulator that mirrors the real venue's `/info` surface and its CoreWriter writes.
 
 ## What a consumer may rely on
 
 Exactly what it would rely on in production: standard Ethereum JSON-RPC on
 each fork (chain ids 900000001 and 900000999, so nothing signed here is
 valid on a real chain), the real contracts at their real addresses,
-Hyperliquid's `/info`, `/exchange` and `/ws`, Lighter's REST API, and
+Hyperliquid's `/info` and `/ws`, Lighter's REST API, and
 Circle's Iris v2 API, each in the real service's shapes. Where the mirror
 differs from the real service, the difference is a bug here or a row of the
 table below, never part of the contract. The controls (anvil cheatcodes, the
@@ -22,11 +22,9 @@ bridge does, never by a consumer's rules.
 
 | Surface | Real | Here |
 |---|---|---|
-| Hyperliquid signatures | verified: the L1 action's phantom agent, a user-signed action's own struct; the signer is the account or its API wallet (refused: `User or API Wallet 0x… does not exist.`, <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/signing>) | the same, recovered and refused in the venue's words, while `verify_signatures` is on (the default); off, a keyless harness may name `user` in the envelope and nothing is verified |
-| Hyperliquid `vaultAddress` | a sub-account or vault the signer's master controls | no sub-account or vault masters are modelled: with signatures verified, a `vaultAddress` other than the signer's own account is refused by name (the venue's own text is not published) |
 | CoreWriter orders and vault transfers | delayed a few seconds; sends at once | applied in log order, at once |
 | Hyperliquid fills | one per crossed level, at that level's price | one fill at the average price |
-| Hyperliquid orders refused at placement | recorded: `orderStatus` (by oid or cloid) and `historicalOrders` answer the order under its `…Rejected` label, nothing filled (measured 2026-12-10: an IOC that did not match is one `iocCancelRejected` row, `sz` its `origSz`) | the same, from `/exchange` and CoreWriter, under `iocCancelRejected`, `tickRejected`, `minTradeNtlRejected`, `perpMarginRejected`, `reduceOnlyRejected`, `badAloPxRejected`, `badTriggerPxRejected`, `insufficientSpotBalanceRejected`, `oracleRejected` or `rejected`; never `marketOrderNoLiquidityRejected` (every order carries a limit) nor the open-interest-cap kinds; an IOC partly filled ends `canceled`, not measured on the venue |
+| Hyperliquid orders refused at placement | recorded: `orderStatus` (by oid or cloid) and `historicalOrders` answer the order under its `…Rejected` label, nothing filled (measured 2026-12-10: an IOC that did not match is one `iocCancelRejected` row, `sz` its `origSz`) | the same, from CoreWriter, under `iocCancelRejected`, `tickRejected`, `minTradeNtlRejected`, `perpMarginRejected`, `reduceOnlyRejected`, `badAloPxRejected`, `badTriggerPxRejected`, `insufficientSpotBalanceRejected`, `oracleRejected` or `rejected`; never `marketOrderNoLiquidityRejected` (every order carries a limit) nor the open-interest-cap kinds; an IOC partly filled ends `canceled`, not measured on the venue |
 | Hyperliquid `historicalOrders` for an order that filled at once | two rows under one oid: `filled` (`sz` 0.0) and `open` (`sz` its `origSz`), measured 2026-12-10 in a public `historicalOrders` (an HLP sub-vault, oid 631092412782, an IOC) | one row, the final status; a reader keying the history by oid meets no duplicate here. Known and not modelled (ruled 2026-12-10: no consumer reads `historicalOrders`) |
 | Hyperliquid balances | the venue's units | decimal beyond them (a full-balance send may be dropped) |
 | asset contexts | no `controlOwned`, `fundingOwned` | served while a scenario holds a price or funding |
@@ -75,10 +73,10 @@ needed about 14.6 s after its slot. A missed slot adds 12 s to the margin.
 - **`/info`** — every documented read: `meta`, `perpDexs`, `allMids`,
   `l2Book`, `clearinghouseState`, `openOrders`, `historicalOrders`,
   `orderStatus`, `userFills`(ByTime), `userFunding`, …
-- **`/exchange`** — every documented action: `order` (Ioc/Alo/Gtc), `cancel`,
-  `cancelByCloid`, `modify`, `batchModify`, `updateLeverage`,
-  `updateIsolatedMargin`, `scheduleCancel`, transfers, `approveAgent`,
-  `approveBuilderFee`.
+- **`/exchange`** — no action: the mirror takes no signed actions and
+  answers each `{"status":"err","response":"the mirror takes no signed
+  actions; write through CoreWriter"}`. Orders are CoreWriter actions on the
+  HyperEVM fork.
 
 Both are served on the venue service (NodePort in the deployment; the
 Funnel host serves them externally too).

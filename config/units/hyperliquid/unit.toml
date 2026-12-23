@@ -17,9 +17,9 @@ protocol = "hyperliquid"
 # transfers and CoreWriter actions on the fork.
 gateway = "hyperevm"
 gateway_poll_interval_ms = 1000
-# `/exchange` acts for the account an action's signature names, as the venue
-# does: the keyless envelope (`user`) is no authority and a `vaultAddress` must
-# be the signer's. Off only for a keyless harness; nothing may rely on it.
+# The shared [venue] row's key (Lighter reads it). This mirror takes no signed
+# actions (`/exchange` answers a named refusal; orders go through CoreWriter),
+# so nothing here reads it.
 verify_signatures = true
 
 # The upstream: the `/info` pool and the websocket (the host's endpoint

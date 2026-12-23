@@ -11,7 +11,6 @@
 //! plane is 503, a venue fault is 502.
 pub(crate) mod control;
 pub(crate) mod cors;
-pub(crate) mod exchange;
 pub(crate) mod fresh;
 pub(crate) mod info;
 #[cfg(test)]
@@ -20,11 +19,8 @@ mod controls_tests;
 mod liquidation_parity;
 #[cfg(test)]
 mod parity;
-pub(crate) mod shape;
 #[cfg(test)]
 mod surface_tests;
-pub(crate) mod signing;
-mod user_actions;
 mod venue;
 pub(crate) mod ws;
 pub(crate) mod ws_codec;
@@ -56,11 +52,6 @@ pub struct ApiState {
     /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
     /// 503s and not one line saying which gate refused.
     pub(crate) last_ready: std::sync::Mutex<Option<bool>>,
-    /// Whether `/exchange` acts only for the account its signature names, as
-    /// the venue does: the keyless harness envelope (`user`) names no one,
-    /// and a `vaultAddress` must be one the signer controls. On unless the
-    /// deployment turns it off ([`ApiState::with_signatures`]).
-    pub(crate) verify_signatures: bool,
     /// The pass-through reads' cache (`diorama_follow::relay`, the relay both
     /// sims share).
     pub(crate) relay: diorama_follow::relay::Cache,
@@ -85,21 +76,9 @@ impl ApiState {
             ws_pool: None,
             push_interval,
             last_ready: std::sync::Mutex::new(None),
-            verify_signatures: true,
             relay: diorama_follow::relay::Cache::default(),
             sessions: diorama_follow::serve::Sessions::default(),
         }
-    }
-
-    /// Whether signatures are verified. Off is the keyless harness shape:
-    /// `/exchange` takes the acting account from the envelope's `user` and
-    /// checks no signature, as no real venue does (a deployment's
-    /// `verify_signatures = false`, and the tests of laws that are not about
-    /// signatures).
-    #[must_use]
-    pub fn with_signatures(mut self, verify: bool) -> Self {
-        self.verify_signatures = verify;
-        self
     }
 
     /// Attach the market websocket lane's pool so `/metrics` can expose its
@@ -219,9 +198,9 @@ pub fn info_router(state: Arc<ApiState>) -> Router {
         .route("/health", axum::routing::get(info::health))
         .route("/readyz", axum::routing::get(info::readyz))
         .route("/info", axum::routing::post(info::info))
-        // The matching lane's named refusal: their client posts
-        // actions here; the envelope is HL's own err shape, never a 404.
-        .route("/exchange", axum::routing::post(exchange::exchange))
+        // The mirror takes no signed action: a client posting one is told so
+        // in the venue's own err envelope, never a 404 (`exchange`).
+        .route("/exchange", axum::routing::post(exchange))
         // The venue's websocket lane ("info + WS" on this port).
         .route("/ws", axum::routing::get(ws::ws))
         // Browsers call this port straight from the page (a JSON POST, so a
@@ -229,6 +208,16 @@ pub fn info_router(state: Arc<ApiState>) -> Router {
         // venue it mirrors. The control router stays closed to browsers.
         .layer(axum::middleware::from_fn(cors::cors))
         .with_state(state)
+}
+
+/// What `/exchange` answers every body: the mirror's writes are CoreWriter's
+/// (`crate::gateway`) and the operator's control routes.
+const NO_SIGNED_ACTIONS: &str = "the mirror takes no signed actions; write through CoreWriter";
+
+/// `POST /exchange`: the venue's `err` envelope (HTTP 200, the shape a
+/// client parses) naming [`NO_SIGNED_ACTIONS`], whatever the body.
+async fn exchange() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "err", "response": NO_SIGNED_ACTIONS}))
 }
 
 /// Hyperliquid's own control routes, which the process's control API (8091)

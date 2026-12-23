@@ -46,10 +46,6 @@ use diorama_devnet::venue_store::PlaneFile;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-/// USDC's token id on the venue (spot token 0), as the transfer actions write
-/// it (`USDC:0x6d1e...`).
-const USDC_TOKEN_ID: &str = "0x6d1e7cde53ba9467b783cb7c530ce054";
-
 /// USDC's `weiDecimals` (the live `spotMeta`: `{"name":"USDC","szDecimals":8,"weiDecimals":8,"index":0}`).
 const USDC_WEI_DECIMALS: u32 = 8;
 
@@ -301,30 +297,6 @@ impl MarketFeed {
     /// How long [`MarketFeed::ensure_book`] waits for the venue before the
     /// caller carries on without the book.
     const ENSURE_BOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-    /// A spot token named the way the `/exchange` transfers name it: `NAME`
-    /// or `NAME:tokenId` (the venue's token string). The id, when given, must
-    /// be the registry's for the name. `None` for a token the registry does
-    /// not know. USDC resolves before the registry lands.
-    pub(crate) fn resolve_token(&self, spec: &str) -> Option<(u32, String)> {
-        let (name, id) = match spec.split_once(':') {
-            Some((name, id)) => (name, Some(id)),
-            None => (spec, None),
-        };
-        let c = self.read();
-        let found = c
-            .spot_meta
-            .as_ref()
-            .and_then(|s| s.tokens.iter().find(|t| t.name == name));
-        match found {
-            Some(t) => match (id, &t.token_id) {
-                (Some(want), Some(have)) if !want.eq_ignore_ascii_case(have) => None,
-                _ => Some((t.index, t.name.clone())),
-            },
-            None => (name == "USDC" && id.is_none_or(|id| id.eq_ignore_ascii_case(USDC_TOKEN_ID)))
-                .then(|| (0, "USDC".to_string())),
-        }
-    }
 
     /// Whether the live plane is currently held (the staleness drill).
     pub(crate) fn stalled(&self) -> bool {

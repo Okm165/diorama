@@ -112,8 +112,7 @@ impl Opened {
                 Some(bridge_metrics.clone()),
                 Duration::from_millis(process.tick_interval_ms),
             )
-            .with_ws_pool(self.ws_pool.clone())
-            .with_signatures(self.row.verify_signatures),
+            .with_ws_pool(self.ws_pool.clone()),
         );
         let mut tasks = tokio::task::JoinSet::new();
         spawn_market_plane(&mut tasks, &self.feed, self.api_client.clone(), self.ws_pool.clone(), &self.row.source);

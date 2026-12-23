@@ -105,3 +105,34 @@ async fn an_unserved_type_is_reported() {
     let url = served().await;
     assert_eq!(unrouted(&url, &["noSuchType"]).await.len(), 1);
 }
+
+/// The answer to every `/exchange` body: the mirror's writes are its
+/// CoreWriter (DIO-U02).
+const REFUSAL: &str = "the mirror takes no signed actions; write through CoreWriter";
+
+/// Law (DIO-U02): the mirror takes no signed action. A POST to `/exchange`,
+/// signed or not, is the venue's `err` envelope naming the door that writes:
+/// never a 404, never an executed action.
+#[tokio::test]
+async fn a_signed_action_is_refused_by_name() {
+    let url = served().await.replace("/info", "/exchange");
+    let order = serde_json::json!({
+        "action": {"type": "order", "orders": [{"a": 0, "b": true, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}], "grouping": "na"},
+        "nonce": 1,
+        "signature": {"r": "0x1", "s": "0x1", "v": 27},
+    });
+    let keyless = serde_json::json!({"action": {"type": "noop"}, "user": "0x0000000000000000000000000000000000000001"});
+    for body in [order, keyless] {
+        let answer = reqwest::Client::new()
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+        assert_eq!(
+            answer.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({"status": "err", "response": REFUSAL})
+        );
+    }
+}

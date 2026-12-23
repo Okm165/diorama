@@ -932,10 +932,11 @@ fn a_reduce_only_order_larger_than_the_position_is_capped_to_it() {
 #[test]
 fn a_marketable_gtc_is_refused_whole_before_it_trades() {
     // $10 of margin at 10x carries ~$100 of ETH at ~101: ~0.99 units. The
-    // ask depth is 5 units, so a 3-unit GTC crosses ~$303 and cannot be
-    // carried whole -- but it would fill ~1 unit before hitting the wall.
+    // ask depth is 0.5 units, so a 3-unit GTC takes 0.5 (which the take's own
+    // margin check allows) and rests 2.5: only the up-front check of the
+    // whole size refuses it before the slice trades.
     let feed = feed_with_book(
-        book("ETH", &[("100", "5")], &[("101", "5")]),
+        book("ETH", &[("100", "5")], &[("101", "0.5")]),
         meta_with("ETH", 10),
     );
     let (sim, a) = funded_sim(&feed, "10");
@@ -1814,33 +1815,6 @@ fn isolated_margin_moves_onto_the_position() {
     );
     assert_eq!(account.perp_balance(""), before - Decimal::from(60));
 }
-/// The nonce floor (docs): "the 100 highest nonces are stored per address.
-/// Every new transaction must have nonce larger than the smallest nonce in
-/// this set and also never have been used before." A nonce pushed out of
-/// the retained set must not be replayable.
-#[test]
-fn a_pruned_nonce_cannot_be_replayed() {
-    let sim = crate::sim::memory();
-    let signer = Address::repeat_byte(0xbb);
-    let now = crate::now_ms();
-    for i in 0..101u64 {
-        sim.use_nonce(signer, now + i, now).unwrap();
-    }
-    // Only the 100 highest are kept: the first is below the floor now.
-    let refused = sim.use_nonce(signer, now, now);
-    assert!(
-        refused.is_err(),
-        "a nonce below the retained set is refused"
-    );
-    assert!(refused.unwrap_err().to_string().contains("too low"));
-    // The most recent is still "already used", not "too low".
-    let used = sim.use_nonce(signer, now + 100, now);
-    assert!(used.is_err());
-    assert!(used.unwrap_err().to_string().contains("already used"));
-    // A fresh nonce above the floor passes.
-    sim.use_nonce(signer, now + 101, now).unwrap();
-}
-
 /// The venue rejects a fast cancel that refers to a trigger order (docs);
 /// a plain cancel of the same trigger succeeds.
 #[test]
@@ -2047,63 +2021,6 @@ fn fund(sim: &Sim, feed: &MarketFeed, who: Address, amount: &str) {
     .unwrap();
 }
 
-/// The builder-fee gate: not approved, above the approval, above the perp
-/// cap, then accepted; a later approval overwrites (up or down) and 0
-/// revokes.
-#[test]
-fn the_builder_gate_follows_the_approval_and_the_cap() {
-    let sim = crate::sim::memory();
-    let owner = Address::repeat_byte(0xaa);
-    let builder = Address::repeat_byte(0xbb);
-    let refusal = |f: u64| {
-        sim.authorize_builder(owner, builder, f)
-            .unwrap_err()
-            .to_string()
-    };
-    assert_eq!(refusal(10), "Builder fee has not been approved.");
-    assert_eq!(
-        sim.max_builder_fee(owner, builder).unwrap(),
-        None,
-        "untouched"
-    );
-
-    sim.approve_builder_fee(owner, builder, 50).unwrap();
-    assert_eq!(sim.max_builder_fee(owner, builder).unwrap(), Some(50));
-    assert_eq!(
-        sim.authorize_builder(owner, builder, 50).unwrap(),
-        BuilderFee { builder, f: 50 }
-    );
-    assert!(
-        refusal(51).contains("exceeds the 50 tenths of a basis point"),
-        "{}",
-        refusal(51)
-    );
-    // The perp cap is named even when the approval is larger (the agent
-    // contract approves up to 1000, the venue's perp orders cap at 100).
-    sim.approve_builder_fee(owner, builder, 1_000).unwrap();
-    assert!(
-        refusal(101).contains("perp builder fee cap of 100"),
-        "{}",
-        refusal(101)
-    );
-    assert!(sim.authorize_builder(owner, builder, 100).is_ok());
-    // The venue sets the maximum: a later approval overwrites.
-    sim.approve_builder_fee(owner, builder, 20).unwrap();
-    assert_eq!(sim.max_builder_fee(owner, builder).unwrap(), Some(20));
-    assert!(refusal(21).contains("exceeds the 20"));
-    // Another builder is not approved; 0 revokes.
-    let other = Address::repeat_byte(0xcc);
-    assert_eq!(
-        sim.authorize_builder(owner, other, 1)
-            .unwrap_err()
-            .to_string(),
-        "Builder fee has not been approved."
-    );
-    sim.approve_builder_fee(owner, builder, 0).unwrap();
-    assert_eq!(sim.max_builder_fee(owner, builder).unwrap(), Some(0));
-    assert_eq!(refusal(1), "Builder fee has not been approved.");
-}
-
 /// A builder-deployed market's fee follows its deployer's scale (HIP-3):
 /// scale 1.0 doubles the base tier, a growth-mode market pays a tenth of
 /// that, a scale under 1 adds to it, and the default dex's coin (no scale)
@@ -2168,8 +2085,7 @@ fn a_builder_fee_is_charged_on_the_take_and_credited_to_the_builder() {
     let (sim, a) = funded_sim(&feed, "1000");
     let builder = Address::repeat_byte(0xbb);
     fund(&sim, &feed, builder, "10");
-    sim.approve_builder_fee(a, builder, 100).unwrap();
-    let carried = sim.authorize_builder(a, builder, 50).unwrap();
+    let carried = BuilderFee { builder, f: 50 };
 
     // A plain order first: no builder fee anywhere.
     sim.place(&feed, a, &ioc(Side::Buy, "1")).unwrap();

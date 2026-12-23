@@ -13,7 +13,7 @@
 //! or otherwise registered) is simulated, and persists to `sim.json` so a
 //! restart does not lose a scenario.
 pub(crate) use diorama_market::engine::{
-    account, order, stamp_funding_baseline, validate, Sim, SimState, TokenRef,
+    account, order, stamp_funding_baseline, Sim, SimState, TokenRef,
 };
 #[cfg(test)]
 pub(crate) use diorama_market::engine::{funding, ledger, AdvanceOutcome, Flushed, ScopeKey};
@@ -42,9 +42,7 @@ mod transfer_matrix_tests;
 mod waterfall_tests;
 
 pub(crate) use fees::{LedgerRows, TransferBook};
-pub(crate) use hl::{
-    Applied, ClassTransfer, Deal, DealClass, Direction, HyperliquidSim, UNIFIED_ACTION_REFUSAL,
-};
+pub(crate) use hl::{Applied, ClassTransfer, Deal, DealClass, Direction, HyperliquidSim};
 pub(crate) use metrics::RenderMetrics;
 pub(crate) use transfer::Transfers;
 
@@ -223,8 +221,8 @@ mod tests {
     /// `transferUsdClass`, which is how a unified agent recalls its perp-class
     /// cash (realized PnL) to spot for the Core→EVM bridge. The *user-signed* API
     /// action is what is disabled ("Action disabled when unified account is
-    /// active", measured on testnet 2026-11-18), and that refusal lives at the API
-    /// layer (`user_actions::refuse_on_unified`), pinned by the exchange tests.
+    /// active", measured on testnet 2026-11-18); the mirror serves no signed
+    /// action (`/exchange` refuses every body), so no door here reaches it.
     /// Refusing here stranded the agent's realized PnL: measured 2026-11-22, a
     /// unified book's recall asked for spot 43.328106 + perp cash 0.287176 against
     /// a 43.328106 available, the class leg was refused, and the close deferred
@@ -249,14 +247,9 @@ mod tests {
         let dead = address!("000000000000000000000000000000000000dEAD");
         sim.note_agent(account, agent_a, "trading").unwrap();
         assert_eq!(sim.agents_of(account), vec![(agent_a, "trading".to_string())]);
-        // The venue's signer lookup resolves the live agent...
-        assert_eq!(sim.signer_account(agent_a).unwrap(), Some(account.into()));
-        // ...the rotation retires it...
+        // The rotation retires the live agent: its row is gone.
         sim.note_agent(account, dead, "trading").unwrap();
-        assert_eq!(sim.agents_of(account), vec![(dead, "trading".to_string())]);
-        assert_eq!(sim.signer_account(agent_a).unwrap(), None, "the superseded wallet's authority died with its row");
-        // ...and the dead binding itself still reads (nobody holds its key).
-        assert_eq!(sim.signer_account(dead).unwrap(), Some(account.into()));
+        assert_eq!(sim.agents_of(account), vec![(dead, "trading".to_string())], "the superseded wallet's row is gone");
     }
 
     /// A state file the wallet-dedup era wrote carries both rows (the agent and
@@ -1012,8 +1005,7 @@ mod tests {
         sim.note_agent(a, Address::repeat_byte(0xbb), "bot")
             .unwrap();
         assert_eq!(sim.save_if_dirty().unwrap(), Flushed::Written); // the batched tail left it dirty
-        let now = crate::now_ms();
-        sim.use_nonce(a, now, now).unwrap();
+        sim.mutate_state(|_| Ok(())).unwrap();
         assert_eq!(sim.save_if_dirty().unwrap(), Flushed::Clean); // the durable tail already saved
     }
 
@@ -1030,53 +1022,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sim.save_if_dirty().unwrap(), Flushed::Written);
-    }
-
-    /// The `/exchange` signer rule: an account resolves to itself, an API
-    /// wallet to the account that registered it, an unknown address to
-    /// nothing, and a wallet two accounts registered is refused by name.
-    #[test]
-    fn the_recovered_signer_resolves_to_its_owner() {
-        let feed = feed_with(&[("ETH", "100", "100")]);
-        let sim = crate::sim::memory();
-        let owner = Address::repeat_byte(0xa1);
-        let agent = Address::repeat_byte(0xa2);
-        assert_eq!(sim.signer_account(owner).unwrap(), None, "untouched");
-        sim.deal(
-            &feed,
-            &Deal {
-                address: owner,
-                class: DealClass::Perp,
-                coin: None,
-                dex: None,
-                amount: Decimal::ONE,
-            },
-        )
-        .unwrap();
-        assert_eq!(sim.signer_account(owner).unwrap(), Some(owner.into()));
-        assert_eq!(sim.signer_account(agent).unwrap(), None);
-        sim.note_agent(owner, agent, "bot").unwrap();
-        assert_eq!(sim.signer_account(agent).unwrap(), Some(owner.into()));
-
-        // A second account registering the same wallet is ambiguous: refused
-        // rather than guessed.
-        let other = Address::repeat_byte(0xa3);
-        sim.deal(
-            &feed,
-            &Deal {
-                address: other,
-                class: DealClass::Perp,
-                coin: None,
-                dex: None,
-                amount: Decimal::ONE,
-            },
-        )
-        .unwrap();
-        sim.note_agent(other, agent, "bot").unwrap();
-        let err = sim.signer_account(agent).unwrap_err();
-        assert!(
-            err.to_string().contains("registered by more than one account"),
-            "{err}"
-        );
     }
 }

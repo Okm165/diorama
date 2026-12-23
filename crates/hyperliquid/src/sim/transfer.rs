@@ -47,15 +47,6 @@ pub(crate) enum Wallet {
 pub(crate) const SPOT_DEX_NAME: &str = "spot";
 
 impl Wallet {
-    /// The wallet the venue's `sourceDex` / `destinationDex` string names.
-    pub(crate) fn of_dex_name(name: &str) -> Self {
-        if name == SPOT_DEX_NAME {
-            Wallet::Spot
-        } else {
-            Wallet::Perp(name.to_string())
-        }
-    }
-
     /// The `sourceDex` / `destinationDex` string of this wallet.
     fn dex_name(&self) -> &str {
         match self {
