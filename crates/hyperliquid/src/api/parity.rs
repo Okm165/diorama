@@ -13,14 +13,14 @@
 //! itself omits at times (`cloid`, `builderFee`) may be absent. Values are not
 //! compared: the real sample is one moment of one account.
 //!
-//! The fork's capture also covers the websocket channels (`ws`, `wsSilence`,
-//! `wsErrors`, `dexOrder`); the ported session machinery is held to them
-//! below, shape for shape. Every captured info row and error case is
-//! compared: nothing is deferred.
+//! The fork's capture also covers the websocket channels (`ws`, `wsErrors`);
+//! the served channels are held to them below, shape for shape. The capture's
+//! rows for types and channels the mirror does not serve (DIO-U02, DIO-U05)
+//! are kept as recorded.
 use crate::sim::Transfers as _;
 use crate::sim::HyperliquidSim as _;
 use super::ws::{pushes, request_reply, Live};
-use super::{info, ws_codec, ApiState};
+use super::{info, ApiState};
 use crate::feed::MarketFeed;
 use crate::sim::order::{Order, Tif};
 use crate::sim::{Deal, DealClass};
@@ -469,12 +469,12 @@ async fn xyz_cross_markets_keep_their_indices_and_contexts() {
 }
 
 /// Law: an xyz cross market's book is served with the requested `nSigFigs`
-/// and `mantissa` on `/info` and on the `l2Book` channel, both aggregating
-/// the mirror's one observed cut the same way; `activeAssetCtx` serves that
+/// and `mantissa` on `/info`, aggregating the mirror's one observed cut;
+/// `activeAssetCtx` serves that
 /// market's own context (its mark and oracle, not a neighbour's).
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one capture: book, parameters, both transports
-async fn an_xyz_cross_book_honors_sig_figs_and_mantissa_on_info_and_ws() {
+#[allow(clippy::too_many_lines)] // one capture: book, parameters, context
+async fn an_xyz_cross_book_honors_sig_figs_and_mantissa_on_info() {
     let (state, capture) = xyz_state();
     let crate::wire::MetaAndAssetCtxs(meta, ctxs) = &capture;
     let index = meta
@@ -515,20 +515,6 @@ async fn an_xyz_cross_book_honors_sig_figs_and_mantissa_on_info_and_ws() {
     assert_eq!(info_body["coin"], "xyz:AAPL");
     assert_eq!(info_body["levels"], expected["levels"]);
     assert_eq!(info_body["spread"], expected["spread"]);
-
-    let (ack, frames, _) = subscribe(
-        &state,
-        &serde_json::json!({"type": "l2Book", "coin": "xyz:AAPL", "nSigFigs": 5, "mantissa": 2}),
-    );
-    assert_eq!(
-        (
-            ack["data"]["subscription"]["nSigFigs"].as_u64(),
-            ack["data"]["subscription"]["mantissa"].as_u64()
-        ),
-        (Some(5), Some(2))
-    );
-    assert_eq!(frames.len(), 1, "{frames:?}");
-    assert_eq!(frames[0]["data"]["levels"], expected["levels"]);
 
     let (_, frames, _) = subscribe(
         &state,
@@ -1041,212 +1027,28 @@ fn subscribe(state: &ApiState, subscription: &Value) -> (Value, Vec<Value>, Live
     (ack, frames, live)
 }
 
-fn decode(frame: &Value) -> Value {
-    // The compressed channels carry base64 of a deflate stream.
-    let text = |s: &str| serde_json::from_str::<Value>(&ws_codec::inflate_b64(s)).unwrap();
-    match frame["channel"].as_str().unwrap() {
-        "fastAssetCtxs" | "pac" => {
-            serde_json::json!({"channel": frame["channel"], "data": text(frame["data"].as_str().unwrap())})
-        }
-        "l2" if frame["data"].get("c").is_some() => serde_json::json!({
-            "channel": "l2",
-            "data": {"c": text(frame["data"]["c"].as_str().unwrap())},
-        }),
-        _ => frame.clone(),
-    }
-}
-
+/// Law: each served channel's ack and first frame have the venue's captured
+/// shapes.
 #[test]
-#[allow(clippy::too_many_lines)] // one table of subscriptions against the captured frames
 fn websocket_acks_and_frames_have_the_venues_shapes() {
-    let (state, user) = world();
+    let (state, _) = world();
     let real = real();
-    let subs: Vec<(&str, Value)> = vec![
-        ("allMids", serde_json::json!({"type": "allMids"})),
-        (
-            "activeAssetCtx",
-            serde_json::json!({"type": "activeAssetCtx", "coin": "ETH"}),
-        ),
-        (
-            "l2Book",
-            serde_json::json!({"type": "l2Book", "coin": "ETH"}),
-        ),
-        (
-            "clearinghouseState",
-            serde_json::json!({"type": "clearinghouseState", "user": user}),
-        ),
-        (
-            "clearinghouseState:xyz",
-            serde_json::json!({"type": "clearinghouseState", "user": user, "dex": "xyz"}),
-        ),
-        (
-            "clearinghouseState:flx",
-            serde_json::json!({"type": "clearinghouseState", "user": user, "dex": "flx"}),
-        ),
-        (
-            "openOrders",
-            serde_json::json!({"type": "openOrders", "user": user, "dex": ""}),
-        ),
-        (
-            "clearinghouseState:xyz",
-            serde_json::json!({"type": "clearinghouseState", "user": user, "dex": "xyz"}),
-        ),
-        (
-            "openOrders:xyz",
-            serde_json::json!({"type": "openOrders", "user": user, "dex": "xyz"}),
-        ),
-        (
-            "openOrders:ALL_DEXS",
-            serde_json::json!({"type": "openOrders", "user": user, "dex": "ALL_DEXS"}),
-        ),
-        (
-            "allMids:ALL_DEXS",
-            serde_json::json!({"type": "allMids", "dex": "ALL_DEXS"}),
-        ),
-        (
-            "webData3",
-            serde_json::json!({"type": "webData3", "user": user}),
-        ),
-        (
-            "activeAssetCtx:xyz:TSLA",
-            serde_json::json!({"type": "activeAssetCtx", "coin": "xyz:TSLA"}),
-        ),
-        (
-            "l2Book:xyz:TSLA",
-            serde_json::json!({"type": "l2Book", "coin": "xyz:TSLA"}),
-        ),
-        (
-            "activeAssetData:xyz:TSLA",
-            serde_json::json!({"type": "activeAssetData", "user": user, "coin": "xyz:TSLA"}),
-        ),
-        (
-            "spotState",
-            serde_json::json!({"type": "spotState", "user": user}),
-        ),
-        (
-            "allDexsClearinghouseState",
-            serde_json::json!({"type": "allDexsClearinghouseState", "user": user}),
-        ),
-        (
-            "userFills",
-            serde_json::json!({"type": "userFills", "user": user}),
-        ),
-        (
-            "userFundings",
-            serde_json::json!({"type": "userFundings", "user": user}),
-        ),
-        (
-            "activeAssetData",
-            serde_json::json!({"type": "activeAssetData", "user": user, "coin": "ETH"}),
-        ),
-        (
-            "fastAssetCtxs",
-            serde_json::json!({"type": "fastAssetCtxs"}),
-        ),
-        ("pac", serde_json::json!({"type": "pac"})),
-        ("l2:l2", serde_json::json!({"type": "l2", "c": "ETH"})),
-    ];
-    for (name, subscription) in subs {
+    for (name, subscription) in [
+        ("activeAssetCtx", serde_json::json!({"type": "activeAssetCtx", "coin": "ETH"})),
+        ("activeAssetCtx:xyz:TSLA", serde_json::json!({"type": "activeAssetCtx", "coin": "xyz:TSLA"})),
+    ] {
         let (ack, frames, _) = subscribe(&state, &subscription);
         let real = &real["ws"][name];
         same_shape(&real["ack"], &ack, &format!("{name} ack"));
-        let first = decode(
-            frames
-                .first()
-                .unwrap_or_else(|| panic!("{name}: no first frame")),
-        );
-        if name == "allMids:ALL_DEXS" {
-            // A map keyed by coin: every value is a price string.
-            assert!(first["data"]["mids"]
-                .as_object()
-                .unwrap()
-                .values()
-                .all(Value::is_string));
-            continue;
-        }
-        if name == "fastAssetCtxs" {
-            // A map keyed by coin: the entries' shape, not the coin names.
-            let entry = |frame: &Value| {
-                frame["data"]
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .next()
-                    .unwrap()
-                    .clone()
-            };
-            same_shape(
-                &entry(&real["first"]),
-                &entry(&first),
-                "fastAssetCtxs entry",
-            );
-            continue;
-        }
-        same_shape(&real["first"], &first, &format!("{name} first frame"));
+        let first = frames.first().unwrap_or_else(|| panic!("{name}: no first frame"));
+        same_shape(&real["first"], first, &format!("{name} first frame"));
     }
-}
-
-/// Law (ORCH 22 Dec 2026, fidelity to the MEASURED venue, superseding C13's
-/// push per observation): a live `l2Book` comes once a round
-/// (`ws::L2_ROUND_MS`, the venue's measured ~18.3 s), the book unchanged or
-/// not, each frame the newest observation the mirror holds, stamped with that
-/// observation's own `time` (C13's honesty kept: never now). Between rounds
-/// nothing is pushed, not even a new observation. Mutation: C13's per
-/// observation rule pushes the new observation before the round, and nothing
-/// at the round for the unchanged one.
-#[test]
-fn l2book_is_pushed_once_a_round_with_its_observations_own_time() {
-    let (state, _) = world();
-    let observed = crate::now_ms() - 5_000;
-    let mut first = book("ETH");
-    first.time = observed;
-    state.feed.put_book(first.clone(), observed);
-    let t0 = crate::now_ms();
-    let (_, frames, mut live) = subscribe(&state, &serde_json::json!({"type": "l2Book", "coin": "ETH"}));
-    assert_eq!(frames.len(), 1, "the book first");
-    assert_eq!(frames[0]["data"]["time"], observed);
-    let round = super::ws::L2_ROUND_MS;
-    assert!(pushes(&mut live, &state, t0 + round / 2).is_empty(), "nothing between rounds");
-    let mut again = first;
-    again.time = observed + 4_000;
-    state.feed.put_book(again, observed + 4_000);
-    assert!(pushes(&mut live, &state, t0 + round / 2 + 1).is_empty(), "a new observation waits for the round");
-    let frames = pushes(&mut live, &state, t0 + round + 100);
-    assert_eq!(frames.len(), 1, "the round: the newest observation, its levels unchanged");
-    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(frame["data"]["time"], observed + 4_000, "stamped with the observation, never now");
-    assert!(pushes(&mut live, &state, t0 + round + 200).is_empty(), "once a round");
-    let frames = pushes(&mut live, &state, t0 + 2 * round + 300);
-    assert_eq!(frames.len(), 1, "the next round, nothing new observed: the same book again");
-    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(frame["data"]["time"], observed + 4_000);
-}
-
-/// A diffing channel pushes the change and nothing while nothing changes.
-#[test]
-fn l2_pushes_a_diff_in_the_venues_shape_then_goes_quiet() {
-    let (state, _) = world();
-    let (_, first, mut live) = subscribe(&state, &serde_json::json!({"type": "l2", "c": "ETH"}));
-    assert!(first[0]["data"].get("s").is_some(), "a full book first");
-    assert!(
-        pushes(&mut live, &state, crate::now_ms()).is_empty(),
-        "an unchanged book pushes nothing"
-    );
-    let mut moved = book("ETH");
-    moved.levels[0][0].sz = Decimal::from(77);
-    moved.levels[1].remove(0);
-    state.feed.put_book(moved, crate::now_ms());
-    let frames = pushes(&mut live, &state, crate::now_ms());
-    assert_eq!(frames.len(), 1);
-    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
-    let diff = decode(&frame);
-    same_shape(&real()["ws"]["l2:l2"]["later"], &diff, "l2 diff");
 }
 
 /// The venue's own subscription errors.
 #[test]
 fn subscription_errors_read_like_the_venues() {
-    let (state, user) = world();
+    let (state, _) = world();
     let mut subs: Vec<Live> = Vec::new();
     let reply = |text: &str, subs: &mut Vec<Live>| {
         serde_json::to_value(request_reply(text, subs, &state)).unwrap()
@@ -1262,202 +1064,29 @@ fn subscription_errors_read_like_the_venues() {
         reply(unknown_coin, &mut subs)["data"],
         r#"Invalid subscription {"type":"activeAssetCtx","coin":"NOPE"}"#
     );
-    let all_mids = r#"{"method":"subscribe","subscription":{"type":"allMids"}}"#;
-    assert_eq!(
-        reply(all_mids, &mut subs)["channel"],
-        "subscriptionResponse"
-    );
-    assert_eq!(
-        reply(all_mids, &mut subs)["data"],
-        r#"Already subscribed: {"type":"allMids"}"#
-    );
-    let _ = user;
+    let bbo = r#"{"method":"subscribe","subscription":{"type":"bbo","coin":"ETH"}}"#;
+    assert_eq!(reply(bbo, &mut subs)["channel"], "subscriptionResponse");
+    assert_eq!(reply(bbo, &mut subs)["data"], r#"Already subscribed: {"type":"bbo","coin":"ETH"}"#);
 }
 
-/// The fill stream: a snapshot first, then only the fills that are new.
+/// `bbo` pushes the best bid and ask once, then only when one changes.
 #[test]
-fn the_fill_stream_pushes_a_snapshot_then_only_new_fills() {
-    let (state, user) = world();
-    let (_, first, mut live) = subscribe(
-        &state,
-        &serde_json::json!({"type": "userFills", "user": user}),
-    );
-    assert_eq!(first[0]["data"]["isSnapshot"], true);
-    let snapshot = first[0]["data"]["fills"].as_array().unwrap().len();
-    assert!(snapshot >= 1);
-    assert!(
-        pushes(&mut live, &state, crate::now_ms()).is_empty(),
-        "no new fill, no frame"
-    );
-    state
-        .sim
-        .order(
-            &state.feed,
-            user,
-            &Order {
-                coin: "ETH".into(),
-                is_buy: true,
-                size: "1".parse().unwrap(),
-                limit_px: None,
-                tif: Tif::Ioc,
-                reduce_only: false,
-                cloid: None,
-                trigger: None,
-            },
-        )
-        .unwrap();
-    let frames = pushes(&mut live, &state, crate::now_ms());
-    assert_eq!(frames.len(), 1);
-    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
-    assert!(
-        frame["data"].get("isSnapshot").is_none(),
-        "an update, not a snapshot"
-    );
-    assert_eq!(frame["data"]["fills"].as_array().unwrap().len(), 1);
-}
-
-/// The funding stream: the hourly payments as a snapshot, flat rows.
-#[test]
-fn the_funding_stream_serves_flat_rows() {
-    let (state, user) = world();
-    let (_, first, mut live) = subscribe(
-        &state,
-        &serde_json::json!({"type": "userFundings", "user": user}),
-    );
-    let rows = first[0]["data"]["fundings"].as_array().unwrap();
-    assert!(!rows.is_empty(), "the world advanced one funding hour");
-    assert!(
-        rows[0].get("delta").is_none(),
-        "flat, not the info route's wrapper"
-    );
-    assert!(pushes(&mut live, &state, crate::now_ms()).is_empty());
-}
-
-/// `bbo` pushes the best bid and ask once, then only when one changes;
-/// `orderUpdates` and `userEvents` start quiet and report what happens after.
-#[test]
-fn bbo_order_updates_and_user_events_push_changes_only() {
-    let (state, user) = world();
+fn bbo_pushes_changes_only() {
+    let (state, _) = world();
     let (_, first, mut bbo) = subscribe(&state, &serde_json::json!({"type": "bbo", "coin": "ETH"}));
     assert_eq!(first[0]["channel"], "bbo");
     assert_eq!(first[0]["data"]["coin"], "ETH");
     assert_eq!(first[0]["data"]["bbo"].as_array().unwrap().len(), 2);
-    assert!(
-        pushes(&mut bbo, &state, crate::now_ms()).is_empty(),
-        "an unchanged book is silent"
-    );
-
-    let (_, first, mut updates) = subscribe(
-        &state,
-        &serde_json::json!({"type": "orderUpdates", "user": user}),
-    );
-    assert!(first.is_empty(), "the channel carries changes only");
-    let (_, first, mut events) = subscribe(
-        &state,
-        &serde_json::json!({"type": "userEvents", "user": user}),
-    );
-    assert!(first.is_empty(), "no snapshot on userEvents");
-
-    state
-        .sim
-        .order(
-            &state.feed,
-            user,
-            &Order {
-                coin: "ETH".into(),
-                is_buy: true,
-                size: "1".parse().unwrap(),
-                limit_px: None,
-                tif: Tif::Ioc,
-                reduce_only: false,
-                cloid: None,
-                trigger: None,
-            },
-        )
-        .unwrap();
-    let frames = pushes(&mut events, &state, crate::now_ms());
-    assert_eq!(frames.len(), 1);
-    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(frame["channel"], "user");
-    assert_eq!(frame["data"]["fills"].as_array().unwrap().len(), 1);
-    assert!(
-        pushes(&mut events, &state, crate::now_ms()).is_empty(),
-        "each fill is pushed once"
-    );
-    // An IOC that filled in full never rested: no order update.
-    assert!(pushes(&mut updates, &state, crate::now_ms()).is_empty());
+    assert!(pushes(&mut bbo, &state, crate::now_ms()).is_empty(), "an unchanged book is silent");
 }
 
-/// The venue's quirks and errors on the subscriptions the dexes added,
-/// replayed from the capture: how many frames come back at all (a named
-/// dex's `allMids` is acked and then silent, an unlisted dex on
-/// `clearinghouseState`/`openOrders` gets nothing), and the error text of a
-/// subscription it cannot parse.
+/// The venue's error texts for a subscription it cannot parse and for an
+/// unknown coin, replayed from the capture.
 #[test]
-#[allow(clippy::too_many_lines)] // one table of captured quirks and errors
-fn the_venues_ws_silences_and_errors_are_mirrored() {
+fn the_venues_ws_errors_are_mirrored() {
     let (state, user) = world();
     let real = real();
     let sim_user = user.to_string();
-    let request = |subscription: Value| {
-        let mut subs: Vec<Live> = Vec::new();
-        let reply = request_reply(
-            &serde_json::json!({"method": "subscribe", "subscription": subscription}).to_string(),
-            &mut subs,
-            &state,
-        );
-        let ack = serde_json::to_value(&reply)
-            .ok()
-            .filter(|_| !matches!(reply, super::ws::WsPush::Silent));
-        let frames = subs
-            .last_mut()
-            .map(|live| pushes(live, &state, crate::now_ms()).len())
-            .unwrap_or(0);
-        (ack, frames)
-    };
-    let cases: [(&str, Value); 6] = [
-        (
-            "allMids:xyz",
-            serde_json::json!({"type": "allMids", "dex": "xyz"}),
-        ),
-        (
-            "allMids:empty",
-            serde_json::json!({"type": "allMids", "dex": ""}),
-        ),
-        (
-            "allMids:nope",
-            serde_json::json!({"type": "allMids", "dex": "nope"}),
-        ),
-        (
-            "clearinghouseState:nope",
-            serde_json::json!({"type": "clearinghouseState", "user": sim_user, "dex": "nope"}),
-        ),
-        (
-            "clearinghouseState:ALL_DEXS",
-            serde_json::json!({"type": "clearinghouseState", "user": sim_user, "dex": "ALL_DEXS"}),
-        ),
-        (
-            "openOrders:nope",
-            serde_json::json!({"type": "openOrders", "user": sim_user, "dex": "nope"}),
-        ),
-    ];
-    for (name, subscription) in cases {
-        let venue = &real["wsSilence"][name];
-        let (ack, frames) = request(subscription);
-        // The venue's count includes the ack.
-        let sim_total = usize::from(ack.is_some()) + frames;
-        assert_eq!(
-            sim_total as u64,
-            venue["frames"].as_u64().unwrap(),
-            "{name}"
-        );
-        match (&ack, &venue["ack"]) {
-            (Some(ack), expected) if !expected.is_null() => assert_eq!(ack, expected, "{name}"),
-            (None, expected) => assert!(expected.is_null(), "{name}"),
-            (Some(_), _) => panic!("{name}: the venue sends no ack"),
-        }
-    }
-
     // The captured error texts, with the capture's placeholder user.
     let placeholder = "0x1111111111111111111111111111111111111111";
     let mut subs: Vec<Live> = Vec::new();
@@ -1488,105 +1117,6 @@ fn the_venues_ws_silences_and_errors_are_mirrored() {
             "{name}"
         );
     }
-}
-
-/// The venue lists the dexes in one order on `allDexsClearinghouseState` and
-/// `pac`: the default dex first, then alphabetically (not in `perpDexs`
-/// order). The capture is the evidence, the sim follows the same rule over
-/// its own registry (default, xyz, flx here: flx sorts before xyz).
-#[test]
-#[allow(clippy::too_many_lines)] // one scenario over the dex order
-fn per_dex_pushes_list_the_dexes_in_the_venues_order() {
-    let real = real();
-    let venue: Vec<&str> = real["dexOrder"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_str().unwrap())
-        .collect();
-    assert_eq!(venue[0], "");
-    assert!(
-        venue[1..].windows(2).all(|w| w[0] < w[1]),
-        "the capture is alphabetical after the default dex: {venue:?}"
-    );
-
-    let (state, user) = world();
-    // The upstream list keeps its own order (the HIP-3 asset index's slot);
-    // the push lanes reorder it by the venue's rule (below).
-    let venue_order: Vec<String> = state
-        .feed
-        .perp_dexs()
-        .unwrap()
-        .into_iter()
-        .map(|dex| dex.map_or_else(String::new, |dex| dex.name))
-        .collect();
-    assert_eq!(
-        venue_order,
-        ["", "xyz", "flx"],
-        "the registry is in perpDexs order"
-    );
-    let mut registry: Vec<String> = state
-        .feed
-        .dex_collateral_tokens()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    registry.sort_unstable();
-    assert_eq!(registry, ["", "flx", "xyz"]);
-
-    let (_, frames, _) = subscribe(
-        &state,
-        &serde_json::json!({"type": "allDexsClearinghouseState", "user": user}),
-    );
-    let states = frames[0]["data"]["clearinghouseStates"].as_array().unwrap();
-    let all_dexs: Vec<&str> = states.iter().map(|s| s[0].as_str().unwrap()).collect();
-    assert_eq!(all_dexs, ["", "flx", "xyz"]);
-
-    let (_, frames, mut live) = subscribe(&state, &serde_json::json!({"type": "pac"}));
-    let pac = decode(&frames[0]);
-    let dexs: Vec<&str> = pac["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d[0].as_str().unwrap())
-        .collect();
-    assert_eq!(dexs, all_dexs, "pac and allDexsClearinghouseState agree");
-    // One slot per universe coin, the same dexes in every frame.
-    for dex in pac["data"].as_array().unwrap() {
-        assert_eq!(dex[1].as_array().unwrap().len(), 1, "{dex}");
-    }
-    state.feed.put_ctx(
-        "xyz:TSLA".into(),
-        crate::wire::funding_ctx("102", "102"),
-        crate::now_ms(),
-    );
-    // One pac period on: the venue's next frame (`ws::PAC_PERIOD_MS`).
-    let frames = pushes(&mut live, &state, crate::now_ms() + super::ws::PAC_PERIOD_MS);
-    let next = decode(&serde_json::from_str(&frames[0]).unwrap());
-    let later: Vec<&str> = next["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d[0].as_str().unwrap())
-        .collect();
-    assert_eq!(later, all_dexs, "every dex is listed in every frame");
-}
-
-/// The flat `fastAssetCtxs` map covers the default dex's coins and the builder
-/// dexes' prefixed ones.
-#[test]
-fn fast_asset_ctxs_is_one_map_over_every_dex() {
-    let (state, _) = world();
-    let (_, frames, _) = subscribe(&state, &serde_json::json!({"type": "fastAssetCtxs"}));
-    let fast = decode(&frames[0]);
-    let mut keys: Vec<&str> = fast["data"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["ETH", "flx:TSLA", "xyz:TSLA"]);
 }
 
 /// Law (H4): a stale feed is served as the venue serves a lagging node: 200,

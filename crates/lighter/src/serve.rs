@@ -1,9 +1,9 @@
 //! The Lighter sim's own `/stream`, served to its clients as Lighter serves
 //! it (<https://docs.lighter.xyz/api/websocket>), on the session both sims
-//! share (`diorama_follow::serve`): the market channels `order_book/{id}`,
-//! `market_stats/{id}` or `market_stats/all`, and `trade/{id}`, from the same
-//! composed market the REST reads serve (a scenario's held price and the
-//! engine's consumed levels included).
+//! share (`diorama_follow::serve`): the market channels a consumer subscribes
+//! (`serve_surface_tests.rs`), `order_book/{id}` and `market_stats/all`, from
+//! the same composed market the REST reads serve (a scenario's held price and
+//! the engine's consumed levels included).
 //!
 //! Measured on the venue (2026-12-11), and answered the same: a socket opens
 //! with `{"session_id", "type":"connected"}`; a subscription's first push is
@@ -28,12 +28,9 @@
 //!   none, or a scenario's) is stamped with the sim's: the instant it was
 //!   read (a scenario's present), and the frame's own send time. The sim's
 //!   own consumption of a level changes the served sizes and not the clocks.
-//! - `market_stats`: the venue's own entry for each market, its mark, index
-//!   and current funding rate the plane's (as `orderBookDetails` is served);
-//!   `all` sends every market on subscribe, then the markets that changed.
-//! - `trade`: the venue's tape (`crate::stream`), the last [`RECENT`] trades
-//!   and liquidation trades on subscribe, then each new batch. The sim's own
-//!   executions are its `GET /api/v1/trades`, not this tape.
+//! - `market_stats/all`: the venue's own entry for each market, its mark,
+//!   index and current funding rate the plane's (as `orderBookDetails` is
+//!   served): every market on subscribe, then the markets that changed.
 //!
 //! - `account_all/{account}`: one account's state (`crate::account_all`):
 //!   a snapshot, then what changed, at the session's tick (not the market's
@@ -41,7 +38,7 @@
 //!   ([`StreamServer::with_venue`]); an account the venue does not know is
 //!   `30005 Invalid Channel` (not measured).
 //!
-//! A book or tape subscription leases its market, so the follower streams
+//! A book subscription leases its market, so the follower streams
 //! it while a client watches (`diorama_follow::interest`). Pure but for the
 //! socket's session and a book's warm read.
 use crate::listing::MarketDetail;
@@ -57,7 +54,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The trades a `trade` subscription's first frame carries, of each kind.
+/// The trades of each kind the venue's tape keeps (`crate::market::TAPE`):
+/// what a `trade` subscription's first frame carried. No served channel reads
+/// the tape (DIO-U05).
 pub const RECENT: usize = 50;
 
 /// A burst of market changes is coalesced over this window: the venue's own
@@ -77,9 +76,8 @@ const SEND_WITHIN: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sub {
     Book(u16),
-    /// One market's, or `all` (`None`).
-    Stats(Option<u16>),
-    Trades(u16),
+    /// `market_stats/all`.
+    Stats,
     /// One account's `account_all`.
     Account(u64),
 }
@@ -90,18 +88,16 @@ impl Sub {
     pub fn pushed(&self) -> String {
         match self {
             Self::Book(id) => format!("order_book:{id}"),
-            Self::Stats(None) => "market_stats:all".into(),
-            Self::Stats(Some(id)) => format!("market_stats:{id}"),
-            Self::Trades(id) => format!("trade:{id}"),
+            Self::Stats => "market_stats:all".into(),
             Self::Account(account) => crate::account_all::channel(*account),
         }
     }
 
-    /// The market whose book and tape the subscription reads.
+    /// The market whose book the subscription reads.
     fn market(&self) -> Option<u16> {
         match self {
-            Self::Book(id) | Self::Trades(id) | Self::Stats(Some(id)) => Some(*id),
-            Self::Stats(None) | Self::Account(_) => None,
+            Self::Book(id) => Some(*id),
+            Self::Stats | Self::Account(_) => None,
         }
     }
 }
@@ -122,8 +118,6 @@ enum Mem {
     Book(Option<([BTreeMap<String, String>; 2], u64)>),
     /// Each market's entry last sent; `None` before the first frame.
     Stats(Option<BTreeMap<u16, Value>>),
-    /// The tape number last sent; `None` before the first frame.
-    Trades(Option<u64>),
     /// What the account's channel last sent; `None` before the snapshot.
     Account(Option<crate::account_all::Sent>),
 }
@@ -176,22 +170,19 @@ impl StreamServer {
     fn parse(&self, channel: &str) -> Result<Sub, Refused> {
         let (kind, rest) = channel.split_once('/').ok_or(Refused::Channel)?;
         if kind == "market_stats" && rest == "all" {
-            return Ok(Sub::Stats(None));
+            return Ok(Sub::Stats);
         }
         if kind == "account_all" {
             let venue = self.venue.as_ref().ok_or(Refused::Channel)?;
             let account: u64 = rest.parse().map_err(|_| Refused::Channel)?;
             return crate::account_all::known(venue, account).then_some(Sub::Account(account)).ok_or(Refused::Channel);
         }
-        let make: fn(u16) -> Sub = match kind {
-            "order_book" => Sub::Book,
-            "trade" => Sub::Trades,
-            "market_stats" => |id| Sub::Stats(Some(id)),
-            _ => return Err(Refused::Channel),
-        };
+        if kind != "order_book" {
+            return Err(Refused::Channel);
+        }
         let id: u16 = rest.parse().map_err(|_| Refused::Market)?;
         self.detail(id).ok_or(Refused::Market)?;
-        Ok(make(id))
+        Ok(Sub::Book(id))
     }
 
     fn subscribe(&self, channel: &str, subs: &mut Vec<Live>) -> Option<String> {
@@ -204,13 +195,12 @@ impl StreamServer {
             return Some(error(30_003, &format!("Already Subscribed to : {}", sub.pushed())));
         }
         let lease = match sub {
-            Sub::Book(id) | Sub::Trades(id) => self.detail(id).and_then(|d| self.market.lease(&d.symbol)),
-            Sub::Stats(_) | Sub::Account(_) => None,
+            Sub::Book(id) => self.detail(id).and_then(|d| self.market.lease(&d.symbol)),
+            Sub::Stats | Sub::Account(_) => None,
         };
         let mem = match sub {
             Sub::Book(_) => Mem::Book(None),
-            Sub::Stats(_) => Mem::Stats(None),
-            Sub::Trades(_) => Mem::Trades(None),
+            Sub::Stats => Mem::Stats(None),
             Sub::Account(_) => Mem::Account(None),
         };
         subs.push(Live { sub, mem, _lease: lease });
@@ -303,11 +293,8 @@ impl StreamServer {
         Some(entry)
     }
 
-    fn stats_frames(&self, scope: Option<u16>, mem: &mut Option<BTreeMap<u16, Value>>, now_ms: u64) -> Vec<String> {
-        let ids: Vec<u16> = match scope {
-            Some(id) => vec![id],
-            None => self.market.listing().map(|l| l.markets.iter().map(|m| m.detail.market_id).collect()).unwrap_or_default(),
-        };
+    fn stats_frames(&self, mem: &mut Option<BTreeMap<u16, Value>>, now_ms: u64) -> Vec<String> {
+        let ids: Vec<u16> = self.market.listing().map(|l| l.markets.iter().map(|m| m.detail.market_id).collect()).unwrap_or_default();
         let next: BTreeMap<u16, Value> = ids.into_iter().filter_map(|id| Some((id, self.stats_entry(id, now_ms)?))).collect();
         if next.is_empty() {
             return Vec::new();
@@ -321,40 +308,10 @@ impl StreamServer {
         if changed.is_empty() {
             return Vec::new();
         }
-        let payload = match scope {
-            Some(id) => changed.get(&id).cloned().unwrap_or(Value::Null),
-            None => Value::Object(changed.iter().map(|(id, e)| (id.to_string(), e.clone())).collect()),
-        };
-        let channel = Sub::Stats(scope).pushed();
+        let payload = Value::Object(changed.iter().map(|(id, e)| (id.to_string(), e.clone())).collect());
+        let channel = Sub::Stats.pushed();
         *mem = Some(next);
         vec![json!({ "channel": channel, "market_stats": payload, "timestamp": now_ms, "type": kind }).to_string()]
-    }
-
-    fn trade_frames(&self, id: u16, mem: &mut Option<u64>) -> Vec<String> {
-        let (trades, last) = self.market.trades_after(id, mem.unwrap_or(0));
-        let first = mem.is_none();
-        if trades.is_empty() && !first {
-            return Vec::new();
-        }
-        let (liquidations, trades): (Vec<Value>, Vec<Value>) = trades.into_iter().partition(|t| t["type"] == "liquidation");
-        let recent = |list: Vec<Value>| -> Vec<Value> {
-            if first {
-                let skip = list.len().saturating_sub(RECENT);
-                list.into_iter().skip(skip).collect()
-            } else {
-                list
-            }
-        };
-        let kind = if first { "subscribed/trade" } else { "update/trade" };
-        *mem = Some(last);
-        vec![json!({
-            "channel": Sub::Trades(id).pushed(),
-            "liquidation_trades": recent(liquidations),
-            "nonce": last,
-            "trades": recent(trades),
-            "type": kind,
-        })
-        .to_string()]
     }
 }
 
@@ -435,8 +392,7 @@ impl Served for StreamServer {
     fn pushes(&self, live: &mut Live, now_ms: u64) -> Vec<String> {
         match (&live.sub, &mut live.mem) {
             (Sub::Book(id), Mem::Book(mem)) => self.book_frames(*id, mem, now_ms),
-            (Sub::Stats(scope), Mem::Stats(mem)) => self.stats_frames(*scope, mem, now_ms),
-            (Sub::Trades(id), Mem::Trades(mem)) => self.trade_frames(*id, mem),
+            (Sub::Stats, Mem::Stats(mem)) => self.stats_frames(mem, now_ms),
             (Sub::Account(account), Mem::Account(sent)) => match &self.venue {
                 Some(venue) => crate::account_all::frames(venue, *account, sent, now_ms),
                 None => Vec::new(),

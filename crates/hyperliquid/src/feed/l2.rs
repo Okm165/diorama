@@ -143,8 +143,17 @@ fn apply_diff(book: &mut L2Book, diff: &Value) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ws_codec::deflate_b64;
     use serde_json::json;
+
+    /// Base64 of the raw deflate stream of `json`: what the venue's
+    /// compressed frames carry.
+    fn deflate_b64(json: &str) -> String {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(json.as_bytes()).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap())
+    }
 
     fn snapshot() -> Value {
         json!({"s": {"coin": "BTC", "time": 10, "levels": [

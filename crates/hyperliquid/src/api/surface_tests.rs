@@ -221,3 +221,42 @@ async fn a_type_no_consumer_asks_is_unrouted() {
     }
     assert_eq!(served, Vec::<String>::new());
 }
+
+/// The channels no consumer subscribes (DIO-U05): not served.
+const UNSUBSCRIBED: &[&str] = &[
+    "allMids",
+    "l2Book",
+    "webData3",
+    "clearinghouseState",
+    "openOrders",
+    "spotState",
+    "fastAssetCtxs",
+    "pac",
+    "l2",
+    "candle",
+    "allDexsClearinghouseState",
+    "userFills",
+    "userFundings",
+    "activeAssetData",
+    "trades",
+    "orderUpdates",
+    "userEvents",
+];
+
+/// Law (DIO-U05): a channel no consumer subscribes is not one the mirror
+/// serves (the venue's parse error answers it).
+#[test]
+fn a_channel_no_consumer_subscribes_is_not_served() {
+    let served: Vec<&str> = UNSUBSCRIBED
+        .iter()
+        .copied()
+        .filter(|channel| {
+            let sub = serde_json::json!({
+                "type": channel, "coin": "ETH", "c": "ETH", "interval": "1m",
+                "user": "0x0000000000000000000000000000000000000001",
+            });
+            serde_json::from_value::<super::ws::Subscription>(sub).is_ok()
+        })
+        .collect();
+    assert_eq!(served, Vec::<&str>::new());
+}

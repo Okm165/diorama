@@ -719,21 +719,6 @@ impl From<diorama_market::book::Book> for L2Book {
     }
 }
 
-/// `activeAssetData`: per-coin leverage + trade limits for a user.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ActiveAssetData {
-    pub user: Address,
-    pub coin: String,
-    pub leverage: Leverage,
-    #[serde(serialize_with = "decimal_nano::serialize_pair")]
-    pub max_trade_szs: [Decimal; 2],
-    #[serde(serialize_with = "decimal_nano::serialize_pair")]
-    pub available_to_trade: [Decimal; 2],
-    #[serde(serialize_with = "decimal_nano::serialize")]
-    pub mark_px: Decimal,
-}
-
 /// `allMids`: a plain `{coin: px}` map (the default dex's perps, spot `@N`
 /// and outcome `#N` keys; a builder dex's are `dex:COIN`).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -849,14 +834,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(table.margin_tiers[1].max_leverage, 20);
-
-        let active: ActiveAssetData = serde_json::from_str(
-            r#"{"user":"0x00000000000000000000000000000000000000a1","coin":"BTC",
-                "leverage":{"type":"cross","value":20},"maxTradeSzs":["0.0","0.0"],
-                "availableToTrade":["0.0","0.0"],"markPx":"81697.0"}"#,
-        )
-        .unwrap();
-        assert_eq!(active.leverage.kind, LeverageType::Cross);
 
         let spot: SpotClearinghouseState = serde_json::from_str(r#"{"balances":[]}"#).unwrap();
         assert!(spot.balances.is_empty());

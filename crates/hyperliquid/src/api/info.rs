@@ -18,8 +18,7 @@ use crate::feed::limits::weight;
 use crate::feed::MarketFeed;
 use crate::sim::{account, Sim};
 use crate::wire::{
-    ActiveAssetData, ClearinghouseState, InfoRequest, Leverage, LeverageType, Meta, MetaAndAssetCtxs,
-    UserAbstraction,
+    ClearinghouseState, InfoRequest, Meta, MetaAndAssetCtxs, UserAbstraction,
 };
 use alloy_primitives::Address;
 use axum::body::Bytes;
@@ -193,16 +192,6 @@ pub(crate) enum DexScope {
     One(String),
     /// `ALL_DEXS`.
     All,
-}
-
-impl DexScope {
-    /// Whether a coin belongs to the selected dexes.
-    pub(crate) fn covers(&self, coin: &str) -> bool {
-        match self {
-            DexScope::One(dex) => dex_of_coin(coin) == dex,
-            DexScope::All => true,
-        }
-    }
 }
 
 /// Resolve a `dex` argument: `None` is the default dex, `ALL_DEXS` selects
@@ -467,23 +456,6 @@ fn trigger_condition(order: &crate::sim::order::RestingOrder) -> String {
             format!("Price {arrow} {}", t.trigger_px.normalize())
         }
     }
-}
-
-/// The account's resting orders in the selected dexes, newest first (the
-/// venue's order: the sampled lists run from the latest oid down).
-pub(crate) fn resting_in(
-    state: &ApiState,
-    user: Address,
-    scope: &DexScope,
-) -> Result<Vec<crate::sim::order::RestingOrder>> {
-    let mut rows: Vec<_> = state
-        .sim
-        .resting_orders(Some(user.into()))?
-        .into_iter()
-        .filter(|r| scope.covers(&r.coin))
-        .collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.oid));
-    Ok(rows)
 }
 
 /// One order's status row inside `orderStatus` (the docs' `order` object).
@@ -1231,68 +1203,6 @@ async fn candle_snapshot(state: &ApiState, body: &Bytes, req: &crate::wire::Cand
     served(answer)
 }
 
-/// `activeAssetData`: the coin's mark, the user's leverage, and the sizes the
-/// withdrawable margin supports at that leverage.
-pub(crate) fn active_asset_data(
-    state: &ApiState,
-    user: Address,
-    account: &account::Account,
-    coin: &str,
-) -> Result<ActiveAssetData> {
-    let mark = state.feed.mark(coin).ok_or_else(|| Error::NoMarket {
-        coin: coin.to_string(),
-    })?;
-    // The leverage the next order on the coin would use: the open position's
-    // own, else the account's last setting, else the venue's default (measured
-    // on real accounts with no position: cross at min(max, 20), isolated with
-    // `rawUsd: "0.0"` on an isolated-only market).
-    let meta = diorama_market::market::Market::registry_for_lookup(state.feed.as_ref(), coin);
-    let setting = state.sim.leverage_setting_for(user, coin, meta.as_ref())?;
-    let raw_usd = (setting.mode == LeverageType::Isolated).then(|| {
-        // The row's figure: the isolated equity less the signed position value.
-        account.positions.get(coin).map_or(Decimal::ZERO, |p| {
-            let value = mark * p.szi.abs();
-            let signed = if p.szi.is_sign_negative() {
-                -value
-            } else {
-                value
-            };
-            let pnl = p.unrealized_pnl(mark).unwrap_or(Decimal::ZERO);
-            p.margin_used + pnl - signed
-        })
-    });
-    let leverage = Leverage {
-        kind: setting.mode,
-        value: setting.leverage,
-        raw_usd,
-    };
-    // `availableToTrade` is the free margin (value minus used minus the open
-    // orders' reservations) — the same figure the placement check reads — not
-    // `withdrawable`, which the docs' transfer rule bounds. The account's view
-    // spans every dex (its positions may sit on a builder dex), so the union
-    // meta prices it, not the coin's own dex's.
-    let available = state
-        .sim
-        .available_for(&state.feed, user, crate::feed::dex::dex_of_coin(coin), None)?
-        .ok_or_else(|| Error::NotFound {
-            what: format!("{user} is not a simulated account"),
-        })?
-        .max(Decimal::ZERO);
-    let max_sz = account::ratio_or(
-        account::mul(available, Decimal::from(leverage.value), "max size")?,
-        mark,
-        Decimal::ZERO,
-    );
-    Ok(ActiveAssetData {
-        user,
-        coin: coin.to_string(),
-        leverage,
-        max_trade_szs: [max_sz, max_sz],
-        available_to_trade: [available, available],
-        mark_px: mark,
-    })
-}
-
 /// `userAbstraction` for a sim account (the control read shares it).
 pub(crate) fn abstraction_of(account: &account::Account) -> UserAbstraction {
     account::mode_of(account)
@@ -1466,27 +1376,6 @@ mod tests {
         let observed: Decimal = aggregated.levels[0].iter().map(|l| l.sz).sum();
         assert_eq!(observed, Decimal::from(3), "the size the ladder carried, no more");
         assert!(aggregated.levels[1].is_empty() && aggregated.spread.is_none(), "no ask: no spread");
-    }
-
-    /// `activeAssetData` for an account the sim never saw is refused by name:
-    /// the old zero available balance fabricated a tradable row for an
-    /// unknown user.
-    #[test]
-    fn active_asset_data_refuses_an_unsimulated_account() {
-        let feed = crate::sim::feed_with(&[("ETH", "100", "101")]);
-        feed.put_meta(crate::sim::meta_with("ETH", 10), crate::now_ms());
-        let api = crate::feed::rest::RestClient::new(&["http://127.0.0.1:1".to_string()]).unwrap();
-        let state = ApiState::new(
-            Arc::new(feed),
-            Arc::new(crate::sim::memory()),
-            api,
-            None,
-            std::time::Duration::from_secs(1),
-        );
-        let user = Address::repeat_byte(0xaa);
-        let err = active_asset_data(&state, user, &account::Account::default(), "ETH").unwrap_err();
-        assert!(matches!(err, Error::NotFound { .. }), "{err}");
-        assert!(err.to_string().contains("not a simulated account"), "{err}");
     }
 
     /// `meta?dex=` answers the named builder dex's cached meta; the default

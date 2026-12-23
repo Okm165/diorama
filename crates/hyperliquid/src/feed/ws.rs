@@ -6,8 +6,8 @@
 //! One upstream socket carries every stream (see [`crate::feed::relay`]):
 //! `allMids` from the open, an `activeAssetCtx` for every live coin of every
 //! perp dex, an `l2` book feed and the tape for each coin someone needs, and
-//! a `candle` stream for each coin and interval a downstream session listens
-//! to ([`crate::feed::candles`]).
+//! a `candle` stream for each coin and interval whose `candleSnapshot` series
+//! is read ([`crate::feed::series`]).
 //! The plain `l2Book` channel was measured at one 20-level frame every 5 to
 //! 12 s, while `l2` is a snapshot plus a diff about every half second (the
 //! channel its own app uses), rebuilt into full books by
@@ -213,11 +213,9 @@ pub struct MarketStream {
 pub type WsClient = Follower<MarketStream>;
 
 /// The market lane for `feed` over the `pool`'s endpoints, spending from the
-/// feed's upstream meter (the one its REST reads spend from). The lane
-/// carries the feed's candle streams from here on.
+/// feed's upstream meter (the one its REST reads spend from).
 pub fn client(feed: Arc<MarketFeed>, pool: EndpointPool) -> WsClient {
     let (meter, metrics) = (feed.meter.clone(), feed.follow.clone());
-    feed.candles.carry();
     Follower::new(MarketStream { feed }, pool, meter).with_metrics(metrics)
 }
 
@@ -988,39 +986,42 @@ mod tests {
     /// The venue's candle frame, as captured (`api/fixtures/real.json`).
     const CANDLE: &str = r#"{"channel":"candle","data":{"t":1794842940000,"T":1794842999999,"s":"BTC","i":"1m","o":"64283.0","c":"64276.0","h":"64283.0","l":"64270.0","v":"4.88488","n":51}}"#;
 
-    /// Law: the listeners of one coin and interval are one upstream
-    /// subscription on the follower's socket, spent from the upstream IP's
-    /// meter (one slot, one message); the venue's frame reaches each of them
-    /// untouched; the stream is unsubscribed, and its slot released, only
-    /// when the last listener leaves.
+    /// The `candleSnapshot` read of BTC's 1m series at `now`: what keeps its
+    /// stream wanted.
+    fn read_series(feed: &MarketFeed, now: u64) {
+        let _ = feed.series.window(&("BTC".to_string(), "1m".to_string()), (0, 60_000), now, 0);
+    }
+
+    /// Law: a read candle series is one upstream subscription on the
+    /// follower's socket, spent from the upstream IP's meter (one slot, one
+    /// message), however often it is read; the venue's frame is folded as the
+    /// stream's; the stream is unsubscribed, and its slot released, once the
+    /// series is no longer read.
     #[test]
-    fn listeners_of_one_candle_stream_are_one_metered_upstream_subscription() {
+    fn a_read_candle_series_is_one_metered_upstream_subscription() {
         let client = client();
         let feed = Arc::clone(&stream(&client).feed);
         let mut state = SessionState::default();
         let now = crate::now_ms();
         let _ = frames(&client, &mut state, now);
         let slots = feed.meter.open().1;
-        let messages = |feed: &MarketFeed| crate::feed::limits::LIMITS.ws_messages_per_minute - feed.meter.take_messages(u32::MAX, now + 60_000 - 1);
 
-        let mut first = feed.candles.subscribe("BTC", "1m").unwrap();
-        let mut second = feed.candles.subscribe("BTC", "1m").unwrap();
-        assert_eq!(frames(&client, &mut state, now), [candle_sub("subscribe", "BTC", "1m")], "two listeners, one subscribe");
+        read_series(&feed, now);
+        read_series(&feed, now);
+        assert_eq!(frames(&client, &mut state, now), [candle_sub("subscribe", "BTC", "1m")], "two reads, one subscribe");
         assert_eq!(feed.meter.open().1, slots + 1, "one subscription slot");
         assert!(frames(&client, &mut state, now).is_empty(), "nothing more to ask");
+        // Two contexts at the first sync, then the candle's subscribe: every
+        // frame sent was a counted client message.
+        let sent = crate::feed::limits::LIMITS.ws_messages_per_minute - feed.meter.take_messages(u32::MAX, now + 60_000 - 1);
+        assert_eq!(sent, 3);
 
         assert_eq!(handle(&client, &mut state, CANDLE), diorama_follow::Handled::Data { first: true });
         assert!(state.seen().contains(&Stream::Candle("BTC".into(), "1m".into())));
-        assert_eq!((first.latest().as_deref(), second.latest().as_deref()), (Some(CANDLE), Some(CANDLE)));
 
-        drop(first);
-        assert!(frames(&client, &mut state, now).is_empty(), "one listener still holds the stream");
-        drop(second);
-        assert_eq!(frames(&client, &mut state, now), [candle_sub("unsubscribe", "BTC", "1m")], "the last listener left");
+        let unread = now + crate::feed::series::KEEP_MS;
+        assert_eq!(frames(&client, &mut state, unread), [candle_sub("unsubscribe", "BTC", "1m")], "no longer read");
         assert_eq!(feed.meter.open().1, slots, "its slot is released");
-        // Two contexts at the first sync, then the candle's subscribe and
-        // unsubscribe: every frame sent was a counted client message.
-        assert_eq!(messages(&feed), 4);
     }
 
     /// Law: a candle stream waits when the venue's limits admit no more
@@ -1034,7 +1035,7 @@ mod tests {
         let mut state = SessionState::default();
         let now = crate::now_ms();
         let _ = frames(&client, &mut state, now);
-        let _listener = feed.candles.subscribe("BTC", "1m").unwrap();
+        read_series(&feed, now);
         let free = crate::feed::limits::LIMITS.ws_subscriptions - feed.meter.open().1;
         assert!(feed.meter.try_subscribe(free, now), "every slot the venue allows the IP is held");
         assert!(frames(&client, &mut state, now).is_empty(), "no slot: the candle stream is not asked for");
@@ -1047,25 +1048,30 @@ mod tests {
         assert!(frames(&client, &mut state, now).is_empty(), "not asked for again inside the cooldown");
     }
 
-    /// Law: a candle listener opens no connection of its own. While the
+    /// Law: a read candle series opens no connection of its own. While the
     /// meter admits no connection (the venue's open-connection limit is
     /// held), the venue is not connected at all; once one is free, the
-    /// follower's one socket carries the candle subscription and the
-    /// listener gets the venue's frame.
+    /// follower's one socket carries the candle subscription.
     #[tokio::test]
-    async fn a_candle_listener_never_opens_a_connection_the_meter_refused() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn a_candle_series_never_opens_a_connection_the_meter_refused() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = connections.clone();
+        let asked = Arc::new(AtomicBool::new(false));
+        let candle_asked = asked.clone();
         let server = tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
                 accepted.fetch_add(1, Ordering::Relaxed);
+                let candle_asked = candle_asked.clone();
                 tokio::spawn(async move {
                     let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
                     while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        if text.contains(r#""type":"candle""#) {
+                            candle_asked.store(true, Ordering::Relaxed);
+                        }
                         if text.contains(r#""type":"candle""#) && socket.send(Message::Text(CANDLE.into())).await.is_err() {
                             return;
                         }
@@ -1080,21 +1086,19 @@ mod tests {
         assert!((0..limit).all(|_| feed.meter.try_connect(now)), "every connection the venue allows the IP is open");
         let pool = EndpointPool::new(&[format!("ws://{addr}")], diorama_anvil::Scheme::Ws, diorama_anvil::PoolPolicy::default()).unwrap();
         let task = tokio::spawn(super::client(feed.clone(), pool).run());
-        let mut candles = feed.candles.subscribe("BTC", "1m").unwrap();
+        read_series(&feed, crate::now_ms());
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(connections.load(Ordering::Relaxed), 0, "no connection the meter refused, for the lane or for the candle");
-        assert_eq!(candles.latest(), None);
+        assert!(!asked.load(Ordering::Relaxed));
 
         feed.meter.disconnected(0);
-        let mut got = None;
         for _ in 0..100 {
-            got = candles.latest();
-            if got.is_some() {
+            if asked.load(Ordering::Relaxed) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(got.as_deref(), Some(CANDLE), "the venue's frame, on the follower's socket");
+        assert!(asked.load(Ordering::Relaxed), "the candle subscription, on the follower's socket");
         assert_eq!(connections.load(Ordering::Relaxed), 1, "one connection carries it");
         assert_eq!(feed.meter.open().0, limit, "and it is the one the meter admitted");
         task.abort();

@@ -115,24 +115,6 @@ fn market_stats_send_the_venues_entries_then_what_changed() {
     assert_eq!((next["type"].clone(), next["market_stats"]["0"]["mark_price"].clone()), (json!("update/market_stats"), json!("101.00")));
 }
 
-/// Law: `trade` sends the tape's recent trades and liquidations on
-/// subscribe, then only each new batch.
-#[test]
-fn the_trade_channel_sends_the_tape_then_each_new_batch() {
-    let server = server(&["ETH"]);
-    let trade = |id: u64, kind: &str| json!({"trade_id": id, "type": kind, "market_id": 0, "price": "100.00", "size": "1.0000"});
-    server.market.put_trades(0, &[trade(1, "trade"), trade(2, "liquidation")]);
-    let mut subs = Vec::new();
-    server.request(r#"{"type":"subscribe","channel":"trade/0"}"#, &mut subs);
-    let first = value(&server.pushes(&mut subs[0], 0)[0]);
-    assert_eq!(first["type"], "subscribed/trade");
-    assert_eq!((first["trades"].clone(), first["liquidation_trades"].clone()), (json!([trade(1, "trade")]), json!([trade(2, "liquidation")])));
-    assert!(server.pushes(&mut subs[0], 0).is_empty());
-    server.market.put_trades(0, &[trade(3, "trade")]);
-    let next = value(&server.pushes(&mut subs[0], 0)[0]);
-    assert_eq!((next["type"].clone(), next["trades"].clone()), (json!("update/trade"), json!([trade(3, "trade")])));
-}
-
 /// Law: a book subscription keeps its market streamed while it lives (a
 /// market no unit keeps), and its grace runs from the unsubscribe.
 #[test]

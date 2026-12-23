@@ -78,12 +78,6 @@ pub(crate) struct MarketTrade {
     pub tid: u64,
     /// The buyer and the seller, in the venue's order.
     pub users: Vec<String>,
-    /// The sim's own **ingestion order** (never on the wire). The venue's
-    /// `tid` is *not* an ordering key — measured live 2026-11-23: consecutive
-    /// pushes carry tids 455934785646454 then 15595665306250 — so a
-    /// subscriber's cursor is this counter, not the trade id.
-    #[serde(default, skip)]
-    pub seq: u64,
 }
 
 /// The live cache (never persisted: it is a cache, and a stale file would
@@ -116,10 +110,6 @@ struct Cache {
     /// `trades` stream. A cache, never persisted: a reconnect is served only
     /// new trades, exactly as the venue serves them.
     trades: BTreeMap<String, VecDeque<MarketTrade>>,
-    /// The tape's ingestion counter: every appended trade takes the next
-    /// value, so a downstream cursor is an arrival position and never an
-    /// assumption about the venue's (non-monotonic) `tid`.
-    next_trade_seq: u64,
     ctxs: BTreeMap<String, AssetCtx>,
     /// `perpsAtOpenInterestCap`'s last answer per dex (the venue's cap list).
     /// An absent dex = the market plane has not answered for it yet: the order
@@ -225,9 +215,6 @@ pub struct MarketFeed {
     /// socket carries (contexts permanent, books demand-driven). See
     /// [`relay`] for the two policies and the venue's own budgets.
     pub(crate) relay: std::sync::Arc<relay::Relay>,
-    /// The venue's candle streams the downstream sessions listen to
-    /// ([`candles`]); the follower carries one stream a coin and interval.
-    pub(crate) candles: candles::CandleHub,
     /// The candle series `candleSnapshot` reads are answered from
     /// ([`series`]); the follower carries their streams while they are read.
     pub(crate) series: series::CandleSeries,
@@ -253,7 +240,6 @@ impl MarketFeed {
             file,
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
-            candles: candles::CandleHub::default(),
             series: series::CandleSeries::default(),
             changes: tokio::sync::watch::channel(0).0,
         })
@@ -273,7 +259,6 @@ impl MarketFeed {
             file: PlaneFile::new(None, PLANE),
             rest: std::sync::OnceLock::new(),
             relay: std::sync::Arc::default(),
-            candles: candles::CandleHub::default(),
             series: series::CandleSeries::default(),
             changes: tokio::sync::watch::channel(0).0,
         }
@@ -388,18 +373,13 @@ impl MarketFeed {
     pub(crate) fn desired_streams(&self, now_ms: u64) -> std::collections::BTreeSet<relay::Stream> {
         let wanted = self.wanted_coins(now_ms);
         let permanent = self.permanent_ctx_coins();
-        let mut candles = self.candles.wanted();
-        candles.extend(self.series.wanted(now_ms));
-        candles.sort();
-        candles.dedup();
+        let candles = self.series.wanted(now_ms);
         self.relay.desired(&permanent, &wanted, &candles, now_ms)
     }
 
-    /// The venue's candle `frame` for `(coin, interval)`: handed to the
-    /// sessions listening to it, and the change signal raised so they push it
-    /// now.
+    /// The venue's candle `frame` for `(coin, interval)`: folded into its
+    /// series, and the change signal raised.
     pub(crate) fn put_candle(&self, coin: &str, interval: &str, frame: &str) {
-        self.candles.publish(coin, interval, frame);
         self.series.stream(&(coin.to_string(), interval.to_string()), frame, crate::now_ms());
         self.notify();
     }
@@ -735,9 +715,7 @@ impl MarketFeed {
             return;
         }
         let mut c = self.write();
-        for mut trade in trades {
-            trade.seq = c.next_trade_seq;
-            c.next_trade_seq = c.next_trade_seq.saturating_add(1);
+        for trade in trades {
             let coin = trade.coin.clone();
             let tape = c.trades.entry(coin).or_default();
             tape.push_back(trade);
@@ -747,27 +725,6 @@ impl MarketFeed {
         }
         drop(c);
         self.notify();
-    }
-
-    /// The tape's current ingestion head: a new subscriber's cursor, so its
-    /// first push carries only what happened after the subscribe (the venue
-    /// pushes no tape history, measured live 2026-11-23).
-    pub(crate) fn trade_seq_head(&self) -> u64 {
-        self.read().next_trade_seq
-    }
-
-    /// The coin's tape entries ingested after the cursor (arrival order,
-    /// oldest first). The cursor is [`MarketTrade::seq`] — the venue's `tid`
-    /// is not monotonic and cannot order a tape.
-    pub(crate) fn market_trades_since(&self, coin: &str, after: u64) -> Vec<MarketTrade> {
-        let c = self.read();
-        let Some(tape) = c.trades.get(coin) else {
-            return Vec::new();
-        };
-        tape.iter()
-            .filter(|trade| trade.seq > after)
-            .cloned()
-            .collect()
     }
 
 
@@ -1095,40 +1052,6 @@ impl MarketFeed {
             .unwrap_or_default()
     }
 
-    /// Every dex's meta in `perpDexs` order (what `allPerpMetas` serves),
-    /// followed by any dex meta that landed without a `perpDexs` slot.
-    pub(crate) fn metas(&self) -> Vec<Meta> {
-        let c = self.read();
-        let mut metas = Vec::with_capacity(c.dex_metas.len() + 1);
-        let mut seen: Vec<String> = Vec::with_capacity(c.dex_metas.len() + 1);
-        if let Some(dexs) = &c.perp_dexs {
-            for slot in dexs {
-                let name = slot.as_ref().map_or("", |dex| dex.name.as_str());
-                if name.is_empty() {
-                    if let Some(meta) = &c.meta {
-                        metas.push(meta.clone());
-                        seen.push(String::new());
-                    }
-                } else if let Some(meta) = c.dex_metas.get(name) {
-                    metas.push(meta.clone());
-                    seen.push(name.to_string());
-                }
-            }
-        }
-        if !seen.iter().any(String::is_empty) {
-            if let Some(meta) = &c.meta {
-                metas.insert(0, meta.clone());
-            }
-        }
-        metas.extend(
-            c.dex_metas
-                .iter()
-                .filter(|(name, _)| !seen.iter().any(|known| known == *name))
-                .map(|(_, meta)| meta.clone()),
-        );
-        metas
-    }
-
     /// The meta of the dex that lists `coin` (`None` = no dex lists it).
     pub(crate) fn meta_for_coin(&self, coin: &str) -> Option<Meta> {
         self.meta_of(dex_of_coin(coin))
@@ -1147,33 +1070,6 @@ impl MarketFeed {
         c.dex_metas
             .get(dex)
             .map_or(0, |meta| meta.collateral_token)
-    }
-
-    /// Every dex with its coin names in universe order: the default dex
-    /// first, then the other cached dexes in name order. This is the push
-    /// lanes' per-tick read, so only the names are copied.
-    pub(crate) fn dex_coins(&self) -> Vec<(String, Vec<String>)> {
-        let c = self.read();
-        let mut dexs: Vec<(String, Vec<String>)> = c
-            .dex_metas
-            .iter()
-            .map(|(dex, meta)| {
-                (
-                    dex.clone(),
-                    meta.universe.iter().map(|a| a.name.clone()).collect(),
-                )
-            })
-            .collect();
-        if let Some(meta) = &c.meta {
-            dexs.insert(
-                0,
-                (
-                    String::new(),
-                    meta.universe.iter().map(|a| a.name.clone()).collect(),
-                ),
-            );
-        }
-        dexs
     }
 
     /// The name of spot token `index` (the venue's spot meta). Token 0 is
@@ -2352,16 +2248,6 @@ mod tests {
         assert_eq!(feed.collateral_token_of(""), 0);
         assert_eq!(feed.collateral_token_of("nope"), 0, "unknown reads as USDC");
         assert_eq!(
-            feed.dex_coins(),
-            [
-                (String::new(), vec!["BTC".to_string()]),
-                (
-                    "xyz".to_string(),
-                    vec!["xyz:XYZ100".to_string(), "xyz:TSLA".to_string()]
-                ),
-            ]
-        );
-        assert_eq!(
             feed.dex_collateral_tokens(),
             [(String::new(), 0), ("xyz".to_string(), 360)]
         );
@@ -2371,7 +2257,6 @@ mod tests {
         assert!(feed.meta_for_coin("BTC").is_some());
         assert!(feed.meta_for_coin("xyz:TSLA").is_some());
         assert!(feed.meta_for_coin("xyz:NOPE").is_none());
-        assert_eq!(feed.metas().len(), 2, "the default dex, then `xyz`");
     }
 
     /// Caps are per dex; a dex that has not answered is unknown, never

@@ -21,7 +21,6 @@ mod parity;
 mod surface_tests;
 mod venue;
 pub(crate) mod ws;
-pub(crate) mod ws_codec;
 
 use crate::error::Result;
 use crate::feed::rest::RestClient;

@@ -136,3 +136,14 @@ async fn a_route_no_consumer_asks_is_not_found() {
         .collect();
     assert_eq!(served, Vec::<&&str>::new());
 }
+
+/// Law (DIO-U05): a channel no consumer subscribes is `30005 Invalid Channel`.
+#[test]
+fn a_channel_no_consumer_subscribes_is_invalid() {
+    let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
+    market.put_listing(crate::listing::tests::listing());
+    let server = StreamServer::new(market);
+    for channel in ["trade/0", "market_stats/0"] {
+        assert_eq!(server.parse(channel), Err(Refused::Channel), "{channel}");
+    }
+}
