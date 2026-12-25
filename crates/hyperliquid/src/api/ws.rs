@@ -19,7 +19,8 @@
 //!
 //! The account channels ride the session's tick, not the market's change
 //! signal: `allDexsClearinghouseState` and `spotState` push the account's whole
-//! state; `userEvents` (channel `user`) pushes only what happened after the
+//! state at subscribe and then once every [`ACCOUNT_EVERY_MS`] (on one grid,
+//! so every account channel of a session pushes in the same tick); `userEvents` (channel `user`) pushes only what happened after the
 //! subscribe (new fills, each new funding payment);
 //! `userNonFundingLedgerUpdates` pushes the account's ledger rows as an
 //! `isSnapshot: true` frame at subscribe and then only rows added since. An
@@ -233,8 +234,10 @@ enum Mem {
     Ctx(Option<String>, u64),
     /// The last best bid/ask pushed.
     Bbo(Option<serde_json::Value>),
-    /// An account channel that pushes its whole state every tick.
-    Whole,
+    /// An account channel that pushes its whole state once a grid window
+    /// ([`ACCOUNT_EVERY_MS`]): when it last pushed (`None` before the
+    /// snapshot).
+    Whole(Option<u64>),
     /// `userEvents`: the newest fill id and funding `(time, coin)` already
     /// seen (`None` until primed at the first push).
     Events(Option<(u64, (u64, String))>),
@@ -375,7 +378,7 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
             Ok(match sub {
                 Subscription::UserEvents { .. } => Mem::Events(None),
                 Subscription::UserNonFundingLedgerUpdates { .. } => Mem::Ledger(None),
-                _ => Mem::Whole,
+                _ => Mem::Whole(None),
             })
         }
     }
@@ -387,8 +390,12 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
     match (&live.sub, &mut live.mem) {
         (Subscription::Bbo { coin }, Mem::Bbo(last)) => bbo_push(state, coin, last, now_ms),
         (Subscription::ActiveAssetCtx { coin }, Mem::Ctx(last, sent)) => ctx_push(coin, state, (last, sent), now_ms),
-        (Subscription::AllDexsClearinghouseState { user }, Mem::Whole) => encode(&all_dexs_push(state, *user)),
-        (Subscription::SpotState { user, .. }, Mem::Whole) => encode(&spot_state_push(state, *user)),
+        (Subscription::AllDexsClearinghouseState { user }, Mem::Whole(sent)) => {
+            if account_due(sent, now_ms) { encode(&all_dexs_push(state, *user)) } else { Vec::new() }
+        }
+        (Subscription::SpotState { user, .. }, Mem::Whole(sent)) => {
+            if account_due(sent, now_ms) { encode(&spot_state_push(state, *user)) } else { Vec::new() }
+        }
         (Subscription::UserEvents { user }, Mem::Events(cursor)) => user_events_push(state, *user, cursor),
         (Subscription::UserNonFundingLedgerUpdates { user }, Mem::Ledger(pushed)) => ledger_push(state, *user, pushed),
         _ => Vec::new(),
@@ -479,6 +486,28 @@ fn bbo_push(
     encode(&WsPush::Bbo {
         data: serde_json::json!({ "coin": coin, "time": book.time, "bbo": bbo }),
     })
+}
+
+/// How often the venue pushes `allDexsClearinghouseState` and `spotState`
+/// after the snapshot it sends with the ack: measured on mainnet (25 Dec 2026,
+/// read-only, random addresses): 17:01-17:06Z clearinghouseState gaps p50
+/// 5021 ms, p90 5101, max 5268 (49 gaps, 12 users); 17:09Z allDexs and
+/// spotState gaps 4953-5079 ms, every channel and user of the connection in
+/// the same tick (within 2 ms), the first tick after a subscribe wherever the
+/// grid falls (2.9-3.6 s). The mirror's grid is the wall clock's 5 s windows:
+/// a whole-state channel pushes on the first tick of each window after its
+/// last push, so one session's channels share a tick.
+const ACCOUNT_EVERY_MS: u64 = 5_000;
+
+/// Whether a whole-state account channel last pushed at `sent` pushes at
+/// `now_ms` (and if so, marks it): the snapshot at once, then once per grid
+/// window.
+fn account_due(sent: &mut Option<u64>, now_ms: u64) -> bool {
+    let due = sent.is_none_or(|at| now_ms / ACCOUNT_EVERY_MS > at / ACCOUNT_EVERY_MS);
+    if due {
+        *sent = Some(now_ms);
+    }
+    due
 }
 
 /// Every perp dex, the default first and then the others alphabetically: the
@@ -987,6 +1016,34 @@ mod tests {
         assert_eq!(live["data"]["isSnapshot"], false);
         let rows = live["data"]["nonFundingLedgerUpdates"].as_array().unwrap();
         assert_eq!((rows.len(), rows[0]["delta"]["usdc"].as_str()), (1, Some("3.0")), "only the new row: {live}");
+    }
+
+    /// Law (the measured cadence, [`ACCOUNT_EVERY_MS`]): `allDexsClearinghouseState`
+    /// and `spotState` push their snapshot at subscribe, nothing on the ticks
+    /// inside that 5 s window, then one frame on the first tick of each later
+    /// window; two subscriptions made at different moments push in the same
+    /// tick. Mutation: the old every-tick rule pushes 4 frames inside the first
+    /// window.
+    #[test]
+    fn the_whole_state_channels_push_once_a_five_second_window_on_one_grid() {
+        let (state, user) = account_world();
+        let mut subs = Vec::new();
+        for sub in [format!(r#"{{"type":"allDexsClearinghouseState","user":"{user}"}}"#), format!(r#"{{"type":"spotState","user":"{user}"}}"#)] {
+            request_reply(&format!(r#"{{"method":"subscribe","subscription":{sub}}}"#), &mut subs, &state);
+        }
+        let window = ACCOUNT_EVERY_MS;
+        let t0 = (crate::now_ms() / window + 1) * window;
+        let mut at = |i: usize, now: u64| pushes(&mut subs[i], &state, now).len();
+        // The snapshots, 0.3 s and 2.7 s into the window.
+        assert_eq!((at(0, t0 + 300), at(1, t0 + 2_700)), (1, 1), "a snapshot each at subscribe");
+        for tick in [1_300, 2_300, 3_300, 4_300] {
+            assert_eq!(at(0, t0 + tick), 0, "allDexs inside its first window, {tick} ms");
+        }
+        assert_eq!(at(1, t0 + 3_700), 0, "spot inside its first window");
+        // The next window's first tick: both, the same tick.
+        assert_eq!((at(0, t0 + window + 300), at(1, t0 + window + 300)), (1, 1), "one tick, both channels");
+        assert_eq!((at(0, t0 + window + 1_300), at(1, t0 + 2 * window - 1)), (0, 0), "once a window");
+        assert_eq!((at(0, t0 + 2 * window + 300), at(1, t0 + 2 * window + 300)), (1, 1));
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by
