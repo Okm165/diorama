@@ -79,6 +79,14 @@ pub trait Served: Send + Sync + 'static {
 
     /// Whether `live` rides the market's change signal.
     fn is_market(&self, live: &Self::Live) -> bool;
+
+    /// Where `live`'s frames go among one instant's pushes: lower first, ties
+    /// in subscription order. Default: all alike, so subscription order (a
+    /// venue that orders by channel, as Hyperliquid's account tick does, says
+    /// so here).
+    fn rank(&self, _live: &Self::Live) -> u8 {
+        0
+    }
 }
 
 /// Every session one venue serves, and the flag that closes them
@@ -283,15 +291,14 @@ async fn answer<S: Served>(socket: &mut WebSocket, subs: &mut Vec<S::Live>, serv
     Ok(())
 }
 
-/// Push every live subscription of one kind (market or not) at one instant.
-/// An error when the session ends.
+/// Push every live subscription of one kind (market or not) at one instant,
+/// in the venue's order ([`Served::rank`]). An error when the session ends.
 async fn push<S: Served>(socket: &mut WebSocket, subs: &mut [S::Live], served: &S, market: bool) -> Result<(), Ended> {
     let now = diorama_anvil::now_ms();
-    for live in subs.iter_mut() {
-        if served.is_market(live) != market {
-            continue;
-        }
-        for frame in served.pushes(live, now) {
+    let mut order: Vec<usize> = (0..subs.len()).filter(|&i| served.is_market(&subs[i]) == market).collect();
+    order.sort_by_key(|&i| served.rank(&subs[i]));
+    for i in order {
+        for frame in served.pushes(&mut subs[i], now) {
             send(socket, served, frame).await?;
         }
     }

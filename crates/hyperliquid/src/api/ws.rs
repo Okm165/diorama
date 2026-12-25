@@ -20,7 +20,9 @@
 //! The account channels ride the session's tick, not the market's change
 //! signal: `allDexsClearinghouseState` and `spotState` push the account's whole
 //! state at subscribe and then once every [`ACCOUNT_EVERY_MS`] (on one grid,
-//! so every account channel of a session pushes in the same tick); `userEvents` (channel `user`) pushes only what happened after the
+//! so every account channel of a session pushes in the same tick, channel
+//! by channel: every `allDexsClearinghouseState` first, then every
+//! `spotState`, as the venue orders them); `userEvents` (channel `user`) pushes only what happened after the
 //! subscribe (new fills, each new funding payment);
 //! `userNonFundingLedgerUpdates` pushes the account's ledger rows as an
 //! `isSnapshot: true` frame at subscribe and then only rows added since. An
@@ -84,6 +86,19 @@ impl Subscription {
             | Subscription::SpotState { .. }
             | Subscription::UserEvents { .. }
             | Subscription::UserNonFundingLedgerUpdates { .. } => None,
+        }
+    }
+
+    /// Where the subscription's frames go in one tick: the venue pushes every
+    /// user's `allDexsClearinghouseState`, then every user's `spotState`
+    /// (measured on mainnet 25 Dec 2026 17:09Z, four ticks alike: allDexs r1,
+    /// allDexs r2, spot r1, spot r2), then the rest (event channels, order
+    /// not measured), each in subscription order.
+    fn rank(&self) -> u8 {
+        match self {
+            Subscription::AllDexsClearinghouseState { .. } => 0,
+            Subscription::SpotState { .. } => 1,
+            _ => 2,
         }
     }
 
@@ -225,6 +240,10 @@ impl diorama_follow::serve::Served for ApiState {
 
     fn is_market(&self, live: &Live) -> bool {
         live.sub.is_market()
+    }
+
+    fn rank(&self, live: &Live) -> u8 {
+        live.sub.rank()
     }
 }
 
@@ -1044,6 +1063,50 @@ mod tests {
         assert_eq!((at(0, t0 + window + 300), at(1, t0 + window + 300)), (1, 1), "one tick, both channels");
         assert_eq!((at(0, t0 + window + 1_300), at(1, t0 + 2 * window - 1)), (0, 0), "once a window");
         assert_eq!((at(0, t0 + 2 * window + 300), at(1, t0 + 2 * window + 300)), (1, 1));
+    }
+
+    /// Law (the measured order, [`Subscription::rank`]): in one tick the
+    /// session pushes every user's `allDexsClearinghouseState` before any
+    /// `spotState`, whatever order they were subscribed in. Mutation: the
+    /// session's default rank (subscription order) gives allDexs, spot,
+    /// allDexs, spot.
+    #[tokio::test]
+    async fn a_tick_pushes_every_alldexs_frame_before_any_spot_frame() {
+        use futures_util::StreamExt;
+        let (state, user) = account_world();
+        let other = Address::repeat_byte(0xbb);
+        let (server, mut sockets) = serve_and_connect(state, 1).await;
+        let socket = &mut sockets[0];
+        // Subscribed early in a window, so the snapshots and the next tick are
+        // apart.
+        let window = ACCOUNT_EVERY_MS;
+        let into = crate::now_ms() % window;
+        if into > 2_000 {
+            tokio::time::sleep(Duration::from_millis(window - into + 100)).await;
+        }
+        for who in [user, other] {
+            subscribe_raw(socket, &format!(r#"{{"type":"allDexsClearinghouseState","user":"{who}"}}"#)).await;
+            subscribe_raw(socket, &format!(r#"{{"type":"spotState","user":"{who}"}}"#)).await;
+        }
+        let mut channels = Vec::new();
+        while channels.len() < 8 {
+            let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) = tokio::time::timeout(Duration::from_secs(8), socket.next()).await else {
+                panic!("the tick never came: {channels:?}");
+            };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let channel = value["channel"].as_str().unwrap().to_string();
+            if channel != "subscriptionResponse" {
+                channels.push(format!("{channel}:{}", value["data"]["user"].as_str().unwrap()));
+            }
+        }
+        let (u, o) = (format!("{user}").to_lowercase(), format!("{other}").to_lowercase());
+        let lower: Vec<String> = channels.iter().map(|c| c.to_lowercase()).collect();
+        assert_eq!(
+            lower[4..],
+            [format!("alldexsclearinghousestate:{u}"), format!("alldexsclearinghousestate:{o}"), format!("spotstate:{u}"), format!("spotstate:{o}")],
+            "the first tick after the four snapshots: {channels:?}"
+        );
+        server.abort();
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by
