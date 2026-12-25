@@ -69,6 +69,19 @@ pub(crate) enum Subscription {
     /// channel `user`). Consumer: daloc's HL-ROTATION.
     #[serde(rename = "userEvents")]
     UserEvents { user: Address },
+    /// The account's fills: a snapshot, then each new fill (`{isSnapshot,
+    /// user, fills}`); the ack echoes `aggregateByTime: false` (measured on
+    /// mainnet, MKT 25 Dec 2026 17:2xZ). Consumer: daloc's HL-ROTATION.
+    #[serde(rename = "userFills")]
+    UserFills {
+        user: Address,
+        #[serde(rename = "aggregateByTime", default)]
+        aggregate_by_time: bool,
+    },
+    /// The account's funding payments: a snapshot, then each new payment
+    /// (`{isSnapshot, user, fundings}`). Consumer: daloc's HL-ROTATION.
+    #[serde(rename = "userFundings")]
+    UserFundings { user: Address },
     /// The account's ledger rows other than funding (transfers, deposits,
     /// withdrawals, liquidations): a snapshot, then each new row. Consumer:
     /// daloc's HL-ROTATION.
@@ -85,6 +98,8 @@ impl Subscription {
             Subscription::AllDexsClearinghouseState { .. }
             | Subscription::SpotState { .. }
             | Subscription::UserEvents { .. }
+            | Subscription::UserFills { .. }
+            | Subscription::UserFundings { .. }
             | Subscription::UserNonFundingLedgerUpdates { .. } => None,
         }
     }
@@ -96,6 +111,8 @@ impl Subscription {
             Subscription::AllDexsClearinghouseState { user }
             | Subscription::SpotState { user, .. }
             | Subscription::UserEvents { user }
+            | Subscription::UserFills { user, .. }
+            | Subscription::UserFundings { user }
             | Subscription::UserNonFundingLedgerUpdates { user } => Some(*user),
             Subscription::ActiveAssetCtx { .. } | Subscription::Bbo { .. } => None,
         }
@@ -149,6 +166,10 @@ pub(crate) enum WsPush {
     UserEvent { data: serde_json::Value },
     #[serde(rename = "userNonFundingLedgerUpdates")]
     LedgerUpdates { data: LedgerData },
+    #[serde(rename = "userFills")]
+    UserFills { data: FillsData },
+    #[serde(rename = "userFundings")]
+    UserFundings { data: FundingsData },
     #[serde(rename = "subscriptionResponse")]
     SubscriptionResponse { data: SubscriptionAck },
     #[serde(rename = "pong")]
@@ -188,6 +209,24 @@ pub(crate) struct LedgerData {
     is_snapshot: bool,
     user: Address,
     non_funding_ledger_updates: Vec<diorama_market::engine::LedgerUpdate>,
+}
+
+/// The `userFills` payload: `{isSnapshot, user, fills}`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FillsData {
+    is_snapshot: bool,
+    user: Address,
+    fills: Vec<diorama_market::engine::ledger::UserFill>,
+}
+
+/// The `userFundings` payload: `{isSnapshot, user, fundings}`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FundingsData {
+    is_snapshot: bool,
+    user: Address,
+    fundings: Vec<diorama_market::engine::ledger::UserFunding>,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,6 +314,9 @@ enum Mem {
     /// `userNonFundingLedgerUpdates`: how many of the account's rows (oldest
     /// first, append-only) were already pushed (`None` before the snapshot).
     Ledger(Option<usize>),
+    /// `userFills` / `userFundings`: how many of the account's rows (oldest
+    /// first, append-only) were already pushed (`None` before the snapshot).
+    Stream(Option<usize>),
 }
 
 /// One live subscription and what it remembers.
@@ -432,11 +474,14 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
         Subscription::AllDexsClearinghouseState { user }
         | Subscription::SpotState { user, .. }
         | Subscription::UserEvents { user }
+        | Subscription::UserFills { user, .. }
+        | Subscription::UserFundings { user }
         | Subscription::UserNonFundingLedgerUpdates { user } => {
             state.sim.account(*user).map_err(|e| Refusal::Named(format!("account state for `{user}` is unavailable: {e}")))?;
             Ok(match sub {
                 Subscription::UserEvents { .. } => Mem::Events(None),
                 Subscription::UserNonFundingLedgerUpdates { .. } => Mem::Ledger(None),
+                Subscription::UserFills { .. } | Subscription::UserFundings { .. } => Mem::Stream(None),
                 _ => Mem::Whole(None),
             })
         }
@@ -457,6 +502,14 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
         }
         (Subscription::UserEvents { user }, Mem::Events(cursor)) => user_events_push(state, *user, cursor),
         (Subscription::UserNonFundingLedgerUpdates { user }, Mem::Ledger(pushed)) => ledger_push(state, *user, pushed),
+        (Subscription::UserFills { user, .. }, Mem::Stream(pushed)) => {
+            let rows = state.sim.user_fills(*user).unwrap_or_default();
+            stream_rows(rows, pushed).map_or_else(Vec::new, |(is_snapshot, fills)| encode(&WsPush::UserFills { data: FillsData { is_snapshot, user: *user, fills } }))
+        }
+        (Subscription::UserFundings { user }, Mem::Stream(pushed)) => {
+            let rows = state.sim.user_fundings(*user, 0).unwrap_or_default();
+            stream_rows(rows, pushed).map_or_else(Vec::new, |(is_snapshot, fundings)| encode(&WsPush::UserFundings { data: FundingsData { is_snapshot, user: *user, fundings } }))
+        }
         _ => Vec::new(),
     }
 }
@@ -631,6 +684,27 @@ fn user_events_push(state: &ApiState, user: Address, cursor: &mut Option<(u64, (
     }
     *cursor = Some((newest_fill.max(last_fill), newest_funding.max(last_funding)));
     frames
+}
+
+/// The most a `userFills` or `userFundings` snapshot carries: the newest
+/// 2000, the venue's own page (its `userFills` REST read's, as `/info` serves).
+const SNAPSHOT_PAGE: usize = 2_000;
+
+/// What a snapshot-then-stream channel pushes of `rows` (the account's, oldest
+/// first, append-only) this tick: `(true, the newest SNAPSHOT_PAGE)` on the
+/// first push (an empty list included), then `(false, the rows added since)`,
+/// and `None` while none are. The live frame's `isSnapshot: false` is the
+/// docs' ("the following streaming updates have isSnapshot: false",
+/// websocket/subscriptions); falsifier: a live frame captured on mainnet.
+fn stream_rows<T>(rows: Vec<T>, pushed: &mut Option<usize>) -> Option<(bool, Vec<T>)> {
+    let total = rows.len();
+    let out = match *pushed {
+        None => (true, rows.into_iter().skip(total.saturating_sub(SNAPSHOT_PAGE)).collect()),
+        Some(n) if total > n => (false, rows.into_iter().skip(n).collect()),
+        Some(_) => return None,
+    };
+    *pushed = Some(total);
+    Some(out)
 }
 
 /// The `userNonFundingLedgerUpdates` frames: every row as one
@@ -1184,6 +1258,42 @@ mod tests {
         for i in 101..=114 {
             assert!(acked(&request_reply(&sub("spotState", who(i)), &mut other, &state)), "the other connection's user {i}");
         }
+    }
+
+    /// Law (HL-ROTATION after P1, MKT 17:41Z; shapes measured on mainnet,
+    /// /tmp/opencode/mkt/hlr/data/named.jsonl): `userFills` and `userFundings`
+    /// ack (`userFills` echoing `aggregateByTime: false`), push one
+    /// `isSnapshot: true` frame with the account's rows so far and its `user`,
+    /// stay quiet while nothing happens, then push only the new rows with
+    /// `isSnapshot: false`. Mutations: no snapshot at subscribe, or every row
+    /// re-sent, fail here.
+    #[test]
+    fn user_fills_and_fundings_push_a_snapshot_then_only_new_rows() {
+        let (state, user) = account_world();
+        buy(&state, user, "1");
+        let (ack, snapshot) = first_frame(&state, &format!(r#"{{"type":"userFills","user":"{user}"}}"#));
+        assert_eq!(ack["data"]["subscription"], serde_json::json!({"type": "userFills", "user": user, "aggregateByTime": false}));
+        assert_eq!((snapshot["channel"].as_str(), snapshot["data"]["isSnapshot"].as_bool()), (Some("userFills"), Some(true)));
+        assert_eq!(snapshot["data"]["user"], serde_json::json!(user));
+        assert_eq!(snapshot["data"]["fills"].as_array().unwrap().len(), 1, "the fill before the subscribe is in the snapshot");
+
+        let mut subs = Vec::new();
+        request_reply(&format!(r#"{{"method":"subscribe","subscription":{{"type":"userFills","user":"{user}"}}}}"#), &mut subs, &state);
+        let now = crate::now_ms();
+        assert_eq!(pushes(&mut subs[0], &state, now).len(), 1, "the snapshot");
+        assert!(pushes(&mut subs[0], &state, now + 1_000).is_empty(), "a quiet tick");
+        buy(&state, user, "2");
+        let frames = pushes(&mut subs[0], &state, now + 2_000);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let live: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(live["data"]["isSnapshot"], false);
+        let fills = live["data"]["fills"].as_array().unwrap();
+        assert_eq!((fills.len(), fills[0]["sz"].as_str()), (1, Some("2.0")), "only the new fill: {live}");
+
+        let stranger = Address::repeat_byte(0xfe);
+        let (ack, snapshot) = first_frame(&state, &format!(r#"{{"type":"userFundings","user":"{stranger}"}}"#));
+        assert_eq!(ack["data"]["subscription"], serde_json::json!({"type": "userFundings", "user": stranger}));
+        assert_eq!(snapshot, serde_json::json!({"channel": "userFundings", "data": {"isSnapshot": true, "user": stranger, "fundings": []}}));
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by

@@ -33,10 +33,11 @@ const CONSUMED: &[&str] = &[
 ];
 
 /// Every websocket channel a consumer subscribes. `allDexsClearinghouseState`,
-/// `spotState`, `userEvents` and `userNonFundingLedgerUpdates`: daloc's HL-ROTATION, which reads a unified
+/// `spotState`, `userEvents`, `userNonFundingLedgerUpdates`, `userFills` and
+/// `userFundings`: daloc's HL-ROTATION, which reads a unified
 /// account off the user stream (MKT's design, /tmp/opencode/mkt/hlr/design.md,
 /// ASK-MKT-1710, 25 Dec 2026; ORCH ruled only the channels it names).
-const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userEvents", "userNonFundingLedgerUpdates"];
+const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userEvents", "userNonFundingLedgerUpdates", "userFills", "userFundings"];
 
 /// The venue's answer to a type it does not know (`info::deserialize_failure`).
 const UNROUTED: &str = "Failed to deserialize the JSON body into the target type";
@@ -229,7 +230,8 @@ async fn a_type_no_consumer_asks_is_unrouted() {
 
 /// The channels no consumer subscribes (DIO-U05): not served. A channel
 /// leaves this list only for [`CHANNELS`], when a consumer names it
-/// (`spotState`, `allDexsClearinghouseState`, `userEvents`: HL-ROTATION).
+/// (`spotState`, `allDexsClearinghouseState`, `userEvents`,
+/// `userFills`, `userFundings`: HL-ROTATION).
 const UNSUBSCRIBED: &[&str] = &[
     "allMids",
     "l2Book",
@@ -240,8 +242,6 @@ const UNSUBSCRIBED: &[&str] = &[
     "pac",
     "l2",
     "candle",
-    "userFills",
-    "userFundings",
     "activeAssetData",
     "trades",
     "orderUpdates",
