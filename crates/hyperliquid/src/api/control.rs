@@ -626,3 +626,25 @@ pub(crate) async fn agent(
     }))
 }
 
+
+/// `POST /control/withhold_all_dexs` body: whose frame to withhold.
+#[derive(Debug, serde::Deserialize)]
+pub struct WithholdRequest {
+    pub user: Address,
+}
+
+/// `POST /control/withhold_all_dexs`: the test hook for a spot frame without
+/// its account frame. The user's next due `allDexsClearinghouseState` frame
+/// is withheld once (on the first connection to reach it), so that tick
+/// pushes the user's `spotState` alone. The venue does this to nobody; a
+/// reader that pairs a user's two frames by tick (daloc's HL-ROTATION, its
+/// guard S2) is driven through its unpaired case with it. Cash moved with no
+/// event is `/control/set_account`'s, beside it. Asked by MKT (25 Dec 2026
+/// 17:41Z) after P1 held on mainnet (0 mispairs in 690 ticks).
+pub(crate) async fn withhold_all_dexs(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<WithholdRequest>,
+) -> Result<Json<serde_json::Value>> {
+    state.withhold.lock().map_err(|_| Error::bad_request("the withhold set is poisoned"))?.insert(request.user);
+    Ok(Json(serde_json::json!({"user": format!("{:#x}", request.user), "withheld": "the next allDexsClearinghouseState frame"})))
+}

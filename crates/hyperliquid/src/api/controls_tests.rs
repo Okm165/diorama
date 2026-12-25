@@ -31,6 +31,7 @@ async fn the_sims_writes_are_served_only_when_the_unit_says_so() {
         "/control/set_funding".into(),
         "/control/set_account".into(),
         "/control/agent".into(),
+        "/control/withhold_all_dexs".into(),
         format!("/control/clear_account/{zero}"),
         format!("/control/clear_fixture/{zero}"),
     ];

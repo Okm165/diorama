@@ -55,6 +55,10 @@ pub struct ApiState {
     /// The venue websocket's sessions, closed with 1001 when the venue stops
     /// (`diorama_follow::serve::Sessions`).
     pub sessions: diorama_follow::serve::Sessions,
+    /// The users whose next due `allDexsClearinghouseState` frame is withheld,
+    /// once, so that tick pushes their `spotState` alone (the test hook
+    /// `/control/withhold_all_dexs`).
+    pub(crate) withhold: std::sync::Mutex<std::collections::HashSet<alloy_primitives::Address>>,
 }
 
 impl ApiState {
@@ -75,6 +79,7 @@ impl ApiState {
             last_ready: std::sync::Mutex::new(None),
             relay: diorama_follow::relay::Cache::default(),
             sessions: diorama_follow::serve::Sessions::default(),
+            withhold: std::sync::Mutex::default(),
         }
     }
 
@@ -244,6 +249,7 @@ fn control_writes(reads: Router<Arc<ApiState>>) -> Router<Arc<ApiState>> {
         .route("/control/set_funding", post(control::set_funding))
         .route("/control/set_account", post(control::set_account))
         .route("/control/agent", post(control::agent))
+        .route("/control/withhold_all_dexs", post(control::withhold_all_dexs))
         .route(
             "/control/clear_account/{address}",
             post(control::clear_account),

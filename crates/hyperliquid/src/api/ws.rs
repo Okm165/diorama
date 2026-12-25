@@ -480,7 +480,7 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
         (Subscription::Bbo { coin }, Mem::Bbo(last)) => bbo_push(state, coin, last, now_ms),
         (Subscription::ActiveAssetCtx { coin }, Mem::Ctx(last, sent)) => ctx_push(coin, state, (last, sent), now_ms),
         (Subscription::AllDexsClearinghouseState { user }, Mem::Whole(sent)) => {
-            if account_due(sent, now_ms) { encode(&all_dexs_push(state, *user)) } else { Vec::new() }
+            if account_due(sent, now_ms) && !withheld(state, *user) { encode(&all_dexs_push(state, *user)) } else { Vec::new() }
         }
         (Subscription::SpotState { user, .. }, Mem::Whole(sent)) => {
             if account_due(sent, now_ms) { encode(&spot_state_push(state, *user)) } else { Vec::new() }
@@ -609,6 +609,12 @@ fn spot_first(user: Address) -> bool {
 /// a whole-state channel pushes on the first tick of each window after its
 /// last push, so one session's channels share a tick.
 const ACCOUNT_EVERY_MS: u64 = 5_000;
+
+/// Whether `user`'s due `allDexsClearinghouseState` frame is withheld by the
+/// test hook (`/control/withhold_all_dexs`), consuming it: once.
+fn withheld(state: &ApiState, user: Address) -> bool {
+    state.withhold.lock().is_ok_and(|mut users| users.remove(&user))
+}
 
 /// Whether a whole-state account channel last pushed at `sent` pushes at
 /// `now_ms` (and if so, marks it): the snapshot at once, then once per grid
@@ -1130,6 +1136,29 @@ mod tests {
         assert_eq!((at(0, t0 + window + 300), at(1, t0 + window + 300)), (1, 1), "one tick, both channels");
         assert_eq!((at(0, t0 + window + 1_300), at(1, t0 + 2 * window - 1)), (0, 0), "once a window");
         assert_eq!((at(0, t0 + 2 * window + 300), at(1, t0 + 2 * window + 300)), (1, 1));
+    }
+
+    /// Law (the pairing hook, MKT 17:41Z): after `/control/withhold_all_dexs`
+    /// for a user, the user's next grid tick pushes its `spotState` and no
+    /// `allDexsClearinghouseState`, once: the tick after has both again.
+    /// Mutations: the hook ignored -> allDexs pushed; the withhold never
+    /// consumed -> allDexs missing a tick later; spot withheld instead -> fails.
+    #[tokio::test]
+    async fn the_hook_pushes_one_users_spot_frame_without_its_account_frame_once() {
+        let (state, user) = account_world();
+        let mut subs = Vec::new();
+        for sub in [format!(r#"{{"type":"allDexsClearinghouseState","user":"{user}"}}"#), format!(r#"{{"type":"spotState","user":"{user}"}}"#)] {
+            request_reply(&format!(r#"{{"method":"subscribe","subscription":{sub}}}"#), &mut subs, &state);
+        }
+        let window = ACCOUNT_EVERY_MS;
+        let t0 = (crate::now_ms() / window + 1) * window;
+        let mut at = |i: usize, now: u64| pushes(&mut subs[i], &state, now).len();
+        assert_eq!((at(0, t0 + 300), at(1, t0 + 300)), (1, 1), "the snapshots");
+        let reply = super::super::control::withhold_all_dexs(axum::extract::State(state.clone()), axum::Json(super::super::control::WithholdRequest { user })).await.unwrap();
+        assert_eq!(reply.0["user"], serde_json::json!(format!("{user:#x}")));
+        let mut at = |i: usize, now: u64| pushes(&mut subs[i], &state, now).len();
+        assert_eq!((at(0, t0 + window + 300), at(1, t0 + window + 300)), (0, 1), "spot alone in the next tick");
+        assert_eq!((at(0, t0 + 2 * window + 300), at(1, t0 + 2 * window + 300)), (1, 1), "once: both a tick later");
     }
 
     /// Law (the measured order, [`spot_first`]): in one tick each user's
