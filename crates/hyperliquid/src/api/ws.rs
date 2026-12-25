@@ -1,8 +1,9 @@
 //! The venue's websocket lane (the sim serves "info + WS" on its info port):
 //! the channels a consumer subscribes (`api/surface_tests.rs`): the market
 //! channels `activeAssetCtx` and `bbo`, and the account channels
-//! `allDexsClearinghouseState`, `spotState` and `userEvents` (daloc's
-//! HL-ROTATION reads an account off them). All are fed from the same composed
+//! `allDexsClearinghouseState`, `spotState`, `userEvents` and
+//! `userNonFundingLedgerUpdates` (daloc's HL-ROTATION reads an account off
+//! them). All are fed from the same composed
 //! cache and account plane the REST reads serve, so a subscriber never sees a
 //! different mark, book or account than `/info` does.
 //!
@@ -19,14 +20,17 @@
 //! The account channels ride the session's tick, not the market's change
 //! signal: `allDexsClearinghouseState` and `spotState` push the account's whole
 //! state; `userEvents` (channel `user`) pushes only what happened after the
-//! subscribe (new fills, each new funding payment). An address the sim never
-//! touched is served the venue's empty shapes, never refused.
+//! subscribe (new fills, each new funding payment);
+//! `userNonFundingLedgerUpdates` pushes the account's ledger rows as an
+//! `isSnapshot: true` frame at subscribe and then only rows added since. An
+//! address the sim never touched is served the venue's empty shapes, never
+//! refused.
 //!
 //! Books are on demand through the feed's one-shot read
 //! ([`MarketFeed::ensure_book`]): a coin subscription warms its book before
 //! admission.
 use super::ApiState;
-use crate::sim::Sim;
+use crate::sim::{LedgerRows as _, Sim};
 use crate::wire::{AssetCtx, ClearinghouseState};
 use alloy_primitives::Address;
 use axum::extract::ws::WebSocketUpgrade;
@@ -62,6 +66,11 @@ pub(crate) enum Subscription {
     /// channel `user`). Consumer: daloc's HL-ROTATION.
     #[serde(rename = "userEvents")]
     UserEvents { user: Address },
+    /// The account's ledger rows other than funding (transfers, deposits,
+    /// withdrawals, liquidations): a snapshot, then each new row. Consumer:
+    /// daloc's HL-ROTATION.
+    #[serde(rename = "userNonFundingLedgerUpdates")]
+    UserNonFundingLedgerUpdates { user: Address },
 }
 
 impl Subscription {
@@ -70,7 +79,10 @@ impl Subscription {
     fn coin(&self) -> Option<&str> {
         match self {
             Subscription::ActiveAssetCtx { coin } | Subscription::Bbo { coin } => Some(coin),
-            Subscription::AllDexsClearinghouseState { .. } | Subscription::SpotState { .. } | Subscription::UserEvents { .. } => None,
+            Subscription::AllDexsClearinghouseState { .. }
+            | Subscription::SpotState { .. }
+            | Subscription::UserEvents { .. }
+            | Subscription::UserNonFundingLedgerUpdates { .. } => None,
         }
     }
 
@@ -107,6 +119,8 @@ pub(crate) enum WsPush {
     /// The `userEvents` subscription's frames (the venue's channel is `user`).
     #[serde(rename = "user")]
     UserEvent { data: serde_json::Value },
+    #[serde(rename = "userNonFundingLedgerUpdates")]
+    LedgerUpdates { data: LedgerData },
     #[serde(rename = "subscriptionResponse")]
     SubscriptionResponse { data: SubscriptionAck },
     #[serde(rename = "pong")]
@@ -136,6 +150,16 @@ pub(crate) struct AllDexsData {
 pub(crate) struct SpotStateData {
     user: Address,
     spot_state: SpotBalances,
+}
+
+/// The `userNonFundingLedgerUpdates` payload: `{isSnapshot, user,
+/// nonFundingLedgerUpdates: [{time, hash, delta}, ...]}`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LedgerData {
+    is_snapshot: bool,
+    user: Address,
+    non_funding_ledger_updates: Vec<diorama_market::engine::LedgerUpdate>,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,6 +238,9 @@ enum Mem {
     /// `userEvents`: the newest fill id and funding `(time, coin)` already
     /// seen (`None` until primed at the first push).
     Events(Option<(u64, (u64, String))>),
+    /// `userNonFundingLedgerUpdates`: how many of the account's rows (oldest
+    /// first, append-only) were already pushed (`None` before the snapshot).
+    Ledger(Option<usize>),
 }
 
 /// One live subscription and what it remembers.
@@ -340,9 +367,16 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
         Subscription::Bbo { coin } => Err(Refusal::Named(format!("coin `{coin}` has no book in the venue's feed"))),
         // A touched account is computed from the sim, an untouched one is
         // served the venue's empty shapes; only a state read fault refuses.
-        Subscription::AllDexsClearinghouseState { user } | Subscription::SpotState { user, .. } | Subscription::UserEvents { user } => {
+        Subscription::AllDexsClearinghouseState { user }
+        | Subscription::SpotState { user, .. }
+        | Subscription::UserEvents { user }
+        | Subscription::UserNonFundingLedgerUpdates { user } => {
             state.sim.account(*user).map_err(|e| Refusal::Named(format!("account state for `{user}` is unavailable: {e}")))?;
-            Ok(if matches!(sub, Subscription::UserEvents { .. }) { Mem::Events(None) } else { Mem::Whole })
+            Ok(match sub {
+                Subscription::UserEvents { .. } => Mem::Events(None),
+                Subscription::UserNonFundingLedgerUpdates { .. } => Mem::Ledger(None),
+                _ => Mem::Whole,
+            })
         }
     }
 }
@@ -356,6 +390,7 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
         (Subscription::AllDexsClearinghouseState { user }, Mem::Whole) => encode(&all_dexs_push(state, *user)),
         (Subscription::SpotState { user, .. }, Mem::Whole) => encode(&spot_state_push(state, *user)),
         (Subscription::UserEvents { user }, Mem::Events(cursor)) => user_events_push(state, *user, cursor),
+        (Subscription::UserNonFundingLedgerUpdates { user }, Mem::Ledger(pushed)) => ledger_push(state, *user, pushed),
         _ => Vec::new(),
     }
 }
@@ -508,6 +543,24 @@ fn user_events_push(state: &ApiState, user: Address, cursor: &mut Option<(u64, (
     }
     *cursor = Some((newest_fill.max(last_fill), newest_funding.max(last_funding)));
     frames
+}
+
+/// The `userNonFundingLedgerUpdates` frames: every row as one
+/// `isSnapshot: true` frame on the first push (an empty list for an account
+/// with none, measured), then one `isSnapshot: false` frame of the rows added
+/// since, and nothing while none are (measured: no re-push in 32 s).
+/// The live frame's `isSnapshot: false` is the docs' ("the following
+/// streaming updates have isSnapshot: false", websocket/subscriptions);
+/// falsifier: a live frame captured on mainnet.
+fn ledger_push(state: &ApiState, user: Address, pushed: &mut Option<usize>) -> Vec<String> {
+    let rows = state.sim.ledger_updates(user, (0, None)).unwrap_or_default();
+    let (is_snapshot, fresh) = match *pushed {
+        None => (true, rows.clone()),
+        Some(n) if rows.len() > n => (false, rows[n..].to_vec()),
+        Some(_) => return Vec::new(),
+    };
+    *pushed = Some(rows.len());
+    encode(&WsPush::LedgerUpdates { data: LedgerData { is_snapshot, user, non_funding_ledger_updates: fresh } })
 }
 
 #[cfg(test)]
@@ -868,7 +921,12 @@ mod tests {
         assert_eq!(ack["data"]["subscription"], serde_json::json!({"type": "spotState", "user": stranger, "ignorePortfolioMargin": false}));
         assert_eq!(frame, serde_json::json!({"channel": "spotState", "data": {"user": stranger, "spotState": {"balances": []}}}));
 
-        for sub in [Subscription::AllDexsClearinghouseState { user }, Subscription::SpotState { user, ignore_portfolio_margin: false }, Subscription::UserEvents { user }] {
+        for sub in [
+            Subscription::AllDexsClearinghouseState { user },
+            Subscription::SpotState { user, ignore_portfolio_margin: false },
+            Subscription::UserEvents { user },
+            Subscription::UserNonFundingLedgerUpdates { user },
+        ] {
             assert!(!sub.is_market(), "{sub:?} rides the tick");
         }
     }
@@ -894,6 +952,41 @@ mod tests {
         let fills = frame["data"]["fills"].as_array().unwrap();
         assert_eq!((fills.len(), fills[0]["sz"].as_str()), (1, Some("2.0")), "{frame}");
         assert!(pushes(&mut subs[0], &state, now + 2_000).is_empty(), "a quiet tick");
+    }
+
+    /// Law (HL-ROTATION; measured on mainnet 25 Dec 2026 17:09Z): the ledger
+    /// channel's ack is `{type, user}`; its first frame is `isSnapshot: true`
+    /// with every row so far (an untouched account: `[]`); a quiet tick is
+    /// silence; a new row is one `isSnapshot: false` frame carrying only it.
+    /// Mutations: re-pushing the snapshot each tick, or sending every row
+    /// again, fail here.
+    #[test]
+    fn the_ledger_channel_pushes_a_snapshot_then_only_new_rows() {
+        use crate::sim::HyperliquidSim as _;
+        let (state, user) = account_world();
+        let class = |amount: &str| crate::sim::ClassTransfer { token: crate::sim::TokenRef { index: 0, coin: "USDC" }, amount: amount.parse().unwrap(), direction: crate::sim::Direction::ToSpot };
+        assert_eq!(state.sim.usd_class_transfer(user, &class("4"), &*state.feed).unwrap(), crate::sim::Applied::Applied);
+        let stranger = Address::repeat_byte(0xfe);
+        let (ack, frame) = first_frame(&state, &format!(r#"{{"type":"userNonFundingLedgerUpdates","user":"{stranger}"}}"#));
+        assert_eq!(ack["data"]["subscription"], serde_json::json!({"type": "userNonFundingLedgerUpdates", "user": stranger}));
+        assert_eq!(frame, serde_json::json!({"channel": "userNonFundingLedgerUpdates", "data": {"isSnapshot": true, "user": stranger, "nonFundingLedgerUpdates": []}}));
+
+        let mut subs = Vec::new();
+        request_reply(&format!(r#"{{"method":"subscribe","subscription":{{"type":"userNonFundingLedgerUpdates","user":"{user}"}}}}"#), &mut subs, &state);
+        let now = crate::now_ms();
+        let snapshot: serde_json::Value = serde_json::from_str(&pushes(&mut subs[0], &state, now)[0]).unwrap();
+        assert_eq!(snapshot["data"]["isSnapshot"], true);
+        let rows = snapshot["data"]["nonFundingLedgerUpdates"].as_array().unwrap();
+        assert_eq!((rows.len(), rows[0]["delta"]["type"].as_str()), (1, Some("accountClassTransfer")), "{snapshot}");
+        assert!(rows[0]["time"].is_u64() && rows[0]["hash"].is_string(), "{snapshot}");
+        assert!(pushes(&mut subs[0], &state, now + 1_000).is_empty(), "a quiet tick");
+        assert_eq!(state.sim.usd_class_transfer(user, &class("3"), &*state.feed).unwrap(), crate::sim::Applied::Applied);
+        let frames = pushes(&mut subs[0], &state, now + 2_000);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let live: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(live["data"]["isSnapshot"], false);
+        let rows = live["data"]["nonFundingLedgerUpdates"].as_array().unwrap();
+        assert_eq!((rows.len(), rows[0]["delta"]["usdc"].as_str()), (1, Some("3.0")), "only the new row: {live}");
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by

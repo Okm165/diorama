@@ -5,7 +5,7 @@
 //! its place resolution and tools (`meta`, `perpDexs`), its stream
 //! (`endpoints/hyperliquid/src/session/stream.rs`: `activeAssetCtx`, `bbo`;
 //! HL-ROTATION's user stream: `allDexsClearinghouseState`, `spotState`,
-//! `userEvents`), the
+//! `userEvents`, `userNonFundingLedgerUpdates`), the
 //! front end's `src/venue/info.ts` (`candleSnapshot`, `userFills`, `l2Book`,
 //! `clearinghouseState`, `metaAndAssetCtxs`) and QA's `venue_marks.py`
 //! (`metaAndAssetCtxs`, `allMids`). A name leaves a list only when no consumer
@@ -33,10 +33,10 @@ const CONSUMED: &[&str] = &[
 ];
 
 /// Every websocket channel a consumer subscribes. `allDexsClearinghouseState`,
-/// `spotState` and `userEvents`: daloc's HL-ROTATION, which reads a unified
+/// `spotState`, `userEvents` and `userNonFundingLedgerUpdates`: daloc's HL-ROTATION, which reads a unified
 /// account off the user stream (MKT's design, /tmp/opencode/mkt/hlr/design.md,
 /// ASK-MKT-1710, 25 Dec 2026; ORCH ruled only the channels it names).
-const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userEvents"];
+const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userEvents", "userNonFundingLedgerUpdates"];
 
 /// The venue's answer to a type it does not know (`info::deserialize_failure`).
 const UNROUTED: &str = "Failed to deserialize the JSON body into the target type";
