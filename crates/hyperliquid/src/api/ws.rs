@@ -89,6 +89,18 @@ impl Subscription {
         }
     }
 
+    /// The account a user channel reads, if any (the cap counts these:
+    /// [`MAX_USERS`]).
+    fn user(&self) -> Option<Address> {
+        match self {
+            Subscription::AllDexsClearinghouseState { user }
+            | Subscription::SpotState { user, .. }
+            | Subscription::UserEvents { user }
+            | Subscription::UserNonFundingLedgerUpdates { user } => Some(*user),
+            Subscription::ActiveAssetCtx { .. } | Subscription::Bbo { .. } => None,
+        }
+    }
+
     /// Where the subscription's frames go in one tick: the venue pushes every
     /// user's `allDexsClearinghouseState`, then every user's `spotState`
     /// (measured on mainnet 25 Dec 2026 17:09Z, four ticks alike: allDexs r1,
@@ -320,6 +332,11 @@ pub(super) fn request_reply(text: &str, subs: &mut Vec<Live>, state: &ApiState) 
                     data: format!("Already subscribed: {named}"),
                 };
             }
+            if let Some(user) = subscription.user() {
+                if tracks_too_many(subs, user) {
+                    return WsPush::Error { data: TOO_MANY_USERS.to_string() };
+                }
+            }
             let mem = match admit(&subscription, state) {
                 Ok(mem) => mem,
                 Err(Refusal::Invalid) => {
@@ -352,6 +369,29 @@ pub(super) fn request_reply(text: &str, subs: &mut Vec<Live>, state: &ApiState) 
             ack("unsubscribe", subscription)
         }
     }
+}
+
+/// How many distinct users one connection's user channels may track:
+/// measured on mainnet (25 Dec 2026 17:00-17:06Z, read-only, random
+/// addresses, 6 runs): 14 are acked and pushed, the 15th new user gets no ack
+/// and no data, only [`TOO_MANY_USERS`]; the connection stays open; a user
+/// counts once across channels; an unsubscribe of a user's last channel frees
+/// its slot at once; a second connection from the same IP has its own 14 (24
+/// tracked from one IP). The docs say "10 unique users across user-specific
+/// websocket subscriptions" per IP (rate-limits-and-user-limits); the mirror
+/// follows the measured venue (POLICY-REAL; ORCH ASK-SIM-1707's default).
+/// Falsifier: a capture refusing an 11th user, or an IP-wide bound.
+const MAX_USERS: usize = 14;
+
+/// The venue's refusal of a new user past [`MAX_USERS`], verbatim (its text
+/// says 15; 14 is the most it accepted).
+const TOO_MANY_USERS: &str = "Cannot track more than 15 total users.";
+
+/// Whether subscribing a user channel for `user` would track more users than
+/// the connection may ([`MAX_USERS`]); a user already tracked never does.
+fn tracks_too_many(subs: &[Live], user: Address) -> bool {
+    let tracked: std::collections::BTreeSet<Address> = subs.iter().filter_map(|live| live.sub.user()).collect();
+    !tracked.contains(&user) && tracked.len() >= MAX_USERS
 }
 
 /// The venue's ack of `method` on `subscription`.
@@ -1107,6 +1147,43 @@ mod tests {
             "the first tick after the four snapshots: {channels:?}"
         );
         server.abort();
+    }
+
+    /// Law (the measured cap, [`MAX_USERS`]): one connection tracks 14
+    /// distinct users; the 15th new user is refused with the venue's frame,
+    /// verbatim, and not queued; a tracked user on another channel is
+    /// accepted; unsubscribing a user's last channel frees its slot at once;
+    /// another connection has its own 14. Mutations: a bound of 15, or a
+    /// count of subscriptions rather than users, fail here.
+    #[test]
+    fn a_connection_tracks_fourteen_users_and_refuses_the_fifteenth() {
+        let (state, _) = account_world();
+        let who = |i: u8| Address::repeat_byte(i);
+        let sub = |kind: &str, user: Address| format!(r#"{{"method":"subscribe","subscription":{{"type":"{kind}","user":"{user}"}}}}"#);
+        let acked = |reply: &WsPush| matches!(reply, WsPush::SubscriptionResponse { .. });
+        let mut subs = Vec::new();
+        for i in 1..=14 {
+            assert!(acked(&request_reply(&sub("allDexsClearinghouseState", who(i)), &mut subs, &state)), "user {i}");
+        }
+        let refused = request_reply(&sub("allDexsClearinghouseState", who(15)), &mut subs, &state);
+        assert!(matches!(&refused, WsPush::Error { data } if data == "Cannot track more than 15 total users."), "{refused:?}");
+        assert_eq!(subs.len(), 14, "the refused user is not queued");
+        for kind in ["spotState", "userEvents", "userNonFundingLedgerUpdates"] {
+            assert!(acked(&request_reply(&sub(kind, who(1)), &mut subs, &state)), "a tracked user on {kind}");
+        }
+        assert!(matches!(request_reply(&sub("userEvents", who(15)), &mut subs, &state), WsPush::Error { .. }), "a new user on any channel");
+        // User 2 leaves (its only channel): its slot is free at once.
+        let leave = sub("allDexsClearinghouseState", who(2)).replace("\"subscribe\"", "\"unsubscribe\"");
+        assert!(acked(&request_reply(&leave, &mut subs, &state)));
+        assert!(acked(&request_reply(&sub("allDexsClearinghouseState", who(15)), &mut subs, &state)), "the freed slot");
+        assert!(matches!(request_reply(&sub("allDexsClearinghouseState", who(16)), &mut subs, &state), WsPush::Error { .. }), "full again");
+        // A market channel is not a user.
+        assert!(acked(&request_reply(r#"{"method":"subscribe","subscription":{"type":"activeAssetCtx","coin":"ETH"}}"#, &mut subs, &state)));
+        // Another connection: its own 14.
+        let mut other = Vec::new();
+        for i in 101..=114 {
+            assert!(acked(&request_reply(&sub("spotState", who(i)), &mut other, &state)), "the other connection's user {i}");
+        }
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by
