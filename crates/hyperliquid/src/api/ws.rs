@@ -20,9 +20,9 @@
 //! The account channels ride the session's tick, not the market's change
 //! signal: `allDexsClearinghouseState` and `spotState` push the account's whole
 //! state at subscribe and then once every [`ACCOUNT_EVERY_MS`] (on one grid,
-//! so every account channel of a session pushes in the same tick, channel
-//! by channel: every `allDexsClearinghouseState` first, then every
-//! `spotState`, as the venue orders them); `userFills`, `userFundings` and
+//! so every account channel of a session pushes in the same tick, each
+//! user's pair in that user's own order, either way round, as the venue's
+//! is: [`spot_first`]); `userFills`, `userFundings` and
 //! `userNonFundingLedgerUpdates` push the account's rows (fills, funding
 //! payments, ledger updates) as an `isSnapshot: true` frame at subscribe and
 //! then only the rows added since. An
@@ -112,15 +112,14 @@ impl Subscription {
         }
     }
 
-    /// Where the subscription's frames go in one tick: the venue pushes every
-    /// user's `allDexsClearinghouseState`, then every user's `spotState`
-    /// (measured on mainnet 25 Dec 2026 17:09Z, four ticks alike: allDexs r1,
-    /// allDexs r2, spot r1, spot r2), then the rest (event channels, order
-    /// not measured), each in subscription order.
+    /// Where the subscription's frames go in one tick: each user's pair in
+    /// that user's own order ([`spot_first`]), all pairs' first frames before
+    /// their second, then the rest (the snapshot-then-stream channels), each
+    /// in subscription order.
     fn rank(&self) -> u8 {
         match self {
-            Subscription::AllDexsClearinghouseState { .. } => 0,
-            Subscription::SpotState { .. } => 1,
+            Subscription::AllDexsClearinghouseState { user } => u8::from(spot_first(*user)),
+            Subscription::SpotState { user, .. } => u8::from(!spot_first(*user)),
             _ => 2,
         }
     }
@@ -583,6 +582,21 @@ fn bbo_push(
     encode(&WsPush::Bbo {
         data: serde_json::json!({ "coin": coin, "time": book.time, "bbo": bbo }),
     })
+}
+
+/// Whether `user`'s `spotState` comes before its `allDexsClearinghouseState`
+/// in a tick. Measured on mainnet (MKT's P1, 25 Dec 2026 17:03-17:18Z, four
+/// users on one connection, /tmp/opencode/mkt/hlr/data/p1.jsonl): the order is
+/// the USER's, stable from tick to tick and different between users (0x8be0..
+/// and 0x1ee7.. spot first in 173 of 174 ticks, by ~241 ms; 0x696d.. allDexs
+/// first in 173/173); two empty random users on one connection got allDexs
+/// first (SIM, 17:09Z). The venue's rule is not known (it is not the
+/// address's parity: 0x8be0..6c is even and spot first), so the mirror seeds
+/// the order from the address's lowest bit: a user's order never changes and
+/// both orders occur, which is what a reader pairing by tick must survive.
+/// Falsifier: a measured rule.
+fn spot_first(user: Address) -> bool {
+    user.0[19] & 1 == 1
 }
 
 /// How often the venue pushes `allDexsClearinghouseState` and `spotState`
@@ -1118,13 +1132,14 @@ mod tests {
         assert_eq!((at(0, t0 + 2 * window + 300), at(1, t0 + 2 * window + 300)), (1, 1));
     }
 
-    /// Law (the measured order, [`Subscription::rank`]): in one tick the
-    /// session pushes every user's `allDexsClearinghouseState` before any
-    /// `spotState`, whatever order they were subscribed in. Mutation: the
-    /// session's default rank (subscription order) gives allDexs, spot,
-    /// allDexs, spot.
+    /// Law (the measured order, [`spot_first`]): in one tick each user's
+    /// `allDexsClearinghouseState` and `spotState` come in that user's own
+    /// order, both orders occur on one connection (0xaa.. allDexs first, 0xbb..
+    /// spot first), and a user's order is the same in every tick. Mutations:
+    /// one fixed channel order (26ae0d72's) gives allDexs before spot for
+    /// both users; an order by subscription interleaves the users.
     #[tokio::test]
-    async fn a_tick_pushes_every_alldexs_frame_before_any_spot_frame() {
+    async fn a_tick_orders_each_users_pair_in_that_users_own_order() {
         use futures_util::StreamExt;
         let (state, user) = account_world();
         let other = Address::repeat_byte(0xbb);
@@ -1142,23 +1157,19 @@ mod tests {
             subscribe_raw(socket, &format!(r#"{{"type":"spotState","user":"{who}"}}"#)).await;
         }
         let mut channels = Vec::new();
-        while channels.len() < 8 {
+        while channels.len() < 12 {
             let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) = tokio::time::timeout(Duration::from_secs(8), socket.next()).await else {
-                panic!("the tick never came: {channels:?}");
+                panic!("the ticks never came: {channels:?}");
             };
             let value: serde_json::Value = serde_json::from_str(&text).unwrap();
             let channel = value["channel"].as_str().unwrap().to_string();
             if channel != "subscriptionResponse" {
-                channels.push(format!("{channel}:{}", value["data"]["user"].as_str().unwrap()));
+                channels.push(format!("{channel}:{}", value["data"]["user"].as_str().unwrap()).to_lowercase());
             }
         }
         let (u, o) = (format!("{user}").to_lowercase(), format!("{other}").to_lowercase());
-        let lower: Vec<String> = channels.iter().map(|c| c.to_lowercase()).collect();
-        assert_eq!(
-            lower[4..],
-            [format!("alldexsclearinghousestate:{u}"), format!("alldexsclearinghousestate:{o}"), format!("spotstate:{u}"), format!("spotstate:{o}")],
-            "the first tick after the four snapshots: {channels:?}"
-        );
+        let tick = [format!("alldexsclearinghousestate:{u}"), format!("spotstate:{o}"), format!("spotstate:{u}"), format!("alldexsclearinghousestate:{o}")];
+        assert_eq!((&channels[4..8], &channels[8..12]), (&tick[..], &tick[..]), "two ticks after the four snapshots: {channels:?}");
         server.abort();
     }
 
