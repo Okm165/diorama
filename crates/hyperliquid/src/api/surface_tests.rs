@@ -3,7 +3,9 @@
 //! router, is routed. The lists are read where the consumers ask (23 Dec 2026):
 //! daloc's place file `config/venues/hyperliquid.toml` `[provider] routes`,
 //! its place resolution and tools (`meta`, `perpDexs`), its stream
-//! (`endpoints/hyperliquid/src/session/stream.rs`: `activeAssetCtx`, `bbo`), the
+//! (`endpoints/hyperliquid/src/session/stream.rs`: `activeAssetCtx`, `bbo`;
+//! HL-ROTATION's user stream: `allDexsClearinghouseState`, `spotState`,
+//! `userEvents`), the
 //! front end's `src/venue/info.ts` (`candleSnapshot`, `userFills`, `l2Book`,
 //! `clearinghouseState`, `metaAndAssetCtxs`) and QA's `venue_marks.py`
 //! (`metaAndAssetCtxs`, `allMids`). A name leaves a list only when no consumer
@@ -30,8 +32,11 @@ const CONSUMED: &[&str] = &[
     "userFills",
 ];
 
-/// Every websocket channel a consumer subscribes.
-const CHANNELS: &[&str] = &["activeAssetCtx", "bbo"];
+/// Every websocket channel a consumer subscribes. `allDexsClearinghouseState`,
+/// `spotState` and `userEvents`: daloc's HL-ROTATION, which reads a unified
+/// account off the user stream (MKT's design, /tmp/opencode/mkt/hlr/design.md,
+/// ASK-MKT-1710, 25 Dec 2026; ORCH ruled only the channels it names).
+const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userEvents"];
 
 /// The venue's answer to a type it does not know (`info::deserialize_failure`).
 const UNROUTED: &str = "Failed to deserialize the JSON body into the target type";
@@ -91,7 +96,7 @@ async fn every_consumed_route_is_served() {
     let url = served().await;
     assert_eq!(unrouted(&url, CONSUMED).await, Vec::<String>::new());
     for channel in CHANNELS {
-        let sub = serde_json::json!({"type": channel, "coin": "ETH"});
+        let sub = serde_json::json!({"type": channel, "coin": "ETH", "user": "0x0000000000000000000000000000000000000001"});
         assert!(
             serde_json::from_value::<super::ws::Subscription>(sub).is_ok(),
             "{channel} is not a served channel"
@@ -222,25 +227,24 @@ async fn a_type_no_consumer_asks_is_unrouted() {
     assert_eq!(served, Vec::<String>::new());
 }
 
-/// The channels no consumer subscribes (DIO-U05): not served.
+/// The channels no consumer subscribes (DIO-U05): not served. A channel
+/// leaves this list only for [`CHANNELS`], when a consumer names it
+/// (`spotState`, `allDexsClearinghouseState`, `userEvents`: HL-ROTATION).
 const UNSUBSCRIBED: &[&str] = &[
     "allMids",
     "l2Book",
     "webData3",
     "clearinghouseState",
     "openOrders",
-    "spotState",
     "fastAssetCtxs",
     "pac",
     "l2",
     "candle",
-    "allDexsClearinghouseState",
     "userFills",
     "userFundings",
     "activeAssetData",
     "trades",
     "orderUpdates",
-    "userEvents",
 ];
 
 /// Law (DIO-U05): a channel no consumer subscribes is not one the mirror

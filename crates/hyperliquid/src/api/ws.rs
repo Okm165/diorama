@@ -1,8 +1,10 @@
 //! The venue's websocket lane (the sim serves "info + WS" on its info port):
-//! the two channels a consumer subscribes (`api/surface_tests.rs`),
-//! `activeAssetCtx` and `bbo`, fed from the same composed cache the REST reads
-//! serve, so a subscriber never sees a different mark or book than the
-//! account plane used.
+//! the channels a consumer subscribes (`api/surface_tests.rs`): the market
+//! channels `activeAssetCtx` and `bbo`, and the account channels
+//! `allDexsClearinghouseState`, `spotState` and `userEvents` (daloc's
+//! HL-ROTATION reads an account off them). All are fed from the same composed
+//! cache and account plane the REST reads serve, so a subscriber never sees a
+//! different mark, book or account than `/info` does.
 //!
 //! Protocol (`feed::ws`'s vocabulary, the client's own): the client subscribes
 //! with `{"method":"subscribe","subscription":{"type":…}}`, the server acks
@@ -14,11 +16,19 @@
 //! `{"channel":"pong"}`. Any other channel is the venue's parse error, and an
 //! unknown coin its `error` frame — never silence.
 //!
+//! The account channels ride the session's tick, not the market's change
+//! signal: `allDexsClearinghouseState` and `spotState` push the account's whole
+//! state; `userEvents` (channel `user`) pushes only what happened after the
+//! subscribe (new fills, each new funding payment). An address the sim never
+//! touched is served the venue's empty shapes, never refused.
+//!
 //! Books are on demand through the feed's one-shot read
 //! ([`MarketFeed::ensure_book`]): a coin subscription warms its book before
 //! admission.
 use super::ApiState;
-use crate::wire::AssetCtx;
+use crate::sim::Sim;
+use crate::wire::{AssetCtx, ClearinghouseState};
+use alloy_primitives::Address;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -35,15 +45,39 @@ pub(crate) enum Subscription {
     /// The best bid and ask of a coin's book, pushed when either changes.
     #[serde(rename = "bbo")]
     Bbo { coin: String },
+    /// The account's state on every perp dex (`[[dex, state], ...]`).
+    /// Consumer: daloc's HL-ROTATION (MKT's design, 25 Dec 2026).
+    #[serde(rename = "allDexsClearinghouseState")]
+    AllDexsClearinghouseState { user: Address },
+    /// The account's spot balances (`{user, spotState}`); the ack echoes
+    /// `ignorePortfolioMargin: false` (measured on mainnet, 25 Dec 2026 17:09Z).
+    /// Consumer: daloc's HL-ROTATION.
+    #[serde(rename = "spotState")]
+    SpotState {
+        user: Address,
+        #[serde(rename = "ignorePortfolioMargin", default)]
+        ignore_portfolio_margin: bool,
+    },
+    /// The account's fills and funding payments as they happen (pushed on
+    /// channel `user`). Consumer: daloc's HL-ROTATION.
+    #[serde(rename = "userEvents")]
+    UserEvents { user: Address },
 }
 
 impl Subscription {
-    /// The coin whose book the subscription reads (the session warms it
-    /// through [`MarketFeed::ensure_book`] before admission).
-    fn coin(&self) -> &str {
+    /// The coin whose book the subscription reads, if any (the session warms
+    /// it through [`MarketFeed::ensure_book`] before admission).
+    fn coin(&self) -> Option<&str> {
         match self {
-            Subscription::ActiveAssetCtx { coin } | Subscription::Bbo { coin } => coin,
+            Subscription::ActiveAssetCtx { coin } | Subscription::Bbo { coin } => Some(coin),
+            Subscription::AllDexsClearinghouseState { .. } | Subscription::SpotState { .. } | Subscription::UserEvents { .. } => None,
         }
+    }
+
+    /// Whether the subscription rides the market's change signal; the
+    /// account channels stay on the session's tick.
+    fn is_market(&self) -> bool {
+        self.coin().is_some()
     }
 }
 
@@ -66,6 +100,13 @@ pub(crate) enum WsPush {
     ActiveAssetCtx { data: CtxData },
     #[serde(rename = "bbo")]
     Bbo { data: serde_json::Value },
+    #[serde(rename = "allDexsClearinghouseState")]
+    AllDexsClearinghouseState { data: AllDexsData },
+    #[serde(rename = "spotState")]
+    SpotState { data: SpotStateData },
+    /// The `userEvents` subscription's frames (the venue's channel is `user`).
+    #[serde(rename = "user")]
+    UserEvent { data: serde_json::Value },
     #[serde(rename = "subscriptionResponse")]
     SubscriptionResponse { data: SubscriptionAck },
     #[serde(rename = "pong")]
@@ -78,6 +119,28 @@ pub(crate) enum WsPush {
 pub(crate) struct CtxData {
     coin: String,
     ctx: AssetCtx,
+}
+
+/// The `allDexsClearinghouseState` payload: `{user, clearinghouseStates}`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AllDexsData {
+    user: Address,
+    clearinghouse_states: Vec<(String, ClearinghouseState)>,
+}
+
+/// The `spotState` payload: `{user, spotState: {balances}}` (the WS shape
+/// omits the REST read's `tokenToAvailableAfterMaintenance`; measured).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SpotStateData {
+    user: Address,
+    spot_state: SpotBalances,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SpotBalances {
+    balances: Vec<crate::wire::SpotBalance>,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,8 +161,8 @@ pub async fn ws(
 /// Hyperliquid's channels on the served session both sims share
 /// (`diorama_follow::serve`): no greeting, the account automaton's tick, the
 /// feed's change signal coalesced over the venue's 25 ms, a coin's book
-/// warmed before its subscription is admitted. Both channels are market
-/// channels.
+/// warmed before its subscription is admitted. The market channels ride the
+/// change signal; the account channels the tick.
 impl diorama_follow::serve::Served for ApiState {
     type Live = Live;
 
@@ -135,8 +198,8 @@ impl diorama_follow::serve::Served for ApiState {
         pushes(live, self, now_ms)
     }
 
-    fn is_market(&self, _live: &Live) -> bool {
-        true
+    fn is_market(&self, live: &Live) -> bool {
+        live.sub.is_market()
     }
 }
 
@@ -146,6 +209,11 @@ enum Mem {
     Ctx(Option<String>, u64),
     /// The last best bid/ask pushed.
     Bbo(Option<serde_json::Value>),
+    /// An account channel that pushes its whole state every tick.
+    Whole,
+    /// `userEvents`: the newest fill id and funding `(time, coin)` already
+    /// seen (`None` until primed at the first push).
+    Events(Option<(u64, (u64, String))>),
 }
 
 /// One live subscription and what it remembers.
@@ -163,7 +231,9 @@ pub struct Live {
 /// this is the gap fill until then.
 async fn warm(text: &str, state: &ApiState) {
     if let Ok(WsRequest::Subscribe { subscription }) = serde_json::from_str(text) {
-        let _ = state.feed.ensure_book(subscription.coin()).await;
+        if let Some(coin) = subscription.coin() {
+            let _ = state.feed.ensure_book(coin).await;
+        }
     }
 }
 
@@ -213,7 +283,7 @@ pub(super) fn request_reply(text: &str, subs: &mut Vec<Live>, state: &ApiState) 
             // The coin's book was warmed before admission (the session's
             // `warm`); the subscription now holds the relay lease, so the
             // upstream stream stays on it while this client wants it.
-            let lease = state.feed.lease_coin(subscription.coin());
+            let lease = subscription.coin().and_then(|coin| state.feed.lease_coin(coin));
             subs.push(Live {
                 sub: subscription.clone(),
                 mem,
@@ -268,6 +338,12 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
         // dex lists included).
         Subscription::Bbo { coin } if feed.book(coin, crate::now_ms()).is_some() => Ok(Mem::Bbo(None)),
         Subscription::Bbo { coin } => Err(Refusal::Named(format!("coin `{coin}` has no book in the venue's feed"))),
+        // A touched account is computed from the sim, an untouched one is
+        // served the venue's empty shapes; only a state read fault refuses.
+        Subscription::AllDexsClearinghouseState { user } | Subscription::SpotState { user, .. } | Subscription::UserEvents { user } => {
+            state.sim.account(*user).map_err(|e| Refusal::Named(format!("account state for `{user}` is unavailable: {e}")))?;
+            Ok(if matches!(sub, Subscription::UserEvents { .. }) { Mem::Events(None) } else { Mem::Whole })
+        }
     }
 }
 
@@ -277,6 +353,9 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
     match (&live.sub, &mut live.mem) {
         (Subscription::Bbo { coin }, Mem::Bbo(last)) => bbo_push(state, coin, last, now_ms),
         (Subscription::ActiveAssetCtx { coin }, Mem::Ctx(last, sent)) => ctx_push(coin, state, (last, sent), now_ms),
+        (Subscription::AllDexsClearinghouseState { user }, Mem::Whole) => encode(&all_dexs_push(state, *user)),
+        (Subscription::SpotState { user, .. }, Mem::Whole) => encode(&spot_state_push(state, *user)),
+        (Subscription::UserEvents { user }, Mem::Events(cursor)) => user_events_push(state, *user, cursor),
         _ => Vec::new(),
     }
 }
@@ -365,6 +444,70 @@ fn bbo_push(
     encode(&WsPush::Bbo {
         data: serde_json::json!({ "coin": coin, "time": book.time, "bbo": bbo }),
     })
+}
+
+/// Every perp dex, the default first and then the others alphabetically: the
+/// venue's order (measured on mainnet 25 Dec 2026 17:09Z: "", abcd, cash, flx,
+/// hyna, io, km, mkts, para, vntl, xyz), not `perpDexs` order. The feed keeps
+/// the named dexes in a sorted map, so its own order is that one.
+fn dex_order(state: &ApiState) -> Vec<String> {
+    let named = state.feed.dex_collateral_tokens().into_iter().map(|(name, _)| name).filter(|name| !name.is_empty());
+    std::iter::once(String::new()).chain(named).collect()
+}
+
+/// The `allDexsClearinghouseState` frame: the account's state on every dex,
+/// the sim's clearinghouse for a touched account and the venue's empty shape
+/// for an untouched one (the WS lane cannot pass through).
+fn all_dexs_push(state: &ApiState, user: Address) -> WsPush {
+    let states: crate::error::Result<Vec<(String, ClearinghouseState)>> = dex_order(state)
+        .into_iter()
+        .map(|dex| {
+            let served = super::info::dex_clearinghouse_of(state, user, &dex)?
+                .unwrap_or_else(|| super::info::empty_clearinghouse(Sim::served_time(crate::now_ms())));
+            Ok((dex, served))
+        })
+        .collect();
+    match states {
+        Ok(clearinghouse_states) => WsPush::AllDexsClearinghouseState { data: AllDexsData { user, clearinghouse_states } },
+        Err(e) => WsPush::Error { data: format!("allDexsClearinghouseState for `{user}` is unavailable: {e}") },
+    }
+}
+
+/// The `spotState` frame: the same balances `/info` serves, in the WS shape.
+fn spot_state_push(state: &ApiState, user: Address) -> WsPush {
+    let balances = match state.sim.account(user) {
+        Ok(Some(account)) => crate::render::served_spot_balances(&account, &state.feed, state.sim.rules()),
+        Ok(None) => Ok(super::info::empty_spot_state().balances),
+        Err(e) => Err(e),
+    };
+    match balances {
+        Ok(balances) => WsPush::SpotState { data: SpotStateData { user, spot_state: SpotBalances { balances } } },
+        Err(e) => WsPush::Error { data: format!("spotState for `{user}` is unavailable: {e}") },
+    }
+}
+
+/// The `userEvents` frames: `{"fills": [...]}` for new fills and one
+/// `{"funding": {...}}` per new funding payment. Nothing is pushed for what
+/// existed at subscribe time.
+fn user_events_push(state: &ApiState, user: Address, cursor: &mut Option<(u64, (u64, String))>) -> Vec<String> {
+    let fills = state.sim.user_fills(user).unwrap_or_default();
+    let fundings = state.sim.user_fundings(user, 0).unwrap_or_default();
+    let newest_fill = fills.last().map_or(0, |f| f.tid);
+    let newest_funding = fundings.last().map_or((0, String::new()), |f| (f.time, f.coin.clone()));
+    let Some((last_fill, last_funding)) = cursor.clone() else {
+        *cursor = Some((newest_fill, newest_funding));
+        return Vec::new();
+    };
+    let mut frames = Vec::new();
+    let fresh: Vec<_> = fills.into_iter().filter(|f| f.tid > last_fill).collect();
+    if !fresh.is_empty() {
+        frames.extend(encode(&WsPush::UserEvent { data: serde_json::json!({ "fills": fresh }) }));
+    }
+    for f in fundings.into_iter().filter(|f| (f.time, f.coin.as_str()) > (last_funding.0, last_funding.1.as_str())) {
+        frames.extend(encode(&WsPush::UserEvent { data: serde_json::json!({ "funding": f }) }));
+    }
+    *cursor = Some((newest_fill.max(last_fill), newest_funding.max(last_funding)));
+    frames
 }
 
 #[cfg(test)]
@@ -659,6 +802,98 @@ mod tests {
             assert_eq!(count(&frames, "bbo"), 1, "{frames:?}");
         }
         server.abort();
+    }
+
+    /// A world of three perp dexes (`xyz` and `flx` named after the default)
+    /// with an ETH book to trade against, and one funded account.
+    fn account_world() -> (Arc<ApiState>, Address) {
+        use crate::sim::HyperliquidSim as _;
+        let feed = Arc::new(MarketFeed::memory(vec!["ETH".into()]));
+        let now = crate::now_ms();
+        feed.put_meta(crate::sim::meta_with("ETH", 10), now);
+        feed.put_dex_meta("xyz".into(), crate::sim::meta_of(&[("xyz:TSLA", 10)]), now);
+        feed.put_dex_meta("flx".into(), crate::sim::meta_of(&[("flx:TSLA", 10)]), now);
+        feed.put_ctx("ETH".into(), test_ctx("101", "101"), now);
+        let level = |px: &str| Level { px: px.parse().unwrap(), sz: "50".parse().unwrap(), n: 1 };
+        feed.put_book(L2Book { coin: "ETH".into(), time: now, levels: [vec![level("100")], vec![level("101")]], spread: None }, now);
+        feed.put_oi_caps(Vec::new());
+        let state = api_state(feed.clone());
+        let user = Address::repeat_byte(0xaa);
+        let deal = crate::sim::Deal { address: user, class: crate::sim::DealClass::Perp, coin: None, dex: None, amount: Decimal::from(10_000) };
+        state.sim.deal(&feed, &deal).unwrap();
+        (state, user)
+    }
+
+    /// Buy `sz` ETH at market for `user`: one fill.
+    fn buy(state: &ApiState, user: Address, sz: &str) {
+        let order = crate::sim::order::Order { coin: "ETH".into(), is_buy: true, size: sz.parse().unwrap(), limit_px: None, tif: crate::sim::order::Tif::Ioc, reduce_only: false, cloid: None, trigger: None };
+        state.sim.order(&state.feed, user, &order).unwrap();
+    }
+
+    /// The one frame `subscription` pushes at once after its ack, parsed.
+    fn first_frame(state: &ApiState, subscription: &str) -> (serde_json::Value, serde_json::Value) {
+        let mut subs = Vec::new();
+        let ack = request_reply(&format!(r#"{{"method":"subscribe","subscription":{subscription}}}"#), &mut subs, state);
+        let ack = serde_json::to_value(serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&ack).unwrap()).unwrap()).unwrap();
+        let frames = pushes(&mut subs[0], state, crate::now_ms());
+        assert_eq!(frames.len(), 1, "{subscription}: {frames:?}");
+        (ack, serde_json::from_str(&frames[0]).unwrap())
+    }
+
+    /// Law (HL-ROTATION, ASK-MKT-1710; shapes measured on mainnet 25 Dec 2026
+    /// 17:09Z, /tmp/opencode/diorpc/hlws-four.jsonl): `allDexsClearinghouseState`
+    /// is `{user, clearinghouseStates: [[dex, state], ...]}`, the default dex
+    /// first and then alphabetically, for a touched account and an untouched
+    /// one alike; `spotState` is `{user, spotState: {balances}}`; the acks echo
+    /// `{type, user}` and `{type, user, ignorePortfolioMargin: false}`; both are
+    /// account channels (the tick), not market ones.
+    #[test]
+    fn the_account_channels_serve_the_venues_shapes() {
+        let (state, user) = account_world();
+        let (ack, frame) = first_frame(&state, &format!(r#"{{"type":"allDexsClearinghouseState","user":"{user}"}}"#));
+        assert_eq!(ack["data"]["subscription"], serde_json::json!({"type": "allDexsClearinghouseState", "user": user}));
+        assert_eq!(frame["channel"], "allDexsClearinghouseState");
+        assert_eq!(frame["data"]["user"], serde_json::json!(user));
+        let states = frame["data"]["clearinghouseStates"].as_array().unwrap();
+        let dexes: Vec<&str> = states.iter().map(|s| s[0].as_str().unwrap()).collect();
+        assert_eq!(dexes, ["", "flx", "xyz"]);
+        assert_eq!(states[0][1]["marginSummary"]["accountValue"], "10000.0", "the touched account's own state");
+        let stranger = Address::repeat_byte(0xfe);
+        let (_, frame) = first_frame(&state, &format!(r#"{{"type":"allDexsClearinghouseState","user":"{stranger}"}}"#));
+        let states = frame["data"]["clearinghouseStates"].as_array().unwrap();
+        assert_eq!(states.len(), 3, "an untouched account: every dex's empty state");
+        assert_eq!(states[0][1]["marginSummary"]["accountValue"], "0.0");
+
+        let (ack, frame) = first_frame(&state, &format!(r#"{{"type":"spotState","user":"{stranger}"}}"#));
+        assert_eq!(ack["data"]["subscription"], serde_json::json!({"type": "spotState", "user": stranger, "ignorePortfolioMargin": false}));
+        assert_eq!(frame, serde_json::json!({"channel": "spotState", "data": {"user": stranger, "spotState": {"balances": []}}}));
+
+        for sub in [Subscription::AllDexsClearinghouseState { user }, Subscription::SpotState { user, ignore_portfolio_margin: false }, Subscription::UserEvents { user }] {
+            assert!(!sub.is_market(), "{sub:?} rides the tick");
+        }
+    }
+
+    /// Law (HL-ROTATION): `userEvents` pushes on channel `user` only what
+    /// happened after the subscribe: a fill made before it is never pushed, a
+    /// fill after it is one `{"fills": [...]}` frame, and a quiet tick is
+    /// silence. Mutation: an unprimed cursor pushes the earlier fill.
+    #[test]
+    fn user_events_push_only_what_happened_after_the_subscribe() {
+        let (state, user) = account_world();
+        buy(&state, user, "1");
+        let mut subs = Vec::new();
+        let ack = request_reply(&format!(r#"{{"method":"subscribe","subscription":{{"type":"userEvents","user":"{user}"}}}}"#), &mut subs, &state);
+        assert!(matches!(ack, WsPush::SubscriptionResponse { .. }), "{ack:?}");
+        let now = crate::now_ms();
+        assert!(pushes(&mut subs[0], &state, now).is_empty(), "the fill before the subscribe");
+        buy(&state, user, "2");
+        let frames = pushes(&mut subs[0], &state, now + 1_000);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["channel"], "user");
+        let fills = frame["data"]["fills"].as_array().unwrap();
+        assert_eq!((fills.len(), fills[0]["sz"].as_str()), (1, Some("2.0")), "{frame}");
+        assert!(pushes(&mut subs[0], &state, now + 2_000).is_empty(), "a quiet tick");
     }
 
     /// `activeAssetCtx` of a builder coin is that coin's own context, found by
