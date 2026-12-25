@@ -1,7 +1,7 @@
 //! The venue's websocket lane (the sim serves "info + WS" on its info port):
 //! the channels a consumer subscribes (`api/surface_tests.rs`): the market
 //! channels `activeAssetCtx` and `bbo`, and the account channels
-//! `allDexsClearinghouseState`, `spotState`, `userEvents` and
+//! `allDexsClearinghouseState`, `spotState`, `userFills`, `userFundings` and
 //! `userNonFundingLedgerUpdates` (daloc's HL-ROTATION reads an account off
 //! them). All are fed from the same composed
 //! cache and account plane the REST reads serve, so a subscriber never sees a
@@ -22,10 +22,10 @@
 //! state at subscribe and then once every [`ACCOUNT_EVERY_MS`] (on one grid,
 //! so every account channel of a session pushes in the same tick, channel
 //! by channel: every `allDexsClearinghouseState` first, then every
-//! `spotState`, as the venue orders them); `userEvents` (channel `user`) pushes only what happened after the
-//! subscribe (new fills, each new funding payment);
-//! `userNonFundingLedgerUpdates` pushes the account's ledger rows as an
-//! `isSnapshot: true` frame at subscribe and then only rows added since. An
+//! `spotState`, as the venue orders them); `userFills`, `userFundings` and
+//! `userNonFundingLedgerUpdates` push the account's rows (fills, funding
+//! payments, ledger updates) as an `isSnapshot: true` frame at subscribe and
+//! then only the rows added since. An
 //! address the sim never touched is served the venue's empty shapes, never
 //! refused.
 //!
@@ -65,10 +65,6 @@ pub(crate) enum Subscription {
         #[serde(rename = "ignorePortfolioMargin", default)]
         ignore_portfolio_margin: bool,
     },
-    /// The account's fills and funding payments as they happen (pushed on
-    /// channel `user`). Consumer: daloc's HL-ROTATION.
-    #[serde(rename = "userEvents")]
-    UserEvents { user: Address },
     /// The account's fills: a snapshot, then each new fill (`{isSnapshot,
     /// user, fills}`); the ack echoes `aggregateByTime: false` (measured on
     /// mainnet, MKT 25 Dec 2026 17:2xZ). Consumer: daloc's HL-ROTATION.
@@ -97,7 +93,6 @@ impl Subscription {
             Subscription::ActiveAssetCtx { coin } | Subscription::Bbo { coin } => Some(coin),
             Subscription::AllDexsClearinghouseState { .. }
             | Subscription::SpotState { .. }
-            | Subscription::UserEvents { .. }
             | Subscription::UserFills { .. }
             | Subscription::UserFundings { .. }
             | Subscription::UserNonFundingLedgerUpdates { .. } => None,
@@ -110,7 +105,6 @@ impl Subscription {
         match self {
             Subscription::AllDexsClearinghouseState { user }
             | Subscription::SpotState { user, .. }
-            | Subscription::UserEvents { user }
             | Subscription::UserFills { user, .. }
             | Subscription::UserFundings { user }
             | Subscription::UserNonFundingLedgerUpdates { user } => Some(*user),
@@ -161,9 +155,6 @@ pub(crate) enum WsPush {
     AllDexsClearinghouseState { data: AllDexsData },
     #[serde(rename = "spotState")]
     SpotState { data: SpotStateData },
-    /// The `userEvents` subscription's frames (the venue's channel is `user`).
-    #[serde(rename = "user")]
-    UserEvent { data: serde_json::Value },
     #[serde(rename = "userNonFundingLedgerUpdates")]
     LedgerUpdates { data: LedgerData },
     #[serde(rename = "userFills")]
@@ -308,9 +299,6 @@ enum Mem {
     /// ([`ACCOUNT_EVERY_MS`]): when it last pushed (`None` before the
     /// snapshot).
     Whole(Option<u64>),
-    /// `userEvents`: the newest fill id and funding `(time, coin)` already
-    /// seen (`None` until primed at the first push).
-    Events(Option<(u64, (u64, String))>),
     /// `userNonFundingLedgerUpdates`: how many of the account's rows (oldest
     /// first, append-only) were already pushed (`None` before the snapshot).
     Ledger(Option<usize>),
@@ -473,13 +461,11 @@ fn admit(sub: &Subscription, state: &ApiState) -> Result<Mem, Refusal> {
         // served the venue's empty shapes; only a state read fault refuses.
         Subscription::AllDexsClearinghouseState { user }
         | Subscription::SpotState { user, .. }
-        | Subscription::UserEvents { user }
         | Subscription::UserFills { user, .. }
         | Subscription::UserFundings { user }
         | Subscription::UserNonFundingLedgerUpdates { user } => {
             state.sim.account(*user).map_err(|e| Refusal::Named(format!("account state for `{user}` is unavailable: {e}")))?;
             Ok(match sub {
-                Subscription::UserEvents { .. } => Mem::Events(None),
                 Subscription::UserNonFundingLedgerUpdates { .. } => Mem::Ledger(None),
                 Subscription::UserFills { .. } | Subscription::UserFundings { .. } => Mem::Stream(None),
                 _ => Mem::Whole(None),
@@ -500,7 +486,6 @@ pub(super) fn pushes(live: &mut Live, state: &ApiState, now_ms: u64) -> Vec<Stri
         (Subscription::SpotState { user, .. }, Mem::Whole(sent)) => {
             if account_due(sent, now_ms) { encode(&spot_state_push(state, *user)) } else { Vec::new() }
         }
-        (Subscription::UserEvents { user }, Mem::Events(cursor)) => user_events_push(state, *user, cursor),
         (Subscription::UserNonFundingLedgerUpdates { user }, Mem::Ledger(pushed)) => ledger_push(state, *user, pushed),
         (Subscription::UserFills { user, .. }, Mem::Stream(pushed)) => {
             let rows = state.sim.user_fills(*user).unwrap_or_default();
@@ -660,30 +645,6 @@ fn spot_state_push(state: &ApiState, user: Address) -> WsPush {
         Ok(balances) => WsPush::SpotState { data: SpotStateData { user, spot_state: SpotBalances { balances } } },
         Err(e) => WsPush::Error { data: format!("spotState for `{user}` is unavailable: {e}") },
     }
-}
-
-/// The `userEvents` frames: `{"fills": [...]}` for new fills and one
-/// `{"funding": {...}}` per new funding payment. Nothing is pushed for what
-/// existed at subscribe time.
-fn user_events_push(state: &ApiState, user: Address, cursor: &mut Option<(u64, (u64, String))>) -> Vec<String> {
-    let fills = state.sim.user_fills(user).unwrap_or_default();
-    let fundings = state.sim.user_fundings(user, 0).unwrap_or_default();
-    let newest_fill = fills.last().map_or(0, |f| f.tid);
-    let newest_funding = fundings.last().map_or((0, String::new()), |f| (f.time, f.coin.clone()));
-    let Some((last_fill, last_funding)) = cursor.clone() else {
-        *cursor = Some((newest_fill, newest_funding));
-        return Vec::new();
-    };
-    let mut frames = Vec::new();
-    let fresh: Vec<_> = fills.into_iter().filter(|f| f.tid > last_fill).collect();
-    if !fresh.is_empty() {
-        frames.extend(encode(&WsPush::UserEvent { data: serde_json::json!({ "fills": fresh }) }));
-    }
-    for f in fundings.into_iter().filter(|f| (f.time, f.coin.as_str()) > (last_funding.0, last_funding.1.as_str())) {
-        frames.extend(encode(&WsPush::UserEvent { data: serde_json::json!({ "funding": f }) }));
-    }
-    *cursor = Some((newest_fill.max(last_fill), newest_funding.max(last_funding)));
-    frames
 }
 
 /// The most a `userFills` or `userFundings` snapshot carries: the newest
@@ -1086,34 +1047,12 @@ mod tests {
         for sub in [
             Subscription::AllDexsClearinghouseState { user },
             Subscription::SpotState { user, ignore_portfolio_margin: false },
-            Subscription::UserEvents { user },
+            Subscription::UserFills { user, aggregate_by_time: false },
+            Subscription::UserFundings { user },
             Subscription::UserNonFundingLedgerUpdates { user },
         ] {
             assert!(!sub.is_market(), "{sub:?} rides the tick");
         }
-    }
-
-    /// Law (HL-ROTATION): `userEvents` pushes on channel `user` only what
-    /// happened after the subscribe: a fill made before it is never pushed, a
-    /// fill after it is one `{"fills": [...]}` frame, and a quiet tick is
-    /// silence. Mutation: an unprimed cursor pushes the earlier fill.
-    #[test]
-    fn user_events_push_only_what_happened_after_the_subscribe() {
-        let (state, user) = account_world();
-        buy(&state, user, "1");
-        let mut subs = Vec::new();
-        let ack = request_reply(&format!(r#"{{"method":"subscribe","subscription":{{"type":"userEvents","user":"{user}"}}}}"#), &mut subs, &state);
-        assert!(matches!(ack, WsPush::SubscriptionResponse { .. }), "{ack:?}");
-        let now = crate::now_ms();
-        assert!(pushes(&mut subs[0], &state, now).is_empty(), "the fill before the subscribe");
-        buy(&state, user, "2");
-        let frames = pushes(&mut subs[0], &state, now + 1_000);
-        assert_eq!(frames.len(), 1, "{frames:?}");
-        let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
-        assert_eq!(frame["channel"], "user");
-        let fills = frame["data"]["fills"].as_array().unwrap();
-        assert_eq!((fills.len(), fills[0]["sz"].as_str()), (1, Some("2.0")), "{frame}");
-        assert!(pushes(&mut subs[0], &state, now + 2_000).is_empty(), "a quiet tick");
     }
 
     /// Law (HL-ROTATION; measured on mainnet 25 Dec 2026 17:09Z): the ledger
@@ -1242,10 +1181,10 @@ mod tests {
         let refused = request_reply(&sub("allDexsClearinghouseState", who(15)), &mut subs, &state);
         assert!(matches!(&refused, WsPush::Error { data } if data == "Cannot track more than 15 total users."), "{refused:?}");
         assert_eq!(subs.len(), 14, "the refused user is not queued");
-        for kind in ["spotState", "userEvents", "userNonFundingLedgerUpdates"] {
+        for kind in ["spotState", "userFills", "userFundings", "userNonFundingLedgerUpdates"] {
             assert!(acked(&request_reply(&sub(kind, who(1)), &mut subs, &state)), "a tracked user on {kind}");
         }
-        assert!(matches!(request_reply(&sub("userEvents", who(15)), &mut subs, &state), WsPush::Error { .. }), "a new user on any channel");
+        assert!(matches!(request_reply(&sub("userFills", who(15)), &mut subs, &state), WsPush::Error { .. }), "a new user on any channel");
         // User 2 leaves (its only channel): its slot is free at once.
         let leave = sub("allDexsClearinghouseState", who(2)).replace("\"subscribe\"", "\"unsubscribe\"");
         assert!(acked(&request_reply(&leave, &mut subs, &state)));

@@ -5,7 +5,7 @@
 //! its place resolution and tools (`meta`, `perpDexs`), its stream
 //! (`endpoints/hyperliquid/src/session/stream.rs`: `activeAssetCtx`, `bbo`;
 //! HL-ROTATION's user stream: `allDexsClearinghouseState`, `spotState`,
-//! `userEvents`, `userNonFundingLedgerUpdates`), the
+//! `userFills`, `userFundings`, `userNonFundingLedgerUpdates`), the
 //! front end's `src/venue/info.ts` (`candleSnapshot`, `userFills`, `l2Book`,
 //! `clearinghouseState`, `metaAndAssetCtxs`) and QA's `venue_marks.py`
 //! (`metaAndAssetCtxs`, `allMids`). A name leaves a list only when no consumer
@@ -33,11 +33,11 @@ const CONSUMED: &[&str] = &[
 ];
 
 /// Every websocket channel a consumer subscribes. `allDexsClearinghouseState`,
-/// `spotState`, `userEvents`, `userNonFundingLedgerUpdates`, `userFills` and
-/// `userFundings`: daloc's HL-ROTATION, which reads a unified
+/// `spotState`, `userNonFundingLedgerUpdates`, `userFills` and `userFundings`:
+/// daloc's HL-ROTATION, which reads a unified
 /// account off the user stream (MKT's design, /tmp/opencode/mkt/hlr/design.md,
 /// ASK-MKT-1710, 25 Dec 2026; ORCH ruled only the channels it names).
-const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userEvents", "userNonFundingLedgerUpdates", "userFills", "userFundings"];
+const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userNonFundingLedgerUpdates", "userFills", "userFundings"];
 
 /// The venue's answer to a type it does not know (`info::deserialize_failure`).
 const UNROUTED: &str = "Failed to deserialize the JSON body into the target type";
@@ -230,8 +230,9 @@ async fn a_type_no_consumer_asks_is_unrouted() {
 
 /// The channels no consumer subscribes (DIO-U05): not served. A channel
 /// leaves this list only for [`CHANNELS`], when a consumer names it
-/// (`spotState`, `allDexsClearinghouseState`, `userEvents`,
-/// `userFills`, `userFundings`: HL-ROTATION).
+/// (`spotState`, `allDexsClearinghouseState`, `userFills`, `userFundings`:
+/// HL-ROTATION; `userEvents` came back and left again when the design moved
+/// to `userFills`/`userFundings`, its frames naming no user).
 const UNSUBSCRIBED: &[&str] = &[
     "allMids",
     "l2Book",
@@ -245,6 +246,7 @@ const UNSUBSCRIBED: &[&str] = &[
     "activeAssetData",
     "trades",
     "orderUpdates",
+    "userEvents",
 ];
 
 /// Law (DIO-U05): a channel no consumer subscribes is not one the mirror
