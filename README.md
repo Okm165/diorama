@@ -3,21 +3,23 @@
 Two blockchain **mirrors** on one Kubernetes cluster, the shared crates they
 run on, and the CCTP bridge between them:
 
-- **diorama-mainnet** — an Ethereum mirror: a fork-mode anvil (`anvil-t`) and
-  the engine that follows the chain from our private Ethereum node;
+- **diorama-mainnet** — an Ethereum mirror: a fork-mode anvil (`anvil-t`),
+  the engine that follows the chain from our private Ethereum node, and the
+  `lighter` venue (its deposits and exits go through its contracts on Ethereum);
 - **diorama-venue** — a HyperEVM mirror: a fork-mode anvil (`anvil-v`), the
-  venue engine (follow + bridge + shadow registry), the venues - one pod per
-  venue (`hyperliquid`, `lighter`), each the market/account plane the test
-  harness drives - and the pool keeper;
+  venue engine (follow + bridge + shadow registry), the `hyperliquid` venue
+  and the pool keeper.
+
+Each venue is one pod, the market/account plane the test harness drives.
 - **diorama-cctp** — the standalone bridge that relays burns between the two
   mirrors.
 
 What a consumer may rely on, and every place the mirror differs from the real
 chains, venues and bridge: `docs/INTEGRATION.md`, "What a consumer may rely on".
 
-Configuration is a set of units (`config/units/<unit>`: `ethereum`,
-`hyperevm`, `venues`, `cctp`), each of one kind (a chain, the venues, a
-bridge) and loaded from three files: `config/defaults.toml`, its tracked
+Configuration is a set of units (`config/units/<unit>`: `ethereum` and
+`hyperevm`, kind `chain`; `hyperliquid` and `lighter`, kind `venue`; `pools`,
+kind `pools`; `cctp`, kind `bridge`), each of one kind and loaded from three files: `config/defaults.toml`, its tracked
 `unit.toml`, and this host's gitignored `host.toml` (endpoints, keys, the
 epoch pin). Every key has one home, every unit of a kind has one shape, and
 everything tracked boots unchanged on another machine, with two cluster facts
@@ -416,7 +418,7 @@ build fails loudly when a host file is absent, host files carry host facts
 only, no machine-specific literal survives in a tracked manifest, the live audit gates the merged shape, the move's two cluster
 facts stay single-valued (one StorageClass object fanned out to every claim,
 one registry component for the four repo images), and the tracked tree names
-no consumer outside `docs/archive/`.
+no consumer.
 
 **The gates run on a fresh clone.** `make config-check` and `make config-lint`
 both fall back to the tracked `*.example` templates for the files a host owns
