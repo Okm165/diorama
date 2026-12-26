@@ -87,13 +87,57 @@ pub struct Venue {
     /// The Ethereum gateway's scan cursor, saved with the engine.
     pub cursor: Arc<ChainCursor>,
     state: Mutex<LighterState>,
-    store: Option<PathBuf>,
+    store: Option<Store>,
     pub settings: Settings,
     /// The venue websocket's sessions, closed with 1001 when the venue stops
     /// (`diorama_follow::serve::Sessions`).
     pub sessions: diorama_follow::serve::Sessions,
     /// The deployment's request and message budgets (`crate::enforce`).
     pub enforcer: crate::enforce::Enforcer,
+}
+
+/// Where `lighter.json` is written, and in what order. The state's lock is
+/// held only while a change is made and its bytes encoded; the disk write
+/// (temp file, fsync, rename, directory fsync) runs after the lock is
+/// released, under `written`, its own lock. A write whose snapshot is older
+/// than one already written is skipped: the newer file holds its change.
+/// Measured why, 26 Dec 2026 01:48:05-01:48:33Z on the mirror: with the
+/// state's lock held across that write, a 27.3 s save under the host's IO
+/// pressure stopped every route, `/healthz` included (each worker thread
+/// waited on the lock), until the save returned.
+struct Store {
+    path: PathBuf,
+    /// The sequence of the last snapshot taken (under the state's lock).
+    taken: std::sync::atomic::AtomicU64,
+    /// The sequence of the last snapshot written; held across the write.
+    written: Mutex<u64>,
+}
+
+impl Store {
+    fn new(path: PathBuf) -> Self {
+        Self { path, taken: std::sync::atomic::AtomicU64::new(0), written: Mutex::new(0) }
+    }
+
+    /// The next snapshot's sequence; called under the state's lock, so the
+    /// sequences follow the order of the changes.
+    fn take(&self) -> u64 {
+        self.taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Write snapshot `seq` durably unless a newer one already is. The wait
+    /// for the writer's lock and the write both run off the runtime's
+    /// worker (`diorama_config::boot::off_worker`).
+    fn write(&self, seq: u64, bytes: &[u8]) -> Result<()> {
+        diorama_config::boot::off_worker(|| {
+            let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+            if *written >= seq {
+                return Ok(());
+            }
+            diorama_devnet::store::save_bytes(&self.path, bytes, STATE)?;
+            *written = seq;
+            Ok(())
+        })
+    }
 }
 
 /// `lighter.json`'s key for the gateway's cursor before the engine's file
@@ -130,7 +174,7 @@ impl Venue {
             sim: engine.sim,
             cursor: engine.cursor,
             state: Mutex::new(state),
-            store,
+            store: store.map(Store::new),
             enforcer: crate::enforce::Enforcer::new(settings.served),
             settings,
             sessions: diorama_follow::serve::Sessions::default(),
@@ -178,12 +222,21 @@ impl Venue {
     }
 
     /// Change the state and persist it (nothing is written when the change
-    /// fails).
+    /// fails). It returns once the change is durable; the state's lock is
+    /// held only for the change and its encoding, never across the disk
+    /// ([`Store`]), so no reader waits on a save.
     pub fn with_state<T>(&self, change: impl FnOnce(&mut LighterState) -> Result<T>) -> Result<T> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let out = change(&mut state)?;
-        if let Some(path) = &self.store {
-            diorama_devnet::store::save(path, &*state, STATE)?;
+        let (out, snapshot) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let out = change(&mut state)?;
+            let snapshot = match &self.store {
+                Some(store) => Some((store.take(), diorama_devnet::store::encode(&*state, STATE)?)),
+                None => None,
+            };
+            (out, snapshot)
+        };
+        if let (Some(store), Some((seq, bytes))) = (&self.store, snapshot) {
+            store.write(seq, &bytes)?;
         }
         Ok(out)
     }
@@ -436,6 +489,56 @@ pub(crate) mod tests {
         let resumed = Venue::load(&dir, market(), settings(Signatures::unverified())).unwrap();
         assert_eq!(resumed.withdrawal_delay_ms(), 1_537_000, "the venue's, kept");
         assert!(resumed.withdrawal_delay_source().contains("read at 7 ms"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Law (the mirror's Lighter stall, 26 Dec 2026 01:48Z: 27.3 s with no
+    /// answer while one save of `lighter.json` waited on the disk): a save
+    /// that cannot reach the disk holds its caller and nobody else. Here the
+    /// writer's lock is held (the disk standing still) while one thread
+    /// changes the state; a read of the state from another thread answers at
+    /// once, and the change is on disk once the writer goes on. Mutation:
+    /// the state's lock held across the write (the old shape) makes the read
+    /// wait for the whole stall.
+    #[test]
+    fn a_save_waiting_on_the_disk_does_not_hold_the_states_readers() {
+        let dir = std::env::temp_dir().join(format!("diorama-lighter-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let market = Arc::new(LighterMarket::memory(vec!["ETH".to_string()]));
+        let venue = Arc::new(Venue::load(&dir, market, settings(Signatures::unverified())).unwrap());
+        let disk = venue.store.as_ref().unwrap().written.lock().unwrap();
+        let writer = {
+            let venue = venue.clone();
+            std::thread::spawn(move || venue.read_withdrawal_delay(1392, 7))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let venue = venue.clone();
+            std::thread::spawn(move || tx.send(venue.read_state(|s| s.withdrawal_delay.map(|d| d.seconds))).unwrap());
+        }
+        let read = rx.recv_timeout(std::time::Duration::from_millis(500));
+        assert_eq!(read, Ok(Some(1392)), "a reader waited on the disk (or the change was not made)");
+        assert!(!writer.is_finished(), "the change returned before it was durable");
+        drop(disk);
+        writer.join().unwrap().unwrap();
+        let resumed = Venue::load(&dir, Arc::new(LighterMarket::memory(vec!["ETH".to_string()])), settings(Signatures::unverified())).unwrap();
+        assert_eq!(resumed.withdrawal_delay_ms(), 1_392_000, "durable once the writer went on");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Law: two changes, each written, leave the newer on disk whatever order
+    /// their writes take: a write older than the one on disk is skipped.
+    #[test]
+    fn an_older_snapshot_never_overwrites_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("diorama-lighter-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.join("lighter.json"));
+        let (old, new) = (store.take(), store.take());
+        store.write(new, br#"{"withdrawal_delay":{"seconds":2,"read_at_ms":2}}"#).unwrap();
+        store.write(old, br#"{"withdrawal_delay":{"seconds":1,"read_at_ms":1}}"#).unwrap();
+        let on_disk = std::fs::read_to_string(dir.join("lighter.json")).unwrap();
+        assert!(on_disk.contains(r#""seconds":2"#), "{on_disk}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
