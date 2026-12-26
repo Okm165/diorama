@@ -32,6 +32,9 @@ pub(crate) struct Chain {
     pub storage: BTreeMap<(Address, U256), B256>,
     /// A method the node answers with an error.
     pub refused: Option<&'static str>,
+    /// The next call of this method is answered only after [`STALL`]: a
+    /// node that does not answer within a client's timeout, once.
+    pub stall_once: Option<&'static str>,
     /// The blocks that carry one transaction (a devnet tx; [`devnet_tx`]),
     /// whose trace answers an empty state diff.
     pub txs: std::collections::BTreeSet<u64>,
@@ -127,6 +130,9 @@ impl Chain {
     }
 }
 
+/// How long a [`Chain::stall_once`] call waits before its answer.
+pub(crate) const STALL: Duration = Duration::from_secs(2);
+
 /// A fake node serving one [`Chain`] on a local port.
 pub(crate) struct FakeNode {
     pub url: String,
@@ -143,6 +149,14 @@ impl FakeNode {
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
                 let served = served.clone();
                 async move {
+                    let stall = {
+                        let mut chain = served.lock().unwrap();
+                        let named = body["method"].as_str().is_some_and(|m| chain.stall_once == Some(m));
+                        named && chain.stall_once.take().is_some()
+                    };
+                    if stall {
+                        tokio::time::sleep(STALL).await;
+                    }
                     let mut chain = served.lock().unwrap();
                     axum::Json(match body {
                         Value::Array(calls) => Value::Array(calls.iter().map(|call| chain.answer(call)).collect()),

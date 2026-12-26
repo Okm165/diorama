@@ -264,6 +264,15 @@ pub enum Error {
 }
 
 impl Error {
+    /// A **transport fault**: no answer reached us (connect refused, reset,
+    /// or the client's request timeout). Not the node's answer to the call:
+    /// a read may be asked again; a write's fate is unknown and is
+    /// reconciled against the chain, never silently resent (the matrix in
+    /// this module's head).
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Error::Transport { .. })
+    }
+
     /// The node does not know the method (measured: a reth without
     /// `eth_getBlockAccessList` answers `-32601`). Callers gate on it to fall
     /// back to older data sources.

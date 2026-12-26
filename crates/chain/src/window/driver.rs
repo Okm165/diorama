@@ -37,7 +37,8 @@ use std::time::Duration;
 
 /// Boot: wait for V, assert the chain, reconcile the registry, run the at-pin
 /// probes. A boot fault is fatal (the bin exits): a driver over the wrong
-/// chain or a broken registry must not serve.
+/// chain or a broken registry must not serve. A transport fault is not such
+/// a fault (see [`until_answered`]).
 pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
     diorama_devnet::engine::boot_prefix(
         ctx,
@@ -50,9 +51,105 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
         "the chain's source",
     )
     .await?;
-    let pin = reconcile(ctx).await?;
-    probes_at_pin(ctx, pin).await?;
-    install_echo_fronts(ctx).await
+    let pin = until_answered(ctx, "reconcile", || reconcile(ctx)).await?;
+    until_answered(ctx, "at-pin probes", || probes_at_pin(ctx, pin)).await?;
+    until_answered(ctx, "echo fronts", || install_echo_fronts(ctx)).await
+}
+
+/// One boot step, run until a node answers it. A transport fault (no answer:
+/// V still warming its first cold reads through the fork source, measured
+/// 26 Dec 16:08:31Z as a 30 s timeout) is asked again, once a second, until
+/// the boot deadline (`boot_timeout_secs`, the same budget the wait for V
+/// has); then the last fault is the boot error. Any answer the node gives,
+/// a refusal included, returns at once: a wrong chain or a broken registry
+/// stays fatal. Asking again is the reset path's own rule
+/// ([`recover_from_reset`]): every step re-reads V before it writes, and its
+/// writes are `set` cheatcodes.
+///
+/// Its log (LOG-TYPES: a repeat is a per-minute summary, never a line per
+/// retry): one WARN at the first miss naming the step and the deadline, at
+/// most one WARN a minute after it with the miss count and the time waited
+/// ([`Misses`]), and one INFO when the step is answered, with the total.
+async fn until_answered<T, F, Fut>(ctx: &Ctx, what: &'static str, step: F) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let budget = Duration::from_secs(ctx.engine.boot_timeout_secs);
+    let start = std::time::Instant::now();
+    let mut misses = Misses::default();
+    loop {
+        match step().await {
+            Err(e) if e.is_transport() && start.elapsed() < budget => {
+                match misses.miss(start.elapsed()) {
+                    Some(MissLine::First) => tracing::warn!(
+                        step = what,
+                        deadline_secs = budget.as_secs(),
+                        error = %e,
+                        "boot step got no answer; asking again once a second until the deadline"
+                    ),
+                    Some(MissLine::Summary { misses, waited_secs }) => tracing::warn!(
+                        step = what,
+                        misses,
+                        waited_secs,
+                        deadline_secs = budget.as_secs(),
+                        error = %e,
+                        "boot step still unanswered"
+                    ),
+                    None => {}
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            done => {
+                if done.is_ok() && misses.count > 0 {
+                    tracing::info!(
+                        step = what,
+                        misses = misses.count,
+                        waited_ms = start.elapsed().as_millis() as u64,
+                        "boot step answered"
+                    );
+                }
+                return done;
+            }
+        }
+    }
+}
+
+/// A boot step's misses, for its log: which miss earns a line.
+#[derive(Debug, Default)]
+struct Misses {
+    count: u64,
+    /// When the last line was logged, from the step's start.
+    last_line: Option<Duration>,
+}
+
+/// The line a miss earns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissLine {
+    First,
+    Summary { misses: u64, waited_secs: u64 },
+}
+
+impl Misses {
+    /// How often a step still unanswered is summarized.
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// Count one miss `waited` after the step's start; the line it earns:
+    /// the first miss, then one a minute after the last line. Pure.
+    fn miss(&mut self, waited: Duration) -> Option<MissLine> {
+        self.count += 1;
+        match self.last_line {
+            None => {
+                self.last_line = Some(waited);
+                Some(MissLine::First)
+            }
+            Some(last) if waited.saturating_sub(last) >= Self::EVERY => {
+                self.last_line = Some(waited);
+                Some(MissLine::Summary { misses: self.count, waited_secs: waited.as_secs() })
+            }
+            Some(_) => None,
+        }
+    }
 }
 
 /// Put the echo front (`diorama_devnet::echo`) at every oracle adapter the
@@ -628,6 +725,93 @@ mod tests {
         assert_eq!(read_stamp(&fork.rpc()).await.unwrap(), Some(Stamp { followed: PIN, scanned: PIN }));
         assert_eq!(read_canary(&fork.rpc()).await.unwrap(), Some(PIN));
         assert_eq!((ctx.plane.state.source_last_block().unwrap(), ctx.plane.shadow_scanned_upto.load(Ordering::Relaxed)), (Some(PIN), PIN));
+    }
+
+    /// Law: a boot step V does not answer in time is asked again, not fatal.
+    /// Measured 26 Dec 16:08:31-16:09:01Z: the venue engine's first canary
+    /// read of a still-warming anvil-v timed out (30 s) and the engine
+    /// exited; three restarts before it served. Here the first canary read
+    /// stalls past a 1 s client timeout; the reconcile completes on a
+    /// second ask and V carries the canary.
+    #[tokio::test]
+    async fn a_boot_step_v_does_not_answer_in_time_is_asked_again() {
+        const PIN: u64 = 41_000_000;
+        let source = FakeNode::start(Chain::of(0x50, PIN..=PIN + 50, |n| word(0xaa, n))).await;
+        let mut chain = Chain::of(0x70, PIN..=PIN, |n| word(0xbb, n));
+        chain.pin = Some(PIN);
+        chain.stall_once = Some("eth_getStorageAt");
+        let fork = FakeNode::start(chain).await;
+        let (ctx, _) = Ctx::for_law_timed("boot-retry", &source.url, &fork.url, Some(1));
+
+        let logs = Captured::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+        let pin = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            super::until_answered(&ctx, "reconcile", || super::reconcile(&ctx)).await.unwrap()
+        };
+        assert_eq!(pin, Some(PIN));
+        assert_eq!(read_canary(&fork.rpc()).await.unwrap(), Some(PIN));
+        // Its log: under a minute waited, the first miss and the answer only.
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|line| line.contains("boot step")).collect();
+        assert_eq!(lines.len(), 2, "one WARN at the first miss, one INFO at the answer: {text}");
+        assert!(lines[0].contains("WARN") && lines[0].contains("step=\"reconcile\"") && lines[0].contains("deadline_secs=1200"), "{}", lines[0]);
+        assert!(lines[1].contains("INFO") && lines[1].contains("boot step answered") && lines[1].contains("misses=1"), "{}", lines[1]);
+    }
+
+    /// Law (LOG-TYPES): a step unanswered for the whole 1200 s window, asked
+    /// once a second (misses at 0..=1199 s), logs the first miss and one line
+    /// per full minute waited after it (1 + 19 = 20), never a line per miss
+    /// (1200); each summary carries the miss count and the wait.
+    #[test]
+    fn a_step_unanswered_for_the_window_logs_once_a_minute() {
+        let mut misses = super::Misses::default();
+        let lines: Vec<super::MissLine> = (0..1200u64)
+            .filter_map(|s| misses.miss(Duration::from_secs(s)))
+            .collect();
+        assert_eq!(lines.len(), 1 + 1199 / 60, "{lines:?}");
+        assert_eq!(lines[0], super::MissLine::First);
+        assert_eq!(lines[1], super::MissLine::Summary { misses: 61, waited_secs: 60 });
+        assert_eq!(*lines.last().unwrap(), super::MissLine::Summary { misses: 1141, waited_secs: 1140 });
+        assert_eq!(misses.count, 1200);
+    }
+
+    /// The log lines a test's subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Law: a boot step the node REFUSES stays fatal and is asked once: only
+    /// a fault (no answer) is asked again, never the node's own answer.
+    #[tokio::test]
+    async fn a_boot_step_the_node_refuses_stays_fatal() {
+        const PIN: u64 = 41_000_000;
+        let source = FakeNode::start(Chain::of(0x50, PIN..=PIN + 50, |n| word(0xaa, n))).await;
+        let mut chain = Chain::of(0x70, PIN..=PIN, |n| word(0xbb, n));
+        chain.pin = Some(PIN);
+        chain.refused = Some("eth_getStorageAt");
+        let fork = FakeNode::start(chain).await;
+        let (ctx, _) = Ctx::for_law_timed("boot-refused", &source.url, &fork.url, Some(1));
+
+        let r = tokio::time::timeout(Duration::from_secs(10), super::until_answered(&ctx, "reconcile", || super::reconcile(&ctx))).await;
+        assert!(matches!(r, Ok(Err(_))), "a refusal must be fatal at once: {:?}", r.map(|x| x.map(|_| ())));
+        assert_eq!(fork.count("eth_getStorageAt"), 1);
     }
 
     /// Law: V's next block takes the source head's base fee once one was

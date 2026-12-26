@@ -77,6 +77,15 @@ impl diorama_devnet::engine::ShellError for Error {}
 diorama_devnet::shell_fault_conversion!(Error);
 
 impl Error {
+    /// A transport fault on any node call, however the call's layer wrapped
+    /// it ([`diorama_anvil::Error::is_transport`]).
+    pub(crate) fn is_transport(&self) -> bool {
+        match self {
+            Self::Rpc(e) | Self::Devnet(diorama_devnet::Error::Rpc(e)) => e.is_transport(),
+            _ => false,
+        }
+    }
+
     /// A refused request with its reason — one constructor for the most
     /// common error (the routes answer it as a 400 with the reason verbatim).
     pub(crate) fn bad_request(reason: impl Into<String>) -> Self {

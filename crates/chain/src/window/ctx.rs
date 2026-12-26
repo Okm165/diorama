@@ -145,6 +145,16 @@ impl Ctx {
     /// the law (returned beside it). IO: the unit file, the scratch
     /// directory.
     pub(crate) fn for_law(law: &str, source: &str, fork: &str) -> (Self, std::path::PathBuf) {
+        Self::for_law_timed(law, source, fork, None)
+    }
+
+    /// [`Self::for_law`] with the clients' request timeout set (seconds).
+    pub(crate) fn for_law_timed(
+        law: &str,
+        source: &str,
+        fork: &str,
+        request_timeout_secs: Option<u64>,
+    ) -> (Self, std::path::PathBuf) {
         let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/hyperevm/unit.toml");
         let (mut cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
         let dir = std::env::temp_dir().join(format!("diorama-chain-window-{law}-{}", std::process::id()));
@@ -152,6 +162,9 @@ impl Ctx {
         let engine = cfg.engine.as_mut().unwrap();
         engine.state_dir = dir.clone();
         engine.journal.dir = dir.join("journal");
+        if let Some(secs) = request_timeout_secs {
+            engine.source.request_timeout_secs = secs;
+        }
         let sources = Endpoints::parse([source.to_string()]).unwrap();
         (Self::new(cfg, &sources, fork).unwrap(), dir)
     }
