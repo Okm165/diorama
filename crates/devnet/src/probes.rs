@@ -259,7 +259,7 @@ impl<'a> ProbeRunner<'a> {
 /// Decided 22 Dec 2026 (SIM, from ORCH's audit of a test deployment's epoch: the engine's
 /// convergence failures read 7 while every mismatch was a 1-2 block lag of
 /// the mirrored Aave prices, the feed bridge writing a round after its block
-/// lands, k8s-7's lag): a mismatch within the tolerated lag counts as lagged,
+/// lands, a test deployment's lag): a mismatch within the tolerated lag counts as lagged,
 /// not failed, so a failure is a divergence. Rejected: a WARN for every
 /// mismatch (one per Chainlink round, several an hour, hiding a real one).
 /// Wrong if a lag within the tolerance can hurt a consumer: then the
@@ -345,7 +345,7 @@ mod tests {
 
     /// Law: a probe's mismatch is a lag (info) for up to the tolerated
     /// blocks in a row, a lasting divergence (warn) past them, and an
-    /// agreeing block ends the run: k8s-7's one-block lags of Aave's prices
+    /// agreeing block ends the run: a test deployment's one-block lags of Aave's prices
     /// are info lines at the default of 2.
     #[test]
     fn a_mismatch_is_a_lag_until_it_outlives_the_tolerated_blocks() {

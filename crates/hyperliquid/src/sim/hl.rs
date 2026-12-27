@@ -170,7 +170,7 @@ pub(crate) trait HyperliquidSim {
     /// as Hyperliquid records it (`orderStatus` by oid and by cloid,
     /// `historicalOrders`: `iocCancelRejected`, `tickRejected`, …,
     /// `crate::api::info::rejected_label`), the refusal returned unchanged.
-    /// Before 2026-12-10 a refused order was recorded nowhere: on k8s-8 a
+    /// Before 2026-12-10 a refused order was recorded nowhere: on a test deployment a
     /// CoreWriter IOC that did not cross answered `unknownOid` by its cloid.
     /// A record that fails to write is a WARN; the refusal stands.
     fn place_recorded(

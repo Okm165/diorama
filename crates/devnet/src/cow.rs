@@ -323,7 +323,7 @@ mod tests {
     }
 
     /// Law: keys a registry marked before their mapping was declared (WETH's
-    /// balances and allowances on k8s-7, 2026-12-09) are the fork's by
+    /// balances and allowances on a test deployment, 2026-12-09) are the fork's by
     /// declaration once the rows land, for an account the fork wrote
     /// itself (a sender, a contract with marks) and a nested key of two of
     /// them; a key keyed by an account the fork never wrote stays
@@ -356,7 +356,7 @@ mod tests {
     /// a declared account's key `owned`, a pool the watch-list owns whole
     /// `whole`, a contract the fork created (named by its trace, or found
     /// with no source code at boot) `created`, and only the rest
-    /// `undeclared` (k8s-7, 2026-12-09: 879 pool keys and 132 created
+    /// `undeclared` (a test deployment, 2026-12-09: 879 pool keys and 132 created
     /// contracts' keys were counted undeclared beside 78 real gaps).
     #[test]
     fn ownership_counts_keys_owned_whole_and_created_apart() {
@@ -393,7 +393,7 @@ mod tests {
     /// Law: after the fork's own borrow, a parent block that moves the
     /// debt token's scaled total lands as the source's value plus the fork's
     /// net change; the fork's own per-account key is still skipped, and no
-    /// declared total is ever marked (k8s-6's freeze: a borrow marked the
+    /// declared total is ever marked (a test deployment's freeze: a borrow marked the
     /// reserve's totals and mainnet's later debt never landed).
     #[test]
     fn a_total_lands_as_the_source_plus_the_forks_net_change() {

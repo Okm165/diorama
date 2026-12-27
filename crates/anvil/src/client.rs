@@ -2364,7 +2364,7 @@ impl Rpc {
     /// lands once whichever attempt mines. Only then is it
     /// [`Error::WriteUnmined`]: the caller keeps what it asked for and tries
     /// again later; it says nothing about the write's size. Measured
-    /// 2026-12-09 on k8s-7: a keeper's swap priced under a rising base fee
+    /// 2026-12-09 on a test deployment: a keeper's swap priced under a rising base fee
     /// sat unmined, and its caller halved the swap on each timeout, 5,000
     /// bps down to 9, for a fault no size causes.
     pub async fn write_confirmed(
@@ -2521,7 +2521,7 @@ impl Rpc {
 /// Ethereum's fork takes its parent's base fee as it is mined, so while
 /// mainnet's rose from 26 to 41 gwei in 20 blocks every write of the pool
 /// keeper was priced under it (cap 36.35 gwei against 40.40 gwei) and never
-/// mined (k8s-7, 2026-12-09 15:05Z). Twice the base fee covers five blocks of
+/// mined (a test deployment, 2026-12-09 15:05Z). Twice the base fee covers five blocks of
 /// EIP-1559's largest rise (12.5 % each), as mainnet wallets price for it.
 #[must_use]
 pub fn with_fees(mut tx: TransactionRequest, base_fee: u64, tip: u128) -> TransactionRequest {
@@ -2537,7 +2537,7 @@ pub fn with_fees(mut tx: TransactionRequest, base_fee: u64, tip: u128) -> Transa
 /// the block it lands in can run it on another (the slot's parent diffs, a
 /// new timestamp), and an inner call is given only 63/64 of what is left
 /// (EIP-150), so a frame that needs a little more runs out of gas while the
-/// outer call reverts: six of the pool keeper's swaps on k8s-7 (2026-12-09
+/// outer call reverts: six of the pool keeper's swaps on a test deployment (2026-12-09
 /// 16:21Z, 151,649 gas given, 149,783 used) and an Aave borrow. A fifth is
 /// the margin the consumer's own sender adds: one rule on both sides.
 #[must_use]
@@ -2748,7 +2748,7 @@ mod tests {
     }
 
     /// Law: a replacement keeps its nonce and raises both fees by at least an
-    /// eighth, to at least the cap a risen base fee needs: k8s-7's stuck
+    /// eighth, to at least the cap a risen base fee needs: a test deployment's stuck
     /// swap (cap 36.35 gwei, tip 1 gwei) under a base fee of 40.40 gwei is
     /// re-sent at the same nonce with a tip of 1.125 gwei and a cap of 81.93
     /// gwei; an unchanged base fee still raises the cap by an eighth.
@@ -2783,7 +2783,7 @@ mod tests {
     }
 
     /// Law: a write that names no fee is priced to mine through a rising
-    /// base fee: k8s-7's figures (base fee 40.40 gwei, tip 1 gwei) give a
+    /// base fee: a test deployment's figures (base fee 40.40 gwei, tip 1 gwei) give a
     /// cap of 81.80 gwei, above five blocks of the largest rise (72.81 gwei);
     /// a fee the caller names is kept.
     #[test]

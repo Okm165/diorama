@@ -726,7 +726,7 @@ async fn a_faucet_that_does_not_deal_is_a_fault_and_nothing_is_sent() {
 /// a refused step; the next, smaller step starts from where the pool is,
 /// refills the stock and reaches the reference.
 /// Law: a write that does not mine says nothing about its size: the step is
-/// kept, the pass ends, and the next pass sends the same step again (k8s-7,
+/// kept, the pass ends, and the next pass sends the same step again (a test deployment,
 /// 2026-12-09: each timeout halved the WETH pool's step, 5,000 bps to 9). A
 /// revert, a refused request and a short quote are what shrink a step.
 #[tokio::test]

@@ -25,15 +25,14 @@ OVERLAY      := k8s/overlays/$(INSTANCE)
 #               non-k3s cluster overrides this - e.g. `docker` needs no import
 #               and `make import` can be a no-op)
 #   SUDO        how privileged commands are issued (empty for root)
-#   K3S_STORAGE the node's PVC backing dir (the prune-size probe)
 #
 # The image *registry* is not a Makefile variable: k8s/components/registry is
 # the one file that maps this repo's four images to the path a non-k3s host
 # pulls from, and `make registry-push` pushes the same tags there. The storage
 # *class* is the other one-file cluster fact (k8s/base/shared/storageclass.yaml,
 # fanned out to every claim by k8s/components/storage). A move's copy target
-# (a k3s node path) is what `K3S_STORAGE` names; the `bind-claims` target
-# prints it from the cluster instead, so only the prune-size probe needs it.
+# (a node path) is never assumed here: the `bind-claims` target prints it from
+# the cluster.
 KUBECTL      ?= kubectl
 SUDO         ?= sudo
 RUNTIME      ?= podman
@@ -43,7 +42,6 @@ RUNTIME      ?= podman
 BUILD_MEMORY ?= 6g
 BUILD_JOBS   ?= 3
 CTR          ?= $(SUDO) k3s ctr
-K3S_STORAGE  ?= /var/lib/rancher/k3s/storage
 JQ           ?= jq
 KUBECTL_NS   := $(KUBECTL) -n $(NS)
 IMG_TAR      := target/diorama-img.tar

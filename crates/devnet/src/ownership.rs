@@ -206,7 +206,7 @@ mod tests {
     use super::*;
 
     /// Law: the tracked Ethereum unit's rows declare what chain 1's fork
-    /// wrote on k8s-7 (2026-12-09, 17:03Z) and counted undeclared: each key
+    /// wrote on a test deployment (2026-12-09, 17:03Z) and counted undeclared: each key
     /// below is its literal hash, the account it is keyed by the one its
     /// transaction named; the WETH reserve's four words are totals; the
     /// WBTC/WETH pool is owned whole. Permit2's nonce words are not

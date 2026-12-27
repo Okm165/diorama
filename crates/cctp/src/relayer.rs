@@ -14,7 +14,7 @@
 //!   mirror's one write path, at the key's nonce on chain: the one still
 //!   pending is replaced at its nonce with higher fees, never stacked behind,
 //!   and only one write per nonce can mine. With `usedNonces` read first,
-//!   one burn mints once (measured why on k8s-7, 2026-12-09: a write priced
+//!   one burn mints once (measured why on a test deployment, 2026-12-09: a write priced
 //!   under a rising base fee sat in the pool, and every later write queued
 //!   behind it at the `pending` nonce).
 //! - **Parked, never dropped**: a mined revert (or repeated node-side send

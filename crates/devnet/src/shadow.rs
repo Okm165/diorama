@@ -85,7 +85,7 @@ pub struct Shadow {
 /// arbitrageur holds to its reference), created by the fork (`created`:
 /// nothing at the source to follow), or none of these (`undeclared`: a
 /// gap, a key the fork froze that the source keeps moving). The roll's check
-/// is "undeclared: 0 on every contract we act on"; measured why on k8s-7,
+/// is "undeclared: 0 on every contract we act on"; measured why on a test deployment,
 /// 2026-12-09: of 1,089 keys counted undeclared, 879 were two pools owned
 /// whole and 132 were eleven contracts the fork had created.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

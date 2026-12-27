@@ -2744,7 +2744,7 @@ fn on_eth(usdc: &str, order: Order) -> (MarketFeed, Sim, Address, Order) {
 /// Law: every refusal at placement is recorded under its cloid and named by
 /// the venue's own label and text, one row each: an IOC that cannot match (a
 /// buy at 100.5 under the ask of 101) is `iocCancelRejected`, and the client
-/// still reads the venue's refusal text (k8s-8, 2026-12-10: a CoreWriter IOC
+/// still reads the venue's refusal text (a test deployment, 2026-12-10: a CoreWriter IOC
 /// refused so answered `unknownOid` by its cloid); a price off the tick grid
 /// (three decimals where ETH's allow two) is `tickRejected`; an order worth
 /// less than the venue's $10 `minTradeNtlRejected`; one its account cannot

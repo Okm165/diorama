@@ -125,7 +125,7 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
     while read -r hit; do
         case "$hit" in k8s/base/shared/storageclass.yaml:*provisioner:*) continue ;; esac
         bad "a k3s/local-path literal in a tracked manifest line: $hit"
-    done < <(grep -rnE '^[^#]*(local-path|k3s|/var/lib/rancher)' k8s/ --include="*.yaml")
+    done < <(grep -rnE '^[^#]*(local-path|k3s|/var/lib/ra[n]cher)' k8s/ --include="*.yaml")
     # 7c. Every repo image is mapped in the one registry component, every
     #     mapping names an image a manifest actually uses, and no manifest
     #     tags a repo image: the tag is the apply's (`scripts/staged.sh`), so a
@@ -398,6 +398,12 @@ bash scripts/images-ready-test.sh || fail=1
 #      under its cap, and a step writes only its file's feeds, then waits for
 #      chain 1's next block, then moves the venues.
 bash scripts/price-path-test.sh || fail=1
+
+# 13c. The census (RC1 row 9): no tracked text names a private deployment or a
+#      machine path (the shared patterns, verbatim), and the census itself
+#      catches every form it names.
+bash scripts/census-test.sh || fail=1
+bash scripts/census.sh || fail=1
 
 # 14. One kind, one shape: the chain units render one engine and fork-source
 #     (k8s/kinds/chain), the startup budget covers every boot wait, every

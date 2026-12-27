@@ -50,9 +50,9 @@ pinned third-party set imported) → the namespace → `apply`. No chain state
 is imported: each anvil forks its source at the pin. Prerequisites:
 
 - a single-node **k3s** cluster reachable by `kubectl`
-  (`KUBECTL`, `CTR`, `SUDO`, `RUNTIME`, `K3S_STORAGE` in the `Makefile`
+  (`KUBECTL`, `CTR`, `SUDO`, `RUNTIME` in the `Makefile`
   override the plumbing if your box differs — they default to
-  `kubectl`, `sudo k3s ctr`, `podman`, `/var/lib/rancher/k3s/storage`);
+  `kubectl`, `sudo k3s ctr`, `podman`);
 - `podman` (or `docker`) and a Rust toolchain for `cargo`-based gates.
 
 Then watch it come up:
@@ -249,7 +249,7 @@ Kubernetes objects, and both are create-time facts on an empty cluster:
   `make registry-push`, which tags and pushes exactly those refs.
 
 The Makefile's machine plumbing
-(`KUBECTL`, `CTR`, `SUDO`, `RUNTIME`, `K3S_STORAGE`, all documented at the top
+(`KUBECTL`, `CTR`, `SUDO`, `RUNTIME`, all documented at the top
 of the Makefile) overrides the k3s defaults. What a clone cannot carry, and
 where the Makefile owns it instead: images (`make build`) and the namespace
 (`make secrets`; the relay wallet is the bridge unit's host file's).
@@ -319,7 +319,7 @@ carried or redeployed by its own procedure (step 9).
      printf '%s: %s class, %s claims on it, %s k3s literals\n' "$i" \
        "$(grep -c '^kind: StorageClass' /tmp/$i.yaml)" \
        "$(grep -c '^  storageClassName: mirror-retain$' /tmp/$i.yaml)" \
-       "$(grep -vE '^provisioner:' /tmp/$i.yaml | grep -cE 'local-path|k3s|/var/lib/rancher')"
+       "$(grep -vE '^provisioner:' /tmp/$i.yaml | grep -cE 'local-path|k3s|/var/lib/ra[n]cher')"
    done   # expect: 1 class, every claim on it, 0 k3s literals
    ```
    then the server dry-run — `kubectl apply -k k8s/overlays/<i> --server-side
@@ -332,14 +332,15 @@ carried or redeployed by its own procedure (step 9).
    per pass; the bridge's ledger is written per message. Copying a live
    datadir is how you get a half-written `anvil-state.json`.
 4. **Stage the copy set.** The source node's directories are
-   `/var/lib/rancher/k3s/storage/<pvc-uid>_<namespace>_<claim>/`. The trailing
+   `<storage dir>/<pvc-uid>_<namespace>_<claim>/` (the provisioner's directory
+   on the node). The trailing
    pair is frozen at creation and can predate a rename, so read the mapping from
    the cluster, never from the name: `kubectl get pv -o
    custom-columns=PATH:.spec.hostPath.path` (or join it with
    `kubectl get pvc -o jsonpath` per claim). Example:
    ```sh
    sudo rsync -aHAX --numeric-ids --info=progress2 \
-     /var/lib/rancher/k3s/storage/pvc-<uid>_diorama-mainnet_anvil-t-state/ \
+     <storage dir>/pvc-<uid>_diorama-mainnet_anvil-t-state/ \
      /srv/move/mainnet/anvil-t-state/
    ```
    Copy the live files only (`pin`, `anvil-state.json`, `.foundry/`), not the

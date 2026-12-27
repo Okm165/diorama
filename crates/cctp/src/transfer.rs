@@ -526,7 +526,7 @@ impl Wallet {
 /// mined by the engine's applier; V by the venue deployment): this sender
 /// never mines, it waits.
 ///
-/// Measured why on k8s-7, 2026-12-09: priced by the node under a rising base
+/// Measured why on a test deployment, 2026-12-09: priced by the node under a rising base
 /// fee, a write sat in the pool, and with each new one taken at the
 /// `pending` nonce every later mint queued behind it.
 pub struct TxSender {
