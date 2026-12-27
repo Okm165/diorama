@@ -24,8 +24,13 @@
 //! WebSocket (anvil serves its subscriptions on the same port) a refused
 //! call is answered on the socket and never sent on; a batch frame with a
 //! refused item is answered in two frames, the refusals first (a known
-//! difference: the real endpoint answers one). Everything else is anvil's,
-//! forwarded byte for byte.
+//! difference: the real endpoint answers one). It refuses, the same way and
+//! at the same places, every call in a node-only namespace ([`NODE_ONLY`]:
+//! anvil_, evm_, hardhat_, debug_) with reth's -32601 "Method not found":
+//! a real chain's endpoint serves no cheatcode, and the guard is what a
+//! consumer is given (26 Dec 2026: it forwarded them, an open relay to mint
+//! any balance). Diorama's own services call them on the node.
+//! Everything else is anvil's, forwarded byte for byte.
 use crate::engine::ShellFault;
 use axum::{
     body::Bytes,
@@ -96,6 +101,27 @@ pub fn exceeds(from: u64, to: u64, cap: u64) -> bool {
 #[must_use]
 pub fn refusal(id: &Value, cap: u64) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"query exceeds max block range {cap}"}}}}"#)
+}
+
+/// The namespaces only a node's operator calls: anvil's cheatcodes and the
+/// tracers. A real chain's endpoint does not serve them, so the endpoint a
+/// consumer is given does not either; diorama's own services reach them on
+/// the chain's node (the `[chains]` row's `node`), never through a guard.
+pub const NODE_ONLY: [&str; 4] = ["anvil_", "evm_", "hardhat_", "debug_"];
+
+/// Whether `call`'s method is in a node-only namespace. Pure.
+#[must_use]
+pub fn node_only(call: &Value) -> bool {
+    call.get("method").and_then(Value::as_str).is_some_and(|method| NODE_ONLY.iter().any(|prefix| method.starts_with(prefix)))
+}
+
+/// reth's answer to a method it does not serve, to the call `id`, as the
+/// real node writes it (reth v2.8.0, the chain-1 source, measured 26 Dec 2026
+/// for anvil_nodeInfo, anvil_setBalance, evm_mine and hardhat_setBalance:
+/// -32601 "Method not found", HTTP 200, the call's id). Pure.
+#[must_use]
+pub fn not_found(id: &Value) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#)
 }
 
 /// A batch's answer in its own order: each refused call's refusal, and each
@@ -174,10 +200,15 @@ impl Guard {
         left
     }
 
-    /// The refusal of `call` when it asks a range over the cap. IO: a tag
-    /// is resolved by asking the node for its block; one it cannot resolve
-    /// leaves the call to the node.
+    /// The refusal of `call` when its method is node-only, or when it asks
+    /// a range over the cap. IO: a tag is resolved by asking the node for its
+    /// block; one it cannot resolve leaves the call to the node.
     async fn refused(&self, call: &Value) -> Option<String> {
+        if node_only(call) {
+            let method = call.get("method").and_then(Value::as_str).unwrap_or_default();
+            tracing::info!(method, "endpoint guard: a node-only method refused as a real endpoint refuses it");
+            return Some(not_found(call.get("id").unwrap_or(&Value::Null)));
+        }
         let (from, to) = asked(call)?;
         let (from, to) = (self.resolve(from).await?, self.resolve(to).await?);
         if !exceeds(from, to, self.cap) {

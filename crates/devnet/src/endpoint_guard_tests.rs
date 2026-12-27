@@ -7,20 +7,33 @@ use std::time::{Duration, Instant};
 
 const CAP: u64 = 1000;
 
-/// A node: its head, the lock its miner and a wide log range share, and how
-/// many log ranges it served, wide and not.
+/// A node: its head, the lock its miner and a wide log range share, how
+/// many log ranges it served, wide and not, one account's balance (anvil's
+/// `anvil_setBalance` writes it) and how many node-only calls reached it.
 #[derive(Default)]
 struct Node {
     head: AtomicU64,
     held: tokio::sync::Mutex<()>,
     wide: AtomicU64,
     narrow: AtomicU64,
+    balance: AtomicU64,
+    node_only: AtomicU64,
 }
 
 impl Node {
     async fn answer(&self, call: &Value) -> Value {
         let head = self.head.load(Ordering::SeqCst);
+        let method = call["method"].as_str().unwrap_or_default();
+        if ["anvil_", "evm_", "hardhat_", "debug_"].iter().any(|prefix| method.starts_with(prefix)) {
+            self.node_only.fetch_add(1, Ordering::SeqCst);
+        }
         let result = match call["method"].as_str() {
+            Some("anvil_setBalance") => {
+                let wei = call["params"][1].as_str().unwrap().trim_start_matches("0x");
+                self.balance.store(u64::from_str_radix(wei, 16).unwrap(), Ordering::SeqCst);
+                Value::Null
+            }
+            Some("eth_getBalance") => json!(format!("{:#x}", self.balance.load(Ordering::SeqCst))),
             Some("eth_blockNumber") => json!(format!("{head:#x}")),
             Some("eth_getBlockByNumber") => json!({"number": format!("{head:#x}")}),
             Some("eth_getLogs") => {
@@ -359,3 +372,100 @@ async fn a_client_whose_node_went_away_is_closed_1001_not_reset() {
     }
 }
 
+
+/// A node's WebSocket that answers each text frame as its HTTP port does.
+async fn node_ws_rpc(axum::extract::State(node): axum::extract::State<Arc<Node>>, upgrade: axum::extract::ws::WebSocketUpgrade) -> axum::response::Response {
+    upgrade.on_upgrade(|mut socket| async move {
+        while let Some(Ok(axum::extract::ws::Message::Text(text))) = socket.recv().await {
+            let answer = match serde_json::from_str::<Value>(text.as_str()).unwrap() {
+                Value::Array(calls) => {
+                    let mut answers = Vec::new();
+                    for call in &calls {
+                        answers.push(node.answer(call).await);
+                    }
+                    Value::Array(answers)
+                }
+                call => node.answer(&call).await,
+            };
+            if socket.send(axum::extract::ws::Message::Text(answer.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// reth's answer to a method it does not serve, as the chain-1 source
+/// answered anvil_nodeInfo, anvil_setBalance, evm_mine and hardhat_setBalance
+/// (reth v2.8.0, measured 26 Dec 2026 18:4xZ): -32601, HTTP 200, the call's id.
+fn method_not_found(id: u64) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#)
+}
+
+fn call(id: u64, method: &str, params: Value) -> Value {
+    let mut call = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    call["params"] = params;
+    call
+}
+
+const WHO: &str = "0x447f76ea2ebe7c51ac04a440c4873a460293f9c7";
+
+/// RED LAW (PAGE-RPC-OPEN-RELAY step 3; the 26 Dec open relay: the guard
+/// forwarded every cheatcode, so anyone given the chain's endpoint could mint
+/// any balance): a consumer's endpoint answers like a real chain's. Every
+/// call in a node-only namespace (anvil_, evm_, hardhat_, debug_) is refused
+/// in reth's words, never reaches the node, and changes nothing:
+/// anvil_setBalance through the guard leaves the balance as it was, while the
+/// same call to the node itself (a diorama service's path) sets it. Per batch
+/// item, in the batch's order, the other items the node's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cheatcode_through_the_guard_is_refused_in_reths_words_and_changes_nothing() {
+    let (node, node_url, guard_url) = world().await;
+    let set = |id| call(id, "anvil_setBalance", json!([WHO, "0xde0b6b3a7640000"]));
+    let balance = |id| call(id, "eth_getBalance", json!([WHO, "latest"]));
+
+    assert_eq!(send(&guard_url, &set(1)).await, method_not_found(1));
+    let read: Value = serde_json::from_str(&send(&guard_url, &balance(2)).await).unwrap();
+    assert_eq!(read["result"], json!("0x0"), "the balance is unchanged");
+    for (id, method) in [(3, "anvil_mine"), (4, "evm_mine"), (5, "hardhat_setBalance"), (6, "debug_traceTransaction"), (7, "anvil_impersonateAccount")] {
+        assert_eq!(send(&guard_url, &call(id, method, json!([]))).await, method_not_found(id), "{method}");
+    }
+    let batch = json!([set(10), call(11, "eth_blockNumber", json!([])), call(12, "debug_traceBlockByNumber", json!(["latest"]))]);
+    let answered: Vec<Value> = serde_json::from_str(&send(&guard_url, &batch).await).unwrap();
+    assert_eq!(answered[0], serde_json::from_str::<Value>(&method_not_found(10)).unwrap());
+    assert_eq!(answered[1]["id"], json!(11));
+    assert!(answered[1]["result"].is_string(), "the node answers the rest: {}", answered[1]);
+    assert_eq!(answered[2], serde_json::from_str::<Value>(&method_not_found(12)).unwrap());
+    assert_eq!(node.node_only.load(Ordering::SeqCst), 0, "no node-only call reached the node");
+    assert_eq!(node.balance.load(Ordering::SeqCst), 0);
+
+    // The control: the node itself (the chain's `node`, diorama's services' path) serves it.
+    send(&node_url, &set(20)).await;
+    assert_eq!(node.balance.load(Ordering::SeqCst), 1_000_000_000_000_000_000, "the node sets it");
+}
+
+/// RED LAW (step 3, the WebSocket half): over the guard's socket a node-only
+/// call is answered on the socket in reth's words and never sent on; a batch
+/// frame with one is answered refusals first, then the node's frame for the
+/// rest (the known two-frame difference the range refusal has).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cheatcode_on_the_guards_socket_is_refused_on_it_and_never_sent_on() {
+    use tokio_tungstenite::tungstenite::Message;
+    let node = Arc::new(Node::default());
+    let node_url = listen(Router::new().route("/", axum::routing::post(node_rpc).get(node_ws_rpc)).with_state(Arc::clone(&node))).await;
+    let guard = listen(router(Arc::new(Guard::new(&node_url, CAP).unwrap()))).await;
+    let (socket, _) = tokio_tungstenite::connect_async(guard.replace("http://", "ws://")).await.unwrap();
+    let (mut tx, mut rx) = socket.split();
+    let set = call(1, "anvil_setBalance", json!([WHO, "0xde0b6b3a7640000"])).to_string();
+    tx.send(Message::Text(set.into())).await.unwrap();
+    let mut recv = async || tokio::time::timeout(Duration::from_secs(5), rx.next()).await.unwrap().unwrap().unwrap().into_text().unwrap().to_string();
+    assert_eq!(recv().await, method_not_found(1));
+
+    let batch = json!([call(2, "evm_mine", json!([])), call(3, "eth_blockNumber", json!([]))]).to_string();
+    tx.send(Message::Text(batch.into())).await.unwrap();
+    assert_eq!(recv().await, format!("[{}]", method_not_found(2)), "the refusals first");
+    let rest: Vec<Value> = serde_json::from_str(&recv().await).unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["id"], json!(3), "then the node's answer to the rest");
+    assert_eq!(node.node_only.load(Ordering::SeqCst), 0, "no node-only frame reached the node");
+    assert_eq!(node.balance.load(Ordering::SeqCst), 0, "the balance is unchanged");
+}
