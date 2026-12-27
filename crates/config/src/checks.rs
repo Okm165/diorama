@@ -144,14 +144,56 @@ impl Unit {
         }
     }
 
+    /// A chain unit's engine and its guard reach the chain's node (its row's
+    /// `node` Service), never the guard: the guard refuses the cheatcodes
+    /// the engine calls, and a guard fronting itself would loop.
+    fn check_drives_the_node(&self, issues: &mut Vec<String>) {
+        let Some(row) = (self.unit.kind == Kind::Chain)
+            .then(|| self.chains.get(&self.unit.name))
+            .flatten()
+        else {
+            return;
+        };
+        let node = service_of(&row.node).unwrap_or_default();
+        let target = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.anvil.target_url.as_deref());
+        let upstream = self
+            .chain
+            .as_ref()
+            .map(|chain| chain.endpoint_guard.upstream.as_str());
+        for (key, url) in [
+            ("engine.anvil.target_url", target),
+            ("chain.endpoint_guard.upstream", upstream),
+        ] {
+            if let Some(url) = url.filter(|url| service_of(url) != Some(node)) {
+                issues.push(format!(
+                    "{key} names `{}`, not the chain's node `{node}` (chains.{}.node)",
+                    diorama_anvil::endpoint_label(url),
+                    self.unit.name
+                ));
+            }
+        }
+    }
+
     /// The chains table: every row's wire id is the mirror of its real id,
     /// its addresses are http URLs; a chain unit is a row.
     fn check_chains(&self, issues: &mut Vec<String>) {
         for (name, row) in &self.chains {
             check_evm_chain_id(&format!("chains.{name}"), row.evm_chain_id, row.id, issues);
             check_http_url(&format!("chains.{name}.rpc"), &row.rpc, issues);
+            check_http_url(&format!("chains.{name}.node"), &row.node, issues);
             check_http_url(&format!("chains.{name}.admin"), &row.admin, issues);
+            if service_of(&row.node) == service_of(&row.rpc) {
+                issues.push(format!(
+                    "chains.{name}.node names `{}`, the Service of chains.{name}.rpc: that is the endpoint a consumer is \
+                     given, which refuses the cheatcodes; diorama's services drive the node itself (`anvil-<label>-node`)",
+                    service_of(&row.node).unwrap_or_default()
+                ));
+            }
         }
+        self.check_drives_the_node(issues);
         if self.unit.kind == Kind::Chain && !self.chains.contains_key(&self.unit.name) {
             issues.push(format!(
                 "unit.name `{}` is a chain unit's name but not a row of [chains]",
@@ -614,6 +656,15 @@ fn require_path(path: &std::path::Path, field: &str, issues: &mut Vec<String>) {
 
 fn check_http_url(key: &str, value: &str, issues: &mut Vec<String>) {
     check_url(key, value, [HTTP_SCHEME, HTTPS_SCHEME], "http(s)", issues);
+}
+
+/// The Kubernetes Service an in-cluster URL names: its host's first label
+/// (`anvil-t` in `http://anvil-t:8545` and in
+/// `http://anvil-t.diorama-mainnet.svc.cluster.local:8545`). Pure.
+fn service_of(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', ':', '?']).next()?;
+    host.split('.').next().filter(|label| !label.is_empty())
 }
 
 /// A list check: every entry is a concrete HTTP URL (or an unresolved

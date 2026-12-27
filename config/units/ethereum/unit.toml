@@ -523,11 +523,13 @@ note = "aEthcbBTC"
 address = "0xbdfa7b7893081b35fb54027489e2bc7a38275129"
 note = "aEthweETH"
 
-# The fork the engine drives (in-namespace service DNS). Its Service publishes
-# the fork while it is not Ready (T's readiness fails on an old head, and the
-# engine is what advances it).
+# The fork the engine drives: the node itself (in-namespace service DNS), the
+# row's `node` (config-checked). Never `anvil-t`, the guard a consumer is
+# given, which refuses the cheatcodes the engine calls. The node Service
+# publishes the fork while it is not Ready (T's readiness fails on an old
+# head, and the engine is what advances it).
 [endpoints.anvil]
-http = ["http://anvil-t:8545"]
+http = ["http://anvil-t-node:8545"]
 roles = ["anvil"]
 # No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
 # `[chains]` (the knob is its single home); the pool asserts it per endpoint.

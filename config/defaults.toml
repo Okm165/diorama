@@ -57,6 +57,7 @@ emergency_probe_ms = 1000
 id = 1
 evm_chain_id = 900000001
 rpc = "http://anvil-t.diorama-mainnet.svc.cluster.local:8545"
+node = "http://anvil-t-node.diorama-mainnet.svc.cluster.local:8545"
 admin = "http://engine.diorama-mainnet.svc.cluster.local:8080"
 max_block_range = 2000
 
@@ -64,6 +65,7 @@ max_block_range = 2000
 id = 999
 evm_chain_id = 900000999
 rpc = "http://anvil-v.diorama-venue.svc.cluster.local:8545"
+node = "http://anvil-v-node.diorama-venue.svc.cluster.local:8545"
 admin = "http://engine.diorama-venue.svc.cluster.local:8080"
 max_block_range = 1000
 

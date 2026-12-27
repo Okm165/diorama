@@ -260,9 +260,11 @@ note = "RedStone multi-feed adapter: the HYPE, USDC, USDT and BTC price words (s
 address = "0x24c8964338Deb5204B096039147B8e8C3AEa42Cc"
 note = "RedStone adapter of the ETH/USD feed: its price word (see its fixed closure above)"
 
-# The fork the engine drives (in-namespace service DNS).
+# The fork the engine drives: the node itself (in-namespace service DNS), the
+# row's `node` (config-checked). Never `anvil-v`, the guard a consumer is
+# given, which refuses the cheatcodes the engine calls.
 [endpoints.anvil]
-http = ["http://anvil-v:8545"]
+http = ["http://anvil-v-node:8545"]
 roles = ["anvil"]
 # No chain_id: the endpoint takes `evm_chain_id` from its chain's row in
 # `[chains]` (the knob is its single home); the pool asserts it per endpoint.

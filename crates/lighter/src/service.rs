@@ -80,7 +80,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
     spawn_heartbeat(&mut tasks, venue.clone(), row.source.rest.primary(), Duration::from_secs(row.heartbeat_interval_secs));
     // The gateway's log reads split under its chain's range (the endpoint
     // refuses a wider one, as the real one does).
-    let rpc = diorama_anvil::Rpc::new_capped(&gateway.rpc, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
+    let rpc = diorama_anvil::Rpc::new_capped(&gateway.node, Duration::from_secs(row.rpc_timeout_secs), gateway.max_block_range)?;
     let poll = Duration::from_millis(row.gateway_poll_interval_ms);
     tasks.spawn(Gateway::new(rpc, params.zklighter, venue.clone(), poll).run());
     let relay_share = meter.relay_share();
@@ -90,7 +90,7 @@ pub fn start(cfg: &Unit, row: &VenueSection) -> Result<Running> {
         api = %format!("{}:{}", row.api.addr, row.api.port),
         source = %row.source.rest,
         stream = %row.source.ws.as_slice().join(" "),
-        gateway = %diorama_anvil::endpoint_label(&gateway.rpc),
+        gateway = %diorama_anvil::endpoint_label(&gateway.node),
         poll_interval_ms = row.source.poll_interval_ms,
         timeout_secs = row.source.timeout_secs,
         reserve_per_minute = row.source.reserve_per_minute,

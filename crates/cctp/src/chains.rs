@@ -112,7 +112,7 @@ impl Chain {
         timeout: Duration,
         policy: PoolPolicy,
     ) -> Result<Self> {
-        let mut spec = EndpointSpec::url(row.rpc.clone());
+        let mut spec = EndpointSpec::url(row.node.clone());
         spec.chain_id = Some(row.evm_chain_id);
         // The chain's endpoint refuses a wider log range (its guard, as the
         // real endpoint does): the watcher's scans split under it.
@@ -123,7 +123,7 @@ impl Chain {
             domain: Domain(chain.domain),
             chain_id: ChainId::from_id(row.evm_chain_id),
             rpc: Rpc::with_pool(pool, timeout)?,
-            write_rpc: Rpc::new(&row.rpc, timeout)?,
+            write_rpc: Rpc::new(&row.node, timeout)?,
             usdc: chain.usdc,
             token_messenger: chain.token_messenger,
             message_transmitter: chain.message_transmitter,

@@ -88,7 +88,7 @@ fn lanes(
             .ok_or(Error::NotConfigured {
                 what: "a [chains] row for every chain the scenario table declares pools on",
             })?;
-        let rpc = diorama_anvil::Rpc::new(&row.rpc, Duration::from_secs(pools.rpc_timeout_secs))?;
+        let rpc = diorama_anvil::Rpc::new(&row.node, Duration::from_secs(pools.rpc_timeout_secs))?;
         let chain = Arc::new(arbitrage::AnvilChain::new(rpc, http.clone(), &row.admin, declared));
         if let Some(lane) = arbitrage::Arbitrageur::from_table(&table, (id, chain), prices.clone()) {
             lanes.push(Arc::new(lane));

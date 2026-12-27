@@ -236,7 +236,7 @@ fn spawn_bridge(
     hl: &Opened,
     metrics: &Arc<crate::gateway::metrics::GatewayMetrics>,
 ) -> crate::Result<()> {
-    let rpc = diorama_anvil::Rpc::new(&hl.gateway.rpc, Duration::from_secs(process.rpc_timeout_secs))?;
+    let rpc = diorama_anvil::Rpc::new(&hl.gateway.node, Duration::from_secs(process.rpc_timeout_secs))?;
     let bridge = crate::gateway::Gateway::new(
         rpc,
         (hl.sim.clone(), hl.cursor.clone()),

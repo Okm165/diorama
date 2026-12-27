@@ -66,7 +66,7 @@ check_secs = 15
 [chain.endpoint_guard]
 addr = "0.0.0.0"
 port = 8546
-upstream = "http://127.0.0.1:8545"
+upstream = "http://anvil-t-node:8545"
 
 [engine]
 boot_timeout_secs = 900
@@ -104,7 +104,7 @@ accounts = []
 lenders = []
 
 [endpoints.anvil]
-http = ["http://anvil-t:8545"]
+http = ["http://anvil-t-node:8545"]
 roles = ["anvil"]
 "#;
 
@@ -318,6 +318,43 @@ fn the_chains_table_holds_the_mirror_rule() {
     assert!(err.contains("`arbitrum`") && err.contains("not a row of [chains]"), "{err}");
 }
 
+/// Law (PAGE-RPC-OPEN-RELAY, 26 Dec): diorama's services drive the chain's
+/// node, never the endpoint a consumer is given. A row whose `node` is its
+/// `rpc`'s Service, an engine target and a guard upstream naming the guard
+/// are each refused by key; the tracked units hold.
+#[test]
+fn the_services_drive_the_node_never_the_consumers_endpoint() {
+    let mut unit = load(CHAIN, None).unwrap();
+    unit.check().unwrap();
+    unit.chains.get_mut("ethereum").unwrap().node =
+        "http://anvil-t.diorama-mainnet.svc.cluster.local:8545".into();
+    let err = unit.check().unwrap_err().to_string();
+    assert!(
+        err.contains("chains.ethereum.node names `anvil-t`, the Service of chains.ethereum.rpc"),
+        "{err}"
+    );
+
+    let mut unit = load(CHAIN, None).unwrap();
+    unit.engine.as_mut().unwrap().anvil.target_url = Some("http://anvil-t:8545".into());
+    let err = unit.check().unwrap_err().to_string();
+    assert!(
+        err.contains("engine.anvil.target_url") && err.contains("anvil-t-node"),
+        "{err}"
+    );
+
+    let mut unit = load(CHAIN, None).unwrap();
+    unit.chain.as_mut().unwrap().endpoint_guard.upstream = "http://anvil-t:8545".into();
+    let err = unit.check().unwrap_err().to_string();
+    assert!(
+        err.contains("chain.endpoint_guard.upstream") && err.contains("anvil-t-node"),
+        "{err}"
+    );
+
+    for name in ["ethereum", "hyperevm"] {
+        tracked_with_template(name).check().unwrap();
+    }
+}
+
 /// A venue's protocol reads its adapter table: an unknown key, a gateway
 /// that is not a chain, and two listeners on one port are refused by name.
 #[test]
@@ -367,7 +404,7 @@ fn a_venue_is_checked_by_its_protocol_and_its_gateway() {
 fn the_forks_endpoint_group_takes_its_chain_id_from_the_row() {
     let unit = load(CHAIN, None).unwrap();
     assert_eq!(unit.endpoints["anvil"].chain_id, Some(900_000_001));
-    let specs = unit.endpoint_specs(&["http://anvil-t:8545".to_string()]);
+    let specs = unit.endpoint_specs(&["http://anvil-t-node:8545".to_string()]);
     assert_eq!(specs[0].chain_id, Some(900_000_001));
 
     let err = load(&format!("{CHAIN}chain_id = 1\n"), None).unwrap_err().to_string();

@@ -116,8 +116,16 @@ pub struct ChainRow {
     /// refuses to start without it.
     pub evm_chain_id: u64,
     /// The chain unit's fork, in-cluster: its `endpoint-guard`, the fork as
-    /// the real chain's endpoint serves it.
+    /// the real chain's endpoint serves it. The endpoint a consumer is given
+    /// (`make endpoints` exports it as `CHAIN_<id>_RPC_URL`); no diorama
+    /// service drives the chain through it.
     pub rpc: String,
+    /// The chain unit's anvil itself, in-cluster (its `anvil-<label>-node`
+    /// Service): the node diorama's own services drive, cheatcodes included
+    /// (the engine, the bridge, the pool keeper, the venues' gateways, the
+    /// guard's upstream). Never handed to a consumer, and never the Service
+    /// of `rpc` (config-checked).
+    pub node: String,
     /// The chain unit's engine admin API, in-cluster.
     pub admin: String,
     /// The real endpoint's widest `eth_getLogs`, as `to - from` (reth's

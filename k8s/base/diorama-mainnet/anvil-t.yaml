@@ -574,8 +574,9 @@ metadata:
   name: anvil-t
   labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
 spec:
-  # The chain's endpoint as its clients reach it (the consumer, the engine,
-  # the bridge, the pool keeper; WebSocket subscriptions too): the endpoint
+  # The chain's endpoint as a consumer is given it (the `[chains]` row's
+  # `rpc`; WebSocket subscriptions too). No diorama service drives the chain
+  # through it (they use `anvil-t-node`, the row's `node`): the endpoint
   # guards (k8s/kinds/chain/endpoint-guard.yaml), which refuse a log range
   # wider than the chain's as the real endpoint does and forward the rest to
   # anvil through `anvil-t-node`. A guard is Ready while that node answers,
@@ -593,9 +594,11 @@ metadata:
   labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
 spec:
   selector: { app.kubernetes.io/name: anvil-t }
-  # anvil itself, for the guards alone (the unit's `[chain.endpoint_guard]
-  # upstream`). It publishes the node whether or not it is Ready: a client is a
-  # client of the node, not of its readiness verdict (an old head is a fact each
+  # anvil itself, for diorama's own services: the guards' upstream, the
+  # engine, the bridge, the pool keeper and the venues' gateways (the
+  # `[chains]` row's `node`, config-checked). Never given to a consumer. It
+  # publishes the node whether or not it is Ready: a client is a client of the
+  # node, not of its readiness verdict (an old head is a fact each
   # client judges from the block), and the engine above all must reach a node
   # that is not Ready, since it is what makes the head recent. Readiness still
   # reports the head's age and the liveness probe still restarts a dead process
