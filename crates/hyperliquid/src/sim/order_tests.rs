@@ -2838,7 +2838,7 @@ async fn order_status_by_cloid_answers_a_refused_order() {
 /// of unrealised profit moved together by −3.446); the venue's measured
 /// identity `available + maintenance == total` (`1004.29863968`,
 /// `17.287138`, `987.01150168`, three unified accounts with open
-/// positions). Seen on k8s33 (20 Dec 2026): a 2 ETH long at 1,220.08 served
+/// positions). Seen on a test deployment (20 Dec 2026): a 2 ETH long at 1,220.08 served
 /// a constant `total` 9,998.90192785 beside `unrealizedPnl` +613.64.
 #[tokio::test]
 async fn a_unified_spot_total_moves_with_the_mark_and_a_close_at_the_mark_keeps_it() {

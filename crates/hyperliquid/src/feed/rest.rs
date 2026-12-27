@@ -281,7 +281,7 @@ const BOOK_READS_IN_FLIGHT: usize = 8;
 /// The books a pass reads, oldest first: a book never read, then the stalest;
 /// a fresh or scripted book is not read. Ties keep their order.
 ///
-/// Decided 22 Dec 2026 (SIM, from audit G5 and the k8s34 follower logs: the
+/// Decided 22 Dec 2026 (SIM, from audit G5 and a test deployment's follower logs: the
 /// pass walked the configured order and stopped at the meter's first refusal,
 /// so the books at the end of the list were the ones cut every pass:
 /// para:BTCD 16 and para:OTHERS 11 of daloc's steady-state 'no fresh book'
@@ -534,7 +534,7 @@ impl Poller {
     /// The books the socket left silent past one interval, read together
     /// ([`BOOK_READS_IN_FLIGHT`] at a time), each admitted by the meter first.
     ///
-    /// Decided 21 Dec 2026 (DIORPC C13, ORCH; k8s34: the venue's `l2` channel
+    /// Decided 21 Dec 2026 (DIORPC C13, ORCH; a test deployment: the venue's `l2` channel
     /// sends nothing for an unchanged book, so about 90 of the 180 configured
     /// books were silent, and read one after another they took about 23 s a
     /// pass; with the 8 s sleep after it, para:BTCD was observed every 31 s and
@@ -851,7 +851,7 @@ mod tests {
     /// a venue answering each `l2Book` after 100 ms: the pass reads every one
     /// within 800 ms (the bound in flight is 8: two rounds), and each is held.
     /// Mutation: the serial read (before C13) takes 16 x 100 ms = 1.6 s, and on
-    /// k8s34 renewed para:BTCD's book every 31 s (8 s + about 90 quiet books).
+    /// A test deployment renewed para:BTCD's book every 31 s (8 s + about 90 quiet books).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pass_reads_its_silent_books_together() {
         use axum::response::IntoResponse;
@@ -883,7 +883,7 @@ mod tests {
         assert!(took < Duration::from_millis(800), "read together: {took:?}");
     }
 
-    /// Law (audit G5; k8s34 follower logs: para:BTCD and para:OTHERS, the
+    /// Law (audit G5; a test deployment's follower logs: para:BTCD and para:OTHERS, the
     /// list's last books, were cut every pass by the meter's first refusal):
     /// six books silent on the socket, a meter that admits two reads a pass;
     /// in three passes every book is read once, oldest first. Mutation: the

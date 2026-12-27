@@ -1284,7 +1284,7 @@ pub fn pool_after_maintenance(
 /// `987.01150168`); and the docs ("unified account ... show all balances and
 /// holds in the spot clearinghouse state. Individual perp dex user states are
 /// not meaningful"). The mirror served the stored cash as the total, so a
-/// 2 ETH long on k8s33 read a constant `9998.90192785` beside `unrealizedPnl`
+/// 2 ETH long on a test deployment read a constant `9998.90192785` beside `unrealizedPnl`
 /// +613.64, and a consumer reading the total as equity never saw the PnL.
 /// Rejected: storing the unrealised profit into the balance each tick (the
 /// stored balance is the cash every transfer bound and the precompile read;

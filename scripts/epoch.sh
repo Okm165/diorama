@@ -359,7 +359,7 @@ $KUBECTL -n "$T_NS" rollout status deploy/anvil-t --timeout=1260s
 $KUBECTL -n "$V_NS" rollout status deploy/anvil-v --timeout=1260s
 # anvil-v mines nothing while it serves a read of state it has not fetched
 # yet (~0.45 s a slot, serial): daloc's first start on a fresh fork stopped
-# its blocks for 270 s (k8s34, 2026-12-21 16:35Z). Its reads are replayed
+# its blocks for 270 s (a test deployment, 2026-12-21 16:35Z). Its reads are replayed
 # now, before any consumer starts; a fetched slot stays for the fork's life.
 PREWARM=""
 if [ -n "${DALOC_PLACE:-}" ]; then

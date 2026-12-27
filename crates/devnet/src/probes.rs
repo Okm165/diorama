@@ -256,7 +256,7 @@ impl<'a> ProbeRunner<'a> {
 
 /// How one probe counts.
 ///
-/// Decided 22 Dec 2026 (SIM, from ORCH's audit of k8s35's epoch: the engine's
+/// Decided 22 Dec 2026 (SIM, from ORCH's audit of a test deployment's epoch: the engine's
 /// convergence failures read 7 while every mismatch was a 1-2 block lag of
 /// the mirrored Aave prices, the feed bridge writing a round after its block
 /// lands, k8s-7's lag): a mismatch within the tolerated lag counts as lagged,
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(lags.agree("usdc_total_supply"), 0);
     }
 
-    /// Law (ORCH's k8s35 audit: 7 'convergence failures', each a 1-2 block
+    /// Law (ORCH's audit of a test deployment: 7 'convergence failures', each a 1-2 block
     /// lag of a mirrored Aave price): a mismatch within the tolerated lag
     /// counts lagged, one past it failed, and an agreeing block resets the
     /// run. Mutation: every mismatch counted failed (the count before).

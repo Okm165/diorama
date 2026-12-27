@@ -3,7 +3,7 @@
 
 anvil-v forks HyperEVM at a pin and fetches every state slot it has not read yet from the
 fork source, one at a time (~0.45 s each, 2026-12-21), and it mines nothing while it serves
-such a read: a batch of 10 cold reads stopped its 1 s blocks for 3.8 s, and daloc's k8s34
+such a read: a batch of 10 cold reads stopped its 1 s blocks for 3.8 s, and a consumer test deployment's
 bring-up (16:35Z) stopped them for 270 s. A slot fetched once is cached for the fork's
 life (the fork's state at the pin never changes), so replaying daloc's reads once after the
 epoch makes every later daloc start read warm state.

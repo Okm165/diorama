@@ -586,7 +586,7 @@ fn bbo_push(
 
 /// Whether `user`'s `spotState` comes before its `allDexsClearinghouseState`
 /// in a tick. Measured on mainnet (MKT's P1, 25 Dec 2026 17:03-17:18Z, four
-/// users on one connection, /tmp/opencode/mkt/hlr/data/p1.jsonl): the order is
+/// users on one connection): the order is
 /// the USER's, stable from tick to tick and different between users (0x8be0..
 /// and 0x1ee7.. spot first in 173 of 174 ticks, by ~241 ms; 0x696d.. allDexs
 /// first in 173/173); two empty random users on one connection got allDexs
@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     /// Law (HL-ROTATION, ASK-MKT-1710; shapes measured on mainnet 25 Dec 2026
-    /// 17:09Z, /tmp/opencode/diorpc/hlws-four.jsonl): `allDexsClearinghouseState`
+    /// 17:09Z, SIM's capture): `allDexsClearinghouseState`
     /// is `{user, clearinghouseStates: [[dex, state], ...]}`, the default dex
     /// first and then alphabetically, for a touched account and an untouched
     /// one alike; `spotState` is `{user, spotState: {balances}}`; the acks echo
@@ -1240,7 +1240,7 @@ mod tests {
     }
 
     /// Law (HL-ROTATION after P1, MKT 17:41Z; shapes measured on mainnet,
-    /// /tmp/opencode/mkt/hlr/data/named.jsonl): `userFills` and `userFundings`
+    /// MKT's capture): `userFills` and `userFundings`
     /// ack (`userFills` echoing `aggregateByTime: false`), push one
     /// `isSnapshot: true` frame with the account's rows so far and its `user`,
     /// stay quiet while nothing happens, then push only the new rows with

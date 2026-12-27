@@ -185,7 +185,7 @@ fn word_of<E: std::fmt::Display>(
 /// Whether the applier is catching up: block `applied` is more than the
 /// follow margin (plus the head's own slot) behind the follow head. Pure.
 ///
-/// Decided 22 Dec 2026 (SIM, ORCH's design review; k8s35's re-epoch: every
+/// Decided 22 Dec 2026 (SIM, ORCH's design review; a test deployment's re-epoch: every
 /// one of 40 'convergence failures' fell in the 23 s replay, the Aave prices
 /// the feed bridge writes on its 5 s net while blocks applied 0.3 s apart): a
 /// replay is not judged, so a probe judges only live blocks, where the
@@ -245,7 +245,7 @@ mod tests {
     use alloy_primitives::{Address, U256};
     use diorama_anvil::{Key, Write};
 
-    /// Law (ORCH's design review; k8s35's re-epoch: 40 'convergence failures',
+    /// Law (ORCH's design review; a test deployment's re-epoch: 40 'convergence failures',
     /// all in the replay): a block more than the follow margin (and the head's
     /// slot) behind the follow head is a catch-up and its probes are not
     /// judged; the live block the margin schedules, and one a slot behind it,

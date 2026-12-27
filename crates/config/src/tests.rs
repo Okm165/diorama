@@ -174,7 +174,7 @@ ws_messages_per_minute = 200
 ///   lateness is 96 s (ORACLE, 22 Dec 2026). DALOC's margin is derived from
 ///   mainnet and is never raised to absorb the mirror.
 /// - The replay is `follow_margin_blocks` slots of waiting for the chain, plus
-///   the pipeline after the releasing block: p99 7.9 s, max 9.3 s (SIM, k8s35,
+///   the pipeline after the releasing block: p99 7.9 s, max 9.3 s (SIM, a test deployment,
 ///   19:15-20:02Z 22 Dec 2026, 235 blocks: the engine's 'parent diffs applied'
 ///   time minus the source's own block timestamp).
 /// - At least 1: with 0 a depth-1 reorg applies an orphaned block, and its

@@ -35,7 +35,7 @@ const CONSUMED: &[&str] = &[
 /// Every websocket channel a consumer subscribes. `allDexsClearinghouseState`,
 /// `spotState`, `userNonFundingLedgerUpdates`, `userFills` and `userFundings`:
 /// daloc's HL-ROTATION, which reads a unified
-/// account off the user stream (MKT's design, /tmp/opencode/mkt/hlr/design.md,
+/// account off the user stream (MKT's design,
 /// ASK-MKT-1710, 25 Dec 2026; ORCH ruled only the channels it names).
 const CHANNELS: &[&str] = &["activeAssetCtx", "bbo", "allDexsClearinghouseState", "spotState", "userNonFundingLedgerUpdates", "userFills", "userFundings"];
 

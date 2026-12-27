@@ -411,7 +411,7 @@ async fn late_completion(ctx: &Ctx, n: u64, t_head: u64, started: Instant) -> Re
 /// would otherwise mine with its own default and the context drift,
 /// measured).
 ///
-/// Decided 22 Dec 2026 (SIM, ORCH's audit X2 and design review; the k8s35
+/// Decided 22 Dec 2026 (SIM, ORCH's audit X2 and design review; a test
 /// epoch's 'chain-1 clock -14 s'): a replayed block is stamped with its
 /// source block's time plus the margin, not the clock. Stamps must strictly
 /// rise, so a catch-up applying N blocks in under N seconds and stamped at
@@ -523,7 +523,7 @@ mod tests {
         assert_eq!(slot_timestamp(1_000, 0, 900, 0, None), 1_000, "no block time: the clock");
     }
 
-    /// Law (ORCH's audit X2; k8s35's epoch stamped a replayed block 15 s past
+    /// Law (ORCH's audit X2; a test deployment's epoch stamped a replayed block 15 s past
     /// the clock): a catch-up of 200 source blocks, a slot apart, applied 0.3
     /// s apart, then live blocks a slot apart: no block is mined stamped past
     /// the clock, stamps strictly rise across the switch, a live block takes
