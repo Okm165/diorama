@@ -48,8 +48,11 @@ if [[ "$SIDE" = "mainnet" ]]; then
   if [ -n "$src" ] && [ "$src" != "0" ]; then ok "source head = $src"; else bad "the engine reads no source head"; fi
 
   echo "-- anvil T"
+  # The head through the guard (the consumer's endpoint, the row's `rpc`); the
+  # anvil_ read from the node itself (the row's `node`): the guard is not a
+  # diorama service's path and refuses the node-only namespaces.
   h=$(rpc "http://anvil-t:8545" eth_blockNumber | jq -r .result)
-  info=$(rpc "http://anvil-t:8545" anvil_nodeInfo | jq -c '{head: .result.currentBlockNumber, pin: .result.forkConfig.forkBlockNumber}')
+  info=$(rpc "http://anvil-t-node:8545" anvil_nodeInfo | jq -c '{head: .result.currentBlockNumber, pin: .result.forkConfig.forkBlockNumber}')
   if [ "$h" != "null" ]; then ok "anvil-t: $info"; else bad "anvil-t unreachable"; fi
 
   echo "-- engine"
@@ -89,7 +92,9 @@ else
     else
       bad "anvil-v chain id $chain (want ${want_chain:-<evm_chain_id missing from the hyperevm row>})"
     fi
-    v_pin=$(rpc http://anvil-v:8545 anvil_nodeInfo | jq -r '.result.forkConfig.forkBlockNumber // empty')
+    # The eth_ reads above go through the guard (the consumer's view); the
+    # anvil_ reads go to the node (the row's `node`), as anvil T's do.
+    v_pin=$(rpc http://anvil-v-node:8545 anvil_nodeInfo | jq -r '.result.forkConfig.forkBlockNumber // empty')
     if [ -n "$v_pin" ] && [ "$v_pin" != "null" ]; then
       if [ "$v_head" -ge "$v_pin" ]; then
         ok "anvil-v fork pin = $v_pin (head $v_head >= pin)"
@@ -101,7 +106,7 @@ else
       # the pin must always be explicit.
       bad "anvil-v has no fork pin (anvil_reset must carry the explicit forking config)"
     fi
-    automine=$(rpc http://anvil-v:8545 anvil_getAutomine | jq -r .result)
+    automine=$(rpc http://anvil-v-node:8545 anvil_getAutomine | jq -r .result)
     if [ "$automine" = "false" ]; then
       ok "automine off (the engine owns block production)"
     else

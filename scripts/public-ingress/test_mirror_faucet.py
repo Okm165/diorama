@@ -52,6 +52,26 @@ class AmountsTest(unittest.TestCase):
         for name, token in pooled.items():
             self.assertIn(token, dealt, f"[asset.{name}] token_999 {token} is not a faucet token on chain 999")
 
+    def test_the_faucet_drives_each_chain_through_its_node_never_the_consumer_endpoint(self) -> None:
+        """The faucet's cheatcodes (`anvil_setBalance`, the engine's deal) are a
+        diorama service's, so its upstream is the `[chains]` row's `node`, the
+        raw anvil, and never the row's `rpc`: that is the guard a consumer is
+        given, which refuses the node-only namespaces."""
+        config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
+        rows = tomllib.loads((ROOT / "config" / "defaults.toml").read_text())["chains"]
+        by_id = {int(row["id"]): row for row in rows.values()}
+
+        def place(url: str) -> tuple[str, str]:
+            # http://<service>.<namespace>.svc.cluster.local:<port>
+            service, namespace = url.split("://", 1)[1].split(".")[:2]
+            return service, namespace
+
+        for raw in config["chains"]:
+            row = by_id[int(raw["chain_id"])]
+            got = (str(raw["rpc_service"]), str(raw["rpc_namespace"]))
+            self.assertEqual(got, place(row["node"]), f"chain {raw['chain_id']}: the faucet's upstream")
+            self.assertNotEqual(got, place(row["rpc"]), f"chain {raw['chain_id']}: the consumer's guard")
+
     def test_a_wire_id_off_the_mirror_rule_is_refused(self) -> None:
         config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
         raw = dict(config["chains"][0], evm_chain_id=1)
