@@ -283,6 +283,25 @@ async fn a_secure_withdrawal_waits_for_the_batch() {
     assert_eq!(get(&venue, "/api/v1/withdrawalDelay").await.1, json!({"seconds": 60}));
 }
 
+/// RED LAW (ORCH LIGHTER-FINAL, 27 Dec 2026; LIGHTER measured 297 mainnet
+/// txs over 5.6 h, none with `verified_at` set): the mirror never reports a
+/// transaction verified, as mainnet's API does not. A batch's verification
+/// is an L1 fact (the rollup contract's events), never this field; a mirror
+/// that fills it lets a consumer reach finality mainnet never gives it. Even
+/// with the venue's delay passed (0 s here), `verified_at` stays 0.
+#[tokio::test]
+async fn the_mirrors_lighter_never_reports_a_transaction_verified_as_mainnet_does_not() {
+    let venue = funded();
+    venue.read_withdrawal_delay(crate::delay::parse(br#"{"seconds":0}"#).unwrap(), crate::now_ms()).unwrap();
+    let (status, sent) = send(&venue, 13, &withdraw(1, 100_000_000)).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let hash = sent["tx_hash"].as_str().unwrap();
+    let (_, tx) = get(&venue, &format!("/api/v1/tx?by=hash&value={hash}")).await;
+    assert_eq!(tx["status"], json!(2), "executed: {tx}");
+    assert_eq!(tx["verified_at"], json!(0), "never verified on the venue's API: {tx}");
+}
+
 /// Law: a secure withdrawal waits the real venue's delay, read from its
 /// recorded `withdrawalDelay` answer, and the mirror serves that delay: not
 /// claimable a second before it, claimable from it on.

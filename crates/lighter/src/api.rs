@@ -511,7 +511,7 @@ async fn tx(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Js
         _ => return Err(Error::rejected_with(INVALID_PARAM, "by")),
     };
     let record = record.ok_or_else(|| Error::rejected(TX_NOT_FOUND))?;
-    Ok(Json(render::tx(&record, venue.withdrawal_delay_ms())))
+    Ok(Json(render::tx(&record)))
 }
 
 async fn next_nonce(State(venue): State<Arc<Venue>>, Query(params): Params) -> Result<Json<NextNonce>> {

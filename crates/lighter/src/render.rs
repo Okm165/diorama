@@ -360,12 +360,13 @@ fn client_hex(client_order_index: i64) -> Option<String> {
 }
 
 /// One executed transaction in Lighter's shape. The sequence index is its
-/// block and its position; it is committed when it executes and verified
-/// once `delay_ms` (the venue's withdrawal delay: its L1 batch) has passed.
+/// block and its position; it is committed when it executes. It is never
+/// shown verified: mainnet's API leaves `verified_at` 0 (LIGHTER, 27 Dec
+/// 2026: 297 txs over 5.6 h, none set), and a batch's verification is an L1
+/// fact, the rollup contract's events, never this field.
 #[must_use]
-pub fn tx(record: &TxRecord, delay_ms: u64) -> EnrichedTx {
+pub fn tx(record: &TxRecord) -> EnrichedTx {
     let at = i64::try_from(record.at_ms).unwrap_or(i64::MAX);
-    let verified = record.at_ms.saturating_add(delay_ms);
     let sequence = i64::try_from(record.sequence_index).unwrap_or(i64::MAX);
     EnrichedTx {
         code: 200,
@@ -387,6 +388,6 @@ pub fn tx(record: &TxRecord, delay_ms: u64) -> EnrichedTx {
         api_key_index: record.api_key_index,
         transaction_time: micros(record.at_ms),
         committed_at: at,
-        verified_at: if crate::now_ms() >= verified { i64::try_from(verified).unwrap_or(i64::MAX) } else { 0 },
+        verified_at: 0,
     }
 }
