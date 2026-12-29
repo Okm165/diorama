@@ -37,12 +37,13 @@ pub fn build(engine: &EngineSection, deps: Deps) -> Wiring {
         source_rpc,
         target_rpc,
         watch,
+        keyed,
     } = deps;
     let pin = Arc::new(AtomicU64::new(diorama_devnet::pin::PIN_UNRESOLVED));
     let source: Arc<dyn Source> = crate::window::source::pinned(source_rpc.clone(), pin.clone());
     let follow: Arc<dyn Source> = crate::window::source::follow(source_rpc, state.clone());
     let reset: Arc<dyn ResetDetector> = Arc::new(PinCanary::new(state));
-    let scope = Scope::from_config(watch, &engine.closures);
+    let scope = Scope::from_config(watch, &engine.closures).with_keyed(keyed);
     let target: Arc<dyn Source> = diorama_devnet::source::target(target_rpc);
     let mirror: Arc<dyn Mirror> = Arc::new(Bundle::of(engine, (source, follow), reset, scope));
     Wiring {

@@ -307,8 +307,8 @@ impl<'a> Composer<'a> {
         // planned every window, so a plain value transfer (which emits no
         // log) cannot leave one stale — the envelopes read logs, not the
         // receipts' from/to.
-        for address in self.scope.watch().accounts.iter() {
-            touched.touch(*address);
+        for address in self.scope.watch().followed() {
+            touched.touch(address);
         }
         let plan = plan_reads(self.scope.closures(), self.scope.watch(), &touched);
         let valued: HashSet<Key> = touched.values.iter().map(Write::key).collect();
@@ -384,7 +384,7 @@ fn uncovered_emitters(scope: &Scope, plan: &[Key], touched: &TouchedSet) -> Vec<
     let planned: HashSet<Address> = plan.iter().map(Key::address).collect();
     let mut uncovered: BTreeSet<Address> = BTreeSet::new();
     for log in &touched.logs {
-        if !scope.watch().accounts.contains(&log.address) && !planned.contains(&log.address) {
+        if !scope.watch().follows(&log.address) && !planned.contains(&log.address) {
             uncovered.insert(log.address);
         }
     }

@@ -35,6 +35,9 @@ pub struct ProfileDeps {
     pub source_rpc: Arc<Rpc>,
     pub target_rpc: Arc<Rpc>,
     pub watch: std::collections::HashSet<alloy_primitives::Address>,
+    /// The keyed contracts and their modelled holders' keys
+    /// (`diorama_config::Unit::watch_keyed`; empty where none is keyed).
+    pub keyed: Vec<(alloy_primitives::Address, std::collections::BTreeSet<alloy_primitives::U256>)>,
 }
 
 /// One mirror's divergence bundle — the single object the engines read

@@ -597,3 +597,46 @@ fn no_deployed_unit_serves_its_operator_controls() {
     let meta: UnitMeta = toml::from_str("name = \"x\"\nkind = \"venue\"\nnamespace = \"n\"").unwrap();
     assert!(!meta.controls, "unset reads as off");
 }
+
+/// Law: the Ethereum mirror follows USDC and USDT by key, not whole. Each
+/// mainnet transfer's balance slots otherwise joined the fork's state for good
+/// (938k of 1.02M local slots in one epoch, times anvil's kept blocks). The
+/// keys followed are derived from what the unit already models, one source:
+/// the aTokens' (watch-list) and the Aave pool's (lender) balances, USDC's at
+/// slot 9 and USDT's at slot 2, and the allowances between modelled holders
+/// (USDC 0xa, USDT 5, nested), never a stranger's.
+#[test]
+fn the_mainnet_follows_usdc_and_usdt_only_for_its_modelled_holders() {
+    use alloy_primitives::{address, Address, U256};
+    let unit = tracked_with_template("ethereum");
+    let (circle, tether) = (address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), address!("dAC17F958D2ee523a2206206994597C13D831ec7"));
+    let (circle_atoken, tether_atoken, pool) = (
+        address!("98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c"),
+        address!("23878914EFE38d27C4D67Ab83ed1b93A74D4086a"),
+        address!("87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"),
+    );
+    let stranger = Address::repeat_byte(0xee);
+    let watch = unit.watch_set();
+    assert!(!watch.contains(&circle) && !watch.contains(&tether), "USDC and USDT are not watched whole");
+    let holders = unit.modelled_holders();
+    assert!(holders.contains(&circle_atoken) && holders.contains(&tether_atoken) && holders.contains(&pool), "the aTokens and the pool are modelled");
+    for fixture in &unit.engine.as_ref().unwrap().fixture_addresses {
+        assert!(holders.contains(fixture), "fixture {fixture} is a modelled holder");
+    }
+    let keyed: std::collections::BTreeMap<Address, std::collections::BTreeSet<U256>> = unit.watch_keyed().into_iter().collect();
+    let (circle_keys, tether_keys) = (&keyed[&circle], &keyed[&tether]);
+    assert_eq!(keyed.len(), 2, "only USDC and USDT are keyed");
+    assert!(circle_keys.contains(&mapping_key(circle_atoken, U256::from(9))), "aEthUSDC's USDC balance");
+    assert!(tether_keys.contains(&mapping_key(tether_atoken, U256::from(2))), "aEthUSDT's USDT balance");
+    assert!(circle_keys.contains(&nested_key(circle_atoken, pool, U256::from(0xa))), "a modelled allowance of USDC");
+    assert!(tether_keys.contains(&nested_key(tether_atoken, pool, U256::from(5))), "a modelled allowance of USDT");
+    for keys in [circle_keys, tether_keys] {
+        for slot in [2u8, 5, 9, 0xa] {
+            assert!(!keys.contains(&mapping_key(stranger, U256::from(slot))), "a stranger's balance at {slot}");
+            assert!(!keys.contains(&nested_key(stranger, pool, U256::from(slot))), "a stranger's allowance at {slot}");
+        }
+    }
+    let n = holders.len();
+    assert_eq!(circle_keys.len(), n + n * n, "one balance per holder, one allowance per pair");
+    assert_eq!(tether_keys.len(), n + n * n, "one balance per holder, one allowance per pair");
+}

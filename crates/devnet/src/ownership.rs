@@ -29,7 +29,7 @@
 //! the source's debt then fell 795M while the fork's stood still, over a borrow
 //! cap that kept following (3,287.9M against 2,900M), and every later borrow
 //! on the mirror was refused.
-use alloy_primitives::{keccak256, Address, U256};
+use alloy_primitives::{Address, U256};
 use diorama_config::OwnershipSection;
 use std::collections::BTreeMap;
 
@@ -192,14 +192,9 @@ pub fn named_in_logs(logs: &[alloy_rpc_types_eth::Log]) -> Vec<Address> {
     named
 }
 
-/// Solidity's `mapping(address => …)` key at `base`: `keccak(account . base)`.
-#[must_use]
-pub fn mapping_key(account: Address, base: U256) -> U256 {
-    let mut word = [0u8; 64];
-    word[12..32].copy_from_slice(account.as_slice());
-    word[32..].copy_from_slice(&base.to_be_bytes::<32>());
-    U256::from_be_bytes(keccak256(word).0)
-}
+/// Solidity's `mapping(address => …)` key: one home, the config's (the
+/// watch-list derives its keyed tokens' keys with it).
+pub use diorama_config::mapping_key;
 
 #[cfg(test)]
 mod tests {

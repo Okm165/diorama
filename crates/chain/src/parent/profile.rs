@@ -35,12 +35,14 @@ pub fn build(engine: &EngineSection, deps: Deps) -> Wiring {
         source_rpc,
         target_rpc,
         watch,
+        keyed,
     } = deps;
     let source: Arc<dyn Source> = crate::parent::source::native(source_rpc);
     let reset: Arc<dyn ResetDetector> = Arc::new(CursorHash::new(state));
-    // The mainnet watches whole accounts: the BAL enumerates every changed
-    // slot, so no closures are needed (the scope's slot set stays empty).
-    let scope = Scope::from_config(watch, &engine.closures);
+    // The mainnet watches whole accounts, the BAL enumerating every changed
+    // slot, except the keyed tokens, which follow only their modelled
+    // holders' entries (`holders = "watched"`).
+    let scope = Scope::from_config(watch, &engine.closures).with_keyed(keyed);
     let target: Arc<dyn Source> = diorama_devnet::source::target(target_rpc);
     Wiring {
         mirror: Arc::new(Bundle::of(engine, (Arc::clone(&source), source), reset, scope)),

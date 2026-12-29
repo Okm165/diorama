@@ -179,6 +179,8 @@ mappings = []
 #   mapping 56.
 # - USDC 0xA0b8…: `totalSupply_` at slot 11, balances mapping 9 (the aToken's
 #   balance is the reserve's real cash: a total), allowances mapping 10.
+# - USDT 0xdAC1…: balances mapping 2, allowances mapping 5 (an Approval's
+#   value read back at keccak(spender . keccak(owner . 5)) on the source).
 # The WETH reserve, the collateral the fork's lender accounts supply, read
 # the same way against the source's own views at block 26,594,532
 # (2026-12-09): the reserve's struct at keccak(WETH . 52) = 0xf81d…1ebf, +8
@@ -210,6 +212,8 @@ accounts = [
   { contract = "0x72E95b8931767C79bA4EeE721354d6E99a61D004", slot = "0x38" },
   { contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0x9" },
   { contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", slot = "0xa", nested = true },
+  { contract = "0xdAC17F958D2ee523a2206206994597C13D831ec7", slot = "0x2" },
+  { contract = "0xdAC17F958D2ee523a2206206994597C13D831ec7", slot = "0x5", nested = true },
   { contract = "0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8", slot = "0x34" },
   { contract = "0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE", slot = "0x38" },
   { contract = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", slot = "0x3" },
@@ -274,13 +278,20 @@ note = "Chainlink USDC/USD"
 address = "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D"
 note = "Chainlink USDT/USD"
 
+# USDC and USDT follow only their own words and the modelled holders' entries
+# (`holders = "watched"`; the mappings are the [engine.ownership] accounts rows
+# below): each mainnet transfer's balance slots would otherwise join the fork's
+# state for good, and anvil keeps a copy of that state per kept block (in a
+# three-day epoch, 938k of the fork's 1.02M local slots were USDT's and USDC's).
 [[watchlist]]
 address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 note = "USDC"
+holders = "watched"
 
 [[watchlist]]
 address = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
 note = "USDT"
+holders = "watched"
 
 [[watchlist]]
 address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"

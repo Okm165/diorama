@@ -115,6 +115,7 @@ impl Ctx {
                 source_rpc: source_rpc.clone(),
                 target_rpc: target_rpc.clone(),
                 watch: cfg.watch_set(),
+                keyed: cfg.watch_keyed(),
             },
         );
         Ok(Self {

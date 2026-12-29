@@ -32,8 +32,29 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[derive(Debug, Clone, Default)]
 pub struct WatchSet {
     pub accounts: HashSet<Address>,
-    /// Declared slots (venue closure; empty on mainnet).
+    /// Declared slots (the venue's closures; on mainnet a keyed token's
+    /// modelled holders' entries).
     pub slots: HashMap<Address, HashSet<U256>>,
+    /// Keyed contracts (`holders = "watched"`): besides their declared slots,
+    /// their plain words ([`plain_word`]) and their account fields follow.
+    pub keyed: HashSet<Address>,
+}
+
+/// A contract's own word rather than a mapping entry: a slot below 2^64 (the
+/// declared layout's fields), or a proxy's implementation or admin slot
+/// (EIP-1967's, and the older zos ones USDC's proxy uses). A mapping entry is
+/// a keccak hash and never this small.
+#[must_use]
+pub fn plain_word(slot: &U256) -> bool {
+    const PROXY: [U256; 4] = [
+        // EIP-1967 implementation, admin
+        U256::from_be_bytes(alloy_primitives::hex!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc")),
+        U256::from_be_bytes(alloy_primitives::hex!("b53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103")),
+        // zos (keccak("org.zeppelinos.proxy.implementation"), ".admin")
+        U256::from_be_bytes(alloy_primitives::hex!("7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3")),
+        U256::from_be_bytes(alloy_primitives::hex!("10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b")),
+    ];
+    *slot < (U256::from(1u8) << 64) || PROXY.contains(slot)
 }
 
 /// Declare `slots` for `contract` (extend, never replace: a second
@@ -53,7 +74,29 @@ impl WatchSet {
         Self {
             accounts,
             slots: HashMap::new(),
+            keyed: HashSet::new(),
         }
+    }
+
+    /// Key `contract` (`holders = "watched"`): its plain words, its account
+    /// fields and `slots` follow; no other slot of it does.
+    pub fn declare_keyed(&mut self, contract: Address, slots: impl IntoIterator<Item = U256>) {
+        self.keyed.insert(contract);
+        declare_slots(&mut self.slots, contract, slots);
+    }
+
+    /// The accounts whose fields follow, and whose logs are covered: those
+    /// watched whole and the keyed ones.
+    pub fn follows(&self, address: &Address) -> bool {
+        self.accounts.contains(address) || self.keyed.contains(address)
+    }
+
+    /// Every account [`Self::follows`], sorted.
+    pub fn followed(&self) -> Vec<Address> {
+        let mut all: Vec<Address> = self.accounts.iter().chain(self.keyed.iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     /// Declare slots for a contract (the venue closure): whenever the account
@@ -79,8 +122,9 @@ impl WatchSet {
                         .slots
                         .get(address)
                         .is_some_and(|slots| slots.contains(slot))
+                    || (self.keyed.contains(address) && plain_word(slot))
             }
-            other => self.accounts.contains(&other.address()),
+            other => self.follows(&other.address()),
         }
     }
 }
@@ -109,6 +153,15 @@ impl Scope {
             crate::closure::watch_set(accounts, closures),
             crate::closure::closures(closures),
         )
+    }
+
+    /// The scope with the keyed contracts declared ([`WatchSet::declare_keyed`]).
+    #[must_use]
+    pub fn with_keyed<S: IntoIterator<Item = U256>>(mut self, keyed: impl IntoIterator<Item = (Address, S)>) -> Self {
+        for (contract, slots) in keyed {
+            self.watch.declare_keyed(contract, slots);
+        }
+        self
     }
 
     pub fn watch(&self) -> &WatchSet {
@@ -310,6 +363,49 @@ fn keep(watch: &WatchSet, shadow: &Shadow, key: &Key, stats: &mut FilterStats) -
 mod tests {
     use super::*;
     use alloy_primitives::{address, Bytes};
+
+    /// Law: a keyed token (`holders = "watched"`) follows its own words, its
+    /// proxy slots, its account fields and its modelled holders' keys, and
+    /// nothing else. A mainnet transfer between two strangers lands no key; a
+    /// transfer to a modelled holder lands that holder's key and the supply;
+    /// a key the fork wrote for a modelled holder is never clobbered by the
+    /// source; a mirror-created address, modelled by nobody, keeps its local
+    /// balance whatever mainnet writes at its key.
+    #[test]
+    fn a_keyed_token_follows_only_its_words_and_its_modelled_holders() {
+        let (usdc, a_usdc, pool) = (Address::repeat_byte(0xa0), Address::repeat_byte(0x98), Address::repeat_byte(0x87));
+        let (s1, s2, mine) = (Address::repeat_byte(0xe1), Address::repeat_byte(0xe2), Address::repeat_byte(0x11));
+        let bal = |who| diorama_config::mapping_key(who, U256::from(9));
+        let mut watch = WatchSet::new([pool].into_iter().collect());
+        watch.declare_keyed(usdc, [bal(a_usdc), bal(pool)]);
+        let implementation = U256::from_be_bytes(alloy_primitives::hex!("7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3"));
+        let slot = |key: U256, value: u64| SlotChanges::with_capacity(key, 1)
+            .with_change(alloy_eips::eip7928::StorageChange::new(BlockAccessIndex::new(1), U256::from(value)));
+        let mut shadow = Shadow::default();
+        shadow.mark(&diorama_anvil::Write::Storage { address: usdc, slot: bal(pool), value: U256::from(7) });
+        shadow.mark(&diorama_anvil::Write::Storage { address: usdc, slot: bal(mine), value: U256::from(5) });
+        let changes = AccountChanges::new(usdc)
+            .with_storage_change(slot(bal(s1), 1))
+            .with_storage_change(slot(bal(s2), 2))
+            .with_storage_change(slot(bal(a_usdc), 3))
+            .with_storage_change(slot(bal(pool), 4))
+            .with_storage_change(slot(bal(mine), 6))
+            .with_storage_change(slot(U256::from(11), 8))
+            .with_storage_change(slot(implementation, 9))
+            .with_nonce_change(NonceChange::new(BlockAccessIndex::new(1), 2));
+        let (out, stats) = filter_bal(&watch, &shadow, vec![changes, storage(pool, 3, 1), storage(s1, 0, 1)]);
+        let kept = |address| out.iter().find(|a| a.address == address);
+        let usdc_out = kept(usdc).expect("USDC's followed keys land");
+        let slots: Vec<U256> = usdc_out.storage_changes.iter().map(|s| s.slot).collect();
+        assert_eq!(slots.len(), 3, "{slots:?}");
+        for want in [bal(a_usdc), U256::from(11), implementation] {
+            assert!(slots.contains(&want), "{want:#x} lands");
+        }
+        assert_eq!(usdc_out.nonce_changes.len(), 1, "the account's own fields follow");
+        assert!(kept(pool).is_some(), "a whole-watched contract still lands every key");
+        assert!(kept(s1).is_none(), "an unwatched account lands nothing");
+        assert_eq!((stats.not_watched, stats.skipped_shadowed), (4, 1), "strangers and the mirror's own address unwatched; the pool's marked key shadowed");
+    }
 
     fn storage(acct: Address, slot: u64, value: u64) -> AccountChanges {
         AccountChanges::new(acct).with_storage_change(

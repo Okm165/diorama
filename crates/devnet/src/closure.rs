@@ -161,7 +161,7 @@ pub fn plan_reads(
     let mut accounts: Vec<Address> = touched.addresses.iter().copied().collect();
     accounts.sort_unstable();
     for address in accounts {
-        if watch.accounts.contains(&address) {
+        if watch.follows(&address) {
             push_new(&mut out, &mut seen, account_field_keys(address));
         }
     }

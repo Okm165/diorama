@@ -2,7 +2,7 @@
 //! and its kind's sections. A unit is one deployable thing (a chain, the
 //! venue, the pool keeper, a bridge); every unit of a kind has the same shape
 //! and differs from the others in values only.
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -217,6 +217,48 @@ pub struct WatchEntry {
     /// crosses one underflows (Uniswap v3's `LS`).
     #[serde(default)]
     pub own_whole: bool,
+    /// Which holders' entries of the contract's account mappings are followed.
+    /// `all` (the default): every changed slot of the contract, the whole
+    /// account. `watched`: only the contract's plain words (a slot below
+    /// 2^64, the proxy's implementation and admin slots) and, for each mapping
+    /// `[engine.ownership].accounts` declares on it, the entries of the mirror's
+    /// modelled holders ([`Unit::modelled_holders`]: the watch-list and the
+    /// fixtures). Every other holder keeps the fork's value
+    /// from the epoch's pin, unless the mirror itself writes it.
+    /// Decided for a token with an open-ended holder set (USDC, USDT): each
+    /// mainnet transfer's balance slots otherwise join the fork's local state
+    /// for good, and anvil keeps a full copy of that state per kept block.
+    /// Rejected: whole accounts (unbounded memory, times the kept blocks).
+    /// Wrong if a reader on the mirror needs the live mainnet balance of a
+    /// holder the mirror does not model; that holder is then watched.
+    #[serde(default)]
+    pub holders: Holders,
+}
+
+/// [`WatchEntry::holders`].
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Holders {
+    #[default]
+    All,
+    Watched,
+}
+
+/// The key of `holder`'s entry in the mapping at `slot` (Solidity's
+/// `keccak(holder . slot)`).
+#[must_use]
+pub fn mapping_key(holder: Address, slot: U256) -> U256 {
+    let mut word = [0u8; 64];
+    word[12..32].copy_from_slice(holder.as_slice());
+    word[32..].copy_from_slice(&slot.to_be_bytes::<32>());
+    U256::from_be_bytes(alloy_primitives::keccak256(word).0)
+}
+
+/// The key of `owner`'s entry for `spender` in the nested mapping at `slot`
+/// (`keccak(spender . keccak(owner . slot))`).
+#[must_use]
+pub fn nested_key(owner: Address, spender: Address, slot: U256) -> U256 {
+    mapping_key(spender, mapping_key(owner, slot))
 }
 
 /// The client-facing export's extra values: a unit can add the env pairs its
@@ -269,9 +311,49 @@ pub fn rate_part(rate: u32, percent: u32, spender: Spender) -> u32 {
 }
 
 impl Unit {
-    /// The watched addresses, as the engine's COW scope.
+    /// The addresses watched whole, as the engine's COW scope. An entry
+    /// with `holders = "watched"` is in [`Self::watch_keyed`] instead.
     pub fn watch_set(&self) -> HashSet<Address> {
-        self.watchlist.iter().map(|w| w.address).collect()
+        self.watchlist.iter().filter(|w| w.holders == Holders::All).map(|w| w.address).collect()
+    }
+
+    /// The holders the mirror models, one source: every watch-list address
+    /// and every fixture address. Their entries of a `holders = "watched"`
+    /// contract's mappings are the ones followed. A lender's pool is not
+    /// added on its own: a pool the mirror follows is on the watch-list.
+    pub fn modelled_holders(&self) -> BTreeSet<Address> {
+        let mut holders: BTreeSet<Address> = self.watchlist.iter().map(|w| w.address).collect();
+        if let Some(engine) = &self.engine {
+            holders.extend(engine.fixture_addresses.iter().copied());
+        }
+        holders
+    }
+
+    /// Each `holders = "watched"` entry with the keys it follows besides its
+    /// plain words: every modelled holder's entry of each mapping
+    /// `[engine.ownership].accounts` declares on it (a nested one: every
+    /// pair of modelled holders).
+    pub fn watch_keyed(&self) -> Vec<(Address, BTreeSet<U256>)> {
+        let holders = self.modelled_holders();
+        let mappings: Vec<&crate::sections::AccountMappingSpec> =
+            self.engine.iter().flat_map(|e| e.ownership.accounts.iter()).collect();
+        self.watchlist
+            .iter()
+            .filter(|w| w.holders == Holders::Watched)
+            .map(|w| {
+                let mut keys = BTreeSet::new();
+                for mapping in mappings.iter().filter(|m| m.contract == w.address) {
+                    for owner in &holders {
+                        if mapping.nested {
+                            keys.extend(holders.iter().map(|spender| nested_key(*owner, *spender, mapping.slot)));
+                        } else {
+                            keys.insert(mapping_key(*owner, mapping.slot));
+                        }
+                    }
+                }
+                (w.address, keys)
+            })
+            .collect()
     }
 
     /// The watched contracts the devnet owns whole once it writes them
