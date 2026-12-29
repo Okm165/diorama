@@ -220,6 +220,7 @@ resolve() { # resolve <asset>: fills the plane variables
     MARKETS=$(conf "asset.$asset" markets); HOME_VENUE=$(conf "asset.$asset" venue)
     FEED_1=$(conf "asset.$asset" feed_1)
     FEED_999=$(conf "asset.$asset" feed_999); POOL_999=$(conf "asset.$asset" pool_999)
+    ROW=$asset
   else
     die "unknown asset '$asset': not in $CONF"
   fi
@@ -367,14 +368,24 @@ pool_pass() {
   keeper_control arbitrage/pass '{}' \
     | jq -r --arg t "$(now)" '.[] | "  \($t)  pool   \(.pool) \(.asset)  swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)"'
 }
-# Every kept pool inside its band after the move: a few more passes when one
-# is still outside (a pass sends a bounded number of swaps), then a refusal
-# naming the pools, never a silent half-move.
+# pools_settled <row...>: every kept pool of the moved rows inside its band
+# after the move (the keeper's status names each pool by its row, `.asset`): a
+# few more passes when one is still outside (a pass sends a bounded number of
+# swaps), then a refusal naming the pools, never a silent half-move. Only the
+# moved rows' pools are the move's to settle. A pool of another row outside its
+# band is its own market moving under the arbitrageur, which trades it back on
+# its own passes; it neither fails nor delays this move. Rejected: every kept
+# pool, which lets one row's lag behind its own market fail another row's move.
+# Wrong if a move's own price reaches a pool of another row that the move must
+# leave settled; then that row is named here with the moved one.
 pools_settled() {
-  local i outside=""
+  local i outside="" rows
+  [ "$#" -gt 0 ] || die "pools_settled: no row named"
+  rows=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(. != ""))')
   for i in 1 2 3; do
     outside=$(HTTP_TIMEOUT=600 http "$V_NS" pool-keeper localhost:8097/control/arbitrage \
-      | jq -r '[.pools[] | select(.state == "outside") | "\(.asset) on chain \(.chain)"] | join(", ")')
+      | jq -r --argjson rows "$rows" '[.pools[] | select(.state == "outside" and (.asset as $a | $rows | any(.[]; . == $a)))
+          | "\(.asset) on chain \(.chain)"] | join(", ")')
     [ -n "$outside" ] || return 0
     pool_pass
   done
@@ -498,7 +509,7 @@ apply_price() { # apply_price <asset> <price> <mode> <reason>: every plane to on
     printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999" "$price")"
   fi
   pool_pass
-  pools_settled
+  pools_settled "$ROW"
 }
 
 move() { # move <asset> <price> <pct> <steps> <step_secs> <mode>
@@ -685,7 +696,9 @@ path() { # path <file> <mode> <dry> [<from step>]; a resume reads ORIGIN
     last=$rest; i=$((i + 1))
   done <<< "$steps"
   trap - INT TERM HUP EXIT
-  pools_settled
+  local -a rows=()
+  for asset in "${assets[@]}"; do resolve "$asset"; rows+=("$ROW"); done
+  pools_settled "${rows[@]}"
   scenarios
   for asset in "${assets[@]}"; do status_asset "$asset"; done
 }
@@ -749,13 +762,30 @@ print(format((held * (source / held) ** (Decimal(i) / Decimal(n))).quantize(Deci
 # the venue's live price (read again each step: the source keeps moving), in
 # the posture it is held in; a perp-only hold is not walked (its release is a
 # basis, small). The release itself (`release`) then hands every plane back
-# where the market already is. A ramp only softens the release, so it never
-# stands in its way: a step that fails (a pool of any asset outside its band,
-# a venue that does not answer) ends the ramp and the release follows at once,
-# instead of leaving every plane held where that step left it. Each step's own
-# work counts against its share of RAMP_SECS, so the ramp lasts RAMP_SECS.
+# where the market already is. A step that does not hold (its row's pool still
+# outside its band, a venue that does not answer) is applied again at the same
+# price after the step's share of RAMP_SECS, until it holds, and the walk goes
+# on from there (`retried`): a walk back never ends in one jump. Rejected:
+# ending the ramp at a failed step and releasing at once, which turns the rest
+# of the walk into one move as large as the gap still left. Wrong if a step can
+# never hold; then the ramp says so on every try, and an interrupt (the reset's
+# trap) is the operator's release at once. Each step's own work counts against its
+# share of RAMP_SECS, so the ramp lasts RAMP_SECS when every step holds.
+#
+# retried <secs> <what> <command...>: the command, in a subshell, until it
+# succeeds; each failure said, then <secs> waited (on, not slept in the
+# foreground, so an interrupt reaches the reset's trap at once) before the next try.
+retried() {
+  local secs="$1" what="$2" try=0
+  shift 2
+  until ("$@"); do
+    try=$((try + 1))
+    echo "  $what: the step did not hold (try $try); applied again at the same price in $secs s, never released" >&2
+    sleep "$secs" & wait $!
+  done
+}
 ramp() {
-  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left
+  local steps="${RAMP_STEPS:-0}" i asset row held live mode p t0 left share
   local -A start=()
   [ "${INSTANT:-}" != 1 ] && [ "$steps" -gt 1 ] || return 0
   scenarios
@@ -778,6 +808,7 @@ ramp() {
     echo "  ramp: in $PATH_FILE's order (venues, pools in one transaction, feeds), every asset of it in each step, each step at most half its spread bound"
   fi
   echo "  ramp: ${!start[*]} back to the source in $steps steps over ${RAMP_SECS} s (INSTANT=1 hands back at once)"
+  share=$((RAMP_SECS / steps)); [ "$share" -gt 0 ] || share=1
   for i in $(seq 1 $((steps - 1))); do
     t0=$SECONDS
     scenarios
@@ -789,16 +820,12 @@ ramp() {
       p=$(ramp_price "${start[$asset]}" "$live" "$i" "$steps")
       echo "  ramp $i/$steps  $asset  ${start[$asset]} -> $p (source $live)"
       if [ -n "${PATH_FILE:-}" ]; then pairs+=("$asset" "$p"); continue; fi
-      if ! (apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"); then
-        echo "  ramp $i/$steps  $asset: the step failed; the release follows now, not the rest of the ramp" >&2
-        return 0
-      fi
+      retried "$share" "ramp $i/$steps  $asset" apply_price "$asset" "$p" "$mode" "make price-reset ramp $i/$steps"
     done
-    if [ "${#pairs[@]}" -gt 0 ] && ! (path_step_all "$mode" "make price-reset ramp $i/$steps" "${pairs[@]}"); then
-      echo "  ramp $i/$steps: the step failed; the release follows now, not the rest of the ramp" >&2
-      return 0
+    if [ "${#pairs[@]}" -gt 0 ]; then
+      retried "$share" "ramp $i/$steps" path_step_all "$mode" "make price-reset ramp $i/$steps" "${pairs[@]}"
     fi
-    left=$((RAMP_SECS / steps - (SECONDS - t0)))
+    left=$((share - (SECONDS - t0)))
     # waited on, not slept in the foreground: an interrupt reaches the reset's trap at once
     [ "$left" -le 0 ] || { sleep "$left" & wait $!; }
   done

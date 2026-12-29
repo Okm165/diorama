@@ -126,7 +126,7 @@ walklog="$tmp/walk"
 (
   CONF=config/scenario.toml; PATH_FILE="$joint"; PATH_PLAN=""; RAMP_STEPS=30; RAMP_SECS=1800; INSTANT=""
   die() { echo "die: $*" >> "$walklog"; exit 1; }
-  eval "$(sed -n '/^py() {/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^ramp_price() {/,/^}/p; /^ramp() {/,/^}/p' scripts/price.sh)"
+  eval "$(sed -n '/^py() {/p; /^path_plan() {/,/^}/p; /^path_assets() {/p; /^ramp_price() {/,/^}/p; /^retried() {/,/^}/p; /^ramp() {/,/^}/p' scripts/price.sh)"
   scenarios() { SCENARIOS=x; }
   resolve() { MARKETS=$1; }
   held_row() { case "$1" in WETH) echo '{"scope":"asset","live_oracle":"1471.9","mark":"1192.239","posture":"market"}' ;;
