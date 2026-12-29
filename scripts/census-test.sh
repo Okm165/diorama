@@ -15,10 +15,10 @@ git -C "$tmp" init -q
 census() { bash scripts/census.sh "$tmp" > "$tmp.out" 2>&1; }
 track() { printf '%s\n' "$2" > "$tmp/$1"; git -C "$tmp" add -f -- "$1"; }
 untrack() { git -C "$tmp" rm -q --cached -- "$1"; rm -f "$tmp/$1"; }
-k=k8s
+k=k8s K=K8S
 track generic.md 'tar -C /mnt/<claim>; https://mainnet-1.<tailnet>.ts.net; 0x7c517b82; the k8s API'
 census || fail "generic text refused: $(cat "$tmp.out")"
-for name in "${k}39" "${k}7" "${k}-7" "K8S33" "acme-${k}35"; do
+for name in "${k}39" "${k}7" "${k}-7" "${K}33" "acme-${k}35"; do
   track deploy.md "seen on $name at 16:35Z (secret-marker)"
   census && fail "the deployment name $name passed"
   grep -qF 'deployment_name' "$tmp.out" || fail "$name refused under another rule: $(cat "$tmp.out")"
@@ -26,7 +26,7 @@ for name in "${k}39" "${k}7" "${k}-7" "K8S33" "acme-${k}35"; do
   grep -qF 'secret-marker' "$tmp.out" && fail "the census echoed the line's text"
   untrack deploy.md
 done
-for path in "/home/alice/notes.md" "/var/lib/ran""cher/k3s/storage" "/tmp/open""code/lane/data.jsonl"; do
+for path in "/ho""me/alice/notes.md" "/var/lib/ran""cher/k3s/storage" "/tmp/open""code/lane/data.jsonl"; do
   track host.rs "/// measured ($path)"
   census && fail "the host path $path passed"
   grep -qF 'host_path' "$tmp.out" || fail "$path refused under another rule: $(cat "$tmp.out")"
