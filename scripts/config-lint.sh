@@ -35,8 +35,10 @@
 #  10. no component names a concrete chain or venue in code outside the adapter
 #      that speaks its wire (`scripts/code-names.py`).
 #
-# Exit: 0 clean, 1 with one line per violation.
-set -euo pipefail
+# Exit: 0 clean, 1 with one line per violation; a stop names its line
+# (scripts/loud.sh).
+# shellcheck source=scripts/loud.sh
+source "$(dirname "${BASH_SOURCE[0]}")/loud.sh"
 
 ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$ROOT"
@@ -230,15 +232,20 @@ ignore_laws() {
 ignore_laws
 tracked_tree_laws() {
     local u f
+    # `if`, never `[ -f ] && bad`: a law's verdict is `bad`, and its
+    # function returns 0 whether a file is present or not.
     for u in "${units[@]}"; do
-        [ -f "config/units/$u/host.toml" ] \
-            && bad "config/units/$u/host.toml is in the tree; it is deployment data - keyed endpoints and wallet keys never enter it"
+        if [ -f "config/units/$u/host.toml" ]; then
+            bad "config/units/$u/host.toml is in the tree; it is deployment data - keyed endpoints and wallet keys never enter it"
+        fi
     done
-    [ -f config/faucet.local.toml ] \
-        && bad "config/faucet.local.toml is in the tree; it carries the host's kube-proxy base, not the repo's"
+    if [ -f config/faucet.local.toml ]; then
+        bad "config/faucet.local.toml is in the tree; it carries the host's kube-proxy base, not the repo's"
+    fi
     for f in k8s/overlays/*/harness.env; do
-        [ -f "$f" ] \
-            && bad "$f is in the tree; it is deployment data (only its .example template belongs in it)"
+        if [ -f "$f" ]; then
+            bad "$f is in the tree; it is deployment data (only its .example template belongs in it)"
+        fi
     done
 }
 if [ "${CI:-}" = "true" ]; then
@@ -248,7 +255,7 @@ else
 fi
 # 9. A consumer asks only what is served and kept (scripts/surface-check.py);
 #    the epoch's call on the consumer's venue files is pinned here.
-python3 -I scripts/surface-check.py --self-test "$ROOT" || fail=1
+step python3 -I scripts/surface-check.py --self-test "$ROOT"
 grep -qF 'surface-check.py --consumer "$DALOC_VENUES"' scripts/epoch.sh \
     || bad "epoch.sh no longer checks the consumer's venue files (scripts/surface-check.py, DIO-I99)"
 [ -f config/faucet.toml ] || bad "config/faucet.toml missing (the topology owner)"
@@ -263,7 +270,7 @@ done
 # 6 and 8. The live audit and the host-facts rule, over each unit's merged
 #    layers (defaults <- unit.toml <- host.toml, else host.example.toml).
 [ -f scripts/cluster-config-audit.txt ] || bad "scripts/cluster-config-audit.txt missing (the live audit is the porting gate)"
-python3 -I - scripts/cluster-config-audit.txt "${units[@]}" <<'PYEOF' || fail=1
+python3 -I - scripts/cluster-config-audit.txt "${units[@]}" <<'PYEOF' || bad "the live audit (scripts/cluster-config-audit.txt) exited $?"
 import sys, tomllib
 from pathlib import Path
 
@@ -369,47 +376,48 @@ done
 #    `tracked_tree_laws` above, where a fresh CI checkout is the tracked tree.
 
 # 10. No concrete chain or venue named in code outside its adapter.
-python3 -I scripts/code-names.py "$ROOT" || fail=1
+step python3 -I scripts/code-names.py "$ROOT"
 
 # 11. Each anvil's memory watch, as rendered: over its unit's share it stops
 #     anvil cleanly (the dump is written first); under it, the pod's SIGTERM
 #     still reaches anvil.
-bash scripts/anvil-watch-test.sh || fail=1
+step bash scripts/anvil-watch-test.sh
 
 # 12. Each anvil's boot check: a dump still being written is waited for, a
 #     complete one boots, a torn one is parked and refused, one older than its
 #     run's serving marker (the run ended undumped) is refused.
-bash scripts/anvil-boot-test.sh || fail=1
+step bash scripts/anvil-boot-test.sh
 
 # 12b. HyperEVM's anvil as rendered: its block gas limit is the chain's own,
 #      read at the pin (the big blocks'), kept through an unreadable source;
 #      `safe` and `finalized` are its head.
-bash scripts/anvil-chain-test.sh || fail=1
+step bash scripts/anvil-chain-test.sh
 
 # 13. The release's ramp: equal geometric steps from a held price back to its
 #     source, the last one the source (price-reset's walk back).
-bash scripts/price-ramp-test.sh || fail=1
+step bash scripts/price-ramp-test.sh
 
 # 13a. A recovery's epoch deploys, never compiles: with NO_BUILD=1 every local
 #      image at TAG must be in k3s, else it stops naming the missing one (F33).
-bash scripts/images-ready-test.sh || fail=1
+step bash scripts/images-ready-test.sh
 
 # 13b. The path verb: every tracked path keeps its real fall's shape in steps
 #      under its cap, and a step writes only its file's feeds, then waits for
 #      chain 1's next block, then moves the venues.
-bash scripts/price-path-test.sh || fail=1
+step bash scripts/price-path-test.sh
 
 # 13c. The census (RC1 row 9): no tracked text names a private deployment or a
 #      machine path (the shared patterns, verbatim), and the census itself
 #      catches every form it names.
-bash scripts/census-test.sh || fail=1
-bash scripts/census.sh || fail=1
+step bash scripts/loud-test.sh
+step bash scripts/census-test.sh
+step bash scripts/census.sh
 
 # 14. One kind, one shape: the chain units render one engine and fork-source
 #     (k8s/kinds/chain), the startup budget covers every boot wait, every
 #     chain's Service publishes its fork, every process keeps the probes'
 #     convention.
-python3 -I scripts/kinds-check.py "$ROOT" || fail=1
+step python3 -I scripts/kinds-check.py "$ROOT"
 
 [ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, every consumed route served, no chain or venue named outside its adapter, the anvils' memory watch, boot check and flags hold, apply compiles nothing, the release ramps, every kind one shape"
 exit "$fail"
