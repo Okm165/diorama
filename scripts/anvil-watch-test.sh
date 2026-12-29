@@ -27,7 +27,9 @@
 # effect lands in `$DIR/events` in order. The test substitutes the cgroup's
 # directory, `/state` and the engine's URL.
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# $1: the tree to render (config-lint passes its generated one, which has the
+# anvil start values a fresh checkout lacks); this checkout by default.
+cd "${1:-$(dirname "${BASH_SOURCE[0]}")/..}"
 
 fail() { echo "anvil-watch: FAIL: $*" >&2; exit 1; }
 

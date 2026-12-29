@@ -85,6 +85,11 @@ for d in config/units/*/; do
 done
 
 # 3. Every overlay builds from its units' files; a missing host file fails.
+#    `$tmpdir` is the one generated tree: the tracked files, the templates
+#    where a host's own files are absent, and each chain unit's anvil start
+#    values. Every later step that renders an overlay reads it (11, 12, 12b
+#    and 14 below; without kubectl, 3 has already failed).
+tmpdir=""
 command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1 || bad "no kubectl on PATH; the build gates cannot run"
 if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
     tmpdir=$(mktemp -d)
@@ -165,11 +170,13 @@ if command -v "${KUBECTL:-kubectl}" >/dev/null 2>&1; then
         bad "a base manifest pins a namespace (the overlay's transform is the one place)"
     fi
     # The negative: a missing host.toml must FAIL the build, never silently skip
-    # the generator entry.
-    rm -f "$tmpdir/config/units/cctp/host.toml"
+    # the generator entry. The file is set aside and put back: the generated
+    # tree stays whole for every later step that renders it.
+    mv "$tmpdir/config/units/cctp/host.toml" "$tmpdir/cctp-host.toml"
     if "${KUBECTL:-kubectl}" kustomize "$tmpdir/k8s/overlays/diorama-cctp" >/dev/null 2>&1; then
         bad "the build SUCCEEDED without config/units/cctp/host.toml (a missing source file must fail loudly)"
     fi
+    mv "$tmpdir/cctp-host.toml" "$tmpdir/config/units/cctp/host.toml"
 fi
 
 # 4. One shape on disk: every unit carries the same tracked files; the two chain
@@ -381,17 +388,17 @@ step python3 -I scripts/code-names.py "$ROOT"
 # 11. Each anvil's memory watch, as rendered: over its unit's share it stops
 #     anvil cleanly (the dump is written first); under it, the pod's SIGTERM
 #     still reaches anvil.
-step bash scripts/anvil-watch-test.sh
+step bash scripts/anvil-watch-test.sh "${tmpdir:-$ROOT}"
 
 # 12. Each anvil's boot check: a dump still being written is waited for, a
 #     complete one boots, a torn one is parked and refused, one older than its
 #     run's serving marker (the run ended undumped) is refused.
-step bash scripts/anvil-boot-test.sh
+step bash scripts/anvil-boot-test.sh "${tmpdir:-$ROOT}"
 
 # 12b. HyperEVM's anvil as rendered: its block gas limit is the chain's own,
 #      read at the pin (the big blocks'), kept through an unreadable source;
 #      `safe` and `finalized` are its head.
-step bash scripts/anvil-chain-test.sh
+step bash scripts/anvil-chain-test.sh "${tmpdir:-$ROOT}"
 
 # 13. The release's ramp: equal geometric steps from a held price back to its
 #     source, the last one the source (price-reset's walk back).
@@ -417,7 +424,13 @@ step bash scripts/census.sh
 #     (k8s/kinds/chain), the startup budget covers every boot wait, every
 #     chain's Service publishes its fork, every process keeps the probes'
 #     convention.
-step python3 -I scripts/kinds-check.py "$ROOT"
+#     It renders the generated tree of 3, never the checkout: on a fresh
+#     clone the checkout has no anvil.env or host file, so no overlay builds
+#     there. Decided: one tree that every rendering step reads. Rejected: the
+#     check generating its own (a second copy of 3's rules, which drifts).
+#     Wrong if a step must judge the operator's own files as they are; that
+#     step reads "$ROOT", named as such.
+step python3 -I scripts/kinds-check.py "${tmpdir:-$ROOT}"
 
 [ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, every unit builds and fails loudly without its host file, host files carry host facts only, no machine literals, the live audit gates the merged shape, every consumed route served, no chain or venue named outside its adapter, the anvils' memory watch, boot check and flags hold, apply compiles nothing, the release ramps, every kind one shape"
 exit "$fail"
