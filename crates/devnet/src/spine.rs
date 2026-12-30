@@ -36,7 +36,7 @@ pub struct ProfileDeps {
     pub target_rpc: Arc<Rpc>,
     pub watch: std::collections::HashSet<alloy_primitives::Address>,
     /// The keyed contracts and their modelled holders' keys
-    /// (`diorama_config::Unit::watch_keyed`; empty where none is keyed).
+    /// (`diorama_config::OwnChain::keyed`; empty where none is keyed).
     pub keyed: Vec<(alloy_primitives::Address, std::collections::BTreeSet<alloy_primitives::U256>)>,
 }
 

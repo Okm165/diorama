@@ -82,7 +82,7 @@ impl Ctx {
     /// missing boundary is a boot error naming it, never a degraded start.
     pub fn new(mut cfg: Unit, source_urls: &Endpoints, target_url: &str) -> Result<Self> {
         let own = cfg.take_chain()?;
-        let (chain, engine, evm_chain_id, source_chain_id) = (own.chain, own.engine, own.row.evm_chain_id, own.row.id);
+        let (chain, engine, keyed, evm_chain_id, source_chain_id) = (own.chain, own.engine, own.keyed, own.row.evm_chain_id, own.row.id);
         let fork: &'static str = Box::leak(format!("anvil-{}", engine.bundle.label).into_boxed_str());
         let plane = Plane::from_engine(&engine)?;
         plane.own_whole(cfg.owned_whole_on_write())?;
@@ -102,7 +102,7 @@ impl Ctx {
                 source_rpc: source_rpc.clone(),
                 target_rpc: target_rpc.clone(),
                 watch: cfg.watch_set(),
-                keyed: cfg.watch_keyed(),
+                keyed,
             },
         );
         Ok(Self {
@@ -191,5 +191,51 @@ impl Engine for Ctx {
 
     fn status(&self) -> BoxFuture<'_, Result<Self::Status>> {
         Box::pin(crate::parent::http::status_doc(self))
+    }
+}
+
+#[cfg(test)]
+mod keyed_tests {
+    use super::Ctx;
+    use alloy_eips::eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
+    use alloy_primitives::{address, Address, U256};
+    use diorama_devnet::cow::filter_bal;
+    use diorama_devnet::shadow::Shadow;
+
+    /// Law: the context the service runs keeps a modelled holder's key of a
+    /// keyed token and drops a stranger's. The keys are derived from the
+    /// engine section, which the context moves out of the unit to build
+    /// itself; a derivation read after the move would find no mappings, and
+    /// USDC and USDT would follow their plain words alone (aEthUSDT's balance
+    /// would keep the pin's value while mainnet's moves). So the law
+    /// builds the context the service builds, not a scope from an unmoved
+    /// unit.
+    #[test]
+    fn the_running_context_follows_a_modelled_holders_key_of_a_keyed_token() {
+        let unit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units/ethereum/unit.toml");
+        let (mut cfg, _) = diorama_config::Unit::inspect(&unit).unwrap();
+        let dir = std::env::temp_dir().join(format!("diorama-chain-keyed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = cfg.engine.as_mut().unwrap();
+        engine.state_dir = dir.clone();
+        engine.journal.dir = dir.join("journal");
+        let nowhere = "http://127.0.0.1:1";
+        let sources = diorama_config::Endpoints::parse([nowhere.to_string()]).unwrap();
+        let ctx = Ctx::new(cfg, &sources, nowhere).unwrap();
+
+        let (tether, tether_atoken) = (
+            address!("dAC17F958D2ee523a2206206994597C13D831ec7"),
+            address!("23878914EFE38d27C4D67Ab83ed1b93A74D4086a"),
+        );
+        let (modelled, stranger) = (
+            diorama_config::mapping_key(tether_atoken, U256::from(2)),
+            diorama_config::mapping_key(Address::repeat_byte(0xee), U256::from(2)),
+        );
+        let change = |key: U256| SlotChanges::with_capacity(key, 1).with_change(StorageChange::new(BlockAccessIndex::new(1), U256::from(7)));
+        let bal = vec![AccountChanges::new(tether).with_storage_change(change(modelled)).with_storage_change(change(stranger))];
+        let (out, _) = filter_bal(ctx.mirror.scope().watch(), &Shadow::default(), bal);
+        let kept: Vec<U256> = out.iter().filter(|a| a.address == tether).flat_map(|a| a.storage_changes.iter().map(|s| s.slot)).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, vec![modelled], "aEthUSDT's USDT balance is followed and a stranger's is not");
     }
 }

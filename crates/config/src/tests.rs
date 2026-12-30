@@ -608,7 +608,7 @@ fn no_deployed_unit_serves_its_operator_controls() {
 #[test]
 fn the_mainnet_follows_usdc_and_usdt_only_for_its_modelled_holders() {
     use alloy_primitives::{address, Address, U256};
-    let unit = tracked_with_template("ethereum");
+    let mut unit = tracked_with_template("ethereum");
     let (circle, tether) = (address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), address!("dAC17F958D2ee523a2206206994597C13D831ec7"));
     let (circle_atoken, tether_atoken, pool) = (
         address!("98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c"),
@@ -618,12 +618,13 @@ fn the_mainnet_follows_usdc_and_usdt_only_for_its_modelled_holders() {
     let stranger = Address::repeat_byte(0xee);
     let watch = unit.watch_set();
     assert!(!watch.contains(&circle) && !watch.contains(&tether), "USDC and USDT are not watched whole");
-    let holders = unit.modelled_holders();
+    let own = unit.take_chain().unwrap();
+    let holders = unit.modelled_holders(&own.engine);
     assert!(holders.contains(&circle_atoken) && holders.contains(&tether_atoken) && holders.contains(&pool), "the aTokens and the pool are modelled");
-    for fixture in &unit.engine.as_ref().unwrap().fixture_addresses {
+    for fixture in &own.engine.fixture_addresses {
         assert!(holders.contains(fixture), "fixture {fixture} is a modelled holder");
     }
-    let keyed: std::collections::BTreeMap<Address, std::collections::BTreeSet<U256>> = unit.watch_keyed().into_iter().collect();
+    let keyed: std::collections::BTreeMap<Address, std::collections::BTreeSet<U256>> = own.keyed.into_iter().collect();
     let (circle_keys, tether_keys) = (&keyed[&circle], &keyed[&tether]);
     assert_eq!(keyed.len(), 2, "only USDC and USDT are keyed");
     assert!(circle_keys.contains(&mapping_key(circle_atoken, U256::from(9))), "aEthUSDC's USDC balance");

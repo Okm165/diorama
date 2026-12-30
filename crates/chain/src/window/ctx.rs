@@ -94,7 +94,7 @@ impl Ctx {
         v_url: &str,
     ) -> Result<Self> {
         let own = cfg.take_chain()?;
-        let (evm_chain_id, engine) = (own.row.evm_chain_id, own.engine);
+        let (evm_chain_id, engine, keyed) = (own.row.evm_chain_id, own.engine, own.keyed);
         let source_chain_id = own.row.id;
         let fork: &'static str = Box::leak(format!("anvil-{}", engine.bundle.label).into_boxed_str());
         let feeds = crate::window::feeds::NamedFeeds::new(&engine)?;
@@ -115,7 +115,7 @@ impl Ctx {
                 source_rpc: source_rpc.clone(),
                 target_rpc: target_rpc.clone(),
                 watch: cfg.watch_set(),
-                keyed: cfg.watch_keyed(),
+                keyed,
             },
         );
         Ok(Self {

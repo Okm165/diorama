@@ -278,6 +278,16 @@ pub struct OwnChain {
     pub row: ChainRow,
     pub chain: ChainSection,
     pub engine: EngineSection,
+    /// The keyed contracts and the keys each follows besides its plain words
+    /// (`Unit::watch_keyed`), derived as the engine section is moved out.
+    /// Decided: the moved value carries what is derived from it, so no reader
+    /// of the unit after the move can find the engine section gone and get
+    /// an empty set (with it, a keyed token follows its plain words alone and
+    /// a modelled holder's balance keeps the pin's value). Rejected: deriving
+    /// it before the move at each call site (the next caller re-orders it
+    /// silently). Wrong if a run path needs the keys under an engine section
+    /// other than the one moved here.
+    pub keyed: Vec<(Address, BTreeSet<U256>)>,
 }
 
 /// reth's state window: a pin deeper than this cannot be replayed (measured:
@@ -312,31 +322,30 @@ pub fn rate_part(rate: u32, percent: u32, spender: Spender) -> u32 {
 
 impl Unit {
     /// The addresses watched whole, as the engine's COW scope. An entry
-    /// with `holders = "watched"` is in [`Self::watch_keyed`] instead.
+    /// with `holders = "watched"` is in [`OwnChain::keyed`] instead.
     pub fn watch_set(&self) -> HashSet<Address> {
         self.watchlist.iter().filter(|w| w.holders == Holders::All).map(|w| w.address).collect()
     }
 
     /// The holders the mirror models, one source: every watch-list address
-    /// and every fixture address. Their entries of a `holders = "watched"`
-    /// contract's mappings are the ones followed. A lender's pool is not
-    /// added on its own: a pool the mirror follows is on the watch-list.
-    pub fn modelled_holders(&self) -> BTreeSet<Address> {
+    /// and every fixture address of `engine`. Their entries of a
+    /// `holders = "watched"` contract's mappings are the ones followed. A
+    /// lender's pool is not added on its own: a pool the mirror follows is on
+    /// the watch-list. The engine section is an argument, never read from
+    /// the unit: the run path moves it out (`take_chain`).
+    pub fn modelled_holders(&self, engine: &EngineSection) -> BTreeSet<Address> {
         let mut holders: BTreeSet<Address> = self.watchlist.iter().map(|w| w.address).collect();
-        if let Some(engine) = &self.engine {
-            holders.extend(engine.fixture_addresses.iter().copied());
-        }
+        holders.extend(engine.fixture_addresses.iter().copied());
         holders
     }
 
     /// Each `holders = "watched"` entry with the keys it follows besides its
     /// plain words: every modelled holder's entry of each mapping
     /// `[engine.ownership].accounts` declares on it (a nested one: every
-    /// pair of modelled holders).
-    pub fn watch_keyed(&self) -> Vec<(Address, BTreeSet<U256>)> {
-        let holders = self.modelled_holders();
-        let mappings: Vec<&crate::sections::AccountMappingSpec> =
-            self.engine.iter().flat_map(|e| e.ownership.accounts.iter()).collect();
+    /// pair of modelled holders). Reached through [`OwnChain::keyed`].
+    fn watch_keyed(&self, engine: &EngineSection) -> Vec<(Address, BTreeSet<U256>)> {
+        let holders = self.modelled_holders(engine);
+        let mappings: Vec<&crate::sections::AccountMappingSpec> = engine.ownership.accounts.iter().collect();
         self.watchlist
             .iter()
             .filter(|w| w.holders == Holders::Watched)
@@ -450,7 +459,8 @@ impl Unit {
         let row = self.chain_row(&self.unit.name)?.clone();
         let chain = required(self.chain.take(), "a chain unit requires [chain]")?;
         let engine = required(self.engine.take(), "a chain unit requires [engine]")?;
-        Ok(OwnChain { row, chain, engine })
+        let keyed = self.watch_keyed(&engine);
+        Ok(OwnChain { row, chain, engine, keyed })
     }
 
     /// A chain unit's pre-context reads: its source and its fork's URL.
