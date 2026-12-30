@@ -44,6 +44,8 @@ BUILD_JOBS   ?= 3
 CTR          ?= $(SUDO) k3s ctr
 JQ           ?= jq
 KUBECTL_NS   := $(KUBECTL) -n $(NS)
+# The image tar `make build` saves and imports: under the gitignored target/,
+# which `make build` creates (a fresh clone has none).
 IMG_TAR      := target/diorama-img.tar
 PATH         := $(HOME)/.cargo/bin:$(PATH)
 export PATH
@@ -242,7 +244,7 @@ build: ## Build + import the instance's images, tagged with `TAG` (the tree is n
 	  else \
 	    printf "== %s (build)\n" "$$want"; \
 	    $(RUNTIME) build --no-cache -q --memory=$(BUILD_MEMORY) -f Dockerfile --build-arg BIN=$$bin --build-arg CARGO_BUILD_JOBS=$(BUILD_JOBS) -t "$$want" . || exit 1; \
-	    rm -f "$(IMG_TAR)"; \
+	    mkdir -p "$(dir $(IMG_TAR))" && rm -f "$(IMG_TAR)"; \
 	    $(RUNTIME) save -o "$(IMG_TAR)" "$$want" || exit 1; \
 	    $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \
 	  fi; \

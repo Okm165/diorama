@@ -420,6 +420,9 @@ step bash scripts/loud-test.sh
 # 9c. The gates' Foundry is the mirror's: CI installs the version the anvil
 #     images pin (scripts/foundry-version.sh), so the anvil tests run, never skip.
 step bash scripts/foundry-version.sh --check
+# 9d. `make build` on a fresh clone (no target/) makes its own output
+#     directory (dry tools; nothing is built).
+step bash scripts/build-output-test.sh
 step bash scripts/census-test.sh
 step bash scripts/census.sh
 
