@@ -417,6 +417,9 @@ step bash scripts/price-path-test.sh
 #      machine path (the shared patterns, verbatim), and the census itself
 #      catches every form it names.
 step bash scripts/loud-test.sh
+# 9c. The gates' Foundry is the mirror's: CI installs the version the anvil
+#     images pin (scripts/foundry-version.sh), so the anvil tests run, never skip.
+step bash scripts/foundry-version.sh --check
 step bash scripts/census-test.sh
 step bash scripts/census.sh
 

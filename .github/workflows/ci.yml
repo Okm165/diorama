@@ -25,6 +25,14 @@ jobs:
           toolchain: 1.99.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The gates run anvil and cast (scripts/anvil-chain-test.sh): the version
+      # the mirror's anvil image pins (k8s/base/*/anvil-*.yaml), read by
+      # scripts/foundry-version.sh, never typed here.
+      - id: foundry
+        run: echo "version=$(bash scripts/foundry-version.sh)" >> "$GITHUB_OUTPUT"
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: ${{ steps.foundry.outputs.version }}
       - name: workspace tests
         run: cargo test --workspace --locked
       - name: the structural gates
